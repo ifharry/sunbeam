@@ -40,7 +40,42 @@ net_exports() ->
         {<<"connect">>, ConnectFn},
         {<<"isIP">>, ?H:fn(fun net_is_ip/2, <<"isIP">>, 1)},
         {<<"isIPv4">>, ?H:fn(fun net_is_ipv4/2, <<"isIPv4">>, 1)},
-        {<<"isIPv6">>, ?H:fn(fun net_is_ipv6/2, <<"isIPv6">>, 1)}
+        {<<"isIPv6">>, ?H:fn(fun net_is_ipv6/2, <<"isIPv6">>, 1)},
+        {<<"getDefaultAutoSelectFamily">>, ?H:fn(fun(_, _) ->
+            ?H:state_get(net_auto_select_family, true)
+        end, <<"getDefaultAutoSelectFamily">>, 0)},
+        {<<"setDefaultAutoSelectFamily">>, ?H:fn(fun(_, Args) ->
+            Val = ?H:arg(Args, 0),
+            case is_boolean(Val) of
+                true ->
+                    ?H:state_put(net_auto_select_family, Val),
+                    undefined;
+                false ->
+                    Err = ?H:make_error(<<"TypeError">>, <<"The \"value\" argument must be of type boolean">>),
+                    ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_TYPE">>),
+                    tsbeam_rt:throw_js(Err)
+            end
+        end, <<"setDefaultAutoSelectFamily">>, 1)},
+        {<<"getDefaultAutoSelectFamilyAttemptTimeout">>, ?H:fn(fun(_, _) ->
+            ?H:state_get(net_auto_select_family_timeout, 250)
+        end, <<"getDefaultAutoSelectFamilyAttemptTimeout">>, 0)},
+        {<<"setDefaultAutoSelectFamilyAttemptTimeout">>, ?H:fn(fun(_, Args) ->
+            Val = ?H:arg(Args, 0),
+            if
+                (is_integer(Val) orelse is_float(Val)) andalso Val > 0 ->
+                    Clamped = max(10, trunc(Val)),
+                    ?H:state_put(net_auto_select_family_timeout, Clamped),
+                    undefined;
+                is_integer(Val) orelse is_float(Val) ->
+                    Err = ?H:make_error(<<"RangeError">>, <<"The value of \"value\" is out of range. It must be >= 1.">>),
+                    ?H:set(Err, <<"code">>, <<"ERR_OUT_OF_RANGE">>),
+                    tsbeam_rt:throw_js(Err);
+                true ->
+                    Err = ?H:make_error(<<"TypeError">>, <<"The \"value\" argument must be of type number">>),
+                    ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_TYPE">>),
+                    tsbeam_rt:throw_js(Err)
+            end
+        end, <<"setDefaultAutoSelectFamilyAttemptTimeout">>, 1)}
     ]).
 
 net_is_ip(_This, Args) ->

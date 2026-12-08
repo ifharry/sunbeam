@@ -191,59 +191,64 @@ load_module(Unknown) ->
 
 install_globals(GlobalObj) ->
     ?H:ensure_table(),
-    %% Core Node globals
-    safe_set_global(GlobalObj, <<"process">>, fun() -> tsbeam_node_process:process_object() end),
-    safe_set_global(GlobalObj, <<"Buffer">>, fun() -> tsbeam_node_buffer:buffer_ctor() end),
-    safe_set_global(GlobalObj, <<"console">>, fun() -> tsbeam_node_console:console_object() end),
+    %% Core Node globals (non-enumerable in Node v24)
+    safe_set_global(GlobalObj, <<"process">>, false, fun() -> tsbeam_node_process:process_object() end),
+    safe_set_global(GlobalObj, <<"Buffer">>, false, fun() -> tsbeam_node_buffer:buffer_ctor() end),
+    safe_set_global(GlobalObj, <<"console">>, false, fun() -> tsbeam_node_console:console_object() end),
 
-    %% Timers
-    safe_set_global(GlobalObj, <<"setTimeout">>, fun() -> tsbeam_node_timers:set_timeout_fn() end),
-    safe_set_global(GlobalObj, <<"clearTimeout">>, fun() -> tsbeam_node_timers:clear_timeout_fn() end),
-    safe_set_global(GlobalObj, <<"setInterval">>, fun() -> tsbeam_node_timers:set_interval_fn() end),
-    safe_set_global(GlobalObj, <<"clearInterval">>, fun() -> tsbeam_node_timers:clear_interval_fn() end),
-    safe_set_global(GlobalObj, <<"setImmediate">>, fun() -> tsbeam_node_timers:set_immediate_fn() end),
-    safe_set_global(GlobalObj, <<"clearImmediate">>, fun() -> tsbeam_node_timers:clear_immediate_fn() end),
+    %% Timers (enumerable in Node v24)
+    safe_set_global(GlobalObj, <<"setTimeout">>, true, fun() -> tsbeam_node_timers:set_timeout_fn() end),
+    safe_set_global(GlobalObj, <<"clearTimeout">>, true, fun() -> tsbeam_node_timers:clear_timeout_fn() end),
+    safe_set_global(GlobalObj, <<"setInterval">>, true, fun() -> tsbeam_node_timers:set_interval_fn() end),
+    safe_set_global(GlobalObj, <<"clearInterval">>, true, fun() -> tsbeam_node_timers:clear_interval_fn() end),
+    safe_set_global(GlobalObj, <<"setImmediate">>, true, fun() -> tsbeam_node_timers:set_immediate_fn() end),
+    safe_set_global(GlobalObj, <<"clearImmediate">>, true, fun() -> tsbeam_node_timers:clear_immediate_fn() end),
 
-    %% URL & Encoding
-    safe_set_global(GlobalObj, <<"URL">>, fun() -> tsbeam_node_url:url_ctor() end),
-    safe_set_global(GlobalObj, <<"URLSearchParams">>, fun() -> tsbeam_node_url:url_search_params_ctor() end),
-    safe_set_global(GlobalObj, <<"TextEncoder">>, fun() -> tsbeam_node_util:text_encoder_ctor() end),
-    safe_set_global(GlobalObj, <<"TextDecoder">>, fun() -> tsbeam_node_util:text_decoder_ctor() end),
+    %% URL & Encoding (non-enumerable in Node v24)
+    safe_set_global(GlobalObj, <<"URL">>, false, fun() -> tsbeam_node_url:url_ctor() end),
+    safe_set_global(GlobalObj, <<"URLSearchParams">>, false, fun() -> tsbeam_node_url:url_search_params_ctor() end),
+    safe_set_global(GlobalObj, <<"TextEncoder">>, false, fun() -> tsbeam_node_util:text_encoder_ctor() end),
+    safe_set_global(GlobalObj, <<"TextDecoder">>, false, fun() -> tsbeam_node_util:text_decoder_ctor() end),
 
-    %% Events & Abort
-    safe_set_global(GlobalObj, <<"Event">>, fun() -> tsbeam_node_events:event_ctor() end),
-    safe_set_global(GlobalObj, <<"CustomEvent">>, fun() -> tsbeam_node_events:custom_event_ctor() end),
-    safe_set_global(GlobalObj, <<"EventTarget">>, fun() -> tsbeam_node_events:event_target_ctor() end),
-    safe_set_global(GlobalObj, <<"AbortController">>, fun() -> tsbeam_node_events:abort_controller_ctor() end),
-    safe_set_global(GlobalObj, <<"AbortSignal">>, fun() -> tsbeam_node_events:abort_signal_ctor() end),
+    %% Events & Abort (non-enumerable in Node v24)
+    safe_set_global(GlobalObj, <<"Event">>, false, fun() -> tsbeam_node_events:event_ctor() end),
+    safe_set_global(GlobalObj, <<"CustomEvent">>, false, fun() -> tsbeam_node_events:custom_event_ctor() end),
+    safe_set_global(GlobalObj, <<"EventTarget">>, false, fun() -> tsbeam_node_events:event_target_ctor() end),
+    safe_set_global(GlobalObj, <<"AbortController">>, false, fun() -> tsbeam_node_events:abort_controller_ctor() end),
+    safe_set_global(GlobalObj, <<"AbortSignal">>, false, fun() -> tsbeam_node_events:abort_signal_ctor() end),
 
-    %% Fetch / HTTP Web APIs
-    safe_set_global(GlobalObj, <<"Headers">>, fun() -> tsbeam_node_http:headers_ctor() end),
-    safe_set_global(GlobalObj, <<"Request">>, fun() -> tsbeam_node_http:request_ctor() end),
-    safe_set_global(GlobalObj, <<"Response">>, fun() -> tsbeam_node_http:response_ctor() end),
-    safe_set_global(GlobalObj, <<"FormData">>, fun() -> tsbeam_node_http:form_data_ctor() end),
-    safe_set_global(GlobalObj, <<"fetch">>, fun() -> tsbeam_node_http:fetch_fn() end),
+    %% Fetch / HTTP Web APIs (fetch is enumerable; classes non-enumerable in Node v24)
+    safe_set_global(GlobalObj, <<"Headers">>, false, fun() -> tsbeam_node_http:headers_ctor() end),
+    safe_set_global(GlobalObj, <<"Request">>, false, fun() -> tsbeam_node_http:request_ctor() end),
+    safe_set_global(GlobalObj, <<"Response">>, false, fun() -> tsbeam_node_http:response_ctor() end),
+    safe_set_global(GlobalObj, <<"FormData">>, false, fun() -> tsbeam_node_http:form_data_ctor() end),
+    safe_set_global(GlobalObj, <<"fetch">>, true, fun() -> tsbeam_node_http:fetch_fn() end),
 
-    %% Blob / File
-    safe_set_global(GlobalObj, <<"Blob">>, fun() -> tsbeam_node_buffer:blob_ctor() end),
-    safe_set_global(GlobalObj, <<"File">>, fun() -> tsbeam_node_buffer:file_ctor() end),
+    %% Blob / File (non-enumerable in Node v24)
+    safe_set_global(GlobalObj, <<"Blob">>, false, fun() -> tsbeam_node_buffer:blob_ctor() end),
+    safe_set_global(GlobalObj, <<"File">>, false, fun() -> tsbeam_node_buffer:file_ctor() end),
 
-    %% Web Streams
-    safe_set_global(GlobalObj, <<"ReadableStream">>, fun() -> tsbeam_node_stream:readable_stream_ctor() end),
-    safe_set_global(GlobalObj, <<"WritableStream">>, fun() -> tsbeam_node_stream:writable_stream_ctor() end),
-    safe_set_global(GlobalObj, <<"TransformStream">>, fun() -> tsbeam_node_stream:transform_stream_ctor() end),
+    %% Web Streams (non-enumerable in Node v24)
+    safe_set_global(GlobalObj, <<"ReadableStream">>, false, fun() -> tsbeam_node_stream:readable_stream_ctor() end),
+    safe_set_global(GlobalObj, <<"WritableStream">>, false, fun() -> tsbeam_node_stream:writable_stream_ctor() end),
+    safe_set_global(GlobalObj, <<"TransformStream">>, false, fun() -> tsbeam_node_stream:transform_stream_ctor() end),
 
-    %% Crypto, Performance, Messaging
-    safe_set_global(GlobalObj, <<"crypto">>, fun() -> tsbeam_node_crypto:webcrypto_object() end),
-    safe_set_global(GlobalObj, <<"performance">>, fun() -> tsbeam_node_concurrency:performance_object() end),
-    safe_set_global(GlobalObj, <<"MessageChannel">>, fun() -> tsbeam_node_concurrency:message_channel_ctor() end),
-    safe_set_global(GlobalObj, <<"MessagePort">>, fun() -> tsbeam_node_concurrency:message_port_ctor() end),
+    %% Crypto, Performance (enumerable), Messaging (non-enumerable)
+    safe_set_global(GlobalObj, <<"crypto">>, true, fun() -> tsbeam_node_crypto:webcrypto_object() end),
+    safe_set_global(GlobalObj, <<"performance">>, true, fun() -> tsbeam_node_concurrency:performance_object() end),
+    safe_set_global(GlobalObj, <<"MessageChannel">>, false, fun() -> tsbeam_node_concurrency:message_channel_ctor() end),
+    safe_set_global(GlobalObj, <<"MessagePort">>, false, fun() -> tsbeam_node_concurrency:message_port_ctor() end),
     ok.
 
-safe_set_global(GlobalObj, NameBin, ValThunk) ->
+safe_set_global(GlobalObj, NameBin, Enumerable, ValThunk) ->
     try
         Val = ValThunk(),
-        tsbeam_js:set_prop(GlobalObj, NameBin, Val)
+        tsbeam_js:define_property(GlobalObj, NameBin, #{
+            value => Val,
+            writable => true,
+            enumerable => Enumerable,
+            configurable => true
+        })
     catch
         _:_ -> ok
     end.

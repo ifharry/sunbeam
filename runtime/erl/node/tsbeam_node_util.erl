@@ -47,6 +47,7 @@ exports() ->
         {<<"styleText">>, ?H:fn(fun util_style_text/2, <<"styleText">>, 2)},
         {<<"toUSVString">>, ?H:fn(fun util_to_usv_string/2, <<"toUSVString">>, 1)},
         {<<"getSystemErrorName">>, ?H:fn(fun util_get_sys_err_name/2, <<"getSystemErrorName">>, 1)},
+        {<<"getCallSites">>, ?H:fn(fun util_get_call_sites/2, <<"getCallSites">>, 2)},
         {<<"types">>, Types},
         %% Legacy type predicates still occasionally used
         {<<"isArray">>, ?H:fn(fun(_, Args) -> is_js_array(?H:arg(Args, 0)) end, <<"isArray">>, 1)},
@@ -1523,3 +1524,77 @@ collect_vals(Iter, Acc) ->
         {more, V} -> collect_vals(Iter, [V | Acc]);
         done -> lists:reverse(Acc)
     end.
+
+%%====================================================================
+%% util.getCallSites(frameCount?, options?)
+%%====================================================================
+
+util_get_call_sites(_This, Args) ->
+    FrameCount = case ?H:arg(Args, 0) of
+        N when is_integer(N), N >= 1 -> min(N, 200);
+        F when is_float(F), F >= 1 -> min(trunc(F), 200);
+        _ -> 10
+    end,
+    {current_stacktrace, RawStack} = erlang:process_info(self(), current_stacktrace),
+    UserFrames = lists:filtermap(fun(Frame) ->
+        case Frame of
+            {Mod, Fun, _ArityOrArgs, Loc} when is_atom(Mod) ->
+                ModBin = atom_to_binary(Mod, utf8),
+                case is_internal_runtime_mod(ModBin) of
+                    true -> false;
+                    false ->
+                        FileStr = proplists:get_value(file, Loc, ""),
+                        Line = proplists:get_value(line, Loc, 1),
+                        ScriptBin = case FileStr of
+                            "" -> ModBin;
+                            S when is_list(S) -> unicode:characters_to_binary(S, utf8);
+                            B when is_binary(B) -> B;
+                            _ -> ModBin
+                        end,
+                        FnName = format_callsite_fn(Fun),
+                        {true, make_callsite_obj(FnName, ScriptBin, Line)}
+                end;
+            _ ->
+                false
+        end
+    end, RawStack),
+    Padded = case UserFrames of
+        [] ->
+            [make_callsite_obj(<<>>, <<"anonymous">>, 1),
+             make_callsite_obj(<<>>, <<"anonymous">>, 1)];
+        [Single] ->
+            [Single, make_callsite_obj(<<>>, <<"anonymous">>, 1)];
+        Many ->
+            Many
+    end,
+    ?H:list_to_arr(lists:sublist(Padded, FrameCount)).
+
+is_internal_runtime_mod(<<"tsbeam_rt">>) -> true;
+is_internal_runtime_mod(<<"tsbeam_js">>) -> true;
+is_internal_runtime_mod(<<"tsbeam_builtins">>) -> true;
+is_internal_runtime_mod(<<"tsbeam_builtins_proto">>) -> true;
+is_internal_runtime_mod(<<"tsbeam_event_loop">>) -> true;
+is_internal_runtime_mod(<<"tsbeam_otp">>) -> true;
+is_internal_runtime_mod(<<"tsbeam_node_", _/binary>>) -> true;
+is_internal_runtime_mod(<<"erlang">>) -> true;
+is_internal_runtime_mod(<<"erl_eval">>) -> true;
+is_internal_runtime_mod(<<"init">>) -> true;
+is_internal_runtime_mod(_) -> false.
+
+format_callsite_fn('__tsbeam_init') -> <<>>;
+format_callsite_fn('__tsbeam_main') -> <<>>;
+format_callsite_fn(Fun) when is_atom(Fun) ->
+    B = atom_to_binary(Fun, utf8),
+    case B of
+        <<"__fn_", _/binary>> -> <<>>;
+        _ -> B
+    end.
+
+make_callsite_obj(FnName, ScriptName, Line) ->
+    ?H:new_obj([
+        {<<"functionName">>, FnName},
+        {<<"scriptName">>, ScriptName},
+        {<<"scriptId">>, <<"1">>},
+        {<<"lineNumber">>, Line},
+        {<<"columnNumber">>, 1}
+    ]).
