@@ -1,0 +1,17 @@
+{
+  // Strict TypeScript configuration with path aliases and JSX support
+  "compilerOptions": {
+    "target": "ES2024",
+    "module": "ESNext",
+    "strict": true,
+    "baseUrl": ".",
+    "paths": {
+      "@core/*": ["src/core/*"],
+      "@ui/*": ["src/ui/*"],
+    },
+    "jsx": "react",
+    "jsxFactory": "h",
+    "jsxFragmentFactory": "Fragment",
+  },
+  "include": ["src/**/*"],
+}
