@@ -75,100 +75,115 @@ create_hash(_This, Args) ->
     Ctx = crypto:hash_init(AlgAtom),
     make_hash_obj(AlgAtom, Ctx).
 
+hash_proto() ->
+    case ?H:state_get(proto_crypto_hash) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Hash">>, fun(This, _Args) -> This end, tsbeam_node_stream:transform_ctor()),
+            ?H:method(Ctor, <<"_transform">>, fun(Self, TArgs) ->
+                Chunk = ?H:arg(TArgs, 0),
+                Enc = ?H:arg(TArgs, 1, <<"utf8">>),
+                Cb = ?H:arg(TArgs, 2),
+                State = ?H:obj_state_get(crypto_hash, Self),
+                try
+                    case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
+                        true ->
+                            ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                        false ->
+                            Bin = data_to_bytes(Chunk, Enc),
+                            NewCtx = crypto:hash_update(maps:get(ctx, State), Bin),
+                            ?H:obj_state_put(crypto_hash, Self, State#{ctx => NewCtx}),
+                            ?H:call(Cb, undefined, [])
+                    end
+                catch
+                    throw:{ts_throw, JsErr} ->
+                        ?H:call(Cb, undefined, [JsErr]);
+                    _:Reason ->
+                        ?H:call(Cb, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+                end,
+                undefined
+            end),
+            ?H:method(Ctor, <<"_flush">>, fun(Self, FArgs) ->
+                Callback = ?H:arg(FArgs, 0),
+                State = ?H:obj_state_get(crypto_hash, Self),
+                try
+                    DigestBin = case maps:get(flushed_digest, State) of
+                        B when is_binary(B) -> B;
+                        undefined ->
+                            case maps:get(finalized, State) of
+                                true ->
+                                    ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                                false ->
+                                    D = crypto:hash_final(maps:get(ctx, State)),
+                                    ?H:obj_state_put(crypto_hash, Self, State#{flushed_digest => D}),
+                                    D
+                            end
+                    end,
+                    ?H:call_method(Self, <<"push">>, [?H:from_bytes(DigestBin)]),
+                    ?H:call(Callback, undefined, [])
+                catch
+                    throw:{ts_throw, JsErr} ->
+                        ?H:call(Callback, undefined, [JsErr]);
+                    _:Reason ->
+                        ?H:call(Callback, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+                end,
+                undefined
+            end),
+            ?H:method(Ctor, <<"update">>, fun(Self, UArgs) ->
+                Data = ?H:arg(UArgs, 0),
+                Enc = ?H:arg(UArgs, 1, <<"utf8">>),
+                State = ?H:obj_state_get(crypto_hash, Self),
+                case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
+                    true ->
+                        ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                    false ->
+                        Bin = data_to_bytes(Data, Enc),
+                        NewCtx = crypto:hash_update(maps:get(ctx, State), Bin),
+                        ?H:obj_state_put(crypto_hash, Self, State#{ctx => NewCtx}),
+                        Self
+                end
+            end),
+            ?H:method(Ctor, <<"digest">>, fun(Self, DArgs) ->
+                Enc = ?H:arg(DArgs, 0),
+                State = ?H:obj_state_get(crypto_hash, Self),
+                case maps:get(finalized, State) of
+                    true ->
+                        ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                    false ->
+                        DigestBin = case maps:get(flushed_digest, State) of
+                            B when is_binary(B) -> B;
+                            undefined -> crypto:hash_final(maps:get(ctx, State))
+                        end,
+                        ?H:obj_state_put(crypto_hash, Self, State#{finalized => true}),
+                        format_output(DigestBin, Enc)
+                end
+            end),
+            ?H:method(Ctor, <<"copy">>, fun(Self, _CArgs) ->
+                State = ?H:obj_state_get(crypto_hash, Self),
+                case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
+                    true ->
+                        ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                    false ->
+                        make_hash_obj(maps:get(alg, State), maps:get(ctx, State))
+                end
+            end),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            ?H:state_put(proto_crypto_hash, Proto),
+            Proto;
+        Cached ->
+            Cached
+    end.
+
 make_hash_obj(AlgAtom, InitCtx) ->
-    Ref = ?H:state_new(#{
+    Obj = ?H:new_obj([]),
+    tsbeam_js:set_proto(Obj, hash_proto()),
+    tsbeam_node_stream:init_readable_state(Obj, undefined),
+    tsbeam_node_stream:init_writable_state(Obj, undefined),
+    ?H:obj_state_put(crypto_hash, Obj, #{
         alg => AlgAtom,
         ctx => InitCtx,
         finalized => false,
         flushed_digest => undefined
     }),
-    Obj = tsbeam_node_stream:new_transform(#{
-        flush => fun(Self, Callback) ->
-            State = ?H:state_get(Ref),
-            try
-                DigestBin = case maps:get(flushed_digest, State) of
-                    B when is_binary(B) -> B;
-                    undefined ->
-                        case maps:get(finalized, State) of
-                            true ->
-                                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
-                            false ->
-                                D = crypto:hash_final(maps:get(ctx, State)),
-                                ?H:state_put(Ref, State#{flushed_digest => D}),
-                                D
-                        end
-                end,
-                ?H:call_method(Self, <<"push">>, [?H:from_bytes(DigestBin)]),
-                ?H:call(Callback, undefined, [])
-            catch
-                throw:{ts_throw, JsErr} ->
-                    ?H:call(Callback, undefined, [JsErr]);
-                _:Reason ->
-                    ?H:call(Callback, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
-            end
-        end
-    }),
-    ?H:set(Obj, <<"_transform">>, ?H:fn(fun(_Self, TArgs) ->
-        Chunk = ?H:arg(TArgs, 0),
-        Enc = ?H:arg(TArgs, 1, <<"utf8">>),
-        Cb = ?H:arg(TArgs, 2),
-        State = ?H:state_get(Ref),
-        try
-            case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
-                true ->
-                    ?H:throw_error(<<"Error">>, <<"Digest already called">>);
-                false ->
-                    Bin = data_to_bytes(Chunk, Enc),
-                    NewCtx = crypto:hash_update(maps:get(ctx, State), Bin),
-                    ?H:state_put(Ref, State#{ctx => NewCtx}),
-                    ?H:call(Cb, undefined, [])
-            end
-        catch
-            throw:{ts_throw, JsErr} ->
-                ?H:call(Cb, undefined, [JsErr]);
-            _:Reason ->
-                ?H:call(Cb, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
-        end,
-        undefined
-    end, <<"_transform">>, 3)),
-    ?H:set(Obj, <<"update">>, ?H:fn(fun(Self, UArgs) ->
-        Data = ?H:arg(UArgs, 0),
-        Enc = ?H:arg(UArgs, 1, <<"utf8">>),
-        State = ?H:state_get(Ref),
-        case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
-            true ->
-                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
-            false ->
-                Bin = data_to_bytes(Data, Enc),
-                NewCtx = crypto:hash_update(maps:get(ctx, State), Bin),
-                ?H:state_put(Ref, State#{ctx => NewCtx}),
-                Self
-        end
-    end, <<"update">>, 2)),
-    ?H:set(Obj, <<"digest">>, ?H:fn(fun(_Self, DArgs) ->
-        Enc = ?H:arg(DArgs, 0),
-        State = ?H:state_get(Ref),
-        case maps:get(finalized, State) of
-            true ->
-                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
-            false ->
-                DigestBin = case maps:get(flushed_digest, State) of
-                    B when is_binary(B) -> B;
-                    undefined -> crypto:hash_final(maps:get(ctx, State))
-                end,
-                ?H:state_put(Ref, State#{finalized => true}),
-                format_output(DigestBin, Enc)
-        end
-    end, <<"digest">>, 1)),
-    ?H:set(Obj, <<"copy">>, ?H:fn(fun(_Self, _CArgs) ->
-        State = ?H:state_get(Ref),
-        case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
-            true ->
-                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
-            false ->
-                make_hash_obj(maps:get(alg, State), maps:get(ctx, State))
-        end
-    end, <<"copy">>, 0)),
     Obj.
 
 oneshot_hash(_This, Args) ->
@@ -184,91 +199,106 @@ oneshot_hash(_This, Args) ->
 %% HMAC
 %%====================================================================
 
+hmac_proto() ->
+    case ?H:state_get(proto_crypto_hmac) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Hmac">>, fun(This, _Args) -> This end, tsbeam_node_stream:transform_ctor()),
+            ?H:method(Ctor, <<"_transform">>, fun(Self, TArgs) ->
+                Chunk = ?H:arg(TArgs, 0),
+                Enc = ?H:arg(TArgs, 1, <<"utf8">>),
+                Cb = ?H:arg(TArgs, 2),
+                State = ?H:obj_state_get(crypto_hmac, Self),
+                try
+                    case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
+                        true ->
+                            ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                        false ->
+                            Bin = data_to_bytes(Chunk, Enc),
+                            NewCtx = crypto:mac_update(maps:get(ctx, State), Bin),
+                            ?H:obj_state_put(crypto_hmac, Self, State#{ctx => NewCtx}),
+                            ?H:call(Cb, undefined, [])
+                    end
+                catch
+                    throw:{ts_throw, JsErr} ->
+                        ?H:call(Cb, undefined, [JsErr]);
+                    _:Reason ->
+                        ?H:call(Cb, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+                end,
+                undefined
+            end),
+            ?H:method(Ctor, <<"_flush">>, fun(Self, FArgs) ->
+                Callback = ?H:arg(FArgs, 0),
+                State = ?H:obj_state_get(crypto_hmac, Self),
+                try
+                    MacBin = case maps:get(flushed_digest, State) of
+                        B when is_binary(B) -> B;
+                        undefined ->
+                            case maps:get(finalized, State) of
+                                true ->
+                                    ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                                false ->
+                                    D = crypto:mac_final(maps:get(ctx, State)),
+                                    ?H:obj_state_put(crypto_hmac, Self, State#{flushed_digest => D}),
+                                    D
+                            end
+                    end,
+                    ?H:call_method(Self, <<"push">>, [?H:from_bytes(MacBin)]),
+                    ?H:call(Callback, undefined, [])
+                catch
+                    throw:{ts_throw, JsErr} ->
+                        ?H:call(Callback, undefined, [JsErr]);
+                    _:Reason ->
+                        ?H:call(Callback, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+                end,
+                undefined
+            end),
+            ?H:method(Ctor, <<"update">>, fun(Self, UArgs) ->
+                Data = ?H:arg(UArgs, 0),
+                Enc = ?H:arg(UArgs, 1, <<"utf8">>),
+                State = ?H:obj_state_get(crypto_hmac, Self),
+                case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
+                    true ->
+                        ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                    false ->
+                        Bin = data_to_bytes(Data, Enc),
+                        NewCtx = crypto:mac_update(maps:get(ctx, State), Bin),
+                        ?H:obj_state_put(crypto_hmac, Self, State#{ctx => NewCtx}),
+                        Self
+                end
+            end),
+            ?H:method(Ctor, <<"digest">>, fun(Self, DArgs) ->
+                Enc = ?H:arg(DArgs, 0),
+                State = ?H:obj_state_get(crypto_hmac, Self),
+                case maps:get(finalized, State) of
+                    true ->
+                        ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                    false ->
+                        MacBin = case maps:get(flushed_digest, State) of
+                            B when is_binary(B) -> B;
+                            undefined -> crypto:mac_final(maps:get(ctx, State))
+                        end,
+                        ?H:obj_state_put(crypto_hmac, Self, State#{finalized => true}),
+                        format_output(MacBin, Enc)
+                end
+            end),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            ?H:state_put(proto_crypto_hmac, Proto),
+            Proto;
+        Cached ->
+            Cached
+    end.
+
 create_hmac(_This, Args) ->
     AlgVal = ?H:arg(Args, 0),
     KeyVal = ?H:arg(Args, 1),
     AlgAtom = parse_hash_alg(AlgVal),
     KeyBin = extract_secret_bytes(KeyVal),
     Ctx = crypto:mac_init(hmac, AlgAtom, KeyBin),
-    Ref = ?H:state_new(#{ctx => Ctx, finalized => false, flushed_digest => undefined}),
-    Obj = tsbeam_node_stream:new_transform(#{
-        flush => fun(Self, Callback) ->
-            State = ?H:state_get(Ref),
-            try
-                MacBin = case maps:get(flushed_digest, State) of
-                    B when is_binary(B) -> B;
-                    undefined ->
-                        case maps:get(finalized, State) of
-                            true ->
-                                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
-                            false ->
-                                D = crypto:mac_final(maps:get(ctx, State)),
-                                ?H:state_put(Ref, State#{flushed_digest => D}),
-                                D
-                        end
-                end,
-                ?H:call_method(Self, <<"push">>, [?H:from_bytes(MacBin)]),
-                ?H:call(Callback, undefined, [])
-            catch
-                throw:{ts_throw, JsErr} ->
-                    ?H:call(Callback, undefined, [JsErr]);
-                _:Reason ->
-                    ?H:call(Callback, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
-            end
-        end
-    }),
-    ?H:set(Obj, <<"_transform">>, ?H:fn(fun(_Self, TArgs) ->
-        Chunk = ?H:arg(TArgs, 0),
-        Enc = ?H:arg(TArgs, 1, <<"utf8">>),
-        Cb = ?H:arg(TArgs, 2),
-        State = ?H:state_get(Ref),
-        try
-            case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
-                true ->
-                    ?H:throw_error(<<"Error">>, <<"Digest already called">>);
-                false ->
-                    Bin = data_to_bytes(Chunk, Enc),
-                    NewCtx = crypto:mac_update(maps:get(ctx, State), Bin),
-                    ?H:state_put(Ref, State#{ctx => NewCtx}),
-                    ?H:call(Cb, undefined, [])
-            end
-        catch
-            throw:{ts_throw, JsErr} ->
-                ?H:call(Cb, undefined, [JsErr]);
-            _:Reason ->
-                ?H:call(Cb, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
-        end,
-        undefined
-    end, <<"_transform">>, 3)),
-    ?H:set(Obj, <<"update">>, ?H:fn(fun(Self, UArgs) ->
-        Data = ?H:arg(UArgs, 0),
-        Enc = ?H:arg(UArgs, 1, <<"utf8">>),
-        State = ?H:state_get(Ref),
-        case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
-            true ->
-                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
-            false ->
-                Bin = data_to_bytes(Data, Enc),
-                NewCtx = crypto:mac_update(maps:get(ctx, State), Bin),
-                ?H:state_put(Ref, State#{ctx => NewCtx}),
-                Self
-        end
-    end, <<"update">>, 2)),
-    ?H:set(Obj, <<"digest">>, ?H:fn(fun(_Self, DArgs) ->
-        Enc = ?H:arg(DArgs, 0),
-        State = ?H:state_get(Ref),
-        case maps:get(finalized, State) of
-            true ->
-                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
-            false ->
-                MacBin = case maps:get(flushed_digest, State) of
-                    B when is_binary(B) -> B;
-                    undefined -> crypto:mac_final(maps:get(ctx, State))
-                end,
-                ?H:state_put(Ref, State#{finalized => true}),
-                format_output(MacBin, Enc)
-        end
-    end, <<"digest">>, 1)),
+    Obj = ?H:new_obj([]),
+    tsbeam_js:set_proto(Obj, hmac_proto()),
+    tsbeam_node_stream:init_readable_state(Obj, undefined),
+    tsbeam_node_stream:init_writable_state(Obj, undefined),
+    ?H:obj_state_put(crypto_hmac, Obj, #{ctx => Ctx, finalized => false, flushed_digest => undefined}),
     Obj.
 
 %%====================================================================
@@ -474,6 +504,80 @@ create_cipheriv(_This, Args) ->
 create_decipheriv(_This, Args) ->
     make_cipher_obj(false, Args).
 
+cipher_proto() ->
+    case ?H:state_get(proto_crypto_cipher) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Cipheriv">>, fun(This, _Args) -> This end, undefined),
+            ?H:method(Ctor, <<"update">>, fun(Self, UArgs) ->
+                Data = ?H:arg(UArgs, 0),
+                InEnc = ?H:arg(UArgs, 1),
+                OutEnc = ?H:arg(UArgs, 2),
+                InBin = case ?H:is_nullish(InEnc) of
+                    true -> data_to_bytes(Data, <<"utf8">>);
+                    false -> data_to_bytes(Data, InEnc)
+                end,
+                State = ?H:obj_state_get(crypto_cipher, Self),
+                case maps:get(finalized, State) of
+                    true ->
+                        ?H:throw_error(<<"Error">>, <<"Cipher already finalized">>);
+                    false ->
+                        {OutBin, NewState} = cipher_do_update(State, InBin),
+                        ?H:obj_state_put(crypto_cipher, Self, NewState),
+                        format_output(OutBin, OutEnc)
+                end
+            end),
+            ?H:method(Ctor, <<"final">>, fun(Self, FArgs) ->
+                OutEnc = ?H:arg(FArgs, 0),
+                State = ?H:obj_state_get(crypto_cipher, Self),
+                case maps:get(finalized, State) of
+                    true ->
+                        ?H:throw_error(<<"Error">>, <<"Cipher already finalized">>);
+                    false ->
+                        {OutBin, NewState} = cipher_do_final(State),
+                        ?H:obj_state_put(crypto_cipher, Self, NewState#{finalized => true}),
+                        format_output(OutBin, OutEnc)
+                end
+            end),
+            ?H:method(Ctor, <<"setAutoPadding">>, fun(Self, PArgs) ->
+                Bool = ?H:to_bool(?H:arg(PArgs, 0, true)),
+                State = ?H:obj_state_get(crypto_cipher, Self),
+                ?H:obj_state_put(crypto_cipher, Self, State#{auto_padding => Bool}),
+                Self
+            end),
+            ?H:method(Ctor, <<"setAAD">>, fun(Self, AArgs) ->
+                AadBin = ?H:to_bytes(?H:arg(AArgs, 0)),
+                State = ?H:obj_state_get(crypto_cipher, Self),
+                OldAad = maps:get(aad, State),
+                ?H:obj_state_put(crypto_cipher, Self, State#{aad => <<OldAad/binary, AadBin/binary>>}),
+                Self
+            end),
+            ?H:method(Ctor, <<"getAuthTag">>, fun(Self, _GArgs) ->
+                State = ?H:obj_state_get(crypto_cipher, Self),
+                case {maps:get(is_aead, State), maps:get(encrypt, State), maps:get(tag, State)} of
+                    {true, true, TagBin} when is_binary(TagBin) ->
+                        ?H:from_bytes(TagBin);
+                    _ ->
+                        ?H:throw_error(<<"Error">>, <<"Invalid state for getAuthTag">>)
+                end
+            end),
+            ?H:method(Ctor, <<"setAuthTag">>, fun(Self, TArgs) ->
+                TagVal = ?H:arg(TArgs, 0),
+                Enc = ?H:arg(TArgs, 1),
+                TagBin = case ?H:is_nullish(Enc) of
+                    true -> data_to_bytes(TagVal, <<"utf8">>);
+                    false -> data_to_bytes(TagVal, Enc)
+                end,
+                State = ?H:obj_state_get(crypto_cipher, Self),
+                ?H:obj_state_put(crypto_cipher, Self, State#{tag => TagBin}),
+                Self
+            end),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            ?H:state_put(proto_crypto_cipher, Proto),
+            Proto;
+        Cached ->
+            Cached
+    end.
+
 make_cipher_obj(Encrypt, Args) ->
     AlgVal = ?H:arg(Args, 0),
     KeyVal = ?H:arg(Args, 1),
@@ -506,71 +610,9 @@ make_cipher_obj(Encrypt, Args) ->
         tag_len => AuthTagLen,
         finalized => false
     },
-    Ref = ?H:state_new(InitState),
     Obj = ?H:new_obj([]),
-    ?H:set(Obj, <<"update">>, ?H:fn(fun(_Self, UArgs) ->
-        Data = ?H:arg(UArgs, 0),
-        InEnc = ?H:arg(UArgs, 1),
-        OutEnc = ?H:arg(UArgs, 2),
-        InBin = case ?H:is_nullish(InEnc) of
-            true -> data_to_bytes(Data, <<"utf8">>);
-            false -> data_to_bytes(Data, InEnc)
-        end,
-        State = ?H:state_get(Ref),
-        case maps:get(finalized, State) of
-            true ->
-                ?H:throw_error(<<"Error">>, <<"Cipher already finalized">>);
-            false ->
-                {OutBin, NewState} = cipher_do_update(State, InBin),
-                ?H:state_put(Ref, NewState),
-                format_output(OutBin, OutEnc)
-        end
-    end, <<"update">>, 3)),
-    ?H:set(Obj, <<"final">>, ?H:fn(fun(_Self, FArgs) ->
-        OutEnc = ?H:arg(FArgs, 0),
-        State = ?H:state_get(Ref),
-        case maps:get(finalized, State) of
-            true ->
-                ?H:throw_error(<<"Error">>, <<"Cipher already finalized">>);
-            false ->
-                {OutBin, NewState} = cipher_do_final(State),
-                ?H:state_put(Ref, NewState#{finalized => true}),
-                format_output(OutBin, OutEnc)
-        end
-    end, <<"final">>, 1)),
-    ?H:set(Obj, <<"setAutoPadding">>, ?H:fn(fun(Self, PArgs) ->
-        Bool = ?H:to_bool(?H:arg(PArgs, 0, true)),
-        State = ?H:state_get(Ref),
-        ?H:state_put(Ref, State#{auto_padding => Bool}),
-        Self
-    end, <<"setAutoPadding">>, 1)),
-    ?H:set(Obj, <<"setAAD">>, ?H:fn(fun(Self, AArgs) ->
-        AadBin = ?H:to_bytes(?H:arg(AArgs, 0)),
-        State = ?H:state_get(Ref),
-        OldAad = maps:get(aad, State),
-        ?H:state_put(Ref, State#{aad => <<OldAad/binary, AadBin/binary>>}),
-        Self
-    end, <<"setAAD">>, 2)),
-    ?H:set(Obj, <<"getAuthTag">>, ?H:fn(fun(_Self, _GArgs) ->
-        State = ?H:state_get(Ref),
-        case {maps:get(is_aead, State), maps:get(encrypt, State), maps:get(tag, State)} of
-            {true, true, TagBin} when is_binary(TagBin) ->
-                ?H:from_bytes(TagBin);
-            _ ->
-                ?H:throw_error(<<"Error">>, <<"Invalid state for getAuthTag">>)
-        end
-    end, <<"getAuthTag">>, 0)),
-    ?H:set(Obj, <<"setAuthTag">>, ?H:fn(fun(Self, TArgs) ->
-        TagVal = ?H:arg(TArgs, 0),
-        Enc = ?H:arg(TArgs, 1),
-        TagBin = case ?H:is_nullish(Enc) of
-            true -> data_to_bytes(TagVal, <<"utf8">>);
-            false -> data_to_bytes(TagVal, Enc)
-        end,
-        State = ?H:state_get(Ref),
-        ?H:state_put(Ref, State#{tag => TagBin}),
-        Self
-    end, <<"setAuthTag">>, 2)),
+    tsbeam_js:set_proto(Obj, cipher_proto()),
+    ?H:obj_state_put(crypto_cipher, Obj, InitState),
     Obj.
 
 cipher_do_update(State = #{is_aead := false, ctx := undefined, alg := Alg, key := Key, iv := Iv, encrypt := Enc, auto_padding := AutoPad}, InBin) ->

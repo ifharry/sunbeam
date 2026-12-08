@@ -21,6 +21,7 @@
     writable_stream_ctor/0,
     transform_stream_ctor/0,
     init_readable_state/2,
+    init_writable_state/2,
     new_readable/1,
     new_writable/1,
     new_transform/1
@@ -884,57 +885,57 @@ transform_ctor() ->
                         end;
                     true -> ok
                 end,
-                ?H:set(This, <<"_write">>, ?H:fn(fun(Self, WArgs) ->
-                    Chunk = ?H:arg(WArgs, 0),
-                    Enc = ?H:arg(WArgs, 1, <<"utf8">>),
-                    Cb = ?H:arg(WArgs, 2),
-                    Done = ?H:fn(fun(_, DArgs) ->
-                        Err = ?H:arg(DArgs, 0),
-                        Data = ?H:arg(DArgs, 1),
-                        case Data of
-                            undefined -> ok;
-                            _ -> readable_push(Self, Data, undefined)
-                        end,
-                        case ?H:is_callable(Cb) of
-                            true -> ?H:call(Cb, Self, [Err]);
-                            false -> ok
-                        end,
-                        undefined
-                    end, <<"transformDone">>),
-                    case ?H:get(Self, <<"_transform">>) of
-                        TFn2 when element(1, TFn2) =:= ts_fn ->
-                            ?H:call(TFn2, Self, [Chunk, Enc, Done]);
-                        _ ->
-                            ?H:call(Done, Self, [null, Chunk])
-                    end,
-                    undefined
-                end, <<"_write">>, 3)),
-                ?H:set(This, <<"_final">>, ?H:fn(fun(Self, FArgs) ->
-                    Cb = ?H:arg(FArgs, 0),
-                    FlushDone = ?H:fn(fun(_, DArgs) ->
-                        Err = ?H:arg(DArgs, 0),
-                        Data = ?H:arg(DArgs, 1),
-                        case Data of
-                            undefined -> ok;
-                            _ -> readable_push(Self, Data, undefined)
-                        end,
-                        readable_push(Self, null, undefined),
-                        case ?H:is_callable(Cb) of
-                            true -> ?H:call(Cb, Self, [Err]);
-                            false -> ok
-                        end,
-                        undefined
-                    end, <<"flushDone">>),
-                    case ?H:get(Self, <<"_flush">>) of
-                        FlFn2 when element(1, FlFn2) =:= ts_fn ->
-                            ?H:call(FlFn2, Self, [FlushDone]);
-                        _ ->
-                            ?H:call(FlushDone, Self, [null])
-                    end,
-                    undefined
-                end, <<"_final">>, 1)),
                 This
             end, Duplex),
+            ?H:method(Ctor, <<"_write">>, fun(Self, WArgs) ->
+                Chunk = ?H:arg(WArgs, 0),
+                Enc = ?H:arg(WArgs, 1, <<"utf8">>),
+                Cb = ?H:arg(WArgs, 2),
+                Done = ?H:fn(fun(_, DArgs) ->
+                    Err = ?H:arg(DArgs, 0),
+                    Data = ?H:arg(DArgs, 1),
+                    case Data of
+                        undefined -> ok;
+                        _ -> readable_push(Self, Data, undefined)
+                    end,
+                    case ?H:is_callable(Cb) of
+                        true -> ?H:call(Cb, Self, [Err]);
+                        false -> ok
+                    end,
+                    undefined
+                end, <<"transformDone">>),
+                case ?H:get(Self, <<"_transform">>) of
+                    TFn2 when element(1, TFn2) =:= ts_fn ->
+                        ?H:call(TFn2, Self, [Chunk, Enc, Done]);
+                    _ ->
+                        ?H:call(Done, Self, [null, Chunk])
+                end,
+                undefined
+            end),
+            ?H:method(Ctor, <<"_final">>, fun(Self, FArgs) ->
+                Cb = ?H:arg(FArgs, 0),
+                FlushDone = ?H:fn(fun(_, DArgs) ->
+                    Err = ?H:arg(DArgs, 0),
+                    Data = ?H:arg(DArgs, 1),
+                    case Data of
+                        undefined -> ok;
+                        _ -> readable_push(Self, Data, undefined)
+                    end,
+                    readable_push(Self, null, undefined),
+                    case ?H:is_callable(Cb) of
+                        true -> ?H:call(Cb, Self, [Err]);
+                        false -> ok
+                    end,
+                    undefined
+                end, <<"flushDone">>),
+                case ?H:get(Self, <<"_flush">>) of
+                    FlFn2 when element(1, FlFn2) =:= ts_fn ->
+                        ?H:call(FlFn2, Self, [FlushDone]);
+                    _ ->
+                        ?H:call(FlushDone, Self, [null])
+                end,
+                undefined
+            end),
             ?H:state_put(ctor_transform, Ctor),
             Ctor;
         Cached ->
@@ -947,16 +948,16 @@ passthrough_ctor() ->
             Transform = transform_ctor(),
             Ctor = ?H:ctor(<<"PassThrough">>, fun(This, Args) ->
                 Opts = ?H:arg(Args, 0),
-                S = ?H:construct(Transform, [Opts]),
-                ?H:set(S, <<"_transform">>, ?H:fn(fun(_, A) ->
-                    Chunk = ?H:arg(A, 0),
-                    Cb = ?H:arg(A, 2),
-                    ?H:call(Cb, undefined, [null, Chunk]),
-                    undefined
-                end, <<"_transform">>, 3)),
-                _ = This,
-                S
+                init_readable_state(This, Opts),
+                init_writable_state(This, Opts),
+                This
             end, Transform),
+            ?H:method(Ctor, <<"_transform">>, fun(_Self, A) ->
+                Chunk = ?H:arg(A, 0),
+                Cb = ?H:arg(A, 2),
+                ?H:call(Cb, undefined, [null, Chunk]),
+                undefined
+            end),
             ?H:state_put(ctor_passthrough, Ctor),
             Ctor;
         Cached ->
