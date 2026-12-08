@@ -177,8 +177,8 @@ async_fn(Fun2, NameBin, Arity) ->
     tsbeam_rt:make_fn(Fun2, NameBin, Arity, async).
 
 ctor(NameBin, Fun2, SuperClass) ->
-    CtorFn = tsbeam_rt:make_fn(Fun2, NameBin, 0, class),
-    tsbeam_js:create_class(NameBin, CtorFn, SuperClass).
+    CtorFn = tsbeam_rt:make_fn(Fun2, NameBin, 0, regular),
+    tsbeam_js:create_ctor(NameBin, CtorFn, SuperClass).
 
 key_name_bin(B) when is_binary(B) -> B;
 key_name_bin({ts_sym, _, Desc}) when is_binary(Desc) -> <<"[", Desc/binary, "]">>;

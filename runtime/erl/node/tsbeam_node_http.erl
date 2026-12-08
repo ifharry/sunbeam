@@ -291,7 +291,14 @@ http_server_listen(This, Args) ->
                 true -> ssl:sockname(LSock)
             end,
             AddrObj = make_address_obj(BoundIp, BoundPort),
-            spawn(fun() -> http_accept_loop(LSock, This, IsTls) end),
+            Acceptor = spawn(fun() ->
+                receive go -> http_accept_loop(LSock, This, IsTls) end
+            end),
+            case IsTls of
+                false -> _ = gen_tcp:controlling_process(LSock, Acceptor);
+                true -> _ = ssl:controlling_process(LSock, Acceptor)
+            end,
+            Acceptor ! go,
             ?H:event_loop_ref(HandleId),
             ?H:obj_state_put(http_server, This, St#{
                 lsock => LSock,

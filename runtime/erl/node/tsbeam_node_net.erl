@@ -142,8 +142,10 @@ net_server_listen(This, Args) ->
             {ok, {BoundIp, BoundPort}} = inet:sockname(LSock),
             AddrObj = make_address_obj(BoundIp, BoundPort),
             Acceptor = spawn(fun() ->
-                tcp_accept_loop(LSock, This, false)
+                receive go -> tcp_accept_loop(LSock, This, false) end
             end),
+            _ = gen_tcp:controlling_process(LSock, Acceptor),
+            Acceptor ! go,
             ?H:event_loop_ref(HandleId),
             ?H:obj_state_put(net_server, This, St#{
                 lsock => LSock,
@@ -1521,7 +1523,11 @@ tls_server_listen(This, Args) ->
         {ok, LSock} ->
             {ok, {BoundIp, BoundPort}} = ssl:sockname(LSock),
             AddrObj = make_address_obj(BoundIp, BoundPort),
-            spawn(fun() -> tls_accept_loop(LSock, This) end),
+            Acceptor = spawn(fun() ->
+                receive go -> tls_accept_loop(LSock, This) end
+            end),
+            _ = ssl:controlling_process(LSock, Acceptor),
+            Acceptor ! go,
             ?H:event_loop_ref(HandleId),
             ?H:obj_state_put(net_server, This, St#{
                 lsock => LSock,
