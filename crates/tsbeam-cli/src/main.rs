@@ -1,5 +1,6 @@
 //! `tsbeam` CLI — TypeScript-to-BEAM compiler, runner, checker, disassembler, and OTP type generator.
 
+mod build;
 mod disasm;
 mod erl;
 mod otp_types;
@@ -95,6 +96,59 @@ fn main() -> ExitCode {
 
 fn run_cli(cli: Cli) -> Result<i32> {
     match cli.command {
+        Commands::Build {
+            entry,
+            out_dir,
+            tsconfig,
+            extern_dir,
+            no_runtime,
+        } => {
+            let rt_dir = if no_runtime {
+                None
+            } else {
+                Some(out_dir.join("rt"))
+            };
+            let built = build::build_project(
+                &entry,
+                &out_dir,
+                tsconfig,
+                &extern_dir,
+                rt_dir.as_deref(),
+                true,
+            )?;
+            println!(
+                "Built {} TS/JS module(s) + {} .erl extern(s) into {}",
+                built.ts_beams.len(),
+                built.extern_beams.len(),
+                built.out_dir.display()
+            );
+            println!("Entry module: '{}'", built.project.entry_module);
+            if let Some(rt) = &built.runtime_dir {
+                println!("Runtime dir:  {}", rt.display());
+            }
+            println!(
+                "Manifest:     {}",
+                built.out_dir.join("tsbeam-manifest.json").display()
+            );
+            Ok(0)
+        }
+        Commands::Run {
+            entry,
+            tsconfig,
+            extern_dir,
+            out_dir,
+            script_args,
+        } => build::run_project(&entry, tsconfig, &extern_dir, out_dir, &script_args),
+        Commands::Check { entry, tsconfig } => {
+            let project = build::check_project(&entry, tsconfig)?;
+            println!(
+                "OK: checked {} module(s) (+ {} .erl extern(s)), entry '{}'",
+                project.modules.len(),
+                project.erl_externs.len(),
+                project.entry_module
+            );
+            Ok(0)
+        }
         Commands::Disasm { file } => {
             let output = disasm::run_disasm(&file)?;
             print!("{output}");
@@ -107,9 +161,6 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 summary.module_count, summary.otp_release, summary.app_count, summary.output_path
             );
             Ok(0)
-        }
-        Commands::Build { .. } | Commands::Run { .. } | Commands::Check { .. } => {
-            anyhow::bail!("build/run/check wiring awaits tsbeam-frontend and tsbeam-codegen integration")
         }
     }
 }

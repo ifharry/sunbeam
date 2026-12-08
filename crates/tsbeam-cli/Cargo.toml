@@ -9,7 +9,6 @@ name = "tsbeam"
 path = "src/main.rs"
 
 [dependencies]
-tsbeam-beam.workspace = true
 tsbeam-ir.workspace = true
 tsbeam-frontend.workspace = true
 tsbeam-codegen.workspace = true
