@@ -1,0 +1,11 @@
+[package]
+name = "tsbeam-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tsbeam-beam.workspace = true
+tsbeam-ir.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true

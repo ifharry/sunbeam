@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Compiled BEAM bytecode artifacts
+*.beam
+erl_crash.dump
+/build/
+/dist/
+/.tsbeam-cache/
+/runtime/ebin/
+
+# Node / TS artifacts
+node_modules/
+*.tsbuildinfo
+
+# Editor / OS
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
