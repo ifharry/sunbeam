@@ -1,0 +1,88 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (Rust + OTP 29 + E2E + Docs)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native build libraries (OpenSSL, zlib, SQLite, libdeflate)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev zlib1g-dev libsqlite3-dev libdeflate-dev
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Erlang/OTP 29
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: '29'
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+          erl -noshell -eval 'io:format("Erlang/OTP ~s~n", [erlang:system_info(otp_release)]), halt().'
+          node --version
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build native NIF and run all Erlang EUnit suites
+        run: |
+          set -euo pipefail
+          EBIN_DIR="$(mktemp -d)"
+          trap 'rm -rf "$EBIN_DIR"' EXIT
+          bash runtime/nif/build_nif.sh "$EBIN_DIR" --force
+          erlc -Wall -Werror -o "$EBIN_DIR" \
+            runtime/erl/core/*.erl \
+            runtime/erl/node/*.erl \
+            runtime/erl/beam/*.erl \
+            runtime/nif/tsbeam_nif_tests.erl
+          for suite in tsbeam_nif_tests tsbeam_core_tests tsbeam_node_tests tsbeam_std_tests; do
+            echo "=== Running EUnit: $suite ==="
+            erl -noshell -pa "$EBIN_DIR" \
+              -eval "case eunit:test($suite, [verbose]) of ok -> halt(0); _ -> halt(1) end."
+          done
+
+      - name: Verify documentation site
+        run: node docs-site/verify_docs.mjs
+
+      - name: Run E2E smoke proofs
+        run: |
+          set -euo pipefail
+          epmd -daemon || true
+          TSBEAM="target/debug/tsbeam"
+          "$TSBEAM" --version
+          "$TSBEAM" run examples/ts-full-project/src/index.ts
+          "$TSBEAM" run examples/node-stdlib-demo/src/index.ts
+          "$TSBEAM" run examples/otp-bindings-demo/src/index.ts
+          "$TSBEAM" run examples/erl-extern-demo/src/index.ts
+          "$TSBEAM" run examples/supervision-cluster-demo/src/index.ts
+          "$TSBEAM" test tests/node-compat/17-node-test-runner.mjs
