@@ -1408,6 +1408,176 @@ fn test_lone_surrogate_string_and_template_literals() {
 }
 
 #[test]
+fn test_tsbeam_builtin_imports_esm_and_cjs() {
+    let esm_src = r#"
+        import { GenServer, Supervisor, Cluster, HotReload } from "tsbeam";
+        import * as gs from "tsbeam/gen_server";
+        import * as sup from "tsbeam/supervisor";
+        import * as agent from "tsbeam/agent";
+        import * as task from "tsbeam/task";
+        import * as ets from "tsbeam/ets";
+        import * as reg from "tsbeam/registry";
+        import * as proc from "tsbeam/process";
+        import * as cluster from "tsbeam/cluster";
+        import * as hot from "tsbeam/hot_reload";
+
+        export const all = [GenServer, Supervisor, Cluster, HotReload, gs, sup, agent, task, ets, reg, proc, cluster, hot];
+    "#;
+    let esm_mod = compile_source(esm_src, "src/beam_app.ts").expect("compile tsbeam ESM imports");
+    assert_eq!(validate_module(&esm_mod), Ok(()));
+    for &spec in crate::TSBEAM_BUILTINS {
+        assert!(
+            esm_mod
+                .imports
+                .iter()
+                .any(|i| matches!(&i.source, ImportSource::TsbeamBuiltin(s) if s == spec)),
+            "missing ESM TsbeamBuiltin({spec})"
+        );
+    }
+
+    // Also verify CJS `require("tsbeam/*")` populates `imports` and `require_map`!
+    let cjs_src = r#"
+        const tsbeam = require("tsbeam");
+        const gs = require("tsbeam/gen_server");
+        const cl = require("tsbeam/cluster");
+        module.exports = { tsbeam, gs, cl };
+    "#;
+    let cjs_mod = compile_source(cjs_src, "src/beam_cjs.cjs").expect("compile tsbeam CJS requires");
+    assert_eq!(validate_module(&cjs_mod), Ok(()));
+    for spec in ["tsbeam", "tsbeam/gen_server", "tsbeam/cluster"] {
+        assert!(
+            cjs_mod
+                .require_map
+                .iter()
+                .any(|(k, v)| k == spec && matches!(v, ImportSource::TsbeamBuiltin(s) if s == spec)),
+            "missing CJS require_map entry for {spec}"
+        );
+    }
+
+    // Unknown `tsbeam/*` subpath fails resolution cleanly in ESM
+    let bad = compile_source(r#"import * as x from "tsbeam/unknown_mod"; export { x };"#, "bad.ts");
+    assert!(bad.is_err(), "unknown tsbeam/* subpath should fail resolution");
+}
+
+#[test]
+fn test_gen_server_implements_const_and_satisfies_patterns() {
+    let src = r#"
+        import { GenServer, Supervisor } from "tsbeam";
+
+        interface CounterState { count: number; }
+        type CallMsg = { type: "get" } | { type: "inc"; by: number };
+        type CastMsg = { type: "reset" };
+
+        export class CounterServer implements GenServer<CounterState, CallMsg, CastMsg> {
+            init(initial: number) {
+                return { ok: { count: initial } };
+            }
+            handleCall(msg: CallMsg, _from: any, state: CounterState) {
+                if (msg.type === "get") {
+                    return { reply: state.count, state };
+                }
+                const next = { count: state.count + msg.by };
+                return { reply: next.count, state: next };
+            }
+            handleCast(_msg: CastMsg, _state: CounterState) {
+                return { noreply: { count: 0 } };
+            }
+            codeChange(_oldVsn: any, state: CounterState) {
+                return { ok: state };
+            }
+        }
+
+        export const ObjectServer: GenServer<CounterState, CallMsg, CastMsg> = {
+            init() { return { ok: { count: 0 } }; },
+            handleCall(_msg, _from, state) { return { reply: state.count, state }; },
+        };
+
+        export const SatisfiesServer = {
+            init() { return { ok: { count: 1 } }; },
+            handleCall(_msg: CallMsg, _from: any, state: CounterState) {
+                return { reply: state.count, state };
+            },
+        } satisfies GenServer<CounterState, CallMsg, CastMsg>;
+
+        export function start() {
+            const spec = GenServer.childSpec("counter", new CounterServer(), 0);
+            return Supervisor.startLink({ strategy: "one_for_one", children: [spec, ObjectServer, SatisfiesServer] });
+        }
+    "#;
+    let module = compile_source(src, "src/counter.ts").expect("compile GenServer patterns");
+    assert_eq!(validate_module(&module), Ok(()));
+    assert!(module
+        .imports
+        .iter()
+        .any(|i| matches!(&i.source, ImportSource::TsbeamBuiltin(s) if s == "tsbeam")));
+
+    // Type-only `implements GenServer<...>` cleanly strips the import
+    let pure_type_src = r#"
+        import { GenServer } from "tsbeam";
+        export class PureCounter implements GenServer<number> {
+            init() { return { ok: 0 }; }
+        }
+    "#;
+    let pure_mod = compile_source(pure_type_src, "src/pure.ts").expect("compile pure implements");
+    assert_eq!(validate_module(&pure_mod), Ok(()));
+    assert!(pure_mod.imports.is_empty());
+}
+
+#[test]
+fn test_hot_reload_produces_identical_deterministic_module_atoms() {
+    let tmp = TempDir::new("hot_reload_atoms");
+    tmp.write("package.json", r#"{ "name": "reload-app", "type": "module" }"#);
+    tmp.write(
+        "src/server.ts",
+        r#"
+        import { GenServer } from "tsbeam";
+        export class Srv implements GenServer<number> {
+            init() { return { ok: 0 }; }
+            version() { return "v1"; }
+        }
+        "#,
+    );
+    let entry = tmp.write(
+        "src/index.ts",
+        r#"
+        import { GenServer } from "tsbeam";
+        import { Srv } from "./server.ts";
+        export const started = GenServer.startLink(new Srv());
+        "#,
+    );
+
+    let proj_v1 = compile_project(&entry, &FrontendOptions::default()).expect("compile v1");
+    let atoms_v1: Vec<(String, String)> = proj_v1
+        .modules
+        .iter()
+        .map(|m| (m.source_path.clone(), m.module_atom.clone()))
+        .collect();
+
+    // Modify `src/server.ts` to v2 logic (different length & content!) and recompile
+    tmp.write(
+        "src/server.ts",
+        r#"
+        import { GenServer } from "tsbeam";
+        export class Srv implements GenServer<number> {
+            init() { return { ok: 100 }; }
+            version() { return "v2-hot-upgraded"; }
+            codeChange(_oldVsn: any, state: number) { return { ok: state + 1 }; }
+        }
+        "#,
+    );
+
+    let proj_v2 = compile_project(&entry, &FrontendOptions::default()).expect("compile v2");
+    let atoms_v2: Vec<(String, String)> = proj_v2
+        .modules
+        .iter()
+        .map(|m| (m.source_path.clone(), m.module_atom.clone()))
+        .collect();
+
+    assert_eq!(proj_v1.entry_module, proj_v2.entry_module);
+    assert_eq!(atoms_v1, atoms_v2, "hot reload must preserve exact BEAM module atoms");
+}
+
+#[test]
 fn test_real_express_api_project_compiles_cleanly_if_installed() {
     let express_entry =
         PathBuf::from("/home/harry/development/tsbeam/examples/express-api/src/index.ts");

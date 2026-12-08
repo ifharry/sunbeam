@@ -26,6 +26,7 @@ pub use resolver::{
     ModuleResolver, NODE_BUILTINS, ResolvedImport, extract_erl_module_name, is_node_builtin,
     normalize_node_specifier,
 };
+pub use tsbeam_ir::{TSBEAM_BUILTINS, is_tsbeam_builtin};
 pub use tsconfig::{PackageJson, TsCompilerOptions, TsConfig, strip_jsonc};
 
 /// Errors produced by `tsbeam-frontend`.

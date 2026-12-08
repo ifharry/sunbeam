@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences};
-use tsbeam_ir::{ImportSource, module_atom_name};
+use tsbeam_ir::{ImportSource, TSBEAM_BUILTINS, is_tsbeam_builtin, module_atom_name};
 
 use crate::FrontendError;
 use crate::tsconfig::TsConfig;
@@ -369,7 +369,25 @@ impl ModuleResolver {
             });
         }
 
-        // 3. Node.js standard library built-ins ("node:*" or bare stdlib names)
+        // 3. First-class `tsbeam` BEAM/OTP standard library ("tsbeam" and "tsbeam/*")
+        if is_tsbeam_builtin(specifier) {
+            return Ok(ResolvedImport {
+                source: ImportSource::TsbeamBuiltin(specifier.to_string()),
+                file_path: None,
+            });
+        }
+        if specifier.starts_with("tsbeam/") {
+            return Err(FrontendError::Resolve {
+                specifier: specifier.to_string(),
+                from: importer_file.display().to_string(),
+                reason: format!(
+                    "unknown tsbeam built-in module; available modules: {}",
+                    TSBEAM_BUILTINS.join(", ")
+                ),
+            });
+        }
+
+        // 4. Node.js standard library built-ins ("node:*" or bare stdlib names)
         if let Some(norm) = normalize_node_specifier(specifier) {
             return Ok(ResolvedImport {
                 source: ImportSource::NodeBuiltin { specifier: norm },
