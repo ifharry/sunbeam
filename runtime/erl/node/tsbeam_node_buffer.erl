@@ -10,6 +10,9 @@
     buffer_ctor/0,
     blob_ctor/0,
     file_ctor/0,
+    atob_fn/0,
+    btoa_fn/0,
+    dom_exception_ctor/0,
     from_binary/1,
     get_bytes/1,
     set_bytes/2,
@@ -43,14 +46,8 @@ exports() ->
                 {<<"kStringMaxLength">>, ?K_STRING_MAX_LENGTH},
                 {<<"INSPECT_MAX_BYTES">>, 50},
                 {<<"constants">>, Constants},
-                {<<"atob">>, ?H:fn(fun(_, Args) ->
-                    Bin = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-                    ?H:decode_bytes(?H:encode_bytes(Bin, <<"base64">>), <<"latin1">>)
-                end, <<"atob">>, 1)},
-                {<<"btoa">>, ?H:fn(fun(_, Args) ->
-                    Bin = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-                    ?H:decode_bytes(?H:encode_bytes(Bin, <<"latin1">>), <<"base64">>)
-                end, <<"btoa">>, 1)},
+                {<<"atob">>, atob_fn()},
+                {<<"btoa">>, btoa_fn()},
                 {<<"isUtf8">>, ?H:fn(fun(_, Args) ->
                     Bytes = get_bytes(?H:arg(Args, 0, <<>>)),
                     is_binary(unicode:characters_to_binary(Bytes, utf8, utf8))
@@ -95,7 +92,13 @@ get_bytes(Bin) when is_binary(Bin) ->
 get_bytes({ts_otp_bin, Bin}) when is_binary(Bin) ->
     Bin;
 get_bytes({ts_buf, _} = Buf) ->
-    tsbeam_builtins:buf_bytes(Buf);
+    case ?H:obj_state_get(buf_slice_parent, Buf) of
+        {Parent, Off, Len} ->
+            PBin = get_bytes(Parent),
+            slice_bin(PBin, Off, Off + Len);
+        undefined ->
+            tsbeam_builtins:buf_bytes(Buf)
+    end;
 get_bytes({ts_typed_arr, _} = TA) ->
     tsbeam_builtins:buf_bytes(TA);
 get_bytes({ts_arr, _} = Arr) ->
@@ -119,7 +122,16 @@ get_bytes(_) ->
     <<>>.
 
 set_bytes({ts_buf, _} = Buf, NewBin) when is_binary(NewBin) ->
-    tsbeam_builtins:buf_set_bytes(Buf, NewBin);
+    tsbeam_builtins:buf_set_bytes(Buf, NewBin),
+    case ?H:obj_state_get(buf_slice_parent, Buf) of
+        {Parent, Off, Len} ->
+            PBin = get_bytes(Parent),
+            PatchLen = min(Len, byte_size(NewBin)),
+            Chunk = binary:part(NewBin, 0, PatchLen),
+            set_bytes(Parent, patch_bin(PBin, Off, Chunk));
+        undefined ->
+            ok
+    end;
 set_bytes({ts_obj, _} = Obj, NewBin) when is_binary(NewBin) ->
     ?H:obj_state_put(buf_bytes, Obj, NewBin);
 set_bytes(_, _) ->
@@ -191,22 +203,32 @@ install_buffer_statics(Ctor) ->
         from_binary(<<0:(Size * 8)>>)
     end),
     ?H:static_method(Ctor, <<"concat">>, fun(_This, Args) ->
-        List = ?H:arr_to_list(?H:arg(Args, 0, [])),
-        TotalOpt = ?H:arg(Args, 1),
-        Bins = [get_bytes(Item) || Item <- List],
-        Joined = iolist_to_binary(Bins),
-        Final = case TotalOpt of
-            undefined -> Joined;
-            _ ->
-                T = max(0, ?H:to_int(TotalOpt, byte_size(Joined))),
-                if
-                    byte_size(Joined) >= T -> binary:part(Joined, 0, T);
-                    true ->
-                        Pad = T - byte_size(Joined),
-                        <<Joined/binary, 0:(Pad * 8)>>
-                end
+        ListVal = ?H:arg(Args, 0),
+        case ListVal of
+            {ts_arr, _} -> ok;
+            _ -> throw_invalid_arg_type(<<"list">>, <<"an instance of Array">>, ListVal)
         end,
-        from_binary(Final)
+        TotalOpt = ?H:arg(Args, 1),
+        TotalLenOpt = validate_concat_length(TotalOpt),
+        List = ?H:arr_to_list(ListVal),
+        case List of
+            [] ->
+                from_binary(<<>>);
+            _ ->
+                Bins = validate_concat_items(List, 0, []),
+                Joined = iolist_to_binary(Bins),
+                Final = case TotalLenOpt of
+                    undefined -> Joined;
+                    T ->
+                        if
+                            byte_size(Joined) >= T -> binary:part(Joined, 0, T);
+                            true ->
+                                Pad = T - byte_size(Joined),
+                                <<Joined/binary, 0:(Pad * 8)>>
+                        end
+                end,
+                from_binary(Final)
+        end
     end),
     ?H:static_method(Ctor, <<"isBuffer">>, fun(_This, Args) ->
         is_buffer(?H:arg(Args, 0))
@@ -234,9 +256,11 @@ install_buffer_statics(Ctor) ->
         end
     end),
     ?H:static_method(Ctor, <<"compare">>, fun(_This, Args) ->
-        B1 = get_bytes(?H:arg(Args, 0)),
-        B2 = get_bytes(?H:arg(Args, 1)),
-        compare_bins(B1, B2)
+        Arg0 = ?H:arg(Args, 0),
+        Arg1 = ?H:arg(Args, 1),
+        assert_buf_or_u8(<<"buf1">>, Arg0),
+        assert_buf_or_u8(<<"buf2">>, Arg1),
+        compare_bins(get_bytes(Arg0), get_bytes(Arg1))
     end),
     ?H:set(Ctor, <<"poolSize">>, 8192),
     ok.
@@ -293,13 +317,16 @@ install_buffer_methods(Ctor) ->
         Sub = slice_bin(Bin, Start, End),
         ?H:decode_bytes(Sub, Enc)
     end),
-    %% slice / subarray
+    %% slice / subarray (shared backing view for in-place mutations like swap16/32/64)
     SliceFn = fun(This, Args) ->
         Bin = get_bytes(This),
         Len = byte_size(Bin),
         Start = normalize_slice_idx(?H:arg(Args, 0), 0, Len),
         End = normalize_slice_idx(?H:arg(Args, 1), Len, Len),
-        from_binary(slice_bin(Bin, Start, End))
+        Sub = slice_bin(Bin, Start, End),
+        View = from_binary(Sub),
+        ?H:obj_state_put(buf_slice_parent, View, {This, Start, byte_size(Sub)}),
+        View
     end,
     ?H:method(Ctor, <<"slice">>, SliceFn),
     ?H:method(Ctor, <<"subarray">>, SliceFn),
@@ -345,13 +372,17 @@ install_buffer_methods(Ctor) ->
 
     %% equals(other)
     ?H:method(Ctor, <<"equals">>, fun(This, Args) ->
-        get_bytes(This) =:= get_bytes(?H:arg(Args, 0))
+        Other = ?H:arg(Args, 0),
+        assert_buf_or_u8(<<"otherBuffer">>, Other),
+        get_bytes(This) =:= get_bytes(Other)
     end),
 
     %% compare(other, targetStart?, targetEnd?, sourceStart?, sourceEnd?)
     ?H:method(Ctor, <<"compare">>, fun(This, Args) ->
+        Other = ?H:arg(Args, 0),
+        assert_buf_or_u8(<<"target">>, Other),
         Src = get_bytes(This),
-        Tgt = get_bytes(?H:arg(Args, 0)),
+        Tgt = get_bytes(Other),
         TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), byte_size(Tgt)),
         TgtEnd = clamp_index(?H:to_int(?H:arg(Args, 2), byte_size(Tgt)), byte_size(Tgt)),
         SrcStart = clamp_index(?H:to_int(?H:arg(Args, 3), 0), byte_size(Src)),
@@ -1057,3 +1088,221 @@ decode_float64_le(<<A, B, C, D, E, F, G, H>>) -> decode_float64_be(<<H, G, F, E,
 is_ascii_bin(<<>>) -> true;
 is_ascii_bin(<<B:8, Rest/binary>>) when B < 128 -> is_ascii_bin(Rest);
 is_ascii_bin(_) -> false.
+
+%%====================================================================
+%% WHATWG atob / btoa & DOMException
+%%====================================================================
+
+dom_exception_ctor() ->
+    case ?H:state_get(ctor_dom_exception) of
+        undefined ->
+            ErrCtor = tsbeam_rt:get_global(<<"Error">>),
+            Ctor = ?H:ctor(<<"DOMException">>, fun(This, Args) ->
+                Msg = case ?H:arg(Args, 0) of
+                    undefined -> <<>>;
+                    M -> ?H:to_bin(M)
+                end,
+                Name = case ?H:arg(Args, 1) of
+                    undefined -> <<"Error">>;
+                    N -> ?H:to_bin(N)
+                end,
+                ?H:set(This, <<"message">>, Msg),
+                ?H:set(This, <<"name">>, Name),
+                ?H:set(This, <<"code">>, dom_exception_code(Name)),
+                This
+            end, ErrCtor),
+            ?H:state_put(ctor_dom_exception, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+dom_exception_code(<<"IndexSizeError">>) -> 1;
+dom_exception_code(<<"HierarchyRequestError">>) -> 3;
+dom_exception_code(<<"WrongDocumentError">>) -> 4;
+dom_exception_code(<<"InvalidCharacterError">>) -> 5;
+dom_exception_code(<<"NoModificationAllowedError">>) -> 7;
+dom_exception_code(<<"NotFoundError">>) -> 8;
+dom_exception_code(<<"NotSupportedError">>) -> 9;
+dom_exception_code(<<"InvalidStateError">>) -> 11;
+dom_exception_code(<<"SyntaxError">>) -> 12;
+dom_exception_code(<<"InvalidModificationError">>) -> 13;
+dom_exception_code(<<"NamespaceError">>) -> 14;
+dom_exception_code(<<"InvalidAccessError">>) -> 15;
+dom_exception_code(<<"TypeMismatchError">>) -> 17;
+dom_exception_code(<<"SecurityError">>) -> 18;
+dom_exception_code(<<"NetworkError">>) -> 19;
+dom_exception_code(<<"AbortError">>) -> 20;
+dom_exception_code(<<"URLMismatchError">>) -> 21;
+dom_exception_code(<<"QuotaExceededError">>) -> 22;
+dom_exception_code(<<"TimeoutError">>) -> 23;
+dom_exception_code(<<"InvalidNodeTypeError">>) -> 24;
+dom_exception_code(<<"DataCloneError">>) -> 25;
+dom_exception_code(_) -> 0.
+
+throw_dom_invalid_char(Msg) ->
+    DE = ?H:construct(dom_exception_ctor(), [Msg, <<"InvalidCharacterError">>]),
+    tsbeam_rt:throw_js(DE).
+
+atob_fn() ->
+    case ?H:state_get(fn_buffer_atob) of
+        undefined ->
+            Fn = ?H:fn(fun(_, Args) ->
+                case Args of
+                    [] ->
+                        Err = ?H:make_error(<<"TypeError">>, <<"The \"data\" argument must be of type string. Received undefined">>),
+                        ?H:set(Err, <<"code">>, <<"ERR_MISSING_ARGS">>),
+                        tsbeam_rt:throw_js(Err);
+                    [Val | _] ->
+                        case Val of
+                            {ts_sym, _, _} -> ?H:throw_type_error(<<"Cannot convert a Symbol value to a string">>);
+                            _ -> ok
+                        end,
+                        Str = ?H:to_bin(Val),
+                        %% WHATWG forgiving-base64 decode
+                        Clean = <<<<C>> || <<C>> <= Str,
+                            C =/= $\t, C =/= $\n, C =/= $\f, C =/= $\r, C =/= $ >>,
+                        Len = byte_size(Clean),
+                        Stripped = case Len rem 4 of
+                            0 -> strip_trailing_eq(Clean, 2);
+                            _ -> Clean
+                        end,
+                        SLen = byte_size(Stripped),
+                        case SLen rem 4 of
+                            1 ->
+                                throw_dom_invalid_char(<<"Invalid character">>);
+                            Rem ->
+                                case is_valid_b64_chars(Stripped) of
+                                    false ->
+                                        throw_dom_invalid_char(<<"Invalid character">>);
+                                    true ->
+                                        Pad = case Rem of
+                                            0 -> <<>>;
+                                            2 -> <<"==">>;
+                                            3 -> <<"=">>
+                                        end,
+                                        Decoded = base64:decode(<<Stripped/binary, Pad/binary>>),
+                                        unicode:characters_to_binary(binary_to_list(Decoded), latin1, utf8)
+                                end
+                        end
+                end
+            end, <<"atob">>, 1),
+            ?H:state_put(fn_buffer_atob, Fn),
+            Fn;
+        Cached ->
+            Cached
+    end.
+
+btoa_fn() ->
+    case ?H:state_get(fn_buffer_btoa) of
+        undefined ->
+            Fn = ?H:fn(fun(_, Args) ->
+                case Args of
+                    [] ->
+                        Err = ?H:make_error(<<"TypeError">>, <<"The \"data\" argument must be of type string. Received undefined">>),
+                        ?H:set(Err, <<"code">>, <<"ERR_MISSING_ARGS">>),
+                        tsbeam_rt:throw_js(Err);
+                    [Val | _] ->
+                        case Val of
+                            {ts_sym, _, _} -> ?H:throw_type_error(<<"Cannot convert a Symbol value to a string">>);
+                            _ -> ok
+                        end,
+                        Str = ?H:to_bin(Val),
+                        Chars = unicode:characters_to_list(Str, utf8),
+                        case lists:any(fun(C) -> C > 255 end, Chars) of
+                            true ->
+                                throw_dom_invalid_char(<<"Invalid character">>);
+                            false ->
+                                base64:encode(<<<<C:8>> || C <- Chars>>)
+                        end
+                end
+            end, <<"btoa">>, 1),
+            ?H:state_put(fn_buffer_btoa, Fn),
+            Fn;
+        Cached ->
+            Cached
+    end.
+
+strip_trailing_eq(Bin, 0) -> Bin;
+strip_trailing_eq(Bin, N) ->
+    Len = byte_size(Bin),
+    case Len > 0 andalso binary:at(Bin, Len - 1) =:= $= of
+        true -> strip_trailing_eq(binary:part(Bin, 0, Len - 1), N - 1);
+        false -> Bin
+    end.
+
+is_valid_b64_chars(<<>>) -> true;
+is_valid_b64_chars(<<C, Rest/binary>>)
+  when (C >= $A andalso C =< $Z);
+       (C >= $a andalso C =< $z);
+       (C >= $0 andalso C =< $9);
+       C =:= $+; C =:= $/ ->
+    is_valid_b64_chars(Rest);
+is_valid_b64_chars(_) -> false.
+
+%%====================================================================
+%% Strict Node.js Buffer Argument Validation
+%%====================================================================
+
+is_buf_or_u8({ts_buf, _} = B) -> is_buffer(B);
+is_buf_or_u8({ts_typed_arr, _}) -> true;
+is_buf_or_u8(_) -> false.
+
+assert_buf_or_u8(ArgName, Val) ->
+    case is_buf_or_u8(Val) of
+        true -> ok;
+        false -> throw_invalid_arg_type(ArgName, <<"an instance of Buffer or Uint8Array">>, Val)
+    end.
+
+validate_concat_items([], _Idx, Acc) ->
+    lists:reverse(Acc);
+validate_concat_items([Item | Rest], Idx, Acc) ->
+    case is_buf_or_u8(Item) of
+        true ->
+            validate_concat_items(Rest, Idx + 1, [get_bytes(Item) | Acc]);
+        false ->
+            Name = <<"list[", (integer_to_binary(Idx))/binary, "]">>,
+            throw_invalid_arg_type(Name, <<"an instance of Buffer or Uint8Array">>, Item)
+    end.
+
+validate_concat_length(undefined) -> undefined;
+validate_concat_length(N) when is_integer(N), N >= 0, N =< ?K_MAX_LENGTH -> N;
+validate_concat_length(N) when is_integer(N) ->
+    Err = ?H:make_error(<<"RangeError">>,
+        <<"The value of \"length\" is out of range. It must be >= 0 && <= ",
+          (integer_to_binary(?K_MAX_LENGTH))/binary, ". Received ", (integer_to_binary(N))/binary>>),
+    ?H:set(Err, <<"code">>, <<"ERR_OUT_OF_RANGE">>),
+    tsbeam_rt:throw_js(Err);
+validate_concat_length(F) when is_float(F) ->
+    case trunc(F) == F of
+        true -> validate_concat_length(trunc(F));
+        false ->
+            FStr = unicode:characters_to_binary(io_lib:format("~p", [F]), utf8),
+            Err = ?H:make_error(<<"RangeError">>,
+                <<"The value of \"length\" is out of range. It must be an integer. Received ", FStr/binary>>),
+            ?H:set(Err, <<"code">>, <<"ERR_OUT_OF_RANGE">>),
+            tsbeam_rt:throw_js(Err)
+    end;
+validate_concat_length(Other) ->
+    throw_invalid_arg_type(<<"length">>, <<"of type number">>, Other).
+
+throw_invalid_arg_type(ArgName, ExpectedBin, Val) ->
+    Rec = format_received_arg(Val),
+    Msg = <<"The \"", ArgName/binary, "\" argument must be ", ExpectedBin/binary, ".", Rec/binary>>,
+    Err = ?H:make_error(<<"TypeError">>, Msg),
+    ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_TYPE">>),
+    tsbeam_rt:throw_js(Err).
+
+format_received_arg(undefined) -> <<" Received undefined">>;
+format_received_arg(null) -> <<" Received null">>;
+format_received_arg(true) -> <<" Received type boolean (true)">>;
+format_received_arg(false) -> <<" Received type boolean (false)">>;
+format_received_arg(B) when is_binary(B) -> <<" Received type string ('", B/binary, "')">>;
+format_received_arg(I) when is_integer(I) -> <<" Received type number (", (integer_to_binary(I))/binary, ")">>;
+format_received_arg(F) when is_float(F) ->
+    S = unicode:characters_to_binary(io_lib:format("~p", [F]), utf8),
+    <<" Received type number (", S/binary, ")">>;
+format_received_arg({ts_buf, _}) -> <<" Received an instance of Buffer">>;
+format_received_arg({ts_arr, _}) -> <<" Received an instance of Array">>;
+format_received_arg({ts_fn, _}) -> <<" Received function">>;
+format_received_arg(_) -> <<" Received an instance of Object">>.

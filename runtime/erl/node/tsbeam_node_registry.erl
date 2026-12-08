@@ -195,6 +195,9 @@ install_globals(GlobalObj) ->
     safe_set_global(GlobalObj, <<"process">>, false, fun() -> tsbeam_node_process:process_object() end),
     safe_set_global(GlobalObj, <<"Buffer">>, false, fun() -> tsbeam_node_buffer:buffer_ctor() end),
     safe_set_global(GlobalObj, <<"console">>, false, fun() -> tsbeam_node_console:console_object() end),
+    safe_set_global(GlobalObj, <<"DOMException">>, false, fun() -> tsbeam_node_buffer:dom_exception_ctor() end),
+    safe_set_global(GlobalObj, <<"atob">>, true, fun() -> tsbeam_node_buffer:atob_fn() end),
+    safe_set_global(GlobalObj, <<"btoa">>, true, fun() -> tsbeam_node_buffer:btoa_fn() end),
 
     %% Timers (enumerable in Node v24)
     safe_set_global(GlobalObj, <<"setTimeout">>, true, fun() -> tsbeam_node_timers:set_timeout_fn() end),
@@ -228,10 +231,34 @@ install_globals(GlobalObj) ->
     safe_set_global(GlobalObj, <<"Blob">>, false, fun() -> tsbeam_node_buffer:blob_ctor() end),
     safe_set_global(GlobalObj, <<"File">>, false, fun() -> tsbeam_node_buffer:file_ctor() end),
 
-    %% Web Streams (non-enumerable in Node v24)
-    safe_set_global(GlobalObj, <<"ReadableStream">>, false, fun() -> tsbeam_node_stream:readable_stream_ctor() end),
-    safe_set_global(GlobalObj, <<"WritableStream">>, false, fun() -> tsbeam_node_stream:writable_stream_ctor() end),
-    safe_set_global(GlobalObj, <<"TransformStream">>, false, fun() -> tsbeam_node_stream:transform_stream_ctor() end),
+    %% Web Streams (all 17 classes, exact same references as require('stream/web'), non-enumerable in Node v24)
+    WebStreams = try tsbeam_node_stream:web_exports() catch _:_ -> undefined end,
+    WebStreamNames = [
+        <<"ReadableStream">>,
+        <<"ReadableStreamDefaultReader">>,
+        <<"ReadableStreamBYOBReader">>,
+        <<"ReadableStreamBYOBRequest">>,
+        <<"ReadableByteStreamController">>,
+        <<"ReadableStreamDefaultController">>,
+        <<"TransformStream">>,
+        <<"TransformStreamDefaultController">>,
+        <<"WritableStream">>,
+        <<"WritableStreamDefaultWriter">>,
+        <<"WritableStreamDefaultController">>,
+        <<"ByteLengthQueuingStrategy">>,
+        <<"CountQueuingStrategy">>,
+        <<"TextEncoderStream">>,
+        <<"TextDecoderStream">>,
+        <<"CompressionStream">>,
+        <<"DecompressionStream">>
+    ],
+    case WebStreams of
+        undefined -> ok;
+        _ ->
+            lists:foreach(fun(Name) ->
+                safe_set_global(GlobalObj, Name, false, fun() -> ?H:get(WebStreams, Name) end)
+            end, WebStreamNames)
+    end,
 
     %% Crypto, Performance (enumerable), Messaging (non-enumerable)
     safe_set_global(GlobalObj, <<"crypto">>, true, fun() -> tsbeam_node_crypto:webcrypto_object() end),

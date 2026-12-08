@@ -81,6 +81,26 @@ web_exports() ->
             RS = readable_stream_ctor(),
             WS = writable_stream_ctor(),
             TS = transform_stream_ctor(),
+            RSDefReader = ?H:ctor(<<"ReadableStreamDefaultReader">>, fun(This, Args) ->
+                Stream = ?H:arg(Args, 0),
+                case ?H:is_callable(?H:get(Stream, <<"getReader">>)) of
+                    true -> ?H:call_method(Stream, <<"getReader">>, []);
+                    false -> This
+                end
+            end, undefined),
+            RSByobReader = ?H:ctor(<<"ReadableStreamBYOBReader">>, fun(This, _Args) -> This end, undefined),
+            RSByobReq = ?H:ctor(<<"ReadableStreamBYOBRequest">>, fun(This, _Args) -> This end, undefined),
+            RByteCtrl = ?H:ctor(<<"ReadableByteStreamController">>, fun(This, _Args) -> This end, undefined),
+            RSDefCtrl = ?H:ctor(<<"ReadableStreamDefaultController">>, fun(This, _Args) -> This end, undefined),
+            TSDefCtrl = ?H:ctor(<<"TransformStreamDefaultController">>, fun(This, _Args) -> This end, undefined),
+            WSDefWriter = ?H:ctor(<<"WritableStreamDefaultWriter">>, fun(This, Args) ->
+                Stream = ?H:arg(Args, 0),
+                case ?H:is_callable(?H:get(Stream, <<"getWriter">>)) of
+                    true -> ?H:call_method(Stream, <<"getWriter">>, []);
+                    false -> This
+                end
+            end, undefined),
+            WSDefCtrl = ?H:ctor(<<"WritableStreamDefaultController">>, fun(This, _Args) -> This end, undefined),
             BLQ = ?H:ctor(<<"ByteLengthQueuingStrategy">>, fun(This, Args) ->
                 Opts = ?H:arg(Args, 0),
                 ?H:set(This, <<"highWaterMark">>, ?H:get(Opts, <<"highWaterMark">>, 0)),
@@ -95,12 +115,77 @@ web_exports() ->
                 ?H:set(This, <<"size">>, ?H:fn(fun(_, _) -> 1 end, <<"size">>, 1)),
                 This
             end, undefined),
+            TextEncStream = ?H:ctor(<<"TextEncoderStream">>, fun(_This, _Args) ->
+                ?H:construct(TS, [?H:new_obj([
+                    {<<"transform">>, ?H:fn(fun(_, A) ->
+                        Chunk = ?H:to_bin(?H:arg(A, 0, <<>>)),
+                        Ctrl = ?H:arg(A, 1),
+                        ?H:call_method(Ctrl, <<"enqueue">>, [tsbeam_builtins:typed_array_new(uint8, Chunk)]),
+                        undefined
+                    end, <<"transform">>, 2)}
+                ])])
+            end, undefined),
+            TextDecStream = ?H:ctor(<<"TextDecoderStream">>, fun(_This, Args) ->
+                Enc = ?H:to_bin(?H:arg(Args, 0, <<"utf8">>)),
+                ?H:construct(TS, [?H:new_obj([
+                    {<<"transform">>, ?H:fn(fun(_, A) ->
+                        Bytes = ?H:to_bytes(?H:arg(A, 0, <<>>)),
+                        Ctrl = ?H:arg(A, 1),
+                        ?H:call_method(Ctrl, <<"enqueue">>, [?H:decode_bytes(Bytes, Enc)]),
+                        undefined
+                    end, <<"transform">>, 2)}
+                ])])
+            end, undefined),
+            CompStream = ?H:ctor(<<"CompressionStream">>, fun(_This, Args) ->
+                Fmt = ?H:to_bin(?H:arg(Args, 0, <<"gzip">>)),
+                ?H:construct(TS, [?H:new_obj([
+                    {<<"transform">>, ?H:fn(fun(_, A) ->
+                        Bytes = ?H:to_bytes(?H:arg(A, 0, <<>>)),
+                        Ctrl = ?H:arg(A, 1),
+                        Out = case Fmt of
+                            <<"gzip">> -> zlib:gzip(Bytes);
+                            <<"deflate">> -> zlib:compress(Bytes);
+                            _ -> Bytes
+                        end,
+                        ?H:call_method(Ctrl, <<"enqueue">>, [tsbeam_builtins:typed_array_new(uint8, Out)]),
+                        undefined
+                    end, <<"transform">>, 2)}
+                ])])
+            end, undefined),
+            DecompStream = ?H:ctor(<<"DecompressionStream">>, fun(_This, Args) ->
+                Fmt = ?H:to_bin(?H:arg(Args, 0, <<"gzip">>)),
+                ?H:construct(TS, [?H:new_obj([
+                    {<<"transform">>, ?H:fn(fun(_, A) ->
+                        Bytes = ?H:to_bytes(?H:arg(A, 0, <<>>)),
+                        Ctrl = ?H:arg(A, 1),
+                        Out = case Fmt of
+                            <<"gzip">> -> zlib:gunzip(Bytes);
+                            <<"deflate">> -> zlib:uncompress(Bytes);
+                            _ -> Bytes
+                        end,
+                        ?H:call_method(Ctrl, <<"enqueue">>, [tsbeam_builtins:typed_array_new(uint8, Out)]),
+                        undefined
+                    end, <<"transform">>, 2)}
+                ])])
+            end, undefined),
             Mod = ?H:make_module([
                 {<<"ReadableStream">>, RS},
-                {<<"WritableStream">>, WS},
+                {<<"ReadableStreamDefaultReader">>, RSDefReader},
+                {<<"ReadableStreamBYOBReader">>, RSByobReader},
+                {<<"ReadableStreamBYOBRequest">>, RSByobReq},
+                {<<"ReadableByteStreamController">>, RByteCtrl},
+                {<<"ReadableStreamDefaultController">>, RSDefCtrl},
                 {<<"TransformStream">>, TS},
+                {<<"TransformStreamDefaultController">>, TSDefCtrl},
+                {<<"WritableStream">>, WS},
+                {<<"WritableStreamDefaultWriter">>, WSDefWriter},
+                {<<"WritableStreamDefaultController">>, WSDefCtrl},
                 {<<"ByteLengthQueuingStrategy">>, BLQ},
-                {<<"CountQueuingStrategy">>, CQ}
+                {<<"CountQueuingStrategy">>, CQ},
+                {<<"TextEncoderStream">>, TextEncStream},
+                {<<"TextDecoderStream">>, TextDecStream},
+                {<<"CompressionStream">>, CompStream},
+                {<<"DecompressionStream">>, DecompStream}
             ]),
             ?H:state_put(mod_stream_web, Mod),
             Mod;
@@ -423,11 +508,21 @@ readable_read(Obj, _Size) ->
             end,
             Out;
         [] ->
+            maybe_emit_drain(Obj),
             case maps:get(ended, St, false) of
                 true -> maybe_emit_end(Obj);
                 false -> ok
             end,
             null
+    end.
+
+maybe_emit_drain(Obj) ->
+    case ?H:obj_state_get(writable_state, Obj) of
+        WSt = #{need_drain := true} ->
+            ?H:obj_state_put(writable_state, Obj, WSt#{need_drain => false}),
+            ?H:next_tick(fun() -> ?EV:emit(Obj, <<"drain">>, []) end);
+        _ ->
+            ok
     end.
 
 readable_resume(Obj) ->
@@ -561,12 +656,22 @@ init_writable_state(Obj, Opts) ->
         true -> false;
         false -> ?H:to_bool(?H:get(Opts, <<"objectMode">>, false))
     end,
+    Hwm = case ?H:is_nullish(Opts) of
+        true -> 16384;
+        false ->
+            case ?H:get(Opts, <<"writableHighWaterMark">>) of
+                undefined -> ?H:to_int(?H:get(Opts, <<"highWaterMark">>), 16384);
+                WH -> ?H:to_int(WH, 16384)
+            end
+    end,
     ?H:obj_state_put(writable_state, Obj, #{
         ended => false,
         finished => false,
         destroyed => false,
         object_mode => ObjectMode,
-        encoding => <<"utf8">>
+        encoding => <<"utf8">>,
+        hwm => Hwm,
+        need_drain => false
     }),
     ?H:set(Obj, <<"writable">>, true),
     ?H:set(Obj, <<"writableEnded">>, false),
@@ -667,7 +772,15 @@ writable_write(Obj, Args) ->
         _ ->
             ?H:call(DoneCb, Obj, [null])
     end,
-    true.
+    Hwm = maps:get(hwm, St, 16384),
+    case Hwm =< 0 of
+        true ->
+            StAfter = ?H:obj_state_get(writable_state, Obj, St),
+            ?H:obj_state_put(writable_state, Obj, StAfter#{need_drain => true}),
+            false;
+        false ->
+            true
+    end.
 
 writable_end(Obj, Args) ->
     {Chunk, Enc, Cb} = case Args of
@@ -947,15 +1060,41 @@ run_pipeline([Single], DoneFun) ->
     Single;
 run_pipeline([First | Rest], DoneFun) ->
     SettledRef = ?H:state_new(false),
+    All = [First | Rest],
     Finish = fun(Err) ->
         case ?H:state_get(SettledRef, false) of
             true -> ok;
             false ->
                 ?H:state_put(SettledRef, true),
-                DoneFun(Err)
+                FinalErr = case ?H:is_nullish(Err) of
+                    false -> Err;
+                    true ->
+                        %% Check for premature close: any stream in pipeline still readable & not ended
+                        HasUnended = lists:any(fun(S) ->
+                            ?H:get(S, <<"readable">>) =:= true andalso ?H:get(S, <<"readableEnded">>) =/= true
+                        end, All),
+                        case HasUnended of
+                            true ->
+                                E = ?H:make_error(<<"Error">>, <<"Premature close">>),
+                                ?H:set(E, <<"code">>, <<"ERR_STREAM_PREMATURE_CLOSE">>),
+                                E;
+                            false ->
+                                null
+                        end
+                end,
+                case ?H:is_nullish(FinalErr) of
+                    false ->
+                        lists:foreach(fun(S) ->
+                            case ?H:is_callable(?H:get(S, <<"destroy">>)) andalso ?H:get(S, <<"destroyed">>) =/= true of
+                                true -> ?H:call_method(S, <<"destroy">>, []);
+                                false -> ok
+                            end
+                        end, All);
+                    true -> ok
+                end,
+                DoneFun(FinalErr)
         end
     end,
-    All = [First | Rest],
     lists:foreach(fun(S) ->
         ?H:call_method(S, <<"once">>, [<<"error">>, ?H:fn(fun(_, A) ->
             Finish(?H:arg(A, 0)),
@@ -971,9 +1110,27 @@ pipe_chain(Src, [Next | Rest]) ->
     ?H:call_method(Src, <<"pipe">>, [Next]),
     pipe_chain(Next, Rest).
 
+assert_valid_stream(Stream) ->
+    Valid = (not ?H:is_nullish(Stream)) andalso (
+        ?H:is_callable(?H:get(Stream, <<"on">>)) orelse
+        ?H:is_callable(?H:get(Stream, <<"pipe">>)) orelse
+        ?H:is_callable(?H:get(Stream, <<"getReader">>)) orelse
+        ?H:is_callable(?H:get(Stream, <<"getWriter">>)) orelse
+        is_boolean(?H:get(Stream, <<"readable">>)) orelse
+        is_boolean(?H:get(Stream, <<"writable">>))
+    ),
+    case Valid of
+        true -> ok;
+        false ->
+            Err = ?H:make_error(<<"TypeError">>, <<"The \"stream\" argument must be an instance of Stream or ReadableStream or WritableStream.">>),
+            ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_TYPE">>),
+            tsbeam_rt:throw_js(Err)
+    end.
+
 finished_cb_fn() ->
     ?H:fn(fun(_This, Args) ->
         Stream = ?H:arg(Args, 0),
+        assert_valid_stream(Stream),
         Cb = case ?H:is_callable(?H:arg(Args, 1)) of
             true -> ?H:arg(Args, 1);
             false -> ?H:arg(Args, 2)
@@ -990,6 +1147,7 @@ finished_cb_fn() ->
 finished_promise_fn() ->
     ?H:fn(fun(_This, Args) ->
         Stream = ?H:arg(Args, 0),
+        assert_valid_stream(Stream),
         {Prom, Resolve, Reject} = ?H:make_deferred(),
         watch_finished(Stream, fun(Err) ->
             case ?H:is_nullish(Err) of

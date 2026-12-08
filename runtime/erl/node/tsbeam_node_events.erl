@@ -575,6 +575,21 @@ event_ctor() ->
                     T -> ?H:list_to_arr([T])
                 end
             end),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            PhaseConsts = [
+                {<<"NONE">>, 0},
+                {<<"CAPTURING_PHASE">>, 1},
+                {<<"AT_TARGET">>, 2},
+                {<<"BUBBLING_PHASE">>, 3}
+            ],
+            lists:foreach(fun({Name, Val}) ->
+                Desc = #{value => Val, writable => false, enumerable => true, configurable => false},
+                tsbeam_js:define_property(Ctor, Name, Desc),
+                case ?H:is_nullish(Proto) of
+                    false -> tsbeam_js:define_property(Proto, Name, Desc);
+                    true -> ok
+                end
+            end, PhaseConsts),
             ?H:state_put(ctor_event, Ctor),
             Ctor;
         Cached ->

@@ -12,18 +12,29 @@
 -define(H, tsbeam_node_helpers).
 
 exports() ->
-    AssertionError = make_assertion_error_ctor(),
-    StrictFn = build_assert_fn(true, AssertionError),
-    LegacyFn = build_assert_fn(false, AssertionError),
-    ?H:set(LegacyFn, <<"strict">>, StrictFn),
-    ?H:set(StrictFn, <<"strict">>, StrictFn),
-    LegacyFn.
+    case ?H:state_get(mod_assert) of
+        undefined ->
+            AssertionError = make_assertion_error_ctor(),
+            StrictFn = strict_exports(),
+            LegacyFn = build_assert_fn(false, AssertionError),
+            ?H:set(LegacyFn, <<"strict">>, StrictFn),
+            ?H:state_put(mod_assert, LegacyFn),
+            LegacyFn;
+        Cached ->
+            Cached
+    end.
 
 strict_exports() ->
-    AssertionError = make_assertion_error_ctor(),
-    StrictFn = build_assert_fn(true, AssertionError),
-    ?H:set(StrictFn, <<"strict">>, StrictFn),
-    StrictFn.
+    case ?H:state_get(mod_assert_strict) of
+        undefined ->
+            AssertionError = make_assertion_error_ctor(),
+            StrictFn = build_assert_fn(true, AssertionError),
+            ?H:set(StrictFn, <<"strict">>, StrictFn),
+            ?H:state_put(mod_assert_strict, StrictFn),
+            StrictFn;
+        Cached ->
+            Cached
+    end.
 
 build_assert_fn(IsStrict, AssertionError) ->
     OkFn = ?H:fn(fun(_, Args) -> do_ok(Args, AssertionError) end, <<"ok">>, 2),
