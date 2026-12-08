@@ -11,6 +11,7 @@
     promises_exports/0,
     web_exports/0,
     consumers_exports/0,
+    stream_base_ctor/0,
     readable_ctor/0,
     writable_ctor/0,
     duplex_ctor/0,
@@ -19,6 +20,7 @@
     readable_stream_ctor/0,
     writable_stream_ctor/0,
     transform_stream_ctor/0,
+    init_readable_state/2,
     new_readable/1,
     new_writable/1,
     new_transform/1
@@ -203,6 +205,7 @@ init_readable_state(Obj, Opts) ->
     ?H:set(Obj, <<"readableEnded">>, false),
     ?H:set(Obj, <<"readableFlowing">>, null),
     ?H:set(Obj, <<"readableObjectMode">>, ObjectMode),
+    ?H:set(Obj, <<"readableAborted">>, false),
     ?H:set(Obj, <<"destroyed">>, false),
     case ?H:is_nullish(Opts) of
         false ->
@@ -326,6 +329,21 @@ install_readable_methods(Ctor) ->
         ?EV:emit(This, <<"close">>, []),
         This
     end),
+    ?H:class_getter(Ctor, <<"readableLength">>, fun(This, _Args) ->
+        St = ?H:obj_state_get(readable_state, This, #{}),
+        ObjMode = maps:get(object_mode, St, false),
+        Buf = maps:get(buffer, St, []),
+        case ObjMode of
+            true -> length(Buf);
+            false ->
+                lists:foldl(fun(C, Acc) ->
+                    if
+                        is_binary(C) -> Acc + byte_size(C);
+                        true -> Acc + byte_size(tsbeam_node_buffer:get_bytes(C))
+                    end
+                end, 0, Buf)
+        end
+    end),
     ?H:method(Ctor, <<"unpipe">>, fun(This, _Args) -> This end),
     AsyncIterSym = tsbeam_builtins:well_known_symbol(async_iterator),
     ?H:method(Ctor, AsyncIterSym, fun(This, _Args) ->
@@ -336,13 +354,13 @@ install_readable_methods(Ctor) ->
 readable_push(Obj, null, _Enc) ->
     St = ?H:obj_state_get(readable_state, Obj, #{}),
     ?H:obj_state_put(readable_state, Obj, St#{ended => true}),
-    case maps:get(flowing, St, false) of
+    case maps:get(reading, St, false) of
         true ->
-            drain_readable(Obj);
+            ok;
         false ->
-            case maps:get(buffer, St, []) of
-                [] -> maybe_emit_end(Obj);
-                _ -> ok
+            case maps:get(flowing, St, false) of
+                true -> drain_readable(Obj);
+                false -> ok
             end
     end,
     false;
@@ -353,11 +371,28 @@ readable_push(Obj, Chunk0, EncOpt) ->
     Chunk = format_readable_chunk(Chunk0, ObjMode, Enc, EncOpt),
     Buf = maps:get(buffer, St, []) ++ [Chunk],
     ?H:obj_state_put(readable_state, Obj, St#{buffer => Buf}),
-    case maps:get(flowing, St, false) of
-        true -> drain_readable(Obj);
-        false -> ?EV:emit(Obj, <<"readable">>, [])
+    case maps:get(reading, St, false) of
+        true ->
+            ok;
+        false ->
+            case maps:get(flowing, St, false) of
+                true -> drain_readable(Obj);
+                false -> ?EV:emit(Obj, <<"readable">>, [])
+            end
     end,
     true.
+
+encode_output_chunk(Chunk, #{object_mode := true}) ->
+    Chunk;
+encode_output_chunk(Chunk, #{encoding := undefined}) ->
+    Chunk;
+encode_output_chunk(Chunk, #{encoding := Enc}) when is_binary(Enc) ->
+    case Chunk of
+        B when is_binary(B) -> B;
+        _ -> ?H:decode_bytes(tsbeam_node_buffer:get_bytes(Chunk), Enc)
+    end;
+encode_output_chunk(Chunk, _) ->
+    Chunk.
 
 format_readable_chunk(Chunk, true, _StreamEnc, _ChunkEnc) ->
     Chunk;
@@ -381,11 +416,12 @@ readable_read(Obj, _Size) ->
     case maps:get(buffer, St, []) of
         [H | T] ->
             ?H:obj_state_put(readable_state, Obj, St#{buffer => T}),
+            Out = encode_output_chunk(H, St),
             case T =:= [] andalso maps:get(ended, St, false) of
                 true -> maybe_emit_end(Obj);
                 false -> ok
             end,
-            H;
+            Out;
         [] ->
             case maps:get(ended, St, false) of
                 true -> maybe_emit_end(Obj);
@@ -409,7 +445,8 @@ drain_readable(Obj) ->
             case maps:get(buffer, St, []) of
                 [H | T] ->
                     ?H:obj_state_put(readable_state, Obj, St#{buffer => T}),
-                    ?EV:emit(Obj, <<"data">>, [H]),
+                    Out = encode_output_chunk(H, St),
+                    ?EV:emit(Obj, <<"data">>, [Out]),
                     drain_readable(Obj);
                 [] ->
                     case maps:get(ended, St, false) of

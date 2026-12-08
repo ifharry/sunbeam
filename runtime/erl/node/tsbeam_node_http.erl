@@ -383,10 +383,10 @@ handle_http_conn(Sock, Transport, ServerObj) ->
         {ok, #{method := Method, url := Url, version := Ver, headers := HdrPairs, body := BodyBin}} ->
             ConnPid = self(),
             ?H:post_callback(fun() ->
-                ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport),
-                ResObj = make_server_response(Sock, Transport, ConnPid),
-                ?EV:emit(ServerObj, <<"request">>, [ReqObj, ResObj]),
-                deliver_incoming_body(ReqObj, BodyBin)
+                {ReqObj, SockInfo} = make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport, ConnPid),
+                ResObj = make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo),
+                deliver_incoming_body(ReqObj, BodyBin),
+                ?EV:emit(ServerObj, <<"request">>, [ReqObj, ResObj])
             end),
             receive
                 {send_and_close, RawResp} ->
@@ -411,59 +411,61 @@ handle_http_conn(Sock, Transport, ServerObj) ->
 incoming_message_ctor() ->
     case ?H:state_get(ctor_incoming_message) of
         undefined ->
-            EE = ?EV:event_emitter_ctor(),
+            Readable = tsbeam_node_stream:readable_ctor(),
             Ctor = ?H:ctor(<<"IncomingMessage">>, fun(This, _Args) ->
-                ?EV:init_emitter(This),
+                tsbeam_node_stream:init_readable_state(This, undefined),
                 ?H:set(This, <<"httpVersion">>, <<"1.1">>),
                 ?H:set(This, <<"httpVersionMajor">>, 1),
                 ?H:set(This, <<"httpVersionMinor">>, 1),
                 ?H:set(This, <<"complete">>, false),
+                ?H:set(This, <<"aborted">>, false),
                 ?H:set(This, <<"headers">>, ?H:new_obj([])),
                 ?H:set(This, <<"rawHeaders">>, ?H:list_to_arr([])),
+                ?H:set(This, <<"trailers">>, ?H:new_obj([])),
+                ?H:set(This, <<"rawTrailers">>, ?H:list_to_arr([])),
                 ?H:set(This, <<"url">>, <<>>),
                 ?H:set(This, <<"method">>, null),
                 ?H:set(This, <<"statusCode">>, null),
                 ?H:set(This, <<"statusMessage">>, null),
-                This
-            end, EE),
-            ?H:method(Ctor, <<"setEncoding">>, fun(This, Args) ->
-                Enc = ?H:arg(Args, 0),
-                EncVal = case ?H:is_nullish(Enc) of true -> undefined; false -> ?H:to_bin(Enc) end,
-                ?H:obj_state_put(im_encoding, This, EncVal),
-                This
-            end),
-            ?H:method(Ctor, <<"destroy">>, fun(This, _Args) ->
-                ?EV:emit(This, <<"close">>, []),
-                This
-            end),
-            ?H:method(Ctor, <<"resume">>, fun(This, _Args) -> This end),
-            ?H:method(Ctor, <<"pause">>, fun(This, _Args) -> This end),
-            ?H:method(Ctor, <<"pipe">>, fun(This, Args) ->
-                Dest = ?H:arg(Args, 0),
-                ?EV:add_listener(This, <<"data">>, ?H:fn(fun(_, A) ->
-                    ?H:call_method(Dest, <<"write">>, [?H:arg(A, 0)]),
+                ?H:set(This, <<"socket">>, null),
+                ?H:set(This, <<"connection">>, null),
+                %% Mark complete=true when 'end' fires
+                ?EV:add_listener(This, <<"end">>, ?H:fn(fun(Self, _) ->
+                    ?H:set(Self, <<"complete">>, true),
                     undefined
-                end, <<"imPipeData">>, 1)),
-                ?EV:add_listener(This, <<"end">>, ?H:fn(fun(_, _) ->
-                    ?H:call_method(Dest, <<"end">>, []),
+                end, <<"imOnEnd">>, 0)),
+                %% If body is empty and caller only attaches 'end', trigger drain
+                ?EV:add_listener(This, <<"newListener">>, ?H:fn(fun(Self, A) ->
+                    case ?H:arg(A, 0) of
+                        <<"end">> ->
+                            St = ?H:obj_state_get(readable_state, Self, #{}),
+                            case maps:get(ended, St, false) andalso maps:get(buffer, St, []) =:= [] andalso not maps:get(end_emitted, St, false) of
+                                true ->
+                                    ?H:next_tick(fun() ->
+                                        ?H:call_method(Self, <<"resume">>, [])
+                                    end);
+                                false -> ok
+                            end;
+                        _ -> ok
+                    end,
                     undefined
-                end, <<"imPipeEnd">>, 0)),
-                Dest
-            end),
+                end, <<"imNewListener">>, 2)),
+                This
+            end, Readable),
             ?H:state_put(ctor_incoming_message, Ctor),
             Ctor;
         Cached ->
             Cached
     end.
 
-make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport) ->
-    Req = ?H:construct(incoming_message_ctor(), []),
-    ?H:set(Req, <<"method">>, Method),
-    ?H:set(Req, <<"url">>, Url),
-    ?H:set(Req, <<"httpVersion">>, Ver),
-    {HdrObj, RawArr} = build_node_headers(HdrPairs),
-    ?H:set(Req, <<"headers">>, HdrObj),
-    ?H:set(Req, <<"rawHeaders">>, RawArr),
+parse_http_version(Ver) when is_binary(Ver) ->
+    case binary:split(Ver, <<".">>) of
+        [Maj, Min] -> {parse_int_safe(Maj, 1), parse_int_safe(Min, 1)};
+        _ -> {1, 1}
+    end;
+parse_http_version(_) -> {1, 1}.
+
+make_http_socket_info(Sock, Transport, ConnPid) ->
     PeerRes = try
         case Transport of
             gen_tcp -> inet:peername(Sock);
@@ -471,56 +473,125 @@ make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport) ->
         end
     catch _:_ -> error
     end,
-    SockInfo = case PeerRes of
-        {ok, {PeerIp, PeerPort}} ->
-            ?H:new_obj([
-                {<<"remoteAddress">>, format_ip(PeerIp)},
-                {<<"remotePort">>, PeerPort}
-            ]);
-        _ ->
-            ?H:new_obj([])
+    SockRes = try
+        case Transport of
+            gen_tcp -> inet:sockname(Sock);
+            ssl -> ssl:sockname(Sock)
+        end
+    catch _:_ -> error
     end,
+    {RemoteAddr, RemotePort} = case PeerRes of
+        {ok, {PIp, PPort}} -> {format_ip(PIp), PPort};
+        _ -> {<<"127.0.0.1">>, 0}
+    end,
+    {LocalAddr, LocalPort} = case SockRes of
+        {ok, {LIp, LPort}} -> {format_ip(LIp), LPort};
+        _ -> {<<"127.0.0.1">>, 0}
+    end,
+    SockObj = ?H:new_obj([
+        {<<"remoteAddress">>, RemoteAddr},
+        {<<"remotePort">>, RemotePort},
+        {<<"localAddress">>, LocalAddr},
+        {<<"localPort">>, LocalPort},
+        {<<"encrypted">>, Transport =:= ssl},
+        {<<"writable">>, true},
+        {<<"readable">>, true},
+        {<<"destroyed">>, false}
+    ]),
+    ?EV:attach_emitter_methods(SockObj),
+    ?H:set(SockObj, <<"destroy">>, ?H:fn(fun(Self, _) ->
+        ?H:set(Self, <<"destroyed">>, true),
+        ?H:set(Self, <<"writable">>, false),
+        ?H:set(Self, <<"readable">>, false),
+        case ConnPid of
+            Pid when is_pid(Pid) -> Pid ! close_conn;
+            _ -> ok
+        end,
+        ?EV:emit(Self, <<"close">>, [false]),
+        Self
+    end, <<"destroy">>, 1)),
+    ?H:set(SockObj, <<"setTimeout">>, ?H:fn(fun(Self, _) -> Self end, <<"setTimeout">>, 2)),
+    ?H:set(SockObj, <<"setNoDelay">>, ?H:fn(fun(Self, _) -> Self end, <<"setNoDelay">>, 1)),
+    ?H:set(SockObj, <<"setKeepAlive">>, ?H:fn(fun(Self, _) -> Self end, <<"setKeepAlive">>, 2)),
+    ?H:set(SockObj, <<"ref">>, ?H:fn(fun(Self, _) -> Self end, <<"ref">>, 0)),
+    ?H:set(SockObj, <<"unref">>, ?H:fn(fun(Self, _) -> Self end, <<"unref">>, 0)),
+    SockObj.
+
+make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport, ConnPid) ->
+    Req = ?H:construct(incoming_message_ctor(), []),
+    {Maj, Min} = parse_http_version(Ver),
+    ?H:set(Req, <<"method">>, Method),
+    ?H:set(Req, <<"url">>, Url),
+    ?H:set(Req, <<"httpVersion">>, Ver),
+    ?H:set(Req, <<"httpVersionMajor">>, Maj),
+    ?H:set(Req, <<"httpVersionMinor">>, Min),
+    {HdrObj, RawArr} = build_node_headers(HdrPairs),
+    ?H:set(Req, <<"headers">>, HdrObj),
+    ?H:set(Req, <<"rawHeaders">>, RawArr),
+    SockInfo = make_http_socket_info(Sock, Transport, ConnPid),
     ?H:set(Req, <<"socket">>, SockInfo),
-    Req.
+    ?H:set(Req, <<"connection">>, SockInfo),
+    {Req, SockInfo}.
 
 make_incoming_message_res(StatusCode, StatusMsg, Ver, HdrPairs) ->
     Res = ?H:construct(incoming_message_ctor(), []),
+    {Maj, Min} = parse_http_version(Ver),
     ?H:set(Res, <<"statusCode">>, StatusCode),
     ?H:set(Res, <<"statusMessage">>, StatusMsg),
     ?H:set(Res, <<"httpVersion">>, Ver),
+    ?H:set(Res, <<"httpVersionMajor">>, Maj),
+    ?H:set(Res, <<"httpVersionMinor">>, Min),
     {HdrObj, RawArr} = build_node_headers(HdrPairs),
     ?H:set(Res, <<"headers">>, HdrObj),
     ?H:set(Res, <<"rawHeaders">>, RawArr),
     Res.
 
 deliver_incoming_body(MsgObj, BodyBin) ->
-    ?H:next_tick(fun() ->
-        case byte_size(BodyBin) > 0 of
-            true ->
-                Payload = case ?H:obj_state_get(im_encoding, MsgObj) of
-                    undefined -> ?H:from_bytes(BodyBin);
-                    Enc -> ?H:decode_bytes(BodyBin, Enc)
-                end,
-                ?EV:emit(MsgObj, <<"data">>, [Payload]);
-            false ->
-                ok
-        end,
-        ?H:set(MsgObj, <<"complete">>, true),
-        ?EV:emit(MsgObj, <<"end">>, []),
-        ?EV:emit(MsgObj, <<"close">>, [])
-    end).
+    case byte_size(BodyBin) > 0 of
+        true ->
+            ?H:call_method(MsgObj, <<"push">>, [?H:from_bytes(BodyBin)]);
+        false ->
+            ok
+    end,
+    ?H:call_method(MsgObj, <<"push">>, [null]),
+    ok.
+
+get_server_res_state(This) ->
+    case ?H:obj_state_get(server_res, This) of
+        undefined ->
+            St = #{
+                sock => undefined,
+                transport => gen_tcp,
+                conn_pid => undefined,
+                headers => #{},
+                chunks => [],
+                ended => false
+            },
+            ?H:obj_state_put(server_res, This, St),
+            St;
+        St ->
+            St
+    end.
 
 server_response_ctor() ->
     case ?H:state_get(ctor_server_response) of
         undefined ->
-            EE = ?EV:event_emitter_ctor(),
-            Ctor = ?H:ctor(<<"ServerResponse">>, fun(This, _Args) ->
+            StreamBase = tsbeam_node_stream:stream_base_ctor(),
+            Ctor = ?H:ctor(<<"ServerResponse">>, fun(This, Args) ->
                 ?EV:init_emitter(This),
+                ReqArg = ?H:arg(Args, 0, null),
+                ?H:set(This, <<"req">>, ReqArg),
+                ?H:set(This, <<"socket">>, null),
+                ?H:set(This, <<"connection">>, null),
                 ?H:set(This, <<"statusCode">>, 200),
-                ?H:set(This, <<"statusMessage">>, <<"OK">>),
+                ?H:set(This, <<"statusMessage">>, undefined),
                 ?H:set(This, <<"headersSent">>, false),
+                ?H:set(This, <<"writable">>, true),
                 ?H:set(This, <<"writableEnded">>, false),
+                ?H:set(This, <<"writableFinished">>, false),
                 ?H:set(This, <<"finished">>, false),
+                ?H:set(This, <<"destroyed">>, false),
+                ?H:set(This, <<"sendDate">>, true),
                 ?H:obj_state_put(server_res, This, #{
                     sock => undefined,
                     transport => gen_tcp,
@@ -530,41 +601,65 @@ server_response_ctor() ->
                     ended => false
                 }),
                 This
-            end, EE),
+            end, StreamBase),
             ?H:method(Ctor, <<"setHeader">>, fun(This, Args) ->
                 Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
                 Val = ?H:arg(Args, 1),
                 Lower = string:lowercase(Name),
-                St = ?H:obj_state_get(server_res, This),
+                St = get_server_res_state(This),
                 Hdrs = maps:get(headers, St),
                 ?H:obj_state_put(server_res, This, St#{headers => Hdrs#{Lower => {Name, Val}}}),
                 This
             end),
+            ?H:method(Ctor, <<"appendHeader">>, fun(This, Args) ->
+                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                Val = ?H:arg(Args, 1),
+                Lower = string:lowercase(Name),
+                St = get_server_res_state(This),
+                Hdrs = maps:get(headers, St),
+                NewVal = case maps:find(Lower, Hdrs) of
+                    error -> Val;
+                    {ok, {_, {ts_arr, _} = ExistingArr}} ->
+                        Extra = case Val of
+                            {ts_arr, _} -> ?H:arr_to_list(Val);
+                            _ -> [Val]
+                        end,
+                        ?H:list_to_arr(?H:arr_to_list(ExistingArr) ++ Extra);
+                    {ok, {_, Existing}} ->
+                        Extra = case Val of
+                            {ts_arr, _} -> ?H:arr_to_list(Val);
+                            _ -> [Val]
+                        end,
+                        ?H:list_to_arr([Existing | Extra])
+                end,
+                ?H:obj_state_put(server_res, This, St#{headers => Hdrs#{Lower => {Name, NewVal}}}),
+                This
+            end),
             ?H:method(Ctor, <<"getHeader">>, fun(This, Args) ->
                 Lower = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
-                St = ?H:obj_state_get(server_res, This),
+                St = get_server_res_state(This),
                 case maps:find(Lower, maps:get(headers, St)) of
                     {ok, {_, Val}} -> Val;
                     error -> undefined
                 end
             end),
             ?H:method(Ctor, <<"getHeaders">>, fun(This, _Args) ->
-                St = ?H:obj_state_get(server_res, This),
+                St = get_server_res_state(This),
                 Pairs = [{K, V} || {K, {_, V}} <- maps:to_list(maps:get(headers, St))],
                 ?H:new_obj(Pairs)
             end),
             ?H:method(Ctor, <<"getHeaderNames">>, fun(This, _Args) ->
-                St = ?H:obj_state_get(server_res, This),
+                St = get_server_res_state(This),
                 ?H:list_to_arr(maps:keys(maps:get(headers, St)))
             end),
             ?H:method(Ctor, <<"hasHeader">>, fun(This, Args) ->
                 Lower = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
-                St = ?H:obj_state_get(server_res, This),
+                St = get_server_res_state(This),
                 maps:is_key(Lower, maps:get(headers, St))
             end),
             ?H:method(Ctor, <<"removeHeader">>, fun(This, Args) ->
                 Lower = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
-                St = ?H:obj_state_get(server_res, This),
+                St = get_server_res_state(This),
                 Hdrs = maps:remove(Lower, maps:get(headers, St)),
                 ?H:obj_state_put(server_res, This, St#{headers => Hdrs}),
                 undefined
@@ -582,18 +677,24 @@ server_response_ctor() ->
                 case ?H:is_nullish(HdrsArg) of
                     true -> ok;
                     false ->
-                        St = ?H:obj_state_get(server_res, This),
+                        St = get_server_res_state(This),
                         Hdrs0 = maps:get(headers, St),
+                        Pairs = case HdrsArg of
+                            {ts_arr, _} -> flat_header_pairs(?H:arr_to_list(HdrsArg));
+                            _ -> ?H:obj_pairs(HdrsArg)
+                        end,
                         Hdrs1 = lists:foldl(fun({K, V}, Acc) ->
-                            Acc#{string:lowercase(K) => {K, V}}
-                        end, Hdrs0, ?H:obj_pairs(HdrsArg)),
+                            KB = ?H:to_bin(K),
+                            Acc#{string:lowercase(KB) => {KB, V}}
+                        end, Hdrs0, Pairs),
                         ?H:obj_state_put(server_res, This, St#{headers => Hdrs1})
                 end,
+                ?H:set(This, <<"headersSent">>, true),
                 This
             end),
             ?H:method(Ctor, <<"write">>, fun(This, Args) ->
                 {ChunkBin, Cb} = parse_write_args(Args),
-                St = ?H:obj_state_get(server_res, This),
+                St = get_server_res_state(This),
                 case maps:get(ended, St, false) of
                     true -> false;
                     false ->
@@ -608,9 +709,13 @@ server_response_ctor() ->
             end),
             ?H:method(Ctor, <<"end">>, fun(This, Args) ->
                 {DataOpt, Enc, Cb} = parse_end_args(Args),
-                St0 = ?H:obj_state_get(server_res, This),
+                St0 = get_server_res_state(This),
                 case maps:get(ended, St0, false) of
                     true ->
+                        case ?H:is_callable(Cb) of
+                            true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                            false -> ok
+                        end,
                         This;
                     false ->
                         Chunks0 = maps:get(chunks, St0),
@@ -630,8 +735,12 @@ server_response_ctor() ->
                             true -> StatusMsg0;
                             false -> status_text_for(StatusCode)
                         end,
+                        IsHead = case ?H:get(This, <<"req">>) of
+                            ReqObj when is_tuple(ReqObj) -> ?H:get(ReqObj, <<"method">>) =:= <<"HEAD">>;
+                            _ -> false
+                        end,
                         HdrsMap = maps:get(headers, St0),
-                        RawResp = encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin),
+                        RawResp = encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin, IsHead),
                         ConnPid = maps:get(conn_pid, St0, undefined),
                         case ConnPid of
                             Pid when is_pid(Pid) ->
@@ -651,7 +760,9 @@ server_response_ctor() ->
                         end,
                         ?H:obj_state_put(server_res, This, St0#{ended => true, chunks => []}),
                         ?H:set(This, <<"headersSent">>, true),
+                        ?H:set(This, <<"writable">>, false),
                         ?H:set(This, <<"writableEnded">>, true),
+                        ?H:set(This, <<"writableFinished">>, true),
                         ?H:set(This, <<"finished">>, true),
                         ?H:next_tick(fun() ->
                             case ?H:is_callable(Cb) of
@@ -668,24 +779,56 @@ server_response_ctor() ->
                 ?H:set(This, <<"headersSent">>, true),
                 undefined
             end),
+            ?H:method(Ctor, <<"writeContinue">>, fun(_This, _Args) -> undefined end),
+            ?H:method(Ctor, <<"setTimeout">>, fun(This, _Args) -> This end),
+            ?H:method(Ctor, <<"cork">>, fun(_This, _Args) -> undefined end),
+            ?H:method(Ctor, <<"uncork">>, fun(_This, _Args) -> undefined end),
+            ?H:method(Ctor, <<"destroy">>, fun(This, Args) ->
+                Err = ?H:arg(Args, 0),
+                St0 = get_server_res_state(This),
+                ?H:obj_state_put(server_res, This, St0#{ended => true}),
+                ?H:set(This, <<"destroyed">>, true),
+                ?H:set(This, <<"writable">>, false),
+                case maps:get(conn_pid, St0, undefined) of
+                    Pid when is_pid(Pid) -> Pid ! close_conn;
+                    _ -> ok
+                end,
+                case ?H:is_nullish(Err) of
+                    false -> ?EV:emit(This, <<"error">>, [Err]);
+                    true -> ok
+                end,
+                ?EV:emit(This, <<"close">>, []),
+                This
+            end),
             ?H:state_put(ctor_server_response, Ctor),
             Ctor;
         Cached ->
             Cached
     end.
 
-make_server_response(Sock, Transport, ConnPid) ->
-    Res = ?H:construct(server_response_ctor(), []),
-    St = ?H:obj_state_get(server_res, Res),
+flat_header_pairs([K, V | Rest]) -> [{K, V} | flat_header_pairs(Rest)];
+flat_header_pairs(_) -> [].
+
+make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo) ->
+    Res = ?H:construct(server_response_ctor(), [ReqObj]),
+    ?H:set(Res, <<"req">>, ReqObj),
+    ?H:set(Res, <<"socket">>, SockInfo),
+    ?H:set(Res, <<"connection">>, SockInfo),
+    St = get_server_res_state(Res),
     ?H:obj_state_put(server_res, Res, St#{sock => Sock, transport => Transport, conn_pid => ConnPid}),
     Res.
 
-encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin) ->
+encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead) ->
     StatusLine = [<<"HTTP/1.1 ">>, integer_to_binary(StatusCode), <<" ">>, StatusMsg, <<"\r\n">>],
+    NoBodyStatus = (StatusCode =:= 204) orelse (StatusCode =:= 304) orelse (StatusCode >= 100 andalso StatusCode < 200),
+    HdrsMap = case NoBodyStatus of
+        true -> maps:remove(<<"content-length">>, HdrsMap0);
+        false -> HdrsMap0
+    end,
     HdrLines0 = lists:flatmap(fun({_Lower, {OrigName, Val}}) ->
         format_header_lines(OrigName, Val)
     end, maps:to_list(HdrsMap)),
-    CLHeader = case maps:is_key(<<"content-length">>, HdrsMap) orelse maps:is_key(<<"transfer-encoding">>, HdrsMap) of
+    CLHeader = case NoBodyStatus orelse maps:is_key(<<"content-length">>, HdrsMap) orelse maps:is_key(<<"transfer-encoding">>, HdrsMap) of
         true -> [];
         false -> [[<<"Content-Length: ">>, integer_to_binary(byte_size(BodyBin)), <<"\r\n">>]]
     end,
@@ -693,7 +836,11 @@ encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin) ->
         true -> [];
         false -> [<<"Connection: close\r\n">>]
     end,
-    iolist_to_binary([StatusLine, HdrLines0, CLHeader, ConnHeader, <<"\r\n">>, BodyBin]).
+    WireBody = case NoBodyStatus orelse IsHead of
+        true -> <<>>;
+        false -> BodyBin
+    end,
+    iolist_to_binary([StatusLine, HdrLines0, CLHeader, ConnHeader, <<"\r\n">>, WireBody]).
 
 format_header_lines(Name, {ts_arr, _} = Arr) ->
     [[Name, <<": ">>, ?H:to_bin(V), <<"\r\n">>] || V <- ?H:arr_to_list(Arr)];
@@ -835,8 +982,8 @@ execute_client_request(ReqObj, ReqSpec, BodyBin) ->
                     case Res of
                         {ok, #{status := Status, status_text := StatusText, version := Ver, headers := HdrPairs, body := RespBody}} ->
                             ResMsg = make_incoming_message_res(Status, StatusText, Ver, HdrPairs),
-                            ?EV:emit(ReqObj, <<"response">>, [ResMsg]),
-                            deliver_incoming_body(ResMsg, RespBody);
+                            deliver_incoming_body(ResMsg, RespBody),
+                            ?EV:emit(ReqObj, <<"response">>, [ResMsg]);
                         {error, Reason} ->
                             Err = ?H:make_sys_error(?H:posix_code(Reason), <<"connect">>, undefined, ?H:posix_message(Reason)),
                             ?EV:emit(ReqObj, <<"error">>, [Err]),

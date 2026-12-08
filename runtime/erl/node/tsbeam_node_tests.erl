@@ -620,3 +620,117 @@ all_builtins_and_extended_test() ->
     FD = ?H:construct(FDCtor, []),
     ?H:call_method(FD, <<"append">>, [<<"field">>, <<"val1">>]),
     ?assertEqual(<<"val1">>, ?H:call_method(FD, <<"get">>, [<<"field">>])).
+
+%%====================================================================
+%% 14. Express.js HTTP / Stream / EventEmitter Patterns
+%%====================================================================
+
+express_patterns_test() ->
+    setup_rt(),
+    Http = tsbeam_node_registry:import_node(<<"node:http">>),
+    Fs = tsbeam_node_registry:import_node(<<"node:fs">>),
+    Events = tsbeam_node_registry:import_node(<<"node:events">>),
+    Timers = tsbeam_node_registry:import_node(<<"node:timers">>),
+    ObjGlobal = tsbeam_rt:get_global(<<"Object">>),
+
+    %% 1. Function with EventEmitter.prototype mixed in via Object.setPrototypeOf
+    AppFn = ?H:fn(fun(_, _) -> <<"app-called">> end, <<"app">>, 3),
+    EEProto = ?H:get(?H:get(Events, <<"EventEmitter">>), <<"prototype">>),
+    ?H:call_method(ObjGlobal, <<"setPrototypeOf">>, [AppFn, EEProto]),
+    FiredCell = tsbeam_rt:cell_new(false),
+    ?H:call_method(AppFn, <<"on">>, [<<"mount">>, ?H:fn(fun(_, A) ->
+        tsbeam_rt:cell_set(FiredCell, ?H:arg(A, 0)),
+        undefined
+    end, <<"onMount">>)]),
+    ?H:call_method(AppFn, <<"emit">>, [<<"mount">>, <<"parent">>]),
+    ?assertEqual(<<"parent">>, tsbeam_rt:cell_get(FiredCell)),
+
+    %% 2. Custom req/res prototypes + delayed async body read + fs.createReadStream.pipe(res) + finish event
+    TmpFile = <<"/tmp/tsbeam_express_static_test.txt">>,
+    ?H:call_method(Fs, <<"writeFileSync">>, [TmpFile, <<"static-file-from-beam">>]),
+    FinishCell = tsbeam_rt:cell_new(false),
+    InMsgProto = ?H:get(?H:get(Http, <<"IncomingMessage">>), <<"prototype">>),
+    SrvResProto = ?H:get(?H:get(Http, <<"ServerResponse">>), <<"prototype">>),
+    AppReqProto = ?H:call_method(ObjGlobal, <<"create">>, [InMsgProto]),
+    AppResProto = ?H:call_method(ObjGlobal, <<"create">>, [SrvResProto]),
+    ?H:set(AppReqProto, <<"customReqHelper">>, ?H:fn(fun(Self, _) -> ?H:get(Self, <<"method">>) end, <<"h">>)),
+    ?H:set(AppResProto, <<"customResHelper">>, ?H:fn(fun(Self, A) ->
+        ?H:call_method(Self, <<"setHeader">>, [<<"X-Helper">>, <<"yes">>]),
+        ?H:call_method(Self, <<"end">>, [?H:arg(A, 0)])
+    end, <<"r">>)),
+
+    try
+        Result = resolve_promise(tsbeam_rt:async_spawn(fun() ->
+            Handler = ?H:fn(fun(_, A) ->
+                Req = ?H:arg(A, 0),
+                Res = ?H:arg(A, 1),
+                %% Express-style prototype override
+                ?H:call_method(ObjGlobal, <<"setPrototypeOf">>, [Req, AppReqProto]),
+                ?H:call_method(ObjGlobal, <<"setPrototypeOf">>, [Res, AppResProto]),
+                ?assertEqual(Req, ?H:get(Res, <<"req">>)),
+                ?assertNotEqual(null, ?H:get(Req, <<"socket">>)),
+                ?assertEqual(?H:get(Req, <<"socket">>), ?H:get(Req, <<"connection">>)),
+                ?H:call_method(Res, <<"on">>, [<<"finish">>, ?H:fn(fun(_, _) ->
+                    tsbeam_rt:cell_set(FinishCell, true),
+                    undefined
+                end, <<"onFin">>)]),
+                Url = ?H:get(Req, <<"url">>),
+                case Url of
+                    <<"/echo">> ->
+                        %% Simulate async middleware delay BEFORE body-parser reads req body!
+                        ?H:call_method(Timers, <<"setTimeout">>, [?H:fn(fun(_, _) ->
+                            BufCell = tsbeam_rt:cell_new(<<>>),
+                            ?H:call_method(Req, <<"setEncoding">>, [<<"utf8">>]),
+                            ?H:call_method(Req, <<"on">>, [<<"data">>, ?H:fn(fun(_, DA) ->
+                                Prev = tsbeam_rt:cell_get(BufCell),
+                                tsbeam_rt:cell_set(BufCell, <<Prev/binary, (?H:to_bin(?H:arg(DA, 0)))/binary>>),
+                                undefined
+                            end, <<"d">>)]),
+                            ?H:call_method(Req, <<"on">>, [<<"end">>, ?H:fn(fun(_, _) ->
+                                M = ?H:call_method(Req, <<"customReqHelper">>, []),
+                                Body = tsbeam_rt:cell_get(BufCell),
+                                ?H:call_method(Res, <<"appendHeader">>, [<<"X-Tag">>, <<"a">>]),
+                                ?H:call_method(Res, <<"appendHeader">>, [<<"X-Tag">>, <<"b">>]),
+                                ?H:call_method(Res, <<"customResHelper">>, [<<M/binary, ":", Body/binary>>]),
+                                undefined
+                            end, <<"e">>)]),
+                            undefined
+                        end, <<"delay">>), 10]);
+                    <<"/static">> ->
+                        RS = ?H:call_method(Fs, <<"createReadStream">>, [TmpFile]),
+                        ?H:call_method(RS, <<"pipe">>, [Res]);
+                    <<"/empty">> ->
+                        ?H:set(Res, <<"statusCode">>, 204),
+                        ?H:call_method(Res, <<"end">>, [])
+                end,
+                undefined
+            end, <<"expressSim">>),
+            Srv = ?H:call_method(Http, <<"createServer">>, [Handler]),
+            {LP, ResL, _} = ?H:make_deferred(),
+            ?H:call_method(Srv, <<"listen">>, [0, <<"127.0.0.1">>, ?H:fn(fun(_, _) -> ResL(ok), undefined end, <<"l">>)]),
+            ok = tsbeam_rt:await(LP),
+            PortBin = integer_to_binary(?H:get(?H:call_method(Srv, <<"address">>, []), <<"port">>)),
+            Fetch = tsbeam_rt:get_global(<<"fetch">>),
+            try
+                R1 = tsbeam_rt:await(?H:call(Fetch, undefined, [
+                    <<"http://127.0.0.1:", PortBin/binary, "/echo">>,
+                    ?H:new_obj([{<<"method">>, <<"POST">>}, {<<"body">>, <<"{\"hello\":\"express\"}">>}])
+                ])),
+                T1 = tsbeam_rt:await(?H:call_method(R1, <<"text">>, [])),
+                H1 = ?H:call_method(?H:get(R1, <<"headers">>), <<"get">>, [<<"x-helper">>]),
+
+                R2 = tsbeam_rt:await(?H:call(Fetch, undefined, [<<"http://127.0.0.1:", PortBin/binary, "/static">>])),
+                T2 = tsbeam_rt:await(?H:call_method(R2, <<"text">>, [])),
+
+                R3 = tsbeam_rt:await(?H:call(Fetch, undefined, [<<"http://127.0.0.1:", PortBin/binary, "/empty">>])),
+                S3 = ?H:get(R3, <<"status">>),
+                {T1, H1, T2, S3}
+            after
+                ?H:call_method(Srv, <<"close">>, [])
+            end
+        end)),
+        ?assertEqual({<<"POST:{\"hello\":\"express\"}">>, <<"yes">>, <<"static-file-from-beam">>, 204}, Result),
+        ?assertEqual(true, tsbeam_rt:cell_get(FinishCell))
+    after
+        ?H:call_method(Fs, <<"rmSync">>, [TmpFile, ?H:new_obj([{<<"force">>, true}])])
+    end.

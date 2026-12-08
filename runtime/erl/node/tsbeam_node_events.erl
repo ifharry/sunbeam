@@ -302,6 +302,13 @@ install_ee_methods_on_class(Ctor) ->
         St = get_ee_state(This),
         maps:get(max_listeners, St, ?DEFAULT_MAX_LISTENERS)
     end),
+    ?H:static_method(Ctor, <<"listenerCount">>, fun(_This, Args) ->
+        Emitter = ?H:arg(Args, 0),
+        EvName = ?H:arg(Args, 1),
+        Key = norm_event_key(EvName),
+        St = get_ee_state(Emitter),
+        length(maps:get(Key, maps:get(listeners, St), []))
+    end),
     ok.
 
 attach_emitter_methods(Obj) ->

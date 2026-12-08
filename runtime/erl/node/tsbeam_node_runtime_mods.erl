@@ -1458,7 +1458,12 @@ test_exports() ->
     TestFn = ?H:fn(fun(_, Args) -> run_test_entry(normal, Args, MockObj) end, <<"test">>, 3),
     SkipFn = ?H:fn(fun(_, Args) -> run_test_entry(skip, Args, MockObj) end, <<"skip">>, 3),
     TodoFn = ?H:fn(fun(_, Args) -> run_test_entry(todo, Args, MockObj) end, <<"todo">>, 3),
-    DescFn = ?H:fn(fun(_, Args) -> run_suite_entry(Args, MockObj) end, <<"describe">>, 3),
+    DescFn = ?H:fn(fun(_, Args) -> run_suite_entry(normal, Args, MockObj) end, <<"describe">>, 3),
+    DescSkipFn = ?H:fn(fun(_, Args) -> run_suite_entry(skip, Args, MockObj) end, <<"skip">>, 3),
+    DescTodoFn = ?H:fn(fun(_, Args) -> run_suite_entry(todo, Args, MockObj) end, <<"todo">>, 3),
+    ?H:set(DescFn, <<"skip">>, DescSkipFn),
+    ?H:set(DescFn, <<"todo">>, DescTodoFn),
+    ?H:set(DescFn, <<"only">>, DescFn),
     BeforeFn = ?H:fn(fun(_, Args) -> register_hook(before, ?H:arg(Args, 0)) end, <<"before">>, 1),
     AfterFn = ?H:fn(fun(_, Args) -> register_hook('after', ?H:arg(Args, 0)) end, <<"after">>, 1),
     BeforeEachFn = ?H:fn(fun(_, Args) -> register_hook(before_each, ?H:arg(Args, 0)) end, <<"beforeEach">>, 1),
@@ -1520,12 +1525,14 @@ register_hook(Kind, Fn) ->
     end,
     undefined.
 
-run_suite_entry(Args, MockObj) ->
+run_suite_entry(Mode, Args, MockObj) ->
     {Name, Opts, Fn} = parse_test_args(Args),
-    Skip = ?H:to_bool(?H:get(Opts, <<"skip">>, false)),
-    case Skip orelse (not ?H:is_callable(Fn)) of
+    Skip = Mode =:= skip orelse ?H:to_bool(?H:get(Opts, <<"skip">>, false)),
+    Todo = Mode =:= todo orelse ?H:to_bool(?H:get(Opts, <<"todo">>, false)),
+    case Skip orelse Todo orelse (not ?H:is_callable(Fn)) of
         true ->
-            io:put_chars(standard_io, <<"# SKIP ", Name/binary, "\n">>),
+            Tag = case Todo of true -> <<"# TODO ">>; false -> <<"# SKIP ">> end,
+            io:put_chars(standard_io, <<Tag/binary, Name/binary, "\n">>),
             ?H:resolved_promise(undefined);
         false ->
             %% Save & isolate suite hooks
@@ -1540,18 +1547,25 @@ run_suite_entry(Args, MockObj) ->
             ?H:state_put({test_hooks, before_each}, []),
             ?H:state_put({test_hooks, after_each}, []),
             io:put_chars(standard_io, <<"# Subtest: ", Name/binary, "\n">>),
-            Ctx = make_test_ctx(Name, MockObj),
+            {Ctx, LocalAfterRef} = make_test_ctx(Name, MockObj),
             Res = try
                 ?H:call(Fn, undefined, [Ctx])
             catch
                 throw:{ts_throw, E} ->
+                    mark_test_failure(),
                     io:put_chars(standard_error, <<"not ok - ", Name/binary, ": ", (?H:to_bin(E))/binary, "\n">>),
                     tsbeam_rt:throw_js(E);
                 Class:Reason:Stack ->
+                    mark_test_failure(),
                     E = tsbeam_rt:catch_error(Class, Reason, Stack),
                     io:put_chars(standard_error, <<"not ok - ", Name/binary, ": ", (?H:to_bin(E))/binary, "\n">>),
                     tsbeam_rt:throw_js(E)
             after
+                %% Run any pending before hooks if suite had no subtests
+                flush_pending_before_hooks(),
+                LocalAfter = ?H:state_get(LocalAfterRef, []),
+                ?H:state_del(LocalAfterRef),
+                lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, LocalAfter),
                 AfterHooks = ?H:state_get({test_hooks, 'after'}, []),
                 lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, AfterHooks),
                 {PB, PA, PBE, PAE} = PrevHooks,
@@ -1564,6 +1578,24 @@ run_suite_entry(Args, MockObj) ->
                 true -> Res;
                 false -> ?H:resolved_promise(undefined)
             end
+    end.
+
+flush_pending_before_hooks() ->
+    case ?H:state_get({test_hooks, before}, []) of
+        [] -> ok;
+        Hooks ->
+            ?H:state_put({test_hooks, before}, []),
+            lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, Hooks)
+    end.
+
+mark_test_failure() ->
+    try
+        Proc = tsbeam_node_process:process_object(),
+        case ?H:get(Proc, <<"exitCode">>) of
+            C when is_integer(C), C =/= 0 -> ok;
+            _ -> ?H:set(Proc, <<"exitCode">>, 1)
+        end
+    catch _:_ -> ok
     end.
 
 run_test_entry(Mode, Args, MockObj) ->
@@ -1579,11 +1611,19 @@ run_test_entry(Mode, Args, MockObj) ->
             io:put_chars(standard_io, <<"ok ", (integer_to_binary(TestNum))/binary, " - ", Name/binary, " # TODO\n">>),
             ?H:resolved_promise(undefined);
         _ ->
+            %% Run pending suite before() hooks once before first test
+            flush_pending_before_hooks(),
             %% Run beforeEach hooks
             BeforeEach = ?H:state_get({test_hooks, before_each}, []),
             lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, BeforeEach),
-            Ctx = make_test_ctx(Name, MockObj),
+            {Ctx, LocalAfterRef} = make_test_ctx(Name, MockObj),
             AfterEach = ?H:state_get({test_hooks, after_each}, []),
+            RunCleanups = fun() ->
+                LocalAfter = ?H:state_get(LocalAfterRef, []),
+                ?H:state_del(LocalAfterRef),
+                lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, LocalAfter),
+                lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, AfterEach)
+            end,
             {Prom, Resolve, Reject} = ?H:make_deferred(),
             try
                 Ret = case ?H:is_callable(Fn) of
@@ -1593,32 +1633,35 @@ run_test_entry(Mode, Args, MockObj) ->
                 case ?H:is_callable(?H:get(Ret, <<"then">>)) of
                     true ->
                         OnOk = ?H:fn(fun(_, _) ->
-                            lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, AfterEach),
+                            RunCleanups(),
                             io:put_chars(standard_io, <<"ok ", (integer_to_binary(TestNum))/binary, " - ", Name/binary, "\n">>),
                             Resolve(undefined),
                             undefined
                         end, <<"testOk">>, 1),
                         OnErr = ?H:fn(fun(_, A) ->
                             Err = ?H:arg(A, 0),
-                            lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, AfterEach),
+                            mark_test_failure(),
+                            RunCleanups(),
                             io:put_chars(standard_error, <<"not ok ", (integer_to_binary(TestNum))/binary, " - ", Name/binary, "\n  # ", (?H:to_bin(Err))/binary, "\n">>),
                             Reject(Err),
                             undefined
                         end, <<"testErr">>, 1),
                         ?H:call_method(Ret, <<"then">>, [OnOk, OnErr]);
                     false ->
-                        lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, AfterEach),
+                        RunCleanups(),
                         io:put_chars(standard_io, <<"ok ", (integer_to_binary(TestNum))/binary, " - ", Name/binary, "\n">>),
                         Resolve(undefined)
                 end
             catch
                 throw:{ts_throw, Err} ->
-                    lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, AfterEach),
+                    mark_test_failure(),
+                    RunCleanups(),
                     io:put_chars(standard_error, <<"not ok ", (integer_to_binary(TestNum))/binary, " - ", Name/binary, "\n  # ", (?H:to_bin(Err))/binary, "\n">>),
                     Reject(Err);
                 Class:Reason:Stack ->
+                    mark_test_failure(),
                     Err = tsbeam_rt:catch_error(Class, Reason, Stack),
-                    lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, AfterEach),
+                    RunCleanups(),
                     io:put_chars(standard_error, <<"not ok ", (integer_to_binary(TestNum))/binary, " - ", Name/binary, "\n  # ", (?H:to_bin(Err))/binary, "\n">>),
                     Reject(Err)
             end,
@@ -1626,10 +1669,20 @@ run_test_entry(Mode, Args, MockObj) ->
     end.
 
 make_test_ctx(Name, MockObj) ->
-    ?H:new_obj([
+    LocalAfterRef = ?H:state_new([]),
+    PlanRef = ?H:state_new(undefined),
+    AssertObj = try tsbeam_node_assert:strict_exports() catch _:_ -> ?H:new_obj() end,
+    Ctx = ?H:new_obj([
         {<<"name">>, Name},
+        {<<"fullName">>, Name},
         {<<"mock">>, MockObj},
+        {<<"assert">>, AssertObj},
         {<<"test">>, ?H:fn(fun(_, Args) -> run_test_entry(normal, Args, MockObj) end, <<"test">>, 3)},
+        {<<"plan">>, ?H:fn(fun(_, Args) ->
+            N = ?H:to_int(?H:arg(Args, 0), 0),
+            ?H:state_put(PlanRef, N),
+            undefined
+        end, <<"plan">>, 1)},
         {<<"skip">>, ?H:fn(fun(_, Args) ->
             Msg = ?H:to_bin(?H:arg(Args, 0, <<>>)),
             io:put_chars(standard_io, <<"# SKIP ", Msg/binary, "\n">>),
@@ -1646,10 +1699,18 @@ make_test_ctx(Name, MockObj) ->
             undefined
         end, <<"diagnostic">>, 1)},
         {<<"before">>, ?H:fn(fun(_, Args) -> register_hook(before, ?H:arg(Args, 0)) end, <<"before">>, 1)},
-        {<<"after">>, ?H:fn(fun(_, Args) -> register_hook('after', ?H:arg(Args, 0)) end, <<"after">>, 1)},
+        {<<"after">>, ?H:fn(fun(_, Args) ->
+            Fn = ?H:arg(Args, 0),
+            case ?H:is_callable(Fn) of
+                true -> ?H:state_put(LocalAfterRef, ?H:state_get(LocalAfterRef, []) ++ [Fn]);
+                false -> ok
+            end,
+            undefined
+        end, <<"after">>, 1)},
         {<<"beforeEach">>, ?H:fn(fun(_, Args) -> register_hook(before_each, ?H:arg(Args, 0)) end, <<"beforeEach">>, 1)},
         {<<"afterEach">>, ?H:fn(fun(_, Args) -> register_hook(after_each, ?H:arg(Args, 0)) end, <<"afterEach">>, 1)}
-    ]).
+    ]),
+    {Ctx, LocalAfterRef}.
 
 next_test_num() ->
     N = ?H:state_get(test_runner_num, 0) + 1,
