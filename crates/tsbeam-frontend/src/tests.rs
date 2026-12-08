@@ -1237,6 +1237,53 @@ fn test_esm_create_require_discovers_cjs_dependencies() {
 }
 
 #[test]
+fn test_lone_surrogate_string_and_template_literals() {
+    let src = r#"
+        export const lone = '\uD83D';
+        export const lonePlusAscii = '\uD83Da';
+        export const validPair = '\uD83D\uDC4D';
+        export function tpl(x: string) {
+            return `\uD83D${x}`;
+        }
+    "#;
+    let module = compile_source(src, "surrogates.ts").expect("compile surrogates");
+    assert_eq!(validate_module(&module), Ok(()));
+
+    let init = &module.functions[module.init_fn.0 as usize];
+    // `'\uD83D'` must lower to `String.fromCharCode(0xD83D)` (NOT the 6-char escape "\\ud83d"!)
+    assert!(contains_expr(&init.body, &|k| matches!(
+        k,
+        IrExprKind::MethodCall { object, property, args }
+            if matches!(&object.kind, IrExprKind::Global(g) if g == "String")
+            && matches!(&property.kind, IrExprKind::String(p) if p == "fromCharCode")
+            && args.len() == 1
+            && matches!(&args[0], tsbeam_ir::IrCallArg::Expr(IrExpr { kind: IrExprKind::Int(0xD83D), .. }))
+    )));
+    // `'\uD83Da'` must lower to `String.fromCharCode(0xD83D, 0x61)`
+    assert!(contains_expr(&init.body, &|k| matches!(
+        k,
+        IrExprKind::MethodCall { object, property, args }
+            if matches!(&object.kind, IrExprKind::Global(g) if g == "String")
+            && matches!(&property.kind, IrExprKind::String(p) if p == "fromCharCode")
+            && args.len() == 2
+            && matches!(&args[0], tsbeam_ir::IrCallArg::Expr(IrExpr { kind: IrExprKind::Int(0xD83D), .. }))
+            && matches!(&args[1], tsbeam_ir::IrCallArg::Expr(IrExpr { kind: IrExprKind::Int(0x61), .. }))
+    )));
+    // Valid surrogate pair `'\uD83D\uDC4D'` lowers directly to UTF-8 string "👍"
+    assert!(contains_expr(&init.body, &|k| matches!(
+        k,
+        IrExprKind::String(s) if s == "👍"
+    )));
+    // Template literal with lone surrogate lowers via String.fromCharCode(0xD83D)
+    let tpl_fn = find_fn(&module, "tpl");
+    assert!(contains_expr(&tpl_fn.body, &|k| matches!(
+        k,
+        IrExprKind::MethodCall { property, .. }
+            if matches!(&property.kind, IrExprKind::String(p) if p == "fromCharCode")
+    )));
+}
+
+#[test]
 fn test_real_express_api_project_compiles_cleanly_if_installed() {
     let express_entry =
         PathBuf::from("/home/harry/development/tsbeam/examples/express-api/src/index.ts");

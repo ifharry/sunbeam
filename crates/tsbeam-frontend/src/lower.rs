@@ -14,6 +14,20 @@ macro_rules! js_str {
             .unwrap_or_else(|| __s.display().to_string())
     }};
 }
+
+/// Lower a `JSStr` into an `IrExpr`, preserving lone UTF-16 surrogates (e.g. `'\uD83D'`)
+/// via `String.fromCharCode(...)` so the runtime produces exact 3-byte WTF-8 binaries.
+macro_rules! js_str_expr {
+    ($s:expr, $span:expr) => {{
+        let __s = $s;
+        if let Some(__valid) = __s.as_str() {
+            IrExpr::new(IrExprKind::String(__valid.to_owned()), $span)
+        } else {
+            let __units: Vec<u16> = __s.encode_utf16().collect();
+            lower_utf16_units_expr(&__units, $span)
+        }
+    }};
+}
 use oxc_syntax::operator::{
     AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator,
 };
@@ -2889,10 +2903,7 @@ impl<'a> ModuleLowerer<'a> {
             Expression::BigIntLiteral(bi) => {
                 Ok(IrExpr::new(IrExprKind::BigInt(bi.value.to_string()), span))
             }
-            Expression::StringLiteral(s) => Ok(IrExpr::new(
-                IrExprKind::String(js_str!(s.value)),
-                span,
-            )),
+            Expression::StringLiteral(s) => Ok(js_str_expr!(s.value, span)),
             Expression::RegExpLiteral(re) => Ok(IrExpr::new(
                 IrExprKind::RegExp {
                     pattern: re.regex.pattern.text.to_string(),
@@ -2901,6 +2912,46 @@ impl<'a> ModuleLowerer<'a> {
                 span,
             )),
             Expression::TemplateLiteral(tpl) => {
+                let has_lone_surrogate = tpl
+                    .quasis
+                    .iter()
+                    .any(|q| q.value.cooked.is_some_and(|c| c.as_str().is_none()));
+                if has_lone_surrogate {
+                    let mut parts: Vec<IrExpr> = Vec::with_capacity(tpl.quasis.len() + tpl.expressions.len());
+                    for (idx, q) in tpl.quasis.iter().enumerate() {
+                        let qspan = self.span_of(q.span);
+                        let qexpr = match q.value.cooked {
+                            Some(c) => js_str_expr!(c, qspan),
+                            None => IrExpr::new(IrExprKind::String(q.value.raw.to_string()), qspan),
+                        };
+                        parts.push(qexpr);
+                        if let Some(e) = tpl.expressions.get(idx) {
+                            let val = self.lower_expr(e)?;
+                            parts.push(IrExpr::new(
+                                IrExprKind::TemplateLiteral {
+                                    quasis: vec![String::new(), String::new()],
+                                    exprs: vec![val],
+                                },
+                                self.span_of(e.span()),
+                            ));
+                        }
+                    }
+                    let mut iter = parts.into_iter();
+                    let first = iter
+                        .next()
+                        .unwrap_or_else(|| IrExpr::new(IrExprKind::String(String::new()), span));
+                    let combined = iter.fold(first, |acc, next| {
+                        IrExpr::new(
+                            IrExprKind::Binary {
+                                op: BinaryOp::Add,
+                                left: Box::new(acc),
+                                right: Box::new(next),
+                            },
+                            span,
+                        )
+                    });
+                    return Ok(combined);
+                }
                 let quasis = tpl
                     .quasis
                     .iter()
@@ -4561,10 +4612,7 @@ impl<'a> ModuleLowerer<'a> {
             PropertyKey::StaticIdentifier(id) => {
                 Ok(IrExpr::new(IrExprKind::String(id.name.to_string()), span))
             }
-            PropertyKey::StaticStringLiteral(s) => Ok(IrExpr::new(
-                IrExprKind::String(js_str!(s.value)),
-                span,
-            )),
+            PropertyKey::StaticStringLiteral(s) => Ok(js_str_expr!(s.value, span)),
             PropertyKey::StaticNumericLiteral(n) => Ok(lower_number(n.value, span)),
             PropertyKey::StaticBigIntLiteral(bi) => {
                 Ok(IrExpr::new(IrExprKind::BigInt(bi.value.to_string()), span))
@@ -4794,6 +4842,79 @@ impl<'a> ModuleLowerer<'a> {
 // ============================================================================
 // Pure utility functions
 // ============================================================================
+
+fn lower_utf16_units_expr(units: &[u16], span: SpanInfo) -> IrExpr {
+    if units.len() <= 64 {
+        return make_from_char_code_call(units, span);
+    }
+    // Split long strings into valid UTF-8 runs and lone-surrogate `String.fromCharCode(...)` chunks.
+    let mut parts: Vec<IrExpr> = Vec::new();
+    let mut valid_buf = String::new();
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            let hi = (u as u32) - 0xD800;
+            let lo = (units[i + 1] as u32) - 0xDC00;
+            if let Some(ch) = char::from_u32(0x10000 + ((hi << 10) | lo)) {
+                valid_buf.push(ch);
+            }
+            i += 2;
+        } else if (0xD800..=0xDFFF).contains(&u) {
+            if !valid_buf.is_empty() {
+                parts.push(IrExpr::new(
+                    IrExprKind::String(std::mem::take(&mut valid_buf)),
+                    span,
+                ));
+            }
+            let start = i;
+            while i < units.len() && (0xD800..=0xDFFF).contains(&units[i]) {
+                i += 1;
+            }
+            parts.push(make_from_char_code_call(&units[start..i], span));
+        } else {
+            if let Some(ch) = char::from_u32(u as u32) {
+                valid_buf.push(ch);
+            }
+            i += 1;
+        }
+    }
+    if !valid_buf.is_empty() {
+        parts.push(IrExpr::new(IrExprKind::String(valid_buf), span));
+    }
+    let mut iter = parts.into_iter();
+    let first = iter
+        .next()
+        .unwrap_or_else(|| IrExpr::new(IrExprKind::String(String::new()), span));
+    iter.fold(first, |acc, next| {
+        IrExpr::new(
+            IrExprKind::Binary {
+                op: BinaryOp::Add,
+                left: Box::new(acc),
+                right: Box::new(next),
+            },
+            span,
+        )
+    })
+}
+
+fn make_from_char_code_call(units: &[u16], span: SpanInfo) -> IrExpr {
+    let args = units
+        .iter()
+        .map(|&u| IrCallArg::Expr(IrExpr::new(IrExprKind::Int(u as i64), span)))
+        .collect();
+    IrExpr::new(
+        IrExprKind::MethodCall {
+            object: Box::new(IrExpr::new(IrExprKind::Global("String".into()), span)),
+            property: Box::new(IrExpr::new(IrExprKind::String("fromCharCode".into()), span)),
+            args,
+        },
+        span,
+    )
+}
 
 fn module_export_name_str(name: &ModuleExportName<'_>) -> String {
     match name {
