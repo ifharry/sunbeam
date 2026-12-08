@@ -566,7 +566,34 @@ incoming_message_ctor() ->
                 ?H:set(Self, <<"rawTrailers">>, Arr),
                 Arr
             end),
-            ?H:pt_put(proto_incoming_message, ?H:get(Ctor, <<"prototype">>)),
+            ?H:class_getter(Ctor, <<"rawHeaders">>, fun(Self, _) ->
+                Pairs = ?H:obj_state_get(im_raw_headers, Self, []),
+                RawList = lists:flatmap(fun({K, V}) -> [K, V] end, Pairs),
+                Arr = ?H:list_to_arr(RawList),
+                ?H:set(Self, <<"rawHeaders">>, Arr),
+                Arr
+            end),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            ?H:set_props(Proto, [
+                {<<"readable">>, true},
+                {<<"readableEnded">>, false},
+                {<<"readableFlowing">>, null},
+                {<<"readableObjectMode">>, false},
+                {<<"readableAborted">>, false},
+                {<<"destroyed">>, false},
+                {<<"httpVersion">>, <<"1.1">>},
+                {<<"httpVersionMajor">>, 1},
+                {<<"httpVersionMinor">>, 1},
+                {<<"complete">>, false},
+                {<<"aborted">>, false},
+                {<<"url">>, <<>>},
+                {<<"method">>, null},
+                {<<"statusCode">>, null},
+                {<<"statusMessage">>, null},
+                {<<"socket">>, null},
+                {<<"connection">>, null}
+            ]),
+            ?H:pt_put(proto_incoming_message, Proto),
             ?H:pt_put(ctor_incoming_message, Ctor),
             Ctor;
         Cached ->
@@ -638,6 +665,8 @@ http_socket_proto() ->
             Cached
     end.
 
+parse_http_version(<<"1.1">>) -> {1, 1};
+parse_http_version(<<"1.0">>) -> {1, 0};
 parse_http_version(Ver) when is_binary(Ver) ->
     case binary:split(Ver, <<".">>) of
         [Maj, Min] -> {parse_int_safe(Maj, 1), parse_int_safe(Min, 1)};
@@ -707,57 +736,57 @@ init_im_internal_state(Obj, BodyBin) ->
     }),
     ok.
 
-make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin) ->
-    {Maj, Min} = parse_http_version(Ver),
-    {HdrObj, RawArr} = build_node_headers(HdrPairs),
+make_incoming_message_req(Method, Url, <<"1.1">>, HdrPairs, SockInfo, BodyBin) ->
+    HdrObj = build_node_headers_obj(HdrPairs),
     Req = ?H:new_obj_proto(incoming_message_proto(), [
-        {<<"readable">>, true},
-        {<<"readableEnded">>, false},
-        {<<"readableFlowing">>, null},
-        {<<"readableObjectMode">>, false},
-        {<<"readableAborted">>, false},
-        {<<"destroyed">>, false},
-        {<<"httpVersion">>, Ver},
-        {<<"httpVersionMajor">>, Maj},
-        {<<"httpVersionMinor">>, Min},
-        {<<"complete">>, false},
-        {<<"aborted">>, false},
         {<<"headers">>, HdrObj},
-        {<<"rawHeaders">>, RawArr},
         {<<"url">>, Url},
         {<<"method">>, Method},
-        {<<"statusCode">>, null},
-        {<<"statusMessage">>, null},
         {<<"socket">>, SockInfo},
         {<<"connection">>, SockInfo}
     ]),
+    ?H:obj_state_put(im_raw_headers, Req, HdrPairs),
     init_im_internal_state(Req, BodyBin),
-    Req.
-
-make_incoming_message_res(StatusCode, StatusMsg, Ver, HdrPairs, BodyBin) ->
+    Req;
+make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin) ->
     {Maj, Min} = parse_http_version(Ver),
-    {HdrObj, RawArr} = build_node_headers(HdrPairs),
-    Res = ?H:new_obj_proto(incoming_message_proto(), [
-        {<<"readable">>, true},
-        {<<"readableEnded">>, false},
-        {<<"readableFlowing">>, null},
-        {<<"readableObjectMode">>, false},
-        {<<"readableAborted">>, false},
-        {<<"destroyed">>, false},
+    HdrObj = build_node_headers_obj(HdrPairs),
+    Req = ?H:new_obj_proto(incoming_message_proto(), [
         {<<"httpVersion">>, Ver},
         {<<"httpVersionMajor">>, Maj},
         {<<"httpVersionMinor">>, Min},
-        {<<"complete">>, false},
-        {<<"aborted">>, false},
         {<<"headers">>, HdrObj},
-        {<<"rawHeaders">>, RawArr},
-        {<<"url">>, <<>>},
-        {<<"method">>, null},
-        {<<"statusCode">>, StatusCode},
-        {<<"statusMessage">>, StatusMsg},
-        {<<"socket">>, null},
-        {<<"connection">>, null}
+        {<<"url">>, Url},
+        {<<"method">>, Method},
+        {<<"socket">>, SockInfo},
+        {<<"connection">>, SockInfo}
     ]),
+    ?H:obj_state_put(im_raw_headers, Req, HdrPairs),
+    init_im_internal_state(Req, BodyBin),
+    Req.
+
+make_incoming_message_res(StatusCode, StatusMsg, <<"1.1">>, HdrPairs, BodyBin) ->
+    HdrObj = build_node_headers_obj(HdrPairs),
+    Res = ?H:new_obj_proto(incoming_message_proto(), [
+        {<<"headers">>, HdrObj},
+        {<<"statusCode">>, StatusCode},
+        {<<"statusMessage">>, StatusMsg}
+    ]),
+    ?H:obj_state_put(im_raw_headers, Res, HdrPairs),
+    init_im_internal_state(Res, BodyBin),
+    Res;
+make_incoming_message_res(StatusCode, StatusMsg, Ver, HdrPairs, BodyBin) ->
+    {Maj, Min} = parse_http_version(Ver),
+    HdrObj = build_node_headers_obj(HdrPairs),
+    Res = ?H:new_obj_proto(incoming_message_proto(), [
+        {<<"httpVersion">>, Ver},
+        {<<"httpVersionMajor">>, Maj},
+        {<<"httpVersionMinor">>, Min},
+        {<<"headers">>, HdrObj},
+        {<<"statusCode">>, StatusCode},
+        {<<"statusMessage">>, StatusMsg}
+    ]),
+    ?H:obj_state_put(im_raw_headers, Res, HdrPairs),
     init_im_internal_state(Res, BodyBin),
     Res.
 
@@ -1031,7 +1060,19 @@ server_response_ctor() ->
                 ?EV:emit(This, <<"close">>, []),
                 This
             end),
-            ?H:pt_put(proto_server_response, ?H:get(Ctor, <<"prototype">>)),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            ?H:set_props(Proto, [
+                {<<"statusCode">>, 200},
+                {<<"statusMessage">>, undefined},
+                {<<"headersSent">>, false},
+                {<<"writable">>, true},
+                {<<"writableEnded">>, false},
+                {<<"writableFinished">>, false},
+                {<<"finished">>, false},
+                {<<"destroyed">>, false},
+                {<<"sendDate">>, true}
+            ]),
+            ?H:pt_put(proto_server_response, Proto),
             ?H:pt_put(ctor_server_response, Ctor),
             Ctor;
         Cached ->
@@ -1045,16 +1086,7 @@ make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive) -
     Res = ?H:new_obj_proto(server_response_proto(), [
         {<<"req">>, ReqObj},
         {<<"socket">>, SockInfo},
-        {<<"connection">>, SockInfo},
-        {<<"statusCode">>, 200},
-        {<<"statusMessage">>, undefined},
-        {<<"headersSent">>, false},
-        {<<"writable">>, true},
-        {<<"writableEnded">>, false},
-        {<<"writableFinished">>, false},
-        {<<"finished">>, false},
-        {<<"destroyed">>, false},
-        {<<"sendDate">>, true}
+        {<<"connection">>, SockInfo}
     ]),
     ?H:obj_state_put(server_res, Res, #{
         sock => Sock,
@@ -1254,7 +1286,12 @@ do_http_request(DefaultTls, Args) ->
         sent => false
     }),
     case ?H:is_callable(Cb) of
-        true -> ?H:call_method(ReqObj, <<"once">>, [<<"response">>, Cb]);
+        true ->
+            ?H:obj_state_put(ee_state, ReqObj, #{
+                listeners => #{<<"response">> => [{Cb, true}]},
+                order => [<<"response">>],
+                max_listeners => 10
+            });
         false -> ok
     end,
     ReqObj.
@@ -1374,7 +1411,7 @@ perform_raw_http_request(Spec) ->
     Host = maps:get(hostname, Spec, <<"127.0.0.1">>),
     Port = maps:get(port, Spec, case IsTls of true -> 443; false -> 80 end),
     Path = maps:get(path, Spec, <<"/">>),
-    Method = string:uppercase(maps:get(method, Spec, <<"GET">>)),
+    Method = fast_upper_method(maps:get(method, Spec, <<"GET">>)),
     HdrsMap = maps:get(headers, Spec, #{}),
     BodyBin = maps:get(body, Spec, <<>>),
     Timeout = maps:get(timeout, Spec, 30000),
@@ -1523,52 +1560,108 @@ fast_lower(Bin) when is_binary(Bin) ->
     end.
 
 read_http_request(Sock, Transport, InitBuf, Timeout) ->
-    case read_until_header_end(Sock, Transport, InitBuf, Timeout) of
-        {ok, HeaderBin, RestBin} ->
-            case parse_request_head(HeaderBin) of
-                {ok, Method, Url, Ver, HdrPairs} ->
-                    case read_http_body(Sock, Transport, HdrPairs, RestBin, false, true, Timeout) of
-                        {ok, BodyBin, Trailing, _Reusable} ->
-                            {ok, #{
-                                method => Method,
-                                url => Url,
-                                version => Ver,
-                                headers => HdrPairs,
-                                body => BodyBin,
-                                trailing => Trailing
-                            }};
+    HeadRes = case ?H:nif_loaded() of
+        true -> read_http_request_nif(Sock, Transport, InitBuf, Timeout);
+        false ->
+            case read_until_header_end(Sock, Transport, InitBuf, Timeout) of
+                {ok, HeaderBin, RestBin} ->
+                    case parse_request_head(HeaderBin) of
+                        {ok, M, U, V, H} -> {ok, M, U, V, H, RestBin};
                         {error, R} -> {error, R}
                     end;
                 {error, R} -> {error, R}
+            end
+    end,
+    case HeadRes of
+        {ok, Method, Url, Ver, HdrPairs, RestBin1} ->
+            case read_http_body(Sock, Transport, HdrPairs, RestBin1, false, true, Timeout) of
+                {ok, BodyBin, Trailing, _Reusable} ->
+                    {ok, #{
+                        method => Method,
+                        url => Url,
+                        version => Ver,
+                        headers => HdrPairs,
+                        body => BodyBin,
+                        trailing => Trailing
+                    }};
+                {error, R2} -> {error, R2}
             end;
-        {error, R} -> {error, R}
+        {error, R1} -> {error, R1}
+    end.
+
+read_http_request_nif(Sock, Transport, <<>>, Timeout) ->
+    case Transport:recv(Sock, 0, Timeout) of
+        {ok, Chunk} -> read_http_request_nif(Sock, Transport, Chunk, Timeout);
+        {error, Reason} -> {error, Reason}
+    end;
+read_http_request_nif(Sock, Transport, Acc, Timeout) ->
+    case tsbeam_nif:http_parse_request(Acc) of
+        {ok, Method, Target, Ver, Hdrs, RestBin} ->
+            {ok, Method, Target, Ver, Hdrs, RestBin};
+        incomplete ->
+            case Transport:recv(Sock, 0, Timeout) of
+                {ok, Chunk} -> read_http_request_nif(Sock, Transport, <<Acc/binary, Chunk/binary>>, Timeout);
+                {error, Reason} -> {error, Reason}
+            end;
+        error ->
+            {error, invalid_request_line}
     end.
 
 read_http_response(Sock, Transport, IsHead, Timeout) ->
-    case read_until_header_end(Sock, Transport, <<>>, Timeout) of
-        {ok, HeaderBin, RestBin} ->
-            case parse_response_head(HeaderBin) of
-                {ok, Ver, StatusCode, StatusText, HdrPairs} ->
-                    NoBody = IsHead orelse StatusCode =:= 204 orelse StatusCode =:= 304 orelse (StatusCode >= 100 andalso StatusCode < 200),
-                    case read_http_body(Sock, Transport, HdrPairs, RestBin, NoBody, false, Timeout) of
-                        {ok, BodyBin, Trailing, BodyReusable} ->
-                            RespConn = find_header_ci(<<"connection">>, HdrPairs),
-                            CanReuse = BodyReusable andalso
-                                (Trailing =:= <<>>) andalso
-                                (Ver =:= <<"1.1">>) andalso
-                                (RespConn =:= undefined orelse fast_lower(RespConn) =/= <<"close">>),
-                            {ok, #{
-                                version => Ver,
-                                status => StatusCode,
-                                status_text => StatusText,
-                                headers => HdrPairs,
-                                body => BodyBin
-                            }, CanReuse};
+    HeadRes = case ?H:nif_loaded() of
+        true -> read_http_response_nif(Sock, Transport, <<>>, Timeout);
+        false ->
+            case read_until_header_end(Sock, Transport, <<>>, Timeout) of
+                {ok, HeaderBin, RestBin} ->
+                    case parse_response_head(HeaderBin) of
+                        {ok, V, SC, ST, H} -> {ok, V, SC, ST, H, RestBin};
                         {error, R} -> {error, R}
                     end;
                 {error, R} -> {error, R}
+            end
+    end,
+    case HeadRes of
+        {ok, Ver, StatusCode, StatusText0, HdrPairs, RestBin1} ->
+            StatusText = case StatusText0 of
+                <<>> -> status_text_for(StatusCode);
+                _ -> StatusText0
+            end,
+            NoBody = IsHead orelse StatusCode =:= 204 orelse StatusCode =:= 304 orelse (StatusCode >= 100 andalso StatusCode < 200),
+            case read_http_body(Sock, Transport, HdrPairs, RestBin1, NoBody, false, Timeout) of
+                {ok, BodyBin, Trailing, BodyReusable} ->
+                    RespConn = find_header_ci(<<"connection">>, HdrPairs),
+                    CanReuse = BodyReusable andalso
+                        (Trailing =:= <<>>) andalso
+                        (Ver =:= <<"1.1">>) andalso
+                        (RespConn =:= undefined orelse fast_lower(RespConn) =/= <<"close">>),
+                    {ok, #{
+                        version => Ver,
+                        status => StatusCode,
+                        status_text => StatusText,
+                        headers => HdrPairs,
+                        body => BodyBin
+                    }, CanReuse};
+                {error, R2} -> {error, R2}
             end;
-        {error, R} -> {error, R}
+        {error, R1} -> {error, R1}
+    end.
+
+read_http_response_nif(Sock, Transport, <<>>, Timeout) ->
+    case Transport:recv(Sock, 0, Timeout) of
+        {ok, Chunk} -> read_http_response_nif(Sock, Transport, Chunk, Timeout);
+        {error, Reason} -> {error, Reason}
+    end;
+read_http_response_nif(Sock, Transport, Acc, Timeout) ->
+    case tsbeam_nif:http_parse_response(Acc) of
+        {ok, Ver, StatusCode, StatusText, Hdrs, RestBin} ->
+            {ok, Ver, StatusCode, StatusText, Hdrs, RestBin};
+        incomplete ->
+            case Transport:recv(Sock, 0, Timeout) of
+                {ok, Chunk} -> read_http_response_nif(Sock, Transport, <<Acc/binary, Chunk/binary>>, Timeout);
+                {error, Reason} -> {error, Reason}
+            end;
+        error ->
+            {error, invalid_status_line}
     end.
 
 read_until_header_end(Sock, Transport, Acc, Timeout) ->
@@ -1761,8 +1854,16 @@ find_header_ci(LowerName, [{K, V} | Rest]) ->
         false -> find_header_ci(LowerName, Rest)
     end.
 
-build_node_headers(HdrPairs) ->
-    RawList = lists:flatmap(fun({K, V}) -> [K, V] end, HdrPairs),
+fast_upper_method(<<"GET">>) -> <<"GET">>;
+fast_upper_method(<<"POST">>) -> <<"POST">>;
+fast_upper_method(<<"PUT">>) -> <<"PUT">>;
+fast_upper_method(<<"DELETE">>) -> <<"DELETE">>;
+fast_upper_method(<<"HEAD">>) -> <<"HEAD">>;
+fast_upper_method(<<"PATCH">>) -> <<"PATCH">>;
+fast_upper_method(<<"OPTIONS">>) -> <<"OPTIONS">>;
+fast_upper_method(M) -> string:uppercase(M).
+
+build_node_headers_obj(HdrPairs) ->
     HdrMap = lists:foldl(fun({K, V}, Acc) ->
         LK = fast_lower(K),
         case maps:find(LK, Acc) of
@@ -1785,7 +1886,7 @@ build_node_headers(HdrPairs) ->
         end,
         [{K, JsV} | Acc]
     end, [], HdrMap),
-    {?H:new_obj(Pairs), ?H:list_to_arr(RawList)}.
+    ?H:new_obj(Pairs).
 
 %%====================================================================
 %% 6. Web Fetch API: Headers, FormData, Request, Response, fetch
@@ -2485,20 +2586,98 @@ parse_request_args(DefaultTls, Args) ->
     FinalSpec = merge_req_opts(Base, OptsObj),
     {FinalSpec, Cb}.
 
+merge_req_opts(Base, undefined) -> Base;
+merge_req_opts(Base, null) -> Base;
+merge_req_opts(Base, {ts_obj, OptsRef} = Opts) ->
+    case tsbeam_js:get_heap(OptsRef) of
+        #{props := Props} ->
+            ProtoVal = opt_prop(Props, <<"protocol">>, Opts),
+            IsTls = case ProtoVal of
+                undefined -> maps:get(is_tls, Base);
+                Proto -> fast_lower(?H:to_bin(Proto)) =:= <<"https:">>
+            end,
+            Hostname = case opt_prop(Props, <<"hostname">>, Opts) of
+                undefined ->
+                    case opt_prop(Props, <<"host">>, Opts) of
+                        undefined -> maps:get(hostname, Base);
+                        H ->
+                            HBin = ?H:to_bin(H),
+                            case binary:split(HBin, pat_colon()) of
+                                [HPart, _] -> HPart;
+                                _ -> HBin
+                            end
+                    end;
+                HN -> ?H:to_bin(HN)
+            end,
+            Port = case opt_prop(Props, <<"port">>, Opts) of
+                undefined ->
+                    case ProtoVal of
+                        undefined -> maps:get(port, Base);
+                        _ -> case IsTls of true -> 443; false -> 80 end
+                    end;
+                PVal -> ?H:to_int(PVal, maps:get(port, Base))
+            end,
+            Path = case opt_prop(Props, <<"path">>, Opts) of
+                undefined -> maps:get(path, Base);
+                Pa -> ?H:to_bin(Pa)
+            end,
+            Method = case opt_prop(Props, <<"method">>, Opts) of
+                undefined -> maps:get(method, Base);
+                M -> fast_upper_method(?H:to_bin(M))
+            end,
+            Timeout = case opt_prop(Props, <<"timeout">>, Opts) of
+                undefined -> maps:get(timeout, Base);
+                T -> ?H:to_int(T, 30000)
+            end,
+            RejectUnauth = case opt_prop(Props, <<"rejectUnauthorized">>, Opts) of
+                undefined -> maps:get(reject_unauth, Base);
+                RU -> ?H:to_bool(RU)
+            end,
+            Hdrs0 = maps:get(headers, Base),
+            Hdrs1 = case opt_prop(Props, <<"headers">>, Opts) of
+                undefined -> Hdrs0;
+                HArg ->
+                    lists:foldl(fun({K, V}, Acc) ->
+                        Acc#{fast_lower(K) => {K, V}}
+                    end, Hdrs0, ?H:obj_pairs(HArg))
+            end,
+            Base#{
+                is_tls => IsTls,
+                hostname => Hostname,
+                port => Port,
+                path => Path,
+                method => Method,
+                headers => Hdrs1,
+                timeout => Timeout,
+                reject_unauth => RejectUnauth
+            };
+        _ ->
+            merge_req_opts_slow(Base, Opts)
+    end;
 merge_req_opts(Base, Opts) ->
+    merge_req_opts_slow(Base, Opts).
+
+opt_prop(Props, Key, Obj) ->
+    case maps:find(Key, Props) of
+        {ok, {v, V}} -> V;
+        {ok, _} -> ?H:get(Obj, Key);
+        error -> undefined
+    end.
+
+merge_req_opts_slow(Base, Opts) ->
     case ?H:is_nullish(Opts) of
         true -> Base;
         false ->
             IsTls = case ?H:get(Opts, <<"protocol">>) of
                 undefined -> maps:get(is_tls, Base);
-                Proto -> string:lowercase(?H:to_bin(Proto)) =:= <<"https:">>
+                Proto -> fast_lower(?H:to_bin(Proto)) =:= <<"https:">>
             end,
             Hostname = case ?H:get(Opts, <<"hostname">>) of
                 undefined ->
                     case ?H:get(Opts, <<"host">>) of
                         undefined -> maps:get(hostname, Base);
                         H ->
-                            case binary:split(?H:to_bin(H), <<":">>) of
+                            case binary:split(?H:to_bin(H), pat_colon()) of
                                 [HPart, _] -> HPart;
                                 _ -> ?H:to_bin(H)
                             end
@@ -2519,7 +2698,7 @@ merge_req_opts(Base, Opts) ->
             end,
             Method = case ?H:get(Opts, <<"method">>) of
                 undefined -> maps:get(method, Base);
-                M -> string:uppercase(?H:to_bin(M))
+                M -> fast_upper_method(?H:to_bin(M))
             end,
             Timeout = case ?H:get(Opts, <<"timeout">>) of
                 undefined -> maps:get(timeout, Base);
@@ -2534,7 +2713,7 @@ merge_req_opts(Base, Opts) ->
                 undefined -> Hdrs0;
                 HArg ->
                     lists:foldl(fun({K, V}, Acc) ->
-                        Acc#{string:lowercase(K) => {K, V}}
+                        Acc#{fast_lower(K) => {K, V}}
                     end, Hdrs0, ?H:obj_pairs(HArg))
             end,
             Base#{
@@ -2736,6 +2915,13 @@ join_bins([Single], _Sep) -> Single;
 join_bins([H | T], Sep) ->
     iolist_to_binary([H | [[Sep, X] || X <- T]]).
 
+parse_int_safe(Bin, Default) when is_binary(Bin) ->
+    try binary_to_integer(Bin)
+    catch _:_ ->
+        try binary_to_integer(trim_ascii_ws(Bin))
+        catch _:_ -> Default
+        end
+    end;
 parse_int_safe(Bin, Default) ->
     try binary_to_integer(string:trim(Bin))
     catch _:_ -> Default

@@ -497,9 +497,40 @@ make_worker_ctor(_PortCtor) ->
     Cls = ?H:ctor(<<"Worker">>, fun(This, Args) ->
         Script = ?H:arg(Args, 0),
         Opts = ?H:arg(Args, 1),
-        {IsEval, WorkerData, ThreadName} = case ?H:is_nullish(Opts) of
-            true -> {false, undefined, <<>>};
-            false ->
+        {IsEval, WorkerData, ThreadName} = case Opts of
+            undefined -> {false, undefined, <<>>};
+            null -> {false, undefined, <<>>};
+            {ts_obj, OptsRef} ->
+                case tsbeam_js:get_heap(OptsRef) of
+                    #{props := OptsProps} ->
+                        Ev = case maps:find(<<"eval">>, OptsProps) of
+                            {ok, {v, V}} -> ?H:to_bool(V);
+                            _ -> false
+                        end,
+                        WD = case maps:find(<<"workerData">>, OptsProps) of
+                            {ok, {v, V2}} -> V2;
+                            {ok, _} -> ?H:get(Opts, <<"workerData">>);
+                            error -> undefined
+                        end,
+                        validate_cloneable(WD, #{}),
+                        TN = case maps:find(<<"name">>, OptsProps) of
+                            {ok, {v, undefined}} -> <<>>;
+                            {ok, {v, N}} when is_binary(N) -> N;
+                            {ok, {v, N}} -> ?H:to_bin(N);
+                            _ -> <<>>
+                        end,
+                        {Ev, WD, TN};
+                    _ ->
+                        Ev = ?H:to_bool(?H:get(Opts, <<"eval">>, false)),
+                        WD = ?H:get(Opts, <<"workerData">>),
+                        validate_cloneable(WD, #{}),
+                        TN = case ?H:get(Opts, <<"name">>) of
+                            undefined -> <<>>;
+                            N -> ?H:to_bin(N)
+                        end,
+                        {Ev, WD, TN}
+                end;
+            _ ->
                 Ev = ?H:to_bool(?H:get(Opts, <<"eval">>, false)),
                 WD = ?H:get(Opts, <<"workerData">>),
                 validate_cloneable(WD, #{}),
@@ -510,55 +541,49 @@ make_worker_ctor(_PortCtor) ->
                 {Ev, WD, TN}
         end,
         ThreadId = next_thread_id(),
-        ?H:set_props(This, [
-            {<<"threadId">>, ThreadId},
-            {<<"threadName">>, ThreadName},
-            {<<"stdin">>, null},
-            {<<"stdout">>, null},
-            {<<"stderr">>, null}
-        ]),
+        case ThreadName of
+            <<>> -> ?H:set_props(This, [{<<"threadId">>, ThreadId}]);
+            _ -> ?H:set_props(This, [{<<"threadId">>, ThreadId}, {<<"threadName">>, ThreadName}])
+        end,
 
-        %% Create linked ports in 1 ETS insert each + spawn with Pid known immediately!
-        ParentPort = ?H:new_obj_proto(message_port_proto(), []),
+        %% Defer ParentPort creation & msg_port init to the spawned worker BEAM process
+        %% so 512 workers initialize across all 16 cores with minimal main-thread ETS ops!
         WorkerPortId = erlang:unique_integer([positive]),
-        ParentPortId = erlang:unique_integer([positive]),
+        DrainFlag = atomics:new(1, [{signed, false}]),
         RefId = {worker, ThreadId},
         loop_add_ref(RefId),
 
         SelfWorker = This,
         Pid = spawn(fun() ->
-            run_worker_process(SelfWorker, ParentPort, ThreadId, ThreadName, Script, IsEval, WorkerData)
+            run_worker_process(SelfWorker, WorkerPortId, DrainFlag, ThreadId, ThreadName, Script, IsEval, WorkerData)
         end),
         ?H:obj_state_put(msg_port, This, #{
             id => WorkerPortId,
-            peer => ParentPort,
+            peer => undefined,
+            peer_worker_pid => Pid,
             closed => false,
             started => true,
-            drain_flag => atomics:new(1, [{signed, false}]),
+            drain_flag => DrainFlag,
             worker_pid => undefined,
-            ref_handle => undefined
-        }),
-        ?H:obj_state_put(msg_port, ParentPort, #{
-            id => ParentPortId,
-            peer => This,
-            closed => false,
-            started => true,
-            drain_flag => atomics:new(1, [{signed, false}]),
-            worker_pid => Pid,
             ref_handle => undefined
         }),
         ?H:obj_state_put(worker_state, This, #{
             thread_id => ThreadId,
             thread_name => ThreadName,
-            parent_port => ParentPort,
             pid => Pid,
             ref_id => RefId,
             exited => false,
             terminate_resolvers => []
         }),
-        Pid ! tsbeam_worker_ready,
         This
     end, EE),
+    WProto = ?H:get(Cls, <<"prototype">>),
+    ?H:set_props(WProto, [
+        {<<"threadName">>, <<>>},
+        {<<"stdin">>, null},
+        {<<"stdout">>, null},
+        {<<"stderr">>, null}
+    ]),
 
     OnMethod = fun(Self, Args) ->
         Res = ?H:call(OrigOn, Self, Args),
@@ -581,8 +606,21 @@ make_worker_ctor(_PortCtor) ->
 
     ?H:method(Cls, <<"postMessage">>, fun(This, Args) ->
         Val = ?H:arg(Args, 0),
-        port_post_message(This, Val),
-        undefined
+        case erlang:get({wt_peer_fast, This}) of
+            {worker_main_pid, WPid} ->
+                WPid ! {tsbeam_worker_main_msg, Val},
+                undefined;
+            _ ->
+                case ?H:obj_state_get(msg_port, This) of
+                    #{closed := false, peer_worker_pid := WPid} when is_pid(WPid) ->
+                        erlang:put({wt_peer_fast, This}, {worker_main_pid, WPid}),
+                        WPid ! {tsbeam_worker_main_msg, Val},
+                        undefined;
+                    _ ->
+                        port_post_message(This, Val),
+                        undefined
+                end
+        end
     end),
 
     ?H:method(Cls, <<"terminate">>, fun(This, _Args) ->
@@ -663,8 +701,20 @@ throw_data_clone_error() ->
 next_thread_id() ->
     erlang:unique_integer([positive]).
 
-run_worker_process(WorkerObj, ParentPort, ThreadId, ThreadName, Script, IsEval, WorkerData) ->
-    receive tsbeam_worker_ready -> ok after 1000 -> ok end,
+run_worker_process(WorkerObj, WorkerPortId, WorkerDrainFlag, ThreadId, ThreadName, Script, IsEval, WorkerData) ->
+    ParentPort = ?H:new_obj_proto(message_port_proto(), []),
+    ParentPortId = erlang:unique_integer([positive]),
+    ?H:obj_state_put(msg_port, ParentPort, #{
+        id => ParentPortId,
+        peer => WorkerObj,
+        closed => false,
+        started => true,
+        drain_flag => atomics:new(1, [{signed, false}]),
+        worker_pid => self(),
+        ref_handle => undefined
+    }),
+    %% Pre-prime peer fast cache so parentPort.postMessage does 0 ETS lookups!
+    erlang:put({wt_peer_fast, ParentPort}, {main_peer, WorkerObj, WorkerPortId, WorkerDrainFlag}),
     WorkerCtx = #{
         is_main => false,
         data => WorkerData,
@@ -703,9 +753,14 @@ run_worker_process(WorkerObj, ParentPort, ThreadId, ThreadName, Script, IsEval, 
         {error, Err} ->
             finish_worker(WorkerObj, 1, Err);
         ok ->
-            %% Drain any queued messages if worker registered a listener on parentPort
-            drain_port_queue(ParentPort),
-            worker_idle_check_and_loop(WorkerObj, ParentPort)
+            %% Fast exit for 1-shot workers that never registered a listener on parentPort
+            case has_message_listeners(ParentPort) of
+                false ->
+                    finish_worker(WorkerObj, 0, undefined);
+                true ->
+                    drain_port_queue(ParentPort),
+                    worker_idle_check_and_loop(WorkerObj, ParentPort)
+            end
     end.
 
 worker_idle_check_and_loop(WorkerObj, ParentPort) ->
@@ -720,39 +775,11 @@ worker_idle_check_and_loop(WorkerObj, ParentPort) ->
 
 worker_idle_loop(WorkerObj, ParentPort) ->
     receive
+        {tsbeam_worker_main_msg, Val} ->
+            worker_dispatch_port_val(WorkerObj, ParentPort, ParentPort, Val),
+            worker_idle_loop(WorkerObj, ParentPort);
         {tsbeam_port_val, TargetPort, Val} ->
-            try
-                case ?H:obj_state_get(ee_state, TargetPort) of
-                    #{listeners := #{<<"message">> := [{Fn, false}]}} ->
-                        case get_own_onmessage(TargetPort) of
-                            undefined ->
-                                ?H:call(Fn, TargetPort, [Val]);
-                            OnMsgFn ->
-                                Evt = ?H:new_obj([{<<"data">>, Val}]),
-                                ?H:call(OnMsgFn, TargetPort, [Evt]),
-                                ?H:call(Fn, TargetPort, [Val])
-                        end;
-                    #{listeners := #{<<"message">> := [_ | _]}} ->
-                        dispatch_port_message(TargetPort, Val);
-                    _ ->
-                        case get_own_onmessage(TargetPort) of
-                            undefined ->
-                                case ?H:obj_state_get(msg_port, TargetPort) of
-                                    #{closed := false, id := TargetId} ->
-                                        port_q_push(TargetId, Val);
-                                    _ -> ok
-                                end;
-                            OnMsgFn ->
-                                Evt = ?H:new_obj([{<<"data">>, Val}]),
-                                ?H:call(OnMsgFn, TargetPort, [Evt])
-                        end
-                end
-            catch
-                throw:{ts_throw, JsErr} ->
-                    finish_worker(WorkerObj, 1, JsErr);
-                Class:Reason:Stack ->
-                    finish_worker(WorkerObj, 1, tsbeam_rt:catch_error(Class, Reason, Stack))
-            end,
+            worker_dispatch_port_val(WorkerObj, ParentPort, TargetPort, Val),
             worker_idle_loop(WorkerObj, ParentPort);
         {tsbeam_port_msg, TargetPort} ->
             try
@@ -770,6 +797,40 @@ worker_idle_loop(WorkerObj, ParentPort) ->
             worker_idle_loop(WorkerObj, ParentPort);
         tsbeam_worker_terminate ->
             finish_worker(WorkerObj, 1, undefined)
+    end.
+
+worker_dispatch_port_val(WorkerObj, _ParentPort, TargetPort, Val) ->
+    try
+        case ?H:obj_state_get(ee_state, TargetPort) of
+            #{listeners := #{<<"message">> := [{Fn, false}]}} ->
+                case get_own_onmessage(TargetPort) of
+                    undefined ->
+                        ?H:call(Fn, TargetPort, [Val]);
+                    OnMsgFn ->
+                        Evt = ?H:new_obj([{<<"data">>, Val}]),
+                        ?H:call(OnMsgFn, TargetPort, [Evt]),
+                        ?H:call(Fn, TargetPort, [Val])
+                end;
+            #{listeners := #{<<"message">> := [_ | _]}} ->
+                dispatch_port_message(TargetPort, Val);
+            _ ->
+                case get_own_onmessage(TargetPort) of
+                    undefined ->
+                        case ?H:obj_state_get(msg_port, TargetPort) of
+                            #{closed := false, id := TargetId} ->
+                                port_q_push(TargetId, Val);
+                            _ -> ok
+                        end;
+                    OnMsgFn ->
+                        Evt = ?H:new_obj([{<<"data">>, Val}]),
+                        ?H:call(OnMsgFn, TargetPort, [Evt])
+                end
+        end
+    catch
+        throw:{ts_throw, JsErr} ->
+            finish_worker(WorkerObj, 1, JsErr);
+        Class:Reason:Stack ->
+            finish_worker(WorkerObj, 1, tsbeam_rt:catch_error(Class, Reason, Stack))
     end.
 
 finish_worker(WorkerObj, ExitCode, ErrVal) ->
