@@ -14,21 +14,24 @@ echo "Temp: $TMP_E2E"
 echo "========================================"
 
 echo ""
-echo "[1/7] Running cargo test --workspace..."
+echo "[1/8] Running cargo test --workspace..."
 cargo test --workspace
 
 echo ""
-echo "[2/7] Building tsbeam CLI binary..."
+echo "[2/8] Building tsbeam CLI binary..."
 cargo build --bin tsbeam
 TSBEAM="$ROOT/target/debug/tsbeam"
 test -x "$TSBEAM"
 
 echo ""
-echo "[3/7] Running Erlang EUnit tests (runtime/erl/core & runtime/erl/node)..."
+echo "[3/8] Running Erlang EUnit tests (runtime/erl/core, runtime/erl/node, runtime/erl/beam)..."
 RT_EBIN="$TMP_E2E/rt_ebin"
 mkdir -p "$RT_EBIN"
 erlc -I "$ROOT/runtime/erl/core" -o "$RT_EBIN" "$ROOT"/runtime/erl/core/*.erl
 erlc -I "$ROOT/runtime/erl/core" -I "$ROOT/runtime/erl/node" -o "$RT_EBIN" "$ROOT"/runtime/erl/node/*.erl
+if ls "$ROOT"/runtime/erl/beam/*.erl >/dev/null 2>&1; then
+  erlc -Wall -Werror -I "$ROOT/runtime/erl/core" -I "$ROOT/runtime/erl/beam" -o "$RT_EBIN" "$ROOT"/runtime/erl/beam/*.erl
+fi
 erl -noshell -pa "$RT_EBIN" -eval '
   case eunit:test(tsbeam_core_tests, [verbose]) of
     ok -> halt(0);
@@ -41,6 +44,14 @@ erl -noshell -pa "$RT_EBIN" -eval '
     _ -> halt(1)
   end.
 '
+if [ -f "$RT_EBIN/tsbeam_std_tests.beam" ]; then
+  erl -noshell -pa "$RT_EBIN" -eval '
+    case eunit:test(tsbeam_std_tests, [verbose]) of
+      ok -> halt(0);
+      _ -> halt(1)
+    end.
+  '
+fi
 
 run_proof() {
   local name="$1"
@@ -75,7 +86,7 @@ run_proof() {
 }
 
 echo ""
-echo "[4/7] Running all 6 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
+echo "[4/8] Running all 8 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
 NO_ERLC_OUT="$TMP_E2E/build_no_erlc"
 PATH="/usr/bin:/bin" "$TSBEAM" build "$ROOT/examples/ts-full-project/src/index.ts" --no-runtime -o "$NO_ERLC_OUT"
 escript "$ROOT/tests/e2e/verify_beam.escript" "$NO_ERLC_OUT"
@@ -171,8 +182,171 @@ if kill -0 "$SRV_PID" 2>/dev/null; then
 fi
 wait "$SRV_PID"
 
+# Proof 7: First-class Supervision, DynamicSupervisor, Agent, Task, ETS, Registry & LocalEpmd Cluster
 echo ""
-echo "[5/7] Verifying tsbeam gen-otp-types covers ALL installed OTP 29 libraries..."
+echo "--- Proof: supervision-cluster-demo ---"
+SUP_PEER_ENTRY="$ROOT/examples/supervision-cluster-demo/src/peer.ts"
+SUP_MAIN_ENTRY="$ROOT/examples/supervision-cluster-demo/src/index.ts"
+SUP_PEER_OUT="$TMP_E2E/build_sup_peer"
+SUP_MAIN_OUT="$TMP_E2E/build_sup_main"
+
+"$TSBEAM" check "$SUP_PEER_ENTRY"
+"$TSBEAM" check "$SUP_MAIN_ENTRY"
+"$TSBEAM" build "$SUP_PEER_ENTRY" -o "$SUP_PEER_OUT"
+"$TSBEAM" build "$SUP_MAIN_ENTRY" -o "$SUP_MAIN_OUT"
+escript "$ROOT/tests/e2e/verify_beam.escript" "$SUP_PEER_OUT"
+escript "$ROOT/tests/e2e/verify_beam.escript" "$SUP_MAIN_OUT"
+
+SUP_PREFIX="sup_demo_${$}_"
+SUP_COOKIE="tsbeam_sup_$$"
+SUP_PEER_LOG="$TMP_E2E/sup_peer.log"
+"$TSBEAM" run --sname "${SUP_PREFIX}peer" --cookie "$SUP_COOKIE" "$SUP_PEER_ENTRY" -- "$SUP_PREFIX" >"$SUP_PEER_LOG" 2>&1 &
+SUP_PEER_PID=$!
+cleanup_sup_peer() {
+  if kill -0 "$SUP_PEER_PID" 2>/dev/null; then
+    kill "$SUP_PEER_PID" 2>/dev/null || true
+  fi
+}
+
+PEER_NODE=""
+for _ in $(seq 1 100); do
+  if [ -f "$SUP_PEER_LOG" ] && grep -q '^PEER_READY ' "$SUP_PEER_LOG"; then
+    PEER_NODE="$(grep '^PEER_READY ' "$SUP_PEER_LOG" | head -n 1 | awk '{print $2}')"
+    break
+  fi
+  if ! kill -0 "$SUP_PEER_PID" 2>/dev/null; then
+    echo "ERROR: Proof 7 peer exited prematurely! Log:" >&2
+    cat "$SUP_PEER_LOG" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+if [ -z "$PEER_NODE" ]; then
+  echo "ERROR: Timed out waiting for Proof 7 PEER_READY! Log:" >&2
+  cat "$SUP_PEER_LOG" >&2
+  cleanup_sup_peer
+  exit 1
+fi
+echo "  Peer node ready: $PEER_NODE"
+
+SUP_OUT="$("$TSBEAM" run --sname "${SUP_PREFIX}main" --cookie "$SUP_COOKIE" "$SUP_MAIN_ENTRY" -- "$SUP_PREFIX")" || {
+  echo "ERROR: Proof 7 main node failed! Peer log:" >&2
+  cat "$SUP_PEER_LOG" >&2
+  cleanup_sup_peer
+  exit 1
+}
+echo "$SUP_OUT"
+if ! grep -Fq "PROOF 7 PASSED: supervision-cluster-demo" <<<"$SUP_OUT"; then
+  echo "ERROR: Expected PROOF 7 PASSED marker not found!" >&2
+  cleanup_sup_peer
+  exit 1
+fi
+for _ in $(seq 1 50); do
+  if ! kill -0 "$SUP_PEER_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+if kill -0 "$SUP_PEER_PID" 2>/dev/null; then
+  echo "ERROR: Proof 7 peer node did not exit after shutdown!" >&2
+  cleanup_sup_peer
+  exit 1
+fi
+wait "$SUP_PEER_PID"
+
+# Proof 8: Zero-Downtime Hot Code Reloading (tsbeam bundle + tsbeam reload)
+echo ""
+echo "--- Proof: hot-reload-demo ---"
+HOT_WORK="$TMP_E2E/hot_work"
+HOT_BUNDLE="$TMP_E2E/hot_bundle"
+cp -R "$ROOT/examples/hot-reload-demo" "$HOT_WORK"
+
+"$TSBEAM" check "$HOT_WORK/src/index.ts"
+"$TSBEAM" bundle "$HOT_WORK/src/index.ts" -o "$HOT_BUNDLE" --name hotapp --version 1.0.0
+escript "$ROOT/tests/e2e/verify_beam.escript" "$HOT_BUNDLE/ebin"
+
+HOT_SNAME="hot_srv_$$"
+HOT_COOKIE="tsbeam_hot_$$"
+HOT_LOG="$TMP_E2E/hot_server.log"
+"$HOT_BUNDLE/hotapp" --sname "$HOT_SNAME" --cookie "$HOT_COOKIE" >"$HOT_LOG" 2>&1 &
+HOT_PID=$!
+cleanup_hot() {
+  if kill -0 "$HOT_PID" 2>/dev/null; then
+    kill "$HOT_PID" 2>/dev/null || true
+  fi
+}
+
+HOT_NODE=""
+for _ in $(seq 1 100); do
+  if [ -f "$HOT_LOG" ] && grep -q '^HOT_READY ' "$HOT_LOG"; then
+    HOT_NODE="$(grep '^HOT_READY ' "$HOT_LOG" | head -n 1 | awk '{print $2}')"
+    break
+  fi
+  if ! kill -0 "$HOT_PID" 2>/dev/null; then
+    echo "ERROR: Proof 8 bundled server exited prematurely! Log:" >&2
+    cat "$HOT_LOG" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+if [ -z "$HOT_NODE" ]; then
+  echo "ERROR: Timed out waiting for HOT_READY! Log:" >&2
+  cat "$HOT_LOG" >&2
+  cleanup_hot
+  exit 1
+fi
+echo "  Bundled v1 node ready: $HOT_NODE"
+
+V1_OUT="$("$TSBEAM" run --sname "hot_cli1_$$" --cookie "$HOT_COOKIE" "$HOT_WORK/src/client.ts" -- v1 "$HOT_NODE")" || {
+  echo "ERROR: Proof 8 v1 client failed! Server log:" >&2
+  cat "$HOT_LOG" >&2
+  cleanup_hot
+  exit 1
+}
+echo "  $V1_OUT"
+V1_PID="$(grep '^V1_PID ' <<<"$V1_OUT" | head -n 1 | awk '{print $2}')"
+if [ -z "$V1_PID" ]; then
+  echo "ERROR: Failed to extract V1_PID from v1 client output" >&2
+  cleanup_hot
+  exit 1
+fi
+
+# Swap v2 source into place (identical module atom!) and hot-reload LIVE node!
+cp "$HOT_WORK/src/counter_server.v2.ts" "$HOT_WORK/src/counter_server.ts"
+"$TSBEAM" reload --node "$HOT_NODE" --cookie "$HOT_COOKIE" "$HOT_WORK/src/index.ts" || {
+  echo "ERROR: tsbeam reload failed! Server log:" >&2
+  cat "$HOT_LOG" >&2
+  cleanup_hot
+  exit 1
+}
+
+V2_OUT="$("$TSBEAM" run --sname "hot_cli2_$$" --cookie "$HOT_COOKIE" "$HOT_WORK/src/client.ts" -- v2 "$HOT_NODE" "$V1_PID")" || {
+  echo "ERROR: Proof 8 v2 client failed! Server log:" >&2
+  cat "$HOT_LOG" >&2
+  cleanup_hot
+  exit 1
+}
+echo "$V2_OUT"
+if ! grep -Fq "PROOF 8 PASSED: hot-reload-demo" <<<"$V2_OUT"; then
+  echo "ERROR: Expected PROOF 8 PASSED marker not found!" >&2
+  cleanup_hot
+  exit 1
+fi
+for _ in $(seq 1 50); do
+  if ! kill -0 "$HOT_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+if kill -0 "$HOT_PID" 2>/dev/null; then
+  echo "ERROR: Proof 8 bundled server did not exit after shutdown!" >&2
+  cleanup_hot
+  exit 1
+fi
+wait "$HOT_PID"
+
+echo ""
+echo "[5/8] Verifying tsbeam gen-otp-types covers ALL installed OTP 29 libraries..."
 OTP_TYPES_DIR="$TMP_E2E/otp_types"
 "$TSBEAM" gen-otp-types -o "$OTP_TYPES_DIR"
 
@@ -203,7 +377,32 @@ done
 echo "  All key OTP 29 modules verified in generated .d.ts!"
 
 echo ""
-echo "[6/7] Verifying negative cases (uncaught throw exits non-zero, parse error fails check)..."
+echo "[6/8] Verifying Bun-like CLI UX (init + shorthand execution), docs-site, and hygiene..."
+INIT_DIR="$TMP_E2E/starter_app"
+"$TSBEAM" init "$INIT_DIR"
+test -f "$INIT_DIR/package.json"
+test -f "$INIT_DIR/tsconfig.json"
+test -f "$INIT_DIR/tsbeam.d.ts"
+test -f "$INIT_DIR/src/index.ts"
+echo "  [shorthand] $TSBEAM $INIT_DIR/src/index.ts"
+"$TSBEAM" "$INIT_DIR/src/index.ts"
+
+# Hygiene: verify ZERO legacy GenServer wrapper references remain anywhere in git
+LEGACY_MOD="tsbeam_gen""_server"
+if git grep -n "$LEGACY_MOD" >/dev/null 2>&1; then
+  echo "ERROR: Legacy $LEGACY_MOD references still exist:" >&2
+  git grep -n "$LEGACY_MOD" >&2
+  exit 1
+fi
+echo "  Hygiene verified: 0 legacy $LEGACY_MOD references in repo!"
+
+if [ -f "$ROOT/docs-site/verify_docs.mjs" ]; then
+  echo "  [docs-site] node docs-site/verify_docs.mjs"
+  node "$ROOT/docs-site/verify_docs.mjs"
+fi
+
+echo ""
+echo "[7/8] Verifying negative cases (uncaught throw exits non-zero, parse error fails check)..."
 NEG_THROW="$TMP_E2E/neg_throw.ts"
 cat > "$NEG_THROW" <<'EOF'
 throw new Error("expected uncaught failure");
@@ -224,7 +423,7 @@ fi
 echo "  Negative tests passed!"
 
 echo ""
-echo "[7/7] Checking git status cleanliness..."
+echo "[8/8] Checking git status cleanliness..."
 git status --short
 
 echo ""
