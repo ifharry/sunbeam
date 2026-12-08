@@ -2334,18 +2334,28 @@ sqlite_use_nif() ->
             Avail
     end.
 
+sqlite_stmt_fast(Self) ->
+    case erlang:get({sqlite_stmt_fast, Self}) of
+        {OpenFlag, StmtRef} ->
+            {OpenFlag, StmtRef};
+        undefined ->
+            {OpenFlag, StmtRef, _Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+            erlang:put({sqlite_stmt_fast, Self}, {OpenFlag, StmtRef}),
+            {OpenFlag, StmtRef}
+    end.
+
 sqlite_stmt_proto() ->
     case ?H:pt_get(proto_sqlite_stmt) of
         undefined ->
             Ctor = ?H:ctor(<<"StatementSync">>, fun(This, _Args) -> This end, undefined),
             ?H:method(Ctor, <<"run">>, fun(Self, Args) ->
-                {OpenFlag, StmtRef, _Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                {OpenFlag, StmtRef} = sqlite_stmt_fast(Self),
                 case atomics:get(OpenFlag, 1) of
                     1 ->
                         Params = build_nif_sql_params(Args),
                         case tsbeam_nif:sqlite_run(StmtRef, Params) of
                             {ok, Changes, LastId} ->
-                                ?H:new_obj([{<<"changes">>, Changes}, {<<"lastInsertRowid">>, LastId}]);
+                                tsbeam_js:new_object([{<<"changes">>, Changes}, {<<"lastInsertRowid">>, LastId}]);
                             {error, Msg} ->
                                 ?H:throw_error(<<"Error">>, Msg)
                         end;
@@ -2354,7 +2364,7 @@ sqlite_stmt_proto() ->
                 end
             end),
             ?H:method(Ctor, <<"get">>, fun(Self, Args) ->
-                {OpenFlag, StmtRef, _Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                {OpenFlag, StmtRef} = sqlite_stmt_fast(Self),
                 case atomics:get(OpenFlag, 1) of
                     1 ->
                         Params = build_nif_sql_params(Args),
@@ -2368,7 +2378,7 @@ sqlite_stmt_proto() ->
                 end
             end),
             ?H:method(Ctor, <<"all">>, fun(Self, Args) ->
-                {OpenFlag, StmtRef, _Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                {OpenFlag, StmtRef} = sqlite_stmt_fast(Self),
                 case atomics:get(OpenFlag, 1) of
                     1 ->
                         Params = build_nif_sql_params(Args),
@@ -2381,7 +2391,7 @@ sqlite_stmt_proto() ->
                 end
             end),
             ?H:method(Ctor, <<"iterate">>, fun(Self, Args) ->
-                {OpenFlag, StmtRef, _Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                {OpenFlag, StmtRef} = sqlite_stmt_fast(Self),
                 case atomics:get(OpenFlag, 1) of
                     1 ->
                         Params = build_nif_sql_params(Args),
@@ -2424,8 +2434,8 @@ sqlite_stmt_proto() ->
 
 row_to_js_obj_fast(Pairs) ->
     case has_blob_val(Pairs) of
-        false -> ?H:new_obj(Pairs);
-        true -> ?H:new_obj([{K, sql_val_to_js(V)} || {K, V} <- Pairs])
+        false -> tsbeam_js:new_object(Pairs);
+        true -> tsbeam_js:new_object([{K, sql_val_to_js(V)} || {K, V} <- Pairs])
     end.
 
 has_blob_val([]) -> false;
@@ -2435,6 +2445,15 @@ has_blob_val([_ | T]) -> has_blob_val(T).
 
 build_nif_sql_params([]) ->
     [];
+build_nif_sql_params([A] = L) when is_integer(A); is_binary(A); is_float(A); A =:= null ->
+    L;
+build_nif_sql_params([A, B] = L) when (is_integer(A) orelse is_binary(A) orelse is_float(A) orelse A =:= null),
+                                      (is_integer(B) orelse is_binary(B) orelse is_float(B) orelse B =:= null) ->
+    L;
+build_nif_sql_params([A, B, C] = L) when (is_integer(A) orelse is_binary(A) orelse is_float(A) orelse A =:= null),
+                                         (is_integer(B) orelse is_binary(B) orelse is_float(B) orelse B =:= null),
+                                         (is_integer(C) orelse is_binary(C) orelse is_float(C) orelse C =:= null) ->
+    L;
 build_nif_sql_params([{ts_obj, _} = Obj]) ->
     case ?H:is_buffer(Obj) of
         true -> [js_val_to_sql(Obj)];
@@ -2535,8 +2554,10 @@ make_sqlite_db_ctor() ->
             DbRef ->
                 case tsbeam_nif:sqlite_prepare(DbRef, Sql) of
                     {ok, StmtRef} ->
+                        OpenFlag = maps:get(open_flag, St),
                         StmtObj = ?H:new_obj_proto(sqlite_stmt_proto(), [{<<"sourceSQL">>, Sql}]),
-                        ?H:obj_state_put(sqlite_nif_stmt, StmtObj, {maps:get(open_flag, St), StmtRef, Sql}),
+                        ?H:obj_state_put(sqlite_nif_stmt, StmtObj, {OpenFlag, StmtRef, Sql}),
+                        erlang:put({sqlite_stmt_fast, StmtObj}, {OpenFlag, StmtRef}),
                         StmtObj;
                     {error, Msg} ->
                         ?H:throw_error(<<"Error">>, Msg)

@@ -16,7 +16,8 @@
     init_emitter/1,
     attach_emitter_methods/1,
     emit/3,
-    add_listener/3
+    add_listener/3,
+    add_once_listener/3
 ]).
 
 -define(H, tsbeam_node_helpers).
@@ -69,24 +70,14 @@ exports() ->
 %%   max_listeners => integer()}
 
 init_emitter(Obj) ->
-    case ?H:obj_state_get(ee_state, Obj) of
-        undefined ->
-            ?H:obj_state_put(ee_state, Obj, #{
-                listeners => #{},
-                order => [],
-                max_listeners => ?DEFAULT_MAX_LISTENERS
-            });
-        _ ->
-            ok
-    end,
+    %% Lazy initialization: ee_state is allocated in ETS only when the first
+    %% listener or maxListeners setting is attached!
     Obj.
 
 get_ee_state(Obj) ->
     case ?H:obj_state_get(ee_state, Obj) of
         undefined ->
-            St = #{listeners => #{}, order => [], max_listeners => ?DEFAULT_MAX_LISTENERS},
-            ?H:obj_state_put(ee_state, Obj, St),
-            St;
+            #{listeners => #{}, order => [], max_listeners => ?DEFAULT_MAX_LISTENERS};
         St ->
             St
     end.
@@ -94,11 +85,15 @@ get_ee_state(Obj) ->
 put_ee_state(Obj, St) ->
     ?H:obj_state_put(ee_state, Obj, St).
 
+norm_event_key(Key) when is_binary(Key) -> Key;
 norm_event_key({ts_sym, _, _} = Sym) -> Sym;
 norm_event_key(Key) -> ?H:to_bin(Key).
 
 add_listener(Obj, EventKey, ListenerFn) ->
     do_add_listener(Obj, EventKey, ListenerFn, false, append).
+
+add_once_listener(Obj, EventKey, ListenerFn) ->
+    do_add_listener(Obj, EventKey, ListenerFn, true, append).
 
 do_add_listener(Obj, EventKey0, ListenerFn, Once, Mode) ->
     case ?H:is_callable(ListenerFn) of
@@ -106,31 +101,62 @@ do_add_listener(Obj, EventKey0, ListenerFn, Once, Mode) ->
         true -> ok
     end,
     Key = norm_event_key(EventKey0),
-    St = get_ee_state(Obj),
-    ListenersMap = maps:get(listeners, St),
-    Order = maps:get(order, St),
-    Existing = maps:get(Key, ListenersMap, []),
     Entry = {ListenerFn, Once},
-    Updated = case Mode of
-        append -> Existing ++ [Entry];
-        prepend -> [Entry | Existing]
-    end,
-    NewOrder = case lists:member(Key, Order) of
-        true -> Order;
-        false -> Order ++ [Key]
-    end,
-    %% Emit 'newListener' if listeners exist for it and Key =/= <<"newListener">>
-    case Key =/= <<"newListener">> andalso maps:get(<<"newListener">>, ListenersMap, []) =/= [] of
-        true -> emit(Obj, <<"newListener">>, [Key, ListenerFn]);
-        false -> ok
-    end,
-    St2 = get_ee_state(Obj),
-    LMap2 = maps:get(listeners, St2),
-    put_ee_state(Obj, St2#{
-        listeners => LMap2#{Key => Updated},
-        order => NewOrder
-    }),
-    Obj.
+    case ?H:obj_state_get(ee_state, Obj) of
+        undefined ->
+            put_ee_state(Obj, #{
+                listeners => #{Key => [Entry]},
+                order => [Key],
+                max_listeners => ?DEFAULT_MAX_LISTENERS
+            }),
+            Obj;
+        St ->
+            ListenersMap = maps:get(listeners, St),
+            HasNewListener = Key =/= <<"newListener">> andalso
+                case maps:find(<<"newListener">>, ListenersMap) of
+                    {ok, [_ | _]} -> true;
+                    _ -> false
+                end,
+            case HasNewListener of
+                false ->
+                    {Updated, NewOrder} = case maps:find(Key, ListenersMap) of
+                        error ->
+                            {[Entry], maps:get(order, St) ++ [Key]};
+                        {ok, []} ->
+                            {[Entry], case lists:member(Key, maps:get(order, St)) of true -> maps:get(order, St); false -> maps:get(order, St) ++ [Key] end};
+                        {ok, Existing} ->
+                            Up = case Mode of
+                                append -> Existing ++ [Entry];
+                                prepend -> [Entry | Existing]
+                            end,
+                            {Up, maps:get(order, St)}
+                    end,
+                    put_ee_state(Obj, St#{
+                        listeners => ListenersMap#{Key => Updated},
+                        order => NewOrder
+                    }),
+                    Obj;
+                true ->
+                    emit(Obj, <<"newListener">>, [Key, ListenerFn]),
+                    St2 = get_ee_state(Obj),
+                    LMap2 = maps:get(listeners, St2),
+                    Ord2 = maps:get(order, St2),
+                    Existing2 = maps:get(Key, LMap2, []),
+                    Updated2 = case Mode of
+                        append -> Existing2 ++ [Entry];
+                        prepend -> [Entry | Existing2]
+                    end,
+                    NewOrder2 = case lists:member(Key, Ord2) of
+                        true -> Ord2;
+                        false -> Ord2 ++ [Key]
+                    end,
+                    put_ee_state(Obj, St2#{
+                        listeners => LMap2#{Key => Updated2},
+                        order => NewOrder2
+                    }),
+                    Obj
+            end
+    end.
 
 do_remove_listener(Obj, EventKey0, ListenerFn) ->
     Key = norm_event_key(EventKey0),

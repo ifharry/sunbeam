@@ -648,27 +648,38 @@ cipher_proto() ->
                 Self
             end),
             ?H:method(Ctor, <<"setAAD">>, fun(Self, AArgs) ->
-                AadBin = ?H:to_bytes(?H:arg(AArgs, 0)),
+                AadBin = case ?H:arg(AArgs, 0) of
+                    {ts_buf, _} = B -> tsbeam_node_buffer:get_bytes(B);
+                    B when is_binary(B) -> B;
+                    V -> ?H:to_bytes(V)
+                end,
                 State = ?H:obj_state_get(crypto_cipher, Self),
-                OldAad = maps:get(aad, State),
-                ?H:obj_state_put(crypto_cipher, Self, State#{aad => <<OldAad/binary, AadBin/binary>>}),
+                NewAad = case maps:get(aad, State) of
+                    <<>> -> AadBin;
+                    OldAad -> <<OldAad/binary, AadBin/binary>>
+                end,
+                ?H:obj_state_put(crypto_cipher, Self, State#{aad => NewAad}),
                 Self
             end),
             ?H:method(Ctor, <<"getAuthTag">>, fun(Self, _GArgs) ->
                 State = ?H:obj_state_get(crypto_cipher, Self),
                 case {maps:get(is_aead, State), maps:get(encrypt, State), maps:get(tag, State)} of
                     {true, true, TagBin} when is_binary(TagBin) ->
-                        ?H:from_bytes(TagBin);
+                        tsbeam_node_buffer:from_binary(TagBin);
                     _ ->
                         ?H:throw_error(<<"Error">>, <<"Invalid state for getAuthTag">>)
                 end
             end),
             ?H:method(Ctor, <<"setAuthTag">>, fun(Self, TArgs) ->
                 TagVal = ?H:arg(TArgs, 0),
-                Enc = ?H:arg(TArgs, 1),
-                TagBin = case ?H:is_nullish(Enc) of
-                    true -> data_to_bytes(TagVal, <<"utf8">>);
-                    false -> data_to_bytes(TagVal, Enc)
+                TagBin = case TagVal of
+                    {ts_buf, _} -> tsbeam_node_buffer:get_bytes(TagVal);
+                    _ ->
+                        Enc = ?H:arg(TArgs, 1),
+                        case ?H:is_nullish(Enc) of
+                            true -> data_to_bytes(TagVal, <<"utf8">>);
+                            false -> data_to_bytes(TagVal, Enc)
+                        end
                 end,
                 State = ?H:obj_state_get(crypto_cipher, Self),
                 ?H:obj_state_put(crypto_cipher, Self, State#{tag => TagBin}),
@@ -681,20 +692,25 @@ cipher_proto() ->
             Cached
     end.
 
+make_cipher_obj(Encrypt, [AlgVal, KeyVal, IvVal]) ->
+    make_cipher_obj_impl(Encrypt, AlgVal, KeyVal, IvVal, undefined);
 make_cipher_obj(Encrypt, Args) ->
-    AlgVal = ?H:arg(Args, 0),
-    KeyVal = ?H:arg(Args, 1),
-    IvVal = ?H:arg(Args, 2),
-    Opts = ?H:arg(Args, 3),
+    make_cipher_obj_impl(Encrypt, ?H:arg(Args, 0), ?H:arg(Args, 1), ?H:arg(Args, 2), ?H:arg(Args, 3)).
+
+make_cipher_obj_impl(Encrypt, AlgVal, KeyVal, IvVal, Opts) ->
     {CipherAtom, IsAead} = parse_cipher_alg(AlgVal),
     KeyBin = extract_secret_bytes(KeyVal),
-    IvBin = case ?H:is_nullish(IvVal) of
-        true -> <<>>;
-        false -> ?H:to_bytes(IvVal)
+    IvBin = case IvVal of
+        {ts_buf, _} -> tsbeam_node_buffer:get_bytes(IvVal);
+        B when is_binary(B) -> B;
+        undefined -> <<>>;
+        null -> <<>>;
+        _ -> ?H:to_bytes(IvVal)
     end,
-    AuthTagLen = case ?H:is_nullish(Opts) of
-        true -> 16;
-        false -> ?H:to_int(?H:get(Opts, <<"authTagLength">>), 16)
+    AuthTagLen = case Opts of
+        undefined -> 16;
+        null -> 16;
+        _ -> ?H:to_int(?H:get(Opts, <<"authTagLength">>), 16)
     end,
     %% Validate key/IV lengths early for clear errors
     validate_cipher_params(CipherAtom, KeyBin, IvBin),
@@ -902,6 +918,10 @@ is_block_cipher(des_ecb) -> true;
 is_block_cipher(des_ede3_cbc) -> true;
 is_block_cipher(_) -> false.
 
+validate_cipher_params(aes_256_gcm, KeyBin, IvBin) when byte_size(KeyBin) =:= 32, byte_size(IvBin) =:= 12 ->
+    ok;
+validate_cipher_params(aes_128_gcm, KeyBin, IvBin) when byte_size(KeyBin) =:= 16, byte_size(IvBin) =:= 12 ->
+    ok;
 validate_cipher_params(Alg, KeyBin, IvBin) ->
     ExpectedKey = cipher_key_len(Alg),
     if
@@ -1731,22 +1751,33 @@ parse_cipher_alg(AlgVal) ->
             ?H:throw_error(<<"Error">>, <<"Unknown cipher: ", Other/binary>>)
     end.
 
+data_to_bytes({ts_buf, _} = Buf, _Enc) ->
+    tsbeam_node_buffer:get_bytes(Buf);
+data_to_bytes(Data, <<"utf8">>) when is_binary(Data) ->
+    Data;
+data_to_bytes(Data, undefined) when is_binary(Data) ->
+    Data;
 data_to_bytes(Data, Enc) when is_binary(Data) ->
     ?H:encode_bytes(Data, Enc);
 data_to_bytes(Data, Enc) ->
     ?H:to_bytes(Data, Enc).
 
+extract_secret_bytes({ts_buf, _} = Buf) ->
+    tsbeam_node_buffer:get_bytes(Buf);
+extract_secret_bytes(Bin) when is_binary(Bin) ->
+    Bin;
 extract_secret_bytes(KeyVal) ->
     case ?H:obj_state_get(crypto_key, KeyVal) of
         {<<"secret">>, _, Bin} when is_binary(Bin) -> Bin;
         _ -> ?H:to_bytes(KeyVal)
     end.
 
+format_output(Bin, undefined) ->
+    tsbeam_node_buffer:from_binary(Bin);
+format_output(Bin, null) ->
+    tsbeam_node_buffer:from_binary(Bin);
 format_output(Bin, Enc) ->
-    case ?H:is_nullish(Enc) of
-        true -> ?H:from_bytes(Bin);
-        false -> ?H:from_bytes(Bin, Enc)
-    end.
+    ?H:from_bytes(Bin, Enc).
 
 buffer_byte_length(Buf) ->
     case ?H:get(Buf, <<"byteLength">>) of

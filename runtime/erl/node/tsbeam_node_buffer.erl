@@ -108,6 +108,24 @@ get_mutbuf_view({ts_typed_arr, Ref}) ->
 get_mutbuf_view(_) ->
     none.
 
+empty_mutbuf_res() ->
+    case ?H:pt_get(empty_mutbuf_res) of
+        undefined ->
+            Res = tsbeam_nif:mutbuf_alloc(0),
+            ?H:pt_put(empty_mutbuf_res, Res),
+            Res;
+        Cached ->
+            Cached
+    end.
+
+from_binary(<<>>) ->
+    case ?H:nif_loaded() of
+        true ->
+            make_mutbuf_node_buffer(empty_mutbuf_res(), 0, 0);
+        false ->
+            _ = buffer_proto(),
+            tsbeam_builtins:buf_new(<<>>, node_buffer)
+    end;
 from_binary(Bin) when is_binary(Bin) ->
     case ?H:nif_loaded() of
         true ->
@@ -291,21 +309,36 @@ install_buffer_statics(Ctor) ->
                 from_binary(<<>>);
             _ ->
                 Bins = validate_concat_items(List, 0, []),
-                Joined = case ?H:nif_loaded() of
-                    true -> tsbeam_nif:buf_concat(Bins);
-                    false -> iolist_to_binary(Bins)
-                end,
-                Final = case TotalLenOpt of
-                    undefined -> Joined;
+                case TotalLenOpt of
+                    undefined ->
+                        case Bins of
+                            [] -> from_binary(<<>>);
+                            [SingleBin] -> from_binary(SingleBin);
+                            _ ->
+                                Joined = case ?H:nif_loaded() of
+                                    true -> tsbeam_nif:buf_concat(Bins);
+                                    false -> iolist_to_binary(Bins)
+                                end,
+                                from_binary(Joined)
+                        end;
                     T ->
-                        if
+                        Joined = case Bins of
+                            [] -> <<>>;
+                            [SingleBin] -> SingleBin;
+                            _ ->
+                                case ?H:nif_loaded() of
+                                    true -> tsbeam_nif:buf_concat(Bins);
+                                    false -> iolist_to_binary(Bins)
+                                end
+                        end,
+                        Final = if
                             byte_size(Joined) >= T -> binary:part(Joined, 0, T);
                             true ->
                                 Pad = T - byte_size(Joined),
                                 <<Joined/binary, 0:(Pad * 8)>>
-                        end
-                end,
-                from_binary(Final)
+                        end,
+                        from_binary(Final)
+                end
         end
     end),
     ?H:static_method(Ctor, <<"isBuffer">>, fun(_This, Args) ->
@@ -327,6 +360,8 @@ install_buffer_statics(Ctor) ->
         Val = ?H:arg(Args, 0, <<>>),
         Enc = ?H:arg(Args, 1, <<"utf8">>),
         case Val of
+            B when is_binary(B), (Enc =:= <<"utf8">> orelse Enc =:= <<"utf-8">> orelse Enc =:= undefined) ->
+                byte_size(B);
             B when is_binary(B) -> byte_size(?H:encode_bytes(B, Enc));
             {ts_buf, Ref} ->
                 case tsbeam_js:get_heap(Ref) of
@@ -1667,10 +1702,35 @@ assert_buf_or_u8(ArgName, Val) ->
 
 validate_concat_items([], _Idx, Acc) ->
     lists:reverse(Acc);
+validate_concat_items([{ts_buf, Ref} = Item | Rest], Idx, Acc) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{kind := node_buffer, byte_length := 0} ->
+            validate_concat_items(Rest, Idx + 1, Acc);
+        #{kind := node_buffer, mutbuf := Res, byte_offset := Off, byte_length := Len} ->
+            Bin = tsbeam_nif:mutbuf_to_bin(Res, Off, Len),
+            validate_concat_items(Rest, Idx + 1, [Bin | Acc]);
+        #{kind := node_buffer, bin := Bin} ->
+            case byte_size(Bin) of
+                0 -> validate_concat_items(Rest, Idx + 1, Acc);
+                _ -> validate_concat_items(Rest, Idx + 1, [Bin | Acc])
+            end;
+        _ ->
+            case is_buf_or_u8(Item) of
+                true ->
+                    B = get_bytes(Item),
+                    Acc1 = case byte_size(B) of 0 -> Acc; _ -> [B | Acc] end,
+                    validate_concat_items(Rest, Idx + 1, Acc1);
+                false ->
+                    Name = <<"list[", (integer_to_binary(Idx))/binary, "]">>,
+                    throw_invalid_arg_type(Name, <<"an instance of Buffer or Uint8Array">>, Item)
+            end
+    end;
 validate_concat_items([Item | Rest], Idx, Acc) ->
     case is_buf_or_u8(Item) of
         true ->
-            validate_concat_items(Rest, Idx + 1, [get_bytes(Item) | Acc]);
+            B = get_bytes(Item),
+            Acc1 = case byte_size(B) of 0 -> Acc; _ -> [B | Acc] end,
+            validate_concat_items(Rest, Idx + 1, Acc1);
         false ->
             Name = <<"list[", (integer_to_binary(Idx))/binary, "]">>,
             throw_invalid_arg_type(Name, <<"an instance of Buffer or Uint8Array">>, Item)
