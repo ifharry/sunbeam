@@ -33,6 +33,10 @@ pub enum BindingResolution {
 #[derive(Debug, Clone)]
 pub enum ScopeEntry {
     Local(LocalId),
+    /// Read-only ESM namespace import (`import * as ns from "..."`).
+    ImportedNamespace {
+        module_local: LocalId,
+    },
     ImportedNamed {
         module_local: LocalId,
         export_name: String,
@@ -209,7 +213,9 @@ impl FuncBuilder {
     }
 
     /// Finalize this function builder into an `IrFunction`, promoting any locals
-    /// that were captured by inner closures to mutable heap cells (`is_cell = true`).
+    /// that were captured by inner closures to mutable heap cells (`is_cell = true`)
+    /// and ensuring any capture whose `is_cell` was flipped to `true` uniformly uses
+    /// `CellCapture` across the entire function body.
     pub fn finish(mut self, mut body: Vec<IrStmt>) -> IrFunction {
         let cell_locals: HashSet<LocalId> = self
             .locals
@@ -217,18 +223,24 @@ impl FuncBuilder {
             .filter(|l| l.is_cell)
             .map(|l| l.id)
             .collect();
+        let cell_captures: HashSet<CaptureId> = self
+            .captures
+            .iter()
+            .filter(|c| c.is_cell)
+            .map(|c| c.id)
+            .collect();
 
-        if !cell_locals.is_empty() {
+        if !cell_locals.is_empty() || !cell_captures.is_empty() {
             for param in &mut self.params {
                 if cell_locals.contains(&param.local) {
                     param.is_cell = true;
                 }
                 if let Some(default_expr) = &mut param.default {
-                    promote_expr(default_expr, &cell_locals);
+                    promote_expr(default_expr, &cell_locals, &cell_captures);
                 }
             }
             for stmt in &mut body {
-                promote_stmt(stmt, &cell_locals);
+                promote_stmt(stmt, &cell_locals, &cell_captures);
             }
         }
 
@@ -258,10 +270,12 @@ pub fn resolve_name(stack: &mut [FuncBuilder], name: &str) -> BindingResolution 
     // 1. Check current function's scopes first.
     if let Some(entry) = stack[cur].lookup_local(name).cloned() {
         return match entry {
-            ScopeEntry::Local(id) => BindingResolution::Local {
-                id,
-                is_cell: stack[cur].locals[id.0 as usize].is_cell,
-            },
+            ScopeEntry::Local(id) | ScopeEntry::ImportedNamespace { module_local: id } => {
+                BindingResolution::Local {
+                    id,
+                    is_cell: stack[cur].locals[id.0 as usize].is_cell,
+                }
+            }
             ScopeEntry::ImportedNamed {
                 module_local,
                 export_name,
@@ -290,6 +304,13 @@ pub fn resolve_name(stack: &mut [FuncBuilder], name: &str) -> BindingResolution 
                     BindingResolution::Capture {
                         id: cap_id,
                         is_cell: true,
+                    }
+                }
+                ScopeEntry::ImportedNamespace { module_local } => {
+                    let cap_id = capture_local_from(stack, owner, module_local, name, false);
+                    BindingResolution::Capture {
+                        id: cap_id,
+                        is_cell: stack[owner].locals[module_local.0 as usize].is_cell,
                     }
                 }
                 ScopeEntry::ImportedNamed {
@@ -452,20 +473,21 @@ pub fn find_export_names_for_local(stack: &[FuncBuilder], name: &str) -> Vec<Str
 }
 
 // ============================================================================
-// Post-pass: promote captured locals (`Local` -> `CellLocal`, `is_cell = true`)
+// Post-pass: promote captured locals (`Local` -> `CellLocal`) and cell captures
+// (`Capture` -> `CellCapture`) so every reference is 100% consistent.
 // ============================================================================
 
-fn promote_stmt(stmt: &mut IrStmt, cells: &HashSet<LocalId>) {
+fn promote_stmt(stmt: &mut IrStmt, cells: &HashSet<LocalId>, cap_cells: &HashSet<CaptureId>) {
     match &mut stmt.kind {
         IrStmtKind::Empty | IrStmtKind::Break(_) | IrStmtKind::Continue(_) | IrStmtKind::Debugger => {}
         IrStmtKind::Expr(e) | IrStmtKind::Throw(e) | IrStmtKind::ExportDefault { value: e } => {
-            promote_expr(e, cells);
+            promote_expr(e, cells, cap_cells);
         }
-        IrStmtKind::ExportNamed { value, .. } => promote_expr(value, cells),
+        IrStmtKind::ExportNamed { value, .. } => promote_expr(value, cells, cap_cells),
         IrStmtKind::ExportAll { .. } => {}
         IrStmtKind::Block(stmts) => {
             for s in stmts {
-                promote_stmt(s, cells);
+                promote_stmt(s, cells, cap_cells);
             }
         }
         IrStmtKind::VarDecl {
@@ -477,12 +499,12 @@ fn promote_stmt(stmt: &mut IrStmt, cells: &HashSet<LocalId>) {
                 *is_cell = true;
             }
             if let Some(e) = init {
-                promote_expr(e, cells);
+                promote_expr(e, cells, cap_cells);
             }
         }
         IrStmtKind::Return(opt) => {
             if let Some(e) = opt {
-                promote_expr(e, cells);
+                promote_expr(e, cells, cap_cells);
             }
         }
         IrStmtKind::If {
@@ -490,18 +512,18 @@ fn promote_stmt(stmt: &mut IrStmt, cells: &HashSet<LocalId>) {
             then_branch,
             else_branch,
         } => {
-            promote_expr(cond, cells);
+            promote_expr(cond, cells, cap_cells);
             for s in then_branch {
-                promote_stmt(s, cells);
+                promote_stmt(s, cells, cap_cells);
             }
             for s in else_branch {
-                promote_stmt(s, cells);
+                promote_stmt(s, cells, cap_cells);
             }
         }
         IrStmtKind::While { cond, body, .. } | IrStmtKind::DoWhile { body, cond, .. } => {
-            promote_expr(cond, cells);
+            promote_expr(cond, cells, cap_cells);
             for s in body {
-                promote_stmt(s, cells);
+                promote_stmt(s, cells, cap_cells);
             }
         }
         IrStmtKind::For {
@@ -512,16 +534,16 @@ fn promote_stmt(stmt: &mut IrStmt, cells: &HashSet<LocalId>) {
             ..
         } => {
             for s in init {
-                promote_stmt(s, cells);
+                promote_stmt(s, cells, cap_cells);
             }
             if let Some(e) = cond {
-                promote_expr(e, cells);
+                promote_expr(e, cells, cap_cells);
             }
             if let Some(e) = update {
-                promote_expr(e, cells);
+                promote_expr(e, cells, cap_cells);
             }
             for s in body {
-                promote_stmt(s, cells);
+                promote_stmt(s, cells, cap_cells);
             }
         }
         IrStmtKind::ForIn {
@@ -530,10 +552,10 @@ fn promote_stmt(stmt: &mut IrStmt, cells: &HashSet<LocalId>) {
             body,
             ..
         } => {
-            promote_target(target, cells);
-            promote_expr(object, cells);
+            promote_target(target, cells, cap_cells);
+            promote_expr(object, cells, cap_cells);
             for s in body {
-                promote_stmt(s, cells);
+                promote_stmt(s, cells, cap_cells);
             }
         }
         IrStmtKind::ForOf {
@@ -542,10 +564,10 @@ fn promote_stmt(stmt: &mut IrStmt, cells: &HashSet<LocalId>) {
             body,
             ..
         } => {
-            promote_target(target, cells);
-            promote_expr(iterable, cells);
+            promote_target(target, cells, cap_cells);
+            promote_expr(iterable, cells, cap_cells);
             for s in body {
-                promote_stmt(s, cells);
+                promote_stmt(s, cells, cap_cells);
             }
         }
         IrStmtKind::Switch {
@@ -553,24 +575,24 @@ fn promote_stmt(stmt: &mut IrStmt, cells: &HashSet<LocalId>) {
             cases,
             ..
         } => {
-            promote_expr(discriminant, cells);
+            promote_expr(discriminant, cells, cap_cells);
             for c in cases {
                 if let Some(t) = &mut c.test {
-                    promote_expr(t, cells);
+                    promote_expr(t, cells, cap_cells);
                 }
                 for s in &mut c.consequent {
-                    promote_stmt(s, cells);
+                    promote_stmt(s, cells, cap_cells);
                 }
             }
         }
-        IrStmtKind::Labeled { body, .. } => promote_stmt(body, cells),
+        IrStmtKind::Labeled { body, .. } => promote_stmt(body, cells, cap_cells),
         IrStmtKind::Try {
             body,
             catch,
             finally,
         } => {
             for s in body {
-                promote_stmt(s, cells);
+                promote_stmt(s, cells, cap_cells);
             }
             if let Some(IrCatchClause {
                 binding,
@@ -584,53 +606,67 @@ fn promote_stmt(stmt: &mut IrStmt, cells: &HashSet<LocalId>) {
                     *is_cell = true;
                 }
                 for s in body {
-                    promote_stmt(s, cells);
+                    promote_stmt(s, cells, cap_cells);
                 }
             }
             if let Some(fin) = finally {
                 for s in fin {
-                    promote_stmt(s, cells);
+                    promote_stmt(s, cells, cap_cells);
                 }
             }
         }
     }
 }
 
-fn promote_target(target: &mut IrAssignTarget, cells: &HashSet<LocalId>) {
+fn promote_target(
+    target: &mut IrAssignTarget,
+    cells: &HashSet<LocalId>,
+    cap_cells: &HashSet<CaptureId>,
+) {
     match target {
         IrAssignTarget::Local(id) if cells.contains(id) => {
             *target = IrAssignTarget::CellLocal(*id);
         }
+        IrAssignTarget::Capture(id) if cap_cells.contains(id) => {
+            *target = IrAssignTarget::CellCapture(*id);
+        }
         IrAssignTarget::Member { object, property } => {
-            promote_expr(object, cells);
-            promote_expr(property, cells);
+            promote_expr(object, cells, cap_cells);
+            promote_expr(property, cells, cap_cells);
         }
         IrAssignTarget::PrivateMember { object, .. } => {
-            promote_expr(object, cells);
+            promote_expr(object, cells, cap_cells);
         }
         IrAssignTarget::SuperMember {
             super_class,
             property,
         } => {
-            promote_expr(super_class, cells);
-            promote_expr(property, cells);
+            promote_expr(super_class, cells, cap_cells);
+            promote_expr(property, cells, cap_cells);
         }
         _ => {}
     }
 }
 
-fn promote_call_args(args: &mut [IrCallArg], cells: &HashSet<LocalId>) {
+fn promote_call_args(
+    args: &mut [IrCallArg],
+    cells: &HashSet<LocalId>,
+    cap_cells: &HashSet<CaptureId>,
+) {
     for arg in args {
         match arg {
-            IrCallArg::Expr(e) | IrCallArg::Spread(e) => promote_expr(e, cells),
+            IrCallArg::Expr(e) | IrCallArg::Spread(e) => promote_expr(e, cells, cap_cells),
         }
     }
 }
 
-fn promote_expr(expr: &mut IrExpr, cells: &HashSet<LocalId>) {
+fn promote_expr(expr: &mut IrExpr, cells: &HashSet<LocalId>, cap_cells: &HashSet<CaptureId>) {
     match &mut expr.kind {
         IrExprKind::Local(id) if cells.contains(id) => {
             expr.kind = IrExprKind::CellLocal(*id);
+        }
+        IrExprKind::Capture(id) if cap_cells.contains(id) => {
+            expr.kind = IrExprKind::CellCapture(*id);
         }
         IrExprKind::Undefined
         | IrExprKind::Null
@@ -664,11 +700,11 @@ fn promote_expr(expr: &mut IrExpr, cells: &HashSet<LocalId>) {
         | IrExprKind::RequireResolve(e)
         | IrExprKind::Await(e)
         | IrExprKind::Unary { operand: e, .. }
-        | IrExprKind::ArrayRest { iterable: e, .. } => promote_expr(e, cells),
+        | IrExprKind::ArrayRest { iterable: e, .. } => promote_expr(e, cells, cap_cells),
 
         IrExprKind::Yield { value, .. } => {
             if let Some(e) = value {
-                promote_expr(e, cells);
+                promote_expr(e, cells, cap_cells);
             }
         }
         IrExprKind::Class {
@@ -677,17 +713,19 @@ fn promote_expr(expr: &mut IrExpr, cells: &HashSet<LocalId>) {
             ..
         } => {
             if let Some(sc) = super_class {
-                promote_expr(sc, cells);
+                promote_expr(sc, cells, cap_cells);
             }
             for m in members {
-                promote_expr(&mut m.key, cells);
-                promote_expr(&mut m.func, cells);
+                promote_expr(&mut m.key, cells, cap_cells);
+                promote_expr(&mut m.func, cells, cap_cells);
             }
         }
         IrExprKind::Array(elems) => {
             for elem in elems {
                 match elem {
-                    IrArrayElem::Expr(e) | IrArrayElem::Spread(e) => promote_expr(e, cells),
+                    IrArrayElem::Expr(e) | IrArrayElem::Spread(e) => {
+                        promote_expr(e, cells, cap_cells)
+                    }
                     IrArrayElem::Hole => {}
                 }
             }
@@ -696,20 +734,20 @@ fn promote_expr(expr: &mut IrExpr, cells: &HashSet<LocalId>) {
             for p in props {
                 match p {
                     IrObjProp::KeyValue { key, value } => {
-                        promote_expr(key, cells);
-                        promote_expr(value, cells);
+                        promote_expr(key, cells, cap_cells);
+                        promote_expr(value, cells, cap_cells);
                     }
                     IrObjProp::Getter { key, func } | IrObjProp::Setter { key, func } => {
-                        promote_expr(key, cells);
-                        promote_expr(func, cells);
+                        promote_expr(key, cells, cap_cells);
+                        promote_expr(func, cells, cap_cells);
                     }
-                    IrObjProp::Spread(e) => promote_expr(e, cells),
+                    IrObjProp::Spread(e) => promote_expr(e, cells, cap_cells),
                 }
             }
         }
         IrExprKind::TemplateLiteral { exprs, .. } => {
             for e in exprs {
-                promote_expr(e, cells);
+                promote_expr(e, cells, cap_cells);
             }
         }
         IrExprKind::TaggedTemplate {
@@ -718,105 +756,107 @@ fn promote_expr(expr: &mut IrExpr, cells: &HashSet<LocalId>) {
             exprs,
             ..
         } => {
-            promote_expr(tag, cells);
+            promote_expr(tag, cells, cap_cells);
             if let Some(t) = this_expr {
-                promote_expr(t, cells);
+                promote_expr(t, cells, cap_cells);
             }
             for e in exprs {
-                promote_expr(e, cells);
+                promote_expr(e, cells, cap_cells);
             }
         }
         IrExprKind::Member { object, property }
         | IrExprKind::Delete { object, property } => {
-            promote_expr(object, cells);
-            promote_expr(property, cells);
+            promote_expr(object, cells, cap_cells);
+            promote_expr(property, cells, cap_cells);
         }
-        IrExprKind::PrivateMember { object, .. } => promote_expr(object, cells),
+        IrExprKind::PrivateMember { object, .. } => promote_expr(object, cells, cap_cells),
         IrExprKind::InitPrivate { object, value, .. } => {
-            promote_expr(object, cells);
-            promote_expr(value, cells);
+            promote_expr(object, cells, cap_cells);
+            promote_expr(value, cells, cap_cells);
         }
         IrExprKind::SuperMember {
             super_class,
             property,
         } => {
-            promote_expr(super_class, cells);
-            promote_expr(property, cells);
+            promote_expr(super_class, cells, cap_cells);
+            promote_expr(property, cells, cap_cells);
         }
         IrExprKind::Call { callee, args } | IrExprKind::New { callee, args } => {
-            promote_expr(callee, cells);
-            promote_call_args(args, cells);
+            promote_expr(callee, cells, cap_cells);
+            promote_call_args(args, cells, cap_cells);
         }
         IrExprKind::MethodCall {
             object,
             property,
             args,
         } => {
-            promote_expr(object, cells);
-            promote_expr(property, cells);
-            promote_call_args(args, cells);
+            promote_expr(object, cells, cap_cells);
+            promote_expr(property, cells, cap_cells);
+            promote_call_args(args, cells, cap_cells);
         }
         IrExprKind::SuperCall { super_class, args } => {
-            promote_expr(super_class, cells);
-            promote_call_args(args, cells);
+            promote_expr(super_class, cells, cap_cells);
+            promote_call_args(args, cells, cap_cells);
         }
         IrExprKind::SuperMethodCall {
             super_class,
             property,
             args,
         } => {
-            promote_expr(super_class, cells);
-            promote_expr(property, cells);
-            promote_call_args(args, cells);
+            promote_expr(super_class, cells, cap_cells);
+            promote_expr(property, cells, cap_cells);
+            promote_call_args(args, cells, cap_cells);
         }
         IrExprKind::OptionalChain { base, chain } => {
-            promote_expr(base, cells);
+            promote_expr(base, cells, cap_cells);
             for op in chain {
                 match op {
-                    IrOptionalOp::Member { property, .. } => promote_expr(property, cells),
-                    IrOptionalOp::Call { args, .. } => promote_call_args(args, cells),
+                    IrOptionalOp::Member { property, .. } => {
+                        promote_expr(property, cells, cap_cells)
+                    }
+                    IrOptionalOp::Call { args, .. } => promote_call_args(args, cells, cap_cells),
                 }
             }
         }
         IrExprKind::Binary { left, right, .. } | IrExprKind::Logical { left, right, .. } => {
-            promote_expr(left, cells);
-            promote_expr(right, cells);
+            promote_expr(left, cells, cap_cells);
+            promote_expr(right, cells, cap_cells);
         }
         IrExprKind::Conditional {
             cond,
             consequent,
             alternate,
         } => {
-            promote_expr(cond, cells);
-            promote_expr(consequent, cells);
-            promote_expr(alternate, cells);
+            promote_expr(cond, cells, cap_cells);
+            promote_expr(consequent, cells, cap_cells);
+            promote_expr(alternate, cells, cap_cells);
         }
         IrExprKind::Assign { target, value }
         | IrExprKind::CompoundAssign { target, value, .. }
         | IrExprKind::LogicalAssign { target, value, .. } => {
-            promote_target(target, cells);
-            promote_expr(value, cells);
+            promote_target(target, cells, cap_cells);
+            promote_expr(value, cells, cap_cells);
         }
-        IrExprKind::Update { target, .. } => promote_target(target, cells),
+        IrExprKind::Update { target, .. } => promote_target(target, cells, cap_cells),
         IrExprKind::Sequence(exprs) => {
             for e in exprs {
-                promote_expr(e, cells);
+                promote_expr(e, cells, cap_cells);
             }
         }
         IrExprKind::ObjectRest {
             source,
             excluded_keys,
         } => {
-            promote_expr(source, cells);
+            promote_expr(source, cells, cap_cells);
             for k in excluded_keys {
-                promote_expr(k, cells);
+                promote_expr(k, cells, cap_cells);
             }
         }
         IrExprKind::BlockExpr { stmts, result } => {
             for s in stmts {
-                promote_stmt(s, cells);
+                promote_stmt(s, cells, cap_cells);
             }
-            promote_expr(result, cells);
+            promote_expr(result, cells, cap_cells);
         }
     }
 }

@@ -1656,6 +1656,48 @@ fn test_reexports_and_barrel_modules() {
         .expect("barrel module");
     let init = &barrel.functions[barrel.init_fn.0 as usize];
     assert!(init.body.iter().any(|s| matches!(s.kind, IrStmtKind::ExportAll { .. })));
-    assert!(init.body.iter().any(|s| matches!(&s.kind, IrStmtKind::ExportNamed { name, .. } if name == "beta")));
+    // Re-exported `beta` is defined as a live getter on ExportsObject via Object.defineProperty
+    assert!(contains_expr(&init.body, &|k| matches!(
+        k,
+        IrExprKind::MethodCall { object, property, args }
+            if matches!(&object.kind, IrExprKind::Global(g) if g == "Object")
+            && matches!(&property.kind, IrExprKind::String(p) if p == "defineProperty")
+            && args.len() == 3
+            && matches!(&args[1], tsbeam_ir::IrCallArg::Expr(IrExpr { kind: IrExprKind::String(n), .. }) if n == "beta")
+    )));
     assert!(init.body.iter().any(|s| matches!(&s.kind, IrStmtKind::ExportNamed { name, .. } if name == "ns")));
+}
+
+#[test]
+fn test_duplicate_esm_import_namespace_and_default_in_closure() {
+    let tmp = TempDir::new("dup_esm_closure");
+    tmp.write(
+        "named.mjs",
+        "export default function(x) { return x * 2; }\nexport const greeting = 'hi';\n",
+    );
+    let entry = tmp.write(
+        "main.mjs",
+        r#"
+        import defaultFn, { greeting } from './named.mjs';
+        import * as ns from './named.mjs';
+        export function run() {
+            return [defaultFn(5), greeting, ns.default(10)];
+        }
+        "#,
+    );
+
+    let project = compile_project(&entry, &FrontendOptions::default()).expect("compile dup esm");
+    let main_mod = project
+        .modules
+        .iter()
+        .find(|m| m.module_atom == project.entry_module)
+        .expect("entry module");
+    let run_fn = find_fn(main_mod, "run");
+    // `ns` and `defaultFn`/`greeting` share one non-cell capture (`Capture(0)`) with ZERO mismatch!
+    assert_eq!(run_fn.captures.len(), 1);
+    assert!(!run_fn.captures[0].is_cell);
+    assert!(!contains_expr(&run_fn.body, &|k| matches!(
+        k,
+        IrExprKind::CellCapture(_)
+    )));
 }

@@ -417,8 +417,12 @@ impl<'a> ModuleLowerer<'a> {
                 match spec {
                     ImportDeclarationSpecifier::ImportNamespaceSpecifier(ns) => {
                         let local_name = ns.local.name.as_str();
-                        self.cur_fn_mut()
-                            .bind_in_root_scope(local_name, ScopeEntry::Local(mod_local));
+                        self.cur_fn_mut().bind_in_root_scope(
+                            local_name,
+                            ScopeEntry::ImportedNamespace {
+                                module_local: mod_local,
+                            },
+                        );
                     }
                     ImportDeclarationSpecifier::ImportDefaultSpecifier(def) => {
                         let local_name = def.local.name.as_str();
@@ -1414,14 +1418,41 @@ impl<'a> ModuleLowerer<'a> {
             }
             let local_name = module_export_name_str(&spec.local);
             let exported_name = module_export_name_str(&spec.exported);
-            let val = self.lower_identifier_read(&local_name, span);
-            out.push(IrStmt::new(
-                IrStmtKind::ExportNamed {
-                    name: exported_name,
-                    value: val,
-                },
-                span,
-            ));
+            // If re-exporting an imported binding (`import { x } from './a'; export { x as y };`),
+            // emit a live getter on `ExportsObject` so mutations in './a' are observed live.
+            match self.cur_fn().lookup_local(&local_name).cloned() {
+                Some(ScopeEntry::ImportedNamed {
+                    module_local,
+                    export_name,
+                }) => {
+                    self.emit_live_reexport_getter(
+                        module_local,
+                        &export_name,
+                        &exported_name,
+                        span,
+                        out,
+                    );
+                }
+                Some(ScopeEntry::ImportedDefault { module_local }) => {
+                    self.emit_live_reexport_getter(
+                        module_local,
+                        "default",
+                        &exported_name,
+                        span,
+                        out,
+                    );
+                }
+                _ => {
+                    let val = self.lower_identifier_read(&local_name, span);
+                    out.push(IrStmt::new(
+                        IrStmtKind::ExportNamed {
+                            name: exported_name,
+                            value: val,
+                        },
+                        span,
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -1446,43 +1477,119 @@ impl<'a> ModuleLowerer<'a> {
         let spec_str = js_str!(exp.source.value);
         let source = self.resolve_and_record(&spec_str, false)?;
 
-        let mod_tmp = self.cur_fn_mut().alloc_temp("reexp");
-        out.push(IrStmt::new(
-            IrStmtKind::VarDecl {
-                local: mod_tmp,
-                init: Some(IrExpr::new(IrExprKind::Import(source), span)),
-                is_cell: false,
-            },
-            span,
-        ));
+        let mod_tmp = if let Some(&existing) = self.imported_mod_locals.get(&spec_str) {
+            existing
+        } else {
+            let lid = self.cur_fn_mut().alloc_temp("reexp");
+            out.push(IrStmt::new(
+                IrStmtKind::VarDecl {
+                    local: lid,
+                    init: Some(IrExpr::new(IrExprKind::Import(source), span)),
+                    is_cell: false,
+                },
+                span,
+            ));
+            self.imported_mod_locals.insert(spec_str, lid);
+            lid
+        };
 
         for spec in value_specs {
             let src_name = module_export_name_str(&spec.local);
             let dst_name = module_export_name_str(&spec.exported);
-            let val = if src_name == "default" {
-                make_default_interop_expr(IrExpr::new(IrExprKind::Local(mod_tmp), span), span)
-            } else {
-                IrExpr::new(
-                    IrExprKind::Member {
-                        object: Box::new(IrExpr::new(IrExprKind::Local(mod_tmp), span)),
-                        property: Box::new(IrExpr::new(IrExprKind::String(src_name), span)),
-                    },
-                    span,
-                )
-            };
-            if dst_name == "default" {
-                out.push(IrStmt::new(IrStmtKind::ExportDefault { value: val }, span));
-            } else {
-                out.push(IrStmt::new(
-                    IrStmtKind::ExportNamed {
-                        name: dst_name,
-                        value: val,
-                    },
-                    span,
-                ));
-            }
+            self.emit_live_reexport_getter(mod_tmp, &src_name, &dst_name, span, out);
         }
         Ok(())
+    }
+
+    /// Define a live ESM re-export getter on `ExportsObject`:
+    /// `Object.defineProperty(ExportsObject, dst_name, { enumerable: true, configurable: true, get: () => mod[src_name] })`
+    fn emit_live_reexport_getter(
+        &mut self,
+        mod_local: LocalId,
+        src_name: &str,
+        dst_name: &str,
+        span: SpanInfo,
+        out: &mut Vec<IrStmt>,
+    ) {
+        let getter_id = self.reserve_func_slot();
+        let mut getter_builder = FuncBuilder::new(
+            getter_id,
+            format!("__fn_{}_reexp", getter_id.0),
+            format!("get {dst_name}"),
+            FunctionKind::Arrow,
+            true,
+            true,
+            span,
+        );
+        let mod_is_cell = self.cur_fn().locals[mod_local.0 as usize].is_cell;
+        let cap_id = getter_builder.ensure_capture(
+            "__mod",
+            tsbeam_ir::CaptureSource::ParentLocal(mod_local),
+            mod_is_cell,
+        );
+        let mod_expr = if mod_is_cell {
+            IrExpr::new(IrExprKind::CellCapture(cap_id), span)
+        } else {
+            IrExpr::new(IrExprKind::Capture(cap_id), span)
+        };
+        let ret_val = if src_name == "default" {
+            make_default_interop_expr(mod_expr, span)
+        } else {
+            IrExpr::new(
+                IrExprKind::Member {
+                    object: Box::new(mod_expr),
+                    property: Box::new(IrExpr::new(IrExprKind::String(src_name.to_string()), span)),
+                },
+                span,
+            )
+        };
+        let getter_caps: Vec<_> = getter_builder.captures.iter().map(|c| c.source).collect();
+        let getter_fn = getter_builder.finish(vec![IrStmt::new(
+            IrStmtKind::Return(Some(ret_val)),
+            span,
+        )]);
+        self.functions[getter_id.0 as usize] = Some(getter_fn);
+
+        let getter_closure = IrExpr::new(
+            IrExprKind::MakeClosure {
+                func_id: getter_id,
+                captures: getter_caps,
+            },
+            span,
+        );
+        let descriptor = IrExpr::new(
+            IrExprKind::Object(vec![
+                IrObjProp::KeyValue {
+                    key: IrExpr::new(IrExprKind::String("enumerable".into()), span),
+                    value: IrExpr::new(IrExprKind::Bool(true), span),
+                },
+                IrObjProp::KeyValue {
+                    key: IrExpr::new(IrExprKind::String("configurable".into()), span),
+                    value: IrExpr::new(IrExprKind::Bool(true), span),
+                },
+                IrObjProp::KeyValue {
+                    key: IrExpr::new(IrExprKind::String("get".into()), span),
+                    value: getter_closure,
+                },
+            ]),
+            span,
+        );
+        let def_prop = IrExpr::new(
+            IrExprKind::MethodCall {
+                object: Box::new(IrExpr::new(IrExprKind::Global("Object".into()), span)),
+                property: Box::new(IrExpr::new(
+                    IrExprKind::String("defineProperty".into()),
+                    span,
+                )),
+                args: vec![
+                    IrCallArg::Expr(IrExpr::new(IrExprKind::ExportsObject, span)),
+                    IrCallArg::Expr(IrExpr::new(IrExprKind::String(dst_name.to_string()), span)),
+                    IrCallArg::Expr(descriptor),
+                ],
+            },
+            span,
+        );
+        out.push(IrStmt::new(IrStmtKind::Expr(def_prop), span));
     }
 
     fn lower_export_default_declaration(
