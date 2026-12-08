@@ -171,7 +171,9 @@ fn perform_remote_reload(
     let eval_code = concat!(
         "[TargetStr | Paths] = init:get_plain_arguments(), ",
         "TargetNodeStr = case string:find(TargetStr, \"@\") of ",
-        "  nomatch -> TargetStr ++ \"@\" ++ net_adm:localhost(); ",
+        "  nomatch -> ",
+        "    [_SelfName, SelfHost] = string:split(atom_to_list(node()), \"@\"), ",
+        "    TargetStr ++ \"@\" ++ SelfHost; ",
         "  _ -> TargetStr ",
         "end, ",
         "TargetNode = list_to_atom(TargetNodeStr), ",
