@@ -35,6 +35,41 @@ enum EvaluatedTarget {
 }
 
 impl<'a> FuncCompiler<'a> {
+    /// If `expr` is a compile-time constant representable directly in `LitT`, return its `EtfTerm`.
+    fn try_const_etf(expr: &IrExpr) -> Option<EtfTerm> {
+        match &expr.kind {
+            IrExprKind::Undefined => Some(EtfTerm::Atom("undefined".into())),
+            IrExprKind::Null => Some(EtfTerm::Atom("null".into())),
+            IrExprKind::Bool(b) => Some(EtfTerm::Atom(if *b { "true" } else { "false" }.into())),
+            IrExprKind::Int(n) => Some(EtfTerm::Integer(*n)),
+            IrExprKind::Float(f) => {
+                if f.is_nan() {
+                    Some(EtfTerm::Tuple(vec![
+                        EtfTerm::Atom("ts_num".into()),
+                        EtfTerm::Atom("nan".into()),
+                    ]))
+                } else if f.is_infinite() {
+                    let tag = if f.is_sign_positive() {
+                        "inf"
+                    } else {
+                        "neg_inf"
+                    };
+                    Some(EtfTerm::Tuple(vec![
+                        EtfTerm::Atom("ts_num".into()),
+                        EtfTerm::Atom(tag.into()),
+                    ]))
+                } else {
+                    Some(EtfTerm::Float(*f))
+                }
+            }
+            IrExprKind::String(s) => Some(EtfTerm::utf8_binary(s)),
+            IrExprKind::BigInt(digits) => EtfTerm::bigint_from_str(digits).ok().map(|i| {
+                EtfTerm::Tuple(vec![EtfTerm::Atom("ts_bigint".into()), i])
+            }),
+            _ => None,
+        }
+    }
+
     /// If `expr` is a side-effect-free value already directly representable as a BEAM `Operand`
     /// (literal, `this`, non-cell local, or non-cell capture), return it without allocating a temp Y slot.
     pub(crate) fn try_simple_operand(&self, expr: &IrExpr) -> Option<Operand> {
@@ -795,7 +830,15 @@ impl<'a> FuncCompiler<'a> {
 
             // --- Calls & construction ---
             IrExprKind::Call { callee, args } => {
-                if let (Some(callee_op), Some(arg_ops)) = (
+                if let (Some(callee_op), Some(const_args)) = (
+                    self.try_simple_operand(callee),
+                    Self::try_const_call_args(args),
+                ) {
+                    self.emit_move(callee_op, Reg::X(0));
+                    self.emit_move(Operand::atom("undefined"), Reg::X(1));
+                    self.emit_move(const_args, Reg::X(2));
+                    self.emit_call_ext("tsbeam_rt", "call", 3);
+                } else if let (Some(callee_op), Some(arg_ops)) = (
                     self.try_simple_operand(callee),
                     self.try_simple_call_args(args),
                 ) {
@@ -820,7 +863,16 @@ impl<'a> FuncCompiler<'a> {
                 property,
                 args,
             } => {
-                if let (Some(obj_op), Some(prop_op), Some(arg_ops)) = (
+                if let (Some(obj_op), Some(prop_op), Some(const_args)) = (
+                    self.try_simple_operand(object),
+                    self.try_simple_operand(property),
+                    Self::try_const_call_args(args),
+                ) {
+                    self.emit_move(obj_op, Reg::X(0));
+                    self.emit_move(prop_op, Reg::X(1));
+                    self.emit_move(const_args, Reg::X(2));
+                    self.emit_call_ext("tsbeam_rt", "call_method", 3);
+                } else if let (Some(obj_op), Some(prop_op), Some(arg_ops)) = (
                     self.try_simple_operand(object),
                     self.try_simple_operand(property),
                     self.try_simple_call_args(args),
@@ -828,6 +880,14 @@ impl<'a> FuncCompiler<'a> {
                     self.emit_list_from_operands_into(&arg_ops, Reg::X(2));
                     self.emit_move(obj_op, Reg::X(0));
                     self.emit_move(prop_op, Reg::X(1));
+                    self.emit_call_ext("tsbeam_rt", "call_method", 3);
+                } else if let (Some(prop_op), Some(const_args)) = (
+                    self.try_simple_operand(property),
+                    Self::try_const_call_args(args),
+                ) {
+                    self.emit_expr(object)?;
+                    self.emit_move(prop_op, Reg::X(1));
+                    self.emit_move(const_args, Reg::X(2));
                     self.emit_call_ext("tsbeam_rt", "call_method", 3);
                 } else if let Some(prop_op) = self.try_simple_operand(property) {
                     let y_obj = self.alloc_temp();
@@ -1303,6 +1363,34 @@ impl<'a> FuncCompiler<'a> {
             .any(|e| !matches!(e, IrArrayElem::Expr(_)));
 
         if !has_special {
+            // Fast path 1: all elements are compile-time constants -> zero-alloc LitT list!
+            let const_terms: Option<Vec<EtfTerm>> = elems
+                .iter()
+                .map(|elem| match elem {
+                    IrArrayElem::Expr(e) => Self::try_const_etf(e),
+                    _ => None,
+                })
+                .collect();
+            if let Some(terms) = const_terms {
+                self.emit_move(Operand::Literal(EtfTerm::List(terms)), Reg::X(0));
+                self.emit_call_ext("tsbeam_js", "new_array", 1);
+                return Ok(());
+            }
+
+            // Fast path 2: all elements are simple operands -> zero temp Y spills!
+            let simple_ops: Option<Vec<Operand>> = elems
+                .iter()
+                .map(|elem| match elem {
+                    IrArrayElem::Expr(e) => self.try_simple_operand(e),
+                    _ => None,
+                })
+                .collect();
+            if let Some(ops) = simple_ops {
+                self.emit_list_from_operands_into(&ops, Reg::X(0));
+                self.emit_call_ext("tsbeam_js", "new_array", 1);
+                return Ok(());
+            }
+
             let mut ys = Vec::with_capacity(elems.len());
             for elem in elems {
                 if let IrArrayElem::Expr(e) = elem {
@@ -1350,6 +1438,100 @@ impl<'a> FuncCompiler<'a> {
     }
 
     fn emit_object_literal(&mut self, props: &[IrObjProp]) -> Result<(), CodegenError> {
+        if props.is_empty() {
+            self.emit_call_ext("tsbeam_js", "new_object", 0);
+            return Ok(());
+        }
+
+        // Fast path: all properties are plain `KeyValue` -> single `tsbeam_js:new_object(Pairs)` call!
+        let all_kv = props
+            .iter()
+            .all(|p| matches!(p, IrObjProp::KeyValue { .. }));
+        if all_kv {
+            // Fast path 1: all keys & values are compile-time constants -> zero-alloc LitT pairs!
+            let const_pairs: Option<Vec<EtfTerm>> = props
+                .iter()
+                .map(|p| match p {
+                    IrObjProp::KeyValue { key, value } => {
+                        let k = Self::try_const_etf(key)?;
+                        let v = Self::try_const_etf(value)?;
+                        Some(EtfTerm::Tuple(vec![k, v]))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if let Some(pairs) = const_pairs {
+                self.emit_move(Operand::Literal(EtfTerm::List(pairs)), Reg::X(0));
+                self.emit_call_ext("tsbeam_js", "new_object", 1);
+                return Ok(());
+            }
+
+            // Fast path 2: all keys & values are simple (side-effect-free) operands -> zero temp Y spills!
+            let all_simple: Option<Vec<(Operand, Operand)>> = props
+                .iter()
+                .map(|p| match p {
+                    IrObjProp::KeyValue { key, value } => {
+                        Some((self.try_simple_operand(key)?, self.try_simple_operand(value)?))
+                    }
+                    _ => None,
+                })
+                .collect();
+
+            let (pair_ops, allocated_temps) = if let Some(ops) = all_simple {
+                (ops, Vec::new())
+            } else {
+                // Evaluate every key & value strictly left-to-right (spilling any non-constant
+                // operand into a temp Y slot so later side effects cannot alter earlier values).
+                let mut temps = Vec::new();
+                let mut ops = Vec::with_capacity(props.len());
+                for prop in props {
+                    if let IrObjProp::KeyValue { key, value } = prop {
+                        let k_op = if let Some(c) = Self::try_const_etf(key) {
+                            Operand::Literal(c)
+                        } else {
+                            let yk = self.alloc_temp();
+                            self.emit_expr(key)?;
+                            self.emit_move(Operand::X(0), Reg::Y(yk));
+                            temps.push(yk);
+                            Operand::Y(yk)
+                        };
+                        let v_op = if let Some(c) = Self::try_const_etf(value) {
+                            Operand::Literal(c)
+                        } else {
+                            let yv = self.alloc_temp();
+                            self.emit_expr(value)?;
+                            self.emit_move(Operand::X(0), Reg::Y(yv));
+                            temps.push(yv);
+                            Operand::Y(yv)
+                        };
+                        ops.push((k_op, v_op));
+                    }
+                }
+                (ops, temps)
+            };
+
+            // 3 words per 2-tuple + 2 words per cons cell = 5 words per pair
+            self.emit_test_heap((pair_ops.len() as u32) * 5, 0);
+            self.emit_move(Operand::Nil, Reg::X(0));
+            for (k_op, v_op) in pair_ops.into_iter().rev() {
+                self.emit(Instruction::PutTuple2 {
+                    dst: Reg::X(1),
+                    elements: vec![k_op, v_op],
+                });
+                self.emit(Instruction::PutList {
+                    head: Operand::X(1),
+                    tail: Operand::X(0),
+                    dst: Reg::X(0),
+                });
+            }
+            self.emit_call_ext("tsbeam_js", "new_object", 1);
+
+            for y in allocated_temps.into_iter().rev() {
+                self.free_temp(y);
+            }
+            return Ok(());
+        }
+
         let y_obj = self.alloc_temp();
         self.emit_call_ext("tsbeam_js", "new_object", 0);
         self.emit_move(Operand::X(0), Reg::Y(y_obj));
@@ -1512,6 +1694,21 @@ impl<'a> FuncCompiler<'a> {
         Ok(())
     }
 
+    /// If every argument is a non-spread compile-time constant, return a zero-alloc `LitT` list operand.
+    fn try_const_call_args(args: &[IrCallArg]) -> Option<Operand> {
+        if args.is_empty() {
+            return Some(Operand::Nil);
+        }
+        let mut terms = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                IrCallArg::Expr(e) => terms.push(Self::try_const_etf(e)?),
+                IrCallArg::Spread(_) => return None,
+            }
+        }
+        Some(Operand::Literal(EtfTerm::List(terms)))
+    }
+
     /// If every argument is a non-spread simple operand, return them without temp Y spills.
     fn try_simple_call_args(&self, args: &[IrCallArg]) -> Option<Vec<Operand>> {
         let mut ops = Vec::with_capacity(args.len());
@@ -1547,8 +1744,8 @@ impl<'a> FuncCompiler<'a> {
 
     /// Evaluate call arguments into an Erlang list in `x0` (handling `Spread` via `tsbeam_js:spread_args/1`).
     fn emit_call_args_into_x0(&mut self, args: &[IrCallArg]) -> Result<(), CodegenError> {
-        if args.is_empty() {
-            self.emit_move(Operand::Nil, Reg::X(0));
+        if let Some(const_list) = Self::try_const_call_args(args) {
+            self.emit_move(const_list, Reg::X(0));
             return Ok(());
         }
         if let Some(ops) = self.try_simple_call_args(args) {
@@ -2372,7 +2569,7 @@ impl<'a> FuncCompiler<'a> {
         target: &IrAssignTarget,
         value: &IrExpr,
     ) -> Result<(), CodegenError> {
-        // Fast paths avoiding temp Y spills for direct local/capture assignments
+        // Fast paths avoiding temp Y spills for direct local/capture/cell/member assignments
         match target {
             IrAssignTarget::Local(id) => {
                 let y = self.local_y(*id)?;
@@ -2385,6 +2582,45 @@ impl<'a> FuncCompiler<'a> {
                 self.emit_expr(value)?;
                 self.emit_move(Operand::X(0), Reg::Y(y));
                 return Ok(());
+            }
+            IrAssignTarget::CellLocal(id) => {
+                let y = self.local_y(*id)?;
+                self.emit_expr(value)?;
+                self.emit_move(Operand::X(0), Reg::X(1));
+                self.emit_move(Operand::Y(y), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "cell_set", 2);
+                return Ok(());
+            }
+            IrAssignTarget::CellCapture(id) => {
+                let y = self.capture_y(*id)?;
+                self.emit_expr(value)?;
+                self.emit_move(Operand::X(0), Reg::X(1));
+                self.emit_move(Operand::Y(y), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "cell_set", 2);
+                return Ok(());
+            }
+            IrAssignTarget::Member { object, property } => {
+                // Zero-spill path when `value` is side-effect-free (or `object` is immutable `this` + const prop)
+                if let (Some(obj_op), Some(prop_op), Some(val_op)) = (
+                    self.try_simple_operand(object),
+                    self.try_simple_operand(property),
+                    self.try_simple_operand(value),
+                ) {
+                    self.emit_move(obj_op, Reg::X(0));
+                    self.emit_move(prop_op, Reg::X(1));
+                    self.emit_move(val_op, Reg::X(2));
+                    self.emit_call_ext("tsbeam_js", "set_prop", 3);
+                    return Ok(());
+                } else if matches!(object.kind, IrExprKind::This) {
+                    if let Some(prop_const) = Self::try_const_etf(property) {
+                        self.emit_expr(value)?;
+                        self.emit_move(Operand::X(0), Reg::X(2));
+                        self.emit_move(Operand::Y(self.y_this), Reg::X(0));
+                        self.emit_move(Operand::Literal(prop_const), Reg::X(1));
+                        self.emit_call_ext("tsbeam_js", "set_prop", 3);
+                        return Ok(());
+                    }
+                }
             }
             IrAssignTarget::Discard => {
                 self.emit_expr(value)?;
