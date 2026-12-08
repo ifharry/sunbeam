@@ -195,7 +195,7 @@ install_globals(GlobalObj) ->
         GlobalObj ->
             ok;
         _ ->
-            _ = (catch ets:delete_all_objects(tsbeam_node_state)),
+            try ets:delete_all_objects(tsbeam_node_state) catch _:_ -> ok end,
             ?H:state_put(installed_global_obj, GlobalObj)
     end,
     %% Core Node globals (non-enumerable in Node v24)
