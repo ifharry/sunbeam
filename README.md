@@ -9,9 +9,8 @@
 ## Quickstart
 
 ```bash
-# Build tsbeam (requires Rust + Erlang/OTP 29)
-cargo build --release --workspace
-bash runtime/nif/build_nif.sh
+# Install via Homebrew (macOS & Linux — installs Erlang/OTP automatically)
+brew install ifharry/tap/tsbeam
 
 # Scaffold a new project (package.json, tsconfig.json, tsbeam.d.ts, src/index.ts)
 tsbeam init my-app && cd my-app
@@ -27,6 +26,13 @@ tsbeam test
 tsbeam bundle src/index.ts -o dist --name my-app
 ./dist/my-app --sname app --cookie secret
 tsbeam reload --node app@$(hostname -s) --cookie secret src/index.ts
+```
+
+Or build from source (requires Rust + Erlang/OTP 29):
+
+```bash
+cargo build --release --workspace
+bash runtime/nif/build_nif.sh
 ```
 
 ---
