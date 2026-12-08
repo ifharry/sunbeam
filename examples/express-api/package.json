@@ -1,0 +1,9 @@
+{
+  "name": "tsbeam-express-api",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "./src/index.ts",
+  "dependencies": {
+    "express": "^4.21.2"
+  }
+}

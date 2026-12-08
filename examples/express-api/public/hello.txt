@@ -1,0 +1,1 @@
+Hello from Express static file served on BEAM!
