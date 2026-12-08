@@ -318,11 +318,18 @@ promise_await({ts_promise, Ref}) ->
     WTag = make_ref(),
     Self = self(),
     pending = promise_mgr_call({add_waiter, Ref, Self, WTag}),
-    receive
-        {tsbeam_promise_settled, WTag, fulfilled, Val} ->
-            Val;
-        {tsbeam_promise_settled, WTag, rejected, Reason} ->
-            tsbeam_rt:throw_js(Reason)
+    {State, Res} = case get(tsbeam_in_async_proc) of
+        true ->
+            receive
+                {tsbeam_promise_settled, WTag, S, V} -> {S, V}
+            end;
+        _ ->
+            %% Top-level `await` (or await on main/non-async process): pump event loop!
+            tsbeam_event_loop:drain_until_settled(WTag)
+    end,
+    case State of
+        fulfilled -> Res;
+        rejected -> tsbeam_rt:throw_js(Res)
     end.
 
 install_promise(GlobalObj) ->

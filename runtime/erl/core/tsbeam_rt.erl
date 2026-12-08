@@ -1190,6 +1190,7 @@ async_spawn(Thunk) when is_function(Thunk, 0) ->
         receive
             go -> ok
         end,
+        put(tsbeam_in_async_proc, true),
         install_als(AlsEntries),
         put(tsbeam_async_caller, {Caller, Tag}),
         try
@@ -1262,13 +1263,19 @@ await(Val) ->
     end.
 
 await_microtask_tick(Val) ->
-    Self = self(),
-    Tag = make_ref(),
-    tsbeam_event_loop:async_yield_microtask(Self, fun() ->
-        Self ! {tsbeam_tick, Tag}
-    end),
-    receive
-        {tsbeam_tick, Tag} ->
+    case get(tsbeam_in_async_proc) of
+        true ->
+            Self = self(),
+            Tag = make_ref(),
+            tsbeam_event_loop:async_yield_microtask(Self, fun() ->
+                Self ! {tsbeam_tick, Tag}
+            end),
+            receive
+                {tsbeam_tick, Tag} ->
+                    Val
+            end;
+        _ ->
+            tsbeam_event_loop:drain_microtasks(),
             Val
     end.
 

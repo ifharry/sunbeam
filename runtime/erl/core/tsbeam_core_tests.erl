@@ -352,7 +352,13 @@ async_await_and_timers_test() ->
         undefined
     ),
     tsbeam_event_loop:drain(),
-    ?assertEqual([10, 20, 30], tsbeam_rt:cell_get(AllCell)).
+    ?assertEqual([10, 20, 30], tsbeam_rt:cell_get(AllCell)),
+
+    %% Top-level await on the main process (outside async_spawn) pumps event loop cleanly!
+    PTimer = tsbeam_builtins:promise_new(),
+    tsbeam_event_loop:set_timeout(fun() -> tsbeam_builtins:promise_resolve(PTimer, 777) end, 10),
+    ?assertEqual(777, tsbeam_rt:await(PTimer)),
+    ?assertEqual(888, tsbeam_rt:await(888)).
 
 %%====================================================================
 %% 8. Generators, yield*, .return() with try/finally

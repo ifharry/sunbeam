@@ -26,6 +26,7 @@
     async_yield_microtask/2,
     async_finished/1,
     drain/0,
+    drain_until_settled/1,
     drain_microtasks/0,
     has_active_handles/0
 ]).
@@ -179,6 +180,48 @@ drain_loop() ->
             end;
         done ->
             ok
+    end.
+
+%% Pump the event loop on the calling process (e.g., main process during
+%% top-level `await`) until `{tsbeam_promise_settled, WTag, State, Val}` arrives.
+drain_until_settled(WTag) ->
+    ensure_started(),
+    drain_until_loop(WTag).
+
+drain_until_loop(WTag) ->
+    receive
+        {tsbeam_promise_settled, WTag, State, Val} ->
+            {State, Val}
+    after 0 ->
+        drain_microtasks(),
+        receive
+            {tsbeam_promise_settled, WTag, State, Val} ->
+                {State, Val}
+        after 0 ->
+            case gen_server:call(?MODULE, {next_action, self()}) of
+                {run_callback, Fun} ->
+                    Fun(),
+                    drain_until_loop(WTag);
+                {wait} ->
+                    receive
+                        {tsbeam_promise_settled, WTag, State, Val} ->
+                            {State, Val};
+                        tsbeam_loop_wake ->
+                            drain_until_loop(WTag)
+                    after 50 ->
+                        drain_until_loop(WTag)
+                    end;
+                done ->
+                    receive
+                        {tsbeam_promise_settled, WTag, State, Val} ->
+                            {State, Val};
+                        tsbeam_loop_wake ->
+                            drain_until_loop(WTag)
+                    after 50 ->
+                        drain_until_loop(WTag)
+                    end
+            end
+        end
     end.
 
 %%====================================================================
@@ -408,17 +451,9 @@ resume_async_pid(Pid, State = #state{running_async = Running, parked_async = Par
         {MRef, Parked1} ->
             State#state{running_async = Running#{Pid => MRef}, parked_async = Parked1};
         error ->
-            case maps:is_key(Pid, Running) of
-                true -> State;
-                false ->
-                    case is_process_alive(Pid) of
-                        true ->
-                            MRef = erlang:monitor(process, Pid),
-                            State#state{running_async = Running#{Pid => MRef}};
-                        false ->
-                            State
-                    end
-            end
+            %% Only parked async_spawn processes transition back to running_async;
+            %% never insert the main process into running_async.
+            State
     end.
 
 remove_async_pid(Pid, Running, Parked, State) ->
