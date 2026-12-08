@@ -856,3 +856,64 @@ tsbeam_gen_server_test() ->
     timer:sleep(20),
     ?assertEqual(false, is_process_alive(Pid)),
     ok = tsbeam_event_loop:drain().
+
+%%====================================================================
+%% 15. Wave 2 Perf Paths: Proto Cache Invalidation, Fast JSON, Fast String
+%%====================================================================
+
+wave2_perf_correctness_test() ->
+    setup(),
+    %% 1. Prototype cache invalidation across 2 levels (Grand -> Parent -> Child)
+    Grand = tsbeam_js:new_object([{<<"val">>, 1}]),
+    Parent = tsbeam_js:new_object_with_proto(Grand),
+    Child = tsbeam_js:new_object_with_proto(Parent),
+    %% Warm proto cache for Child -> Parent -> Grand
+    ?assertEqual(1, tsbeam_js:get_prop(Child, <<"val">>)),
+    ?assertEqual(undefined, tsbeam_js:get_prop(Child, <<"later">>)),
+    %% Mutate Grand after caching
+    tsbeam_js:set_prop(Grand, <<"val">>, 2),
+    tsbeam_js:set_prop(Grand, <<"later">>, <<"added">>),
+    ?assertEqual(2, tsbeam_js:get_prop(Child, <<"val">>)),
+    ?assertEqual(<<"added">>, tsbeam_js:get_prop(Child, <<"later">>)),
+    %% Shadow on Parent, then delete from Parent
+    tsbeam_js:set_prop(Parent, <<"val">>, 3),
+    ?assertEqual(3, tsbeam_js:get_prop(Child, <<"val">>)),
+    tsbeam_js:del_prop(Parent, <<"val">>),
+    ?assertEqual(2, tsbeam_js:get_prop(Child, <<"val">>)),
+    %% Setter-only accessor on prototype must return undefined without crashing
+    tsbeam_js:define_setter(Parent, <<"writeOnly">>, tsbeam_rt:make_fn(fun(_, _) -> undefined end, <<>>, 1, method)),
+    ?assertEqual(undefined, tsbeam_js:get_prop(Child, <<"writeOnly">>)),
+
+    %% 2. Fast JSON.parse & JSON.stringify edge cases
+    Json = tsbeam_rt:get_global(<<"JSON">>),
+    Parsed = tsbeam_rt:call_method(Json, <<"parse">>, [<<"{\"z\":1,\"a\":[10,true,null,\"hi\"],\"z\":2}">>]),
+    ?assertEqual(2, tsbeam_js:get_prop(Parsed, <<"z">>)),
+    ?assertEqual([<<"z">>, <<"a">>], tsbeam_js:own_enumerable_keys(Parsed)),
+    Str = tsbeam_rt:call_method(Json, <<"stringify">>, [Parsed]),
+    ?assertEqual(<<"{\"z\":2,\"a\":[10,true,null,\"hi\"]}">>, Str),
+    %% Trailing garbage rejected
+    ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_rt:call_method(Json, <<"parse">>, [<<"123 extra">>])),
+    %% Integer-index key sorting in fast JSON.stringify
+    NumKeyObj = tsbeam_js:new_object([{<<"b">>, 1}, {<<"2">>, 2}, {<<"0">>, 0}, {<<"a">>, 3}]),
+    ?assertEqual(<<"{\"0\":0,\"2\":2,\"b\":1,\"a\":3}">>, tsbeam_rt:call_method(Json, <<"stringify">>, [NumKeyObj])),
+    %% Custom toJSON, getter, non-enumerable, setter-only
+    CustomObj = tsbeam_js:new_object([{<<"keep">>, 1}, {<<"skip">>, undefined}]),
+    tsbeam_js:define_property(CustomObj, <<"hidden">>, #{value => 99, enumerable => false, writable => true, configurable => true}),
+    tsbeam_js:define_getter(CustomObj, <<"dyn">>, tsbeam_rt:make_fn(fun(_, _) -> 42 end, <<>>, 0, method)),
+    tsbeam_js:define_setter(CustomObj, <<"setOnly">>, tsbeam_rt:make_fn(fun(_, _) -> undefined end, <<>>, 1, method)),
+    ?assertEqual(<<"{\"keep\":1,\"dyn\":42}">>, tsbeam_rt:call_method(Json, <<"stringify">>, [CustomObj])),
+    ToJsonObj = tsbeam_js:new_object([
+        {<<"toJSON">>, tsbeam_rt:make_fn(fun(_, _) -> <<"custom">> end, <<"toJSON">>, 0, method)}
+    ]),
+    ?assertEqual(<<"\"custom\"">>, tsbeam_rt:call_method(Json, <<"stringify">>, [ToJsonObj])),
+
+    %% 3. Fast String methods (ASCII + overlapping lastIndexOf + Unicode)
+    ?assertEqual(1, tsbeam_rt:call_method(<<"aaa">>, <<"lastIndexOf">>, [<<"aa">>, 2])),
+    ?assertEqual(0, tsbeam_rt:call_method(<<"aaa">>, <<"lastIndexOf">>, [<<"aa">>, 0])),
+    ?assertEqual(true, tsbeam_rt:call_method(<<"hello/world">>, <<"startsWith">>, [<<"hello">>])),
+    ?assertEqual(true, tsbeam_rt:call_method(<<"hello/world">>, <<"endsWith">>, [<<"world">>])),
+    ?assertEqual(<<"hello">>, tsbeam_rt:call_method(<<"HELLO">>, <<"toLowerCase">>, [])),
+    ?assertEqual(<<"café"/utf8>>, tsbeam_rt:call_method(<<"CAFÉ"/utf8>>, <<"toLowerCase">>, [])),
+    ?assertEqual(97, tsbeam_rt:call_method(<<"abc">>, <<"charCodeAt">>, [0])),
+    ?assertEqual({ts_num, nan}, tsbeam_rt:call_method(<<"abc">>, <<"charCodeAt">>, [5])),
+    ?assertEqual(<<>>, tsbeam_rt:call_method(<<"abc">>, <<"charAt">>, [-1])).

@@ -9,6 +9,7 @@
     new_object/0,
     new_object/1,
     new_object_with_proto/1,
+    new_object_from_map/2,
     new_array/0,
     new_array/1,
     new_regexp/2,
@@ -132,7 +133,10 @@
     alloc_ref/0,
     get_heap/1,
     put_heap/2,
-    is_array_index/1
+    put_heap_new/2,
+    invalidate_proto_cache/1,
+    is_array_index/1,
+    string_utf16_len/1
 ]).
 
 %%====================================================================
@@ -149,8 +153,23 @@ get_heap(Ref) ->
     end.
 
 put_heap(Ref, Entry) ->
+    invalidate_proto_cache(Ref),
     ets:insert(tsbeam_heap, {Ref, Entry}),
     ok.
+
+put_heap_new(Ref, Entry) ->
+    ets:insert(tsbeam_heap, {Ref, Entry}),
+    ok.
+
+invalidate_proto_cache(Ref) ->
+    case ets:member(tsbeam_cached_protos, Ref) of
+        true ->
+            ets:delete_all_objects(tsbeam_proto_cache),
+            ets:delete_all_objects(tsbeam_cached_protos),
+            ok;
+        false ->
+            ok
+    end.
 
 is_object_like({Tag, _Ref}) when
     Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
@@ -168,23 +187,51 @@ is_object_like(_) ->
 new_object() ->
     new_object_with_proto(default_proto(object)).
 
+%% Single-insert object literal constructor (1 ETS insert instead of 2N+1!)
+new_object([]) ->
+    new_object_with_proto(default_proto(object));
 new_object(Pairs) when is_list(Pairs) ->
-    Obj = new_object(),
-    lists:foreach(
-        fun
-            ({<<"__proto__">>, V}) when V =:= null ->
-                set_proto(Obj, null);
-            ({<<"__proto__">>, V}) ->
-                case is_object_like(V) of
-                    true -> set_proto(Obj, V);
-                    false -> ok
-                end;
-            ({K, V}) ->
-                set_own_data_prop(Obj, to_prop_key(K), V)
-        end,
-        Pairs
-    ),
-    Obj.
+    Proto0 = default_proto(object),
+    {Props, OrderRev, Proto} = build_obj_pairs(Pairs, #{}, [], Proto0),
+    Ref = alloc_ref(),
+    Entry = #{
+        type => obj,
+        props => Props,
+        order => lists:reverse(OrderRev),
+        proto => Proto,
+        extensible => true
+    },
+    put_heap_new(Ref, Entry),
+    {ts_obj, Ref}.
+
+build_obj_pairs([], Props, OrderRev, Proto) ->
+    {Props, OrderRev, Proto};
+build_obj_pairs([{<<"__proto__">>, V} | Rest], Props, OrderRev, Proto) ->
+    NewProto = case V =:= null orelse is_object_like(V) of
+        true -> V;
+        false -> Proto
+    end,
+    build_obj_pairs(Rest, Props, OrderRev, NewProto);
+build_obj_pairs([{K, V} | Rest], Props, OrderRev, Proto) ->
+    PropKey = if is_binary(K) -> K; true -> to_prop_key(K) end,
+    case maps:is_key(PropKey, Props) of
+        true ->
+            build_obj_pairs(Rest, Props#{PropKey => {v, V}}, OrderRev, Proto);
+        false ->
+            build_obj_pairs(Rest, Props#{PropKey => {v, V}}, [PropKey | OrderRev], Proto)
+    end.
+
+new_object_from_map(PropsMap, Order) ->
+    Ref = alloc_ref(),
+    Entry = #{
+        type => obj,
+        props => PropsMap,
+        order => Order,
+        proto => default_proto(object),
+        extensible => true
+    },
+    put_heap_new(Ref, Entry),
+    {ts_obj, Ref}.
 
 new_object_with_proto(Proto) ->
     Ref = alloc_ref(),
@@ -195,12 +242,25 @@ new_object_with_proto(Proto) ->
         proto => Proto,
         extensible => true
     },
-    put_heap(Ref, Entry),
+    put_heap_new(Ref, Entry),
     {ts_obj, Ref}.
 
 new_array() ->
-    new_array([]).
+    Ref = alloc_ref(),
+    Entry = #{
+        type => arr,
+        elems => #{},
+        len => 0,
+        props => #{},
+        order => [],
+        proto => default_proto(array),
+        extensible => true
+    },
+    put_heap_new(Ref, Entry),
+    {ts_arr, Ref}.
 
+new_array([]) ->
+    new_array();
 new_array(Elems) when is_list(Elems) ->
     Ref = alloc_ref(),
     {ElemMap, Len} = list_to_elem_map(Elems, 0, #{}),
@@ -213,7 +273,7 @@ new_array(Elems) when is_list(Elems) ->
         proto => default_proto(array),
         extensible => true
     },
-    put_heap(Ref, Entry),
+    put_heap_new(Ref, Entry),
     {ts_arr, Ref}.
 
 list_to_elem_map([], Idx, Acc) -> {Acc, Idx};
@@ -446,16 +506,6 @@ lookup_own_desc(#{props := Props}, PropKey) ->
         {ok, D} -> desc_map_to_js(normalize_desc(D));
         error -> undefined
     end.
-
-set_own_data_prop(Obj, PropKey, Val) ->
-    Ref = heap_ref(Obj),
-    Entry = #{props := Props, order := Order} = get_heap(Ref),
-    NewOrder = case maps:is_key(PropKey, Props) of
-        true -> Order;
-        false -> Order ++ [PropKey]
-    end,
-    put_heap(Ref, Entry#{props => Props#{PropKey => {v, Val}}, order => NewOrder}),
-    Val.
 
 array_push({ts_arr, Ref} = Arr, Val) ->
     Entry = #{elems := Elems, len := Len} = get_heap(Ref),
@@ -821,8 +871,73 @@ lookup_props_then_proto(#{props := Props} = Entry, PropKey, Recv) ->
 
 lookup_on_proto(undefined, _PropKey, _Recv) -> undefined;
 lookup_on_proto(null, _PropKey, _Recv) -> undefined;
+lookup_on_proto({ts_proxy, _} = Proxy, PropKey, Recv) ->
+    get_prop_with_receiver(Proxy, PropKey, Recv);
+lookup_on_proto({Tag, ProtoRef} = Proto, PropKey, Recv) when Tag =:= ts_obj; Tag =:= ts_fn ->
+    %% O(1) flat prototype property cache (copies 3 words instead of 2,000-word prototype map!)
+    case ets:lookup(tsbeam_proto_cache, {ProtoRef, PropKey}) of
+        [{{ProtoRef, PropKey}, {v, Val}}] ->
+            Val;
+        [{{ProtoRef, PropKey}, miss}] ->
+            undefined;
+        [{{ProtoRef, PropKey}, {get, Getter}}] ->
+            tsbeam_rt:call(Getter, Recv, []);
+        [] ->
+            resolve_and_cache_proto(ProtoRef, Proto, PropKey, Recv)
+    end;
 lookup_on_proto(Proto, PropKey, Recv) ->
     get_prop_with_receiver(Proto, PropKey, Recv).
+
+resolve_and_cache_proto(RootRef, RootProto, PropKey, Recv) ->
+    case walk_proto_chain(RootProto, PropKey, []) of
+        {found_val, Val, VisitedRefs} ->
+            lists:foreach(fun(R) -> ets:insert(tsbeam_cached_protos, {R, true}) end, VisitedRefs),
+            ets:insert(tsbeam_proto_cache, {{RootRef, PropKey}, {v, Val}}),
+            Val;
+        {found_get, Getter, VisitedRefs} ->
+            lists:foreach(fun(R) -> ets:insert(tsbeam_cached_protos, {R, true}) end, VisitedRefs),
+            ets:insert(tsbeam_proto_cache, {{RootRef, PropKey}, {get, Getter}}),
+            tsbeam_rt:call(Getter, Recv, []);
+        {miss, VisitedRefs} ->
+            lists:foreach(fun(R) -> ets:insert(tsbeam_cached_protos, {R, true}) end, VisitedRefs),
+            ets:insert(tsbeam_proto_cache, {{RootRef, PropKey}, miss}),
+            undefined;
+        uncacheable ->
+            get_prop_with_receiver(RootProto, PropKey, Recv)
+    end.
+
+walk_proto_chain(undefined, _PropKey, Visited) ->
+    {miss, Visited};
+walk_proto_chain(null, _PropKey, Visited) ->
+    {miss, Visited};
+walk_proto_chain({Tag, Ref}, PropKey, Visited) when Tag =:= ts_obj; Tag =:= ts_fn ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{props := Props} = Entry}] ->
+            Visited1 = [Ref | Visited],
+            case maps:find(PropKey, Props) of
+                {ok, {v, Val}} ->
+                    {found_val, Val, Visited1};
+                {ok, {desc, #{get := Getter}}} ->
+                    case Getter of
+                        undefined -> {found_val, undefined, Visited1};
+                        _ -> {found_get, Getter, Visited1}
+                    end;
+                {ok, {desc, #{value := Val}}} ->
+                    {found_val, Val, Visited1};
+                {ok, {desc, _}} ->
+                    {found_val, undefined, Visited1};
+                error ->
+                    %% Do not cache lazy .prototype creation on regular functions
+                    case Tag =:= ts_fn andalso PropKey =:= <<"prototype">> of
+                        true -> uncacheable;
+                        false -> walk_proto_chain(maps:get(proto, Entry, undefined), PropKey, Visited1)
+                    end
+            end;
+        [] ->
+            {miss, Visited}
+    end;
+walk_proto_chain(_, _PropKey, _Visited) ->
+    uncacheable.
 
 eval_desc_get({v, Val}, _Recv) -> Val;
 eval_desc_get({desc, #{get := Getter}}, Recv) ->
@@ -842,6 +957,7 @@ set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
         [{Ref, #{props := Props} = Entry}] ->
             case maps:find(Key, Props) of
                 {ok, {v, _}} ->
+                    invalidate_proto_cache(Ref),
                     ets:insert(tsbeam_heap, {Ref, Entry#{props => Props#{Key => {v, Val}}}}),
                     Val;
                 _ ->
@@ -1570,7 +1686,8 @@ create_class_internal(NameBin, CtorFn, SuperClass, Kind) ->
         proto => FnProto,
         extensible => true
     },
-    put_heap(Ref, Entry),
+    put_heap_new(Ref, Entry),
+    tsbeam_rt:register_fn_call(Ref, Kind, {class, CtorFn, SuperClass}),
     ClassObj.
 
 define_method(ClassFn, Key, MethodFn, IsStatic) ->
@@ -2404,18 +2521,49 @@ is_array_index(<<C, _/binary>> = Bin) when C >= $1, C =< $9, byte_size(Bin) =< 1
 is_array_index(_) ->
     false.
 
-%% UTF-16 length (matches JS String.prototype.length, including WTF-8 lone surrogates!)
+%% UTF-16 length (AVX2 NIF fast path -> SWAR 8-byte ASCII fast path -> WTF-8 slow path!)
+string_utf16_len(<<>>) -> 0;
 string_utf16_len(Bin) ->
-    byte_size(wtf8_to_utf16(Bin)) div 2.
+    try tsbeam_nif:utf16_len(Bin)
+    catch _:_ ->
+        case is_ascii_swar(Bin) of
+            true -> byte_size(Bin);
+            false -> byte_size(wtf8_to_utf16(Bin)) div 2
+        end
+    end.
+
+is_ascii_swar(<<W:64/native-unsigned, Rest/binary>>) when (W band 16#8080808080808080) =:= 0 ->
+    is_ascii_swar(Rest);
+is_ascii_swar(<<W:64/native-unsigned, _/binary>>) ->
+    _ = W, false;
+is_ascii_swar(<<B, Rest/binary>>) when B < 128 ->
+    is_ascii_swar(Rest);
+is_ascii_swar(<<>>) ->
+    true;
+is_ascii_swar(_) ->
+    false.
 
 string_char_at(Bin, Idx) ->
-    Utf16 = wtf8_to_utf16(Bin),
-    Len = byte_size(Utf16) div 2,
-    if
-        Idx < 0 orelse Idx >= Len -> undefined;
-        true ->
-            <<_:Idx/unit:16, CodeUnit:16/big-unsigned-integer, _/binary>> = Utf16,
-            utf16_unit_to_wtf8(CodeUnit)
+    try tsbeam_nif:utf16_slice(Bin, Idx, Idx + 1) of
+        <<>> -> undefined;
+        Ch -> Ch
+    catch _:_ ->
+        case is_ascii_swar(Bin) of
+            true ->
+                case Idx >= 0 andalso Idx < byte_size(Bin) of
+                    true -> binary:part(Bin, Idx, 1);
+                    false -> undefined
+                end;
+            false ->
+                Utf16 = wtf8_to_utf16(Bin),
+                Len = byte_size(Utf16) div 2,
+                if
+                    Idx < 0 orelse Idx >= Len -> undefined;
+                    true ->
+                        <<_:Idx/unit:16, CodeUnit:16/big-unsigned-integer, _/binary>> = Utf16,
+                        utf16_unit_to_wtf8(CodeUnit)
+                end
+        end
     end.
 
 wtf8_to_utf16(Bin) ->

@@ -941,14 +941,52 @@ install_json(GlobalObj) ->
 
 json_parse(TextVal, Reviver) ->
     Bin = tsbeam_js:to_string(TextVal),
-    Decoded = try
-        json:decode(Bin)
+    ObjProto = tsbeam_rt:get_state({proto, object}, null),
+    ArrProto = tsbeam_rt:get_state({proto, array}, null),
+    Dec = #{
+        object_start => fun(_Acc) -> {#{}, []} end,
+        object_push => fun(K, V, {P, O}) ->
+            P1 = P#{K => {v, V}},
+            O1 = case maps:is_key(K, P) of true -> O; false -> [K | O] end,
+            {P1, O1}
+        end,
+        object_finish => fun({P, O}, OldAcc) ->
+            Ref = tsbeam_js:alloc_ref(),
+            tsbeam_js:put_heap_new(Ref, #{
+                type => obj,
+                props => P,
+                order => lists:reverse(O),
+                proto => ObjProto,
+                extensible => true
+            }),
+            {{ts_obj, Ref}, OldAcc}
+        end,
+        array_start => fun(_Acc) -> {#{}, 0} end,
+        array_push => fun(V, {E, I}) -> {E#{I => V}, I + 1} end,
+        array_finish => fun({E, Len}, OldAcc) ->
+            Ref = tsbeam_js:alloc_ref(),
+            tsbeam_js:put_heap_new(Ref, #{
+                type => arr,
+                elems => E,
+                len => Len,
+                props => #{},
+                order => [],
+                proto => ArrProto,
+                extensible => true
+            }),
+            {{ts_arr, Ref}, OldAcc}
+        end
+    },
+    JsVal = try
+        case json:decode(Bin, ok, Dec) of
+            {Val, ok, <<>>} -> Val;
+            _ -> erlang:error(trailing_garbage)
+        end
     catch
         _:Reason ->
             Msg = iolist_to_binary(io_lib:format("JSON.parse error: ~p", [Reason])),
             tsbeam_rt:throw_js(new_error(<<"SyntaxError">>, Msg))
     end,
-    JsVal = erl_json_to_js(Decoded),
     case Reviver of
         {ts_fn, _} ->
             Holder = tsbeam_js:new_object([{<<>>, JsVal}]),
@@ -956,17 +994,6 @@ json_parse(TextVal, Reviver) ->
         _ ->
             JsVal
     end.
-
-erl_json_to_js(null) -> null;
-erl_json_to_js(true) -> true;
-erl_json_to_js(false) -> false;
-erl_json_to_js(N) when is_number(N) -> N;
-erl_json_to_js(B) when is_binary(B) -> B;
-erl_json_to_js(L) when is_list(L) ->
-    tsbeam_js:new_array([erl_json_to_js(E) || E <- L]);
-erl_json_to_js(M) when is_map(M) ->
-    Pairs = [{K, erl_json_to_js(V)} || {K, V} <- maps:to_list(M)],
-    tsbeam_js:new_object(Pairs).
 
 json_revive(Holder, Key, Reviver) ->
     Val = tsbeam_js:get_prop(Holder, Key),
@@ -1016,11 +1043,182 @@ json_stringify(Val, Replacer, Space) ->
         {ts_arr, _} -> {list, [tsbeam_js:to_string(K) || K <- tsbeam_js:array_to_list(Replacer)]};
         _ -> none
     end,
-    Holder = tsbeam_js:new_object([{<<>>, Val}]),
-    case json_str_prop(<<>>, Holder, RepSpec, Gap, <<>>, #{}) of
-        omit -> undefined;
-        Bin -> Bin
+    case {RepSpec, Gap} of
+        {none, <<>>} ->
+            ObjProto = tsbeam_rt:get_state({proto, object}, null),
+            ArrProto = tsbeam_rt:get_state({proto, array}, null),
+            Ctx = {ObjProto, ArrProto, proto_has_to_json(ObjProto), proto_has_to_json(ArrProto)},
+            case fast_json_val(<<>>, Val, #{}, Ctx) of
+                omit -> undefined;
+                IOData -> iolist_to_binary(IOData)
+            end;
+        _ ->
+            Holder = tsbeam_js:new_object([{<<>>, Val}]),
+            case json_str_prop(<<>>, Holder, RepSpec, Gap, <<>>, #{}) of
+                omit -> undefined;
+                Bin -> Bin
+            end
     end.
+
+proto_has_to_json(null) -> false;
+proto_has_to_json(undefined) -> false;
+proto_has_to_json(Proto) -> tsbeam_js:get_prop(Proto, <<"toJSON">>) =/= undefined.
+
+key_to_bin({idx, I}) -> integer_to_binary(I);
+key_to_bin(B) when is_binary(B) -> B.
+
+has_digit_key([]) -> false;
+has_digit_key([<<C, _/binary>> | _]) when C >= $0, C =< $9 -> true;
+has_digit_key([_ | T]) -> has_digit_key(T).
+
+fast_json_val(_Key, undefined, _Seen, _Ctx) -> omit;
+fast_json_val(_Key, {ts_fn, _}, _Seen, _Ctx) -> omit;
+fast_json_val(_Key, {ts_sym, _, _}, _Seen, _Ctx) -> omit;
+fast_json_val(_Key, {ts_bigint, _}, _Seen, _Ctx) ->
+    tsbeam_rt:throw_js(new_error(<<"TypeError">>, <<"Do not know how to serialize a BigInt">>));
+fast_json_val(_Key, null, _Seen, _Ctx) -> <<"null">>;
+fast_json_val(_Key, true, _Seen, _Ctx) -> <<"true">>;
+fast_json_val(_Key, false, _Seen, _Ctx) -> <<"false">>;
+fast_json_val(_Key, {ts_num, _}, _Seen, _Ctx) -> <<"null">>;
+fast_json_val(_Key, I, _Seen, _Ctx) when is_integer(I) -> integer_to_binary(I);
+fast_json_val(_Key, F, _Seen, _Ctx) when is_float(F) -> tsbeam_js:format_number(F);
+fast_json_val(_Key, S, _Seen, _Ctx) when is_binary(S) -> json:encode(S);
+fast_json_val(_Key, {ts_otp_atom, A}, _Seen, _Ctx) -> json:encode(atom_to_binary(A, utf8));
+fast_json_val(Key, {ts_arr, Ref} = Arr, Seen, {_ObjProto, ArrProto, _ObjHas, ArrHas} = Ctx) ->
+    Entry = #{elems := Elems, len := Len, props := Props, proto := Proto} = tsbeam_js:get_heap(Ref),
+    MaybeToJson = ArrHas orelse maps:is_key(<<"toJSON">>, Props) orelse (Proto =/= ArrProto andalso Proto =/= null),
+    case MaybeToJson of
+        true ->
+            case tsbeam_js:get_prop(Arr, <<"toJSON">>) of
+                {ts_fn, _} = ToJson ->
+                    NewVal = tsbeam_rt:call(ToJson, Arr, [key_to_bin(Key)]),
+                    json_str_val(NewVal, none, <<>>, <<>>, Seen);
+                _ ->
+                    fast_json_arr(Ref, Arr, Elems, Len, Seen, Ctx)
+            end;
+        false ->
+            _ = Entry,
+            fast_json_arr(Ref, Arr, Elems, Len, Seen, Ctx)
+    end;
+fast_json_val(Key, {ts_obj, Ref} = Obj, Seen, {ObjProto, _ArrProto, ObjHas, _ArrHas} = Ctx) ->
+    Entry = #{props := Props, order := Order, proto := Proto} = tsbeam_js:get_heap(Ref),
+    case maps:is_key(primitive_value, Entry) of
+        true ->
+            json_str_prop_direct(key_to_bin(Key), Obj, Seen);
+        false ->
+            MaybeToJson = ObjHas orelse maps:is_key(<<"toJSON">>, Props) orelse (Proto =/= ObjProto andalso Proto =/= null),
+            case MaybeToJson of
+                true ->
+                    case tsbeam_js:get_prop(Obj, <<"toJSON">>) of
+                        {ts_fn, _} = ToJson ->
+                            NewVal = tsbeam_rt:call(ToJson, Obj, [key_to_bin(Key)]),
+                            json_str_val(NewVal, none, <<>>, <<>>, Seen);
+                        _ ->
+                            fast_json_obj(Ref, Obj, Props, Order, Seen, Ctx)
+                    end;
+                false ->
+                    fast_json_obj(Ref, Obj, Props, Order, Seen, Ctx)
+            end
+    end;
+fast_json_val(Key, Obj, Seen, _Ctx) ->
+    case tsbeam_js:is_object_like(Obj) of
+        true -> json_str_prop_direct(key_to_bin(Key), Obj, Seen);
+        false -> omit
+    end.
+
+json_str_prop_direct(KeyBin, Obj, Seen) ->
+    Val1 = case tsbeam_js:get_prop(Obj, <<"toJSON">>) of
+        {ts_fn, _} = ToJson -> tsbeam_rt:call(ToJson, Obj, [KeyBin]);
+        _ -> Obj
+    end,
+    json_str_val(Val1, none, <<>>, <<>>, Seen).
+
+fast_json_arr(Ref, _Arr, _Elems, 0, Seen, _Ctx) ->
+    check_cycle(Ref, Seen),
+    <<"[]">>;
+fast_json_arr(Ref, Arr, Elems, Len, Seen, Ctx) ->
+    check_cycle(Ref, Seen),
+    Seen1 = Seen#{Ref => true},
+    [<<$[>>, fast_json_arr_loop(0, Len, Elems, Arr, Seen1, Ctx, []), <<$]>>].
+
+fast_json_arr_loop(I, Len, _Elems, _Arr, _Seen, _Ctx, Acc) when I >= Len ->
+    lists:reverse(Acc);
+fast_json_arr_loop(I, Len, Elems, Arr, Seen, Ctx, Acc) ->
+    E = case maps:find(I, Elems) of
+        {ok, V} -> V;
+        error -> tsbeam_js:get_prop(Arr, I)
+    end,
+    Enc = case fast_json_val({idx, I}, E, Seen, Ctx) of
+        omit -> <<"null">>;
+        IO -> IO
+    end,
+    Acc1 = case Acc of
+        [] -> [Enc];
+        _ -> [[<<$,>>, Enc] | Acc]
+    end,
+    fast_json_arr_loop(I + 1, Len, Elems, Arr, Seen, Ctx, Acc1).
+
+fast_json_obj(Ref, Obj, Props, Order, Seen, Ctx) ->
+    check_cycle(Ref, Seen),
+    Seen1 = Seen#{Ref => true},
+    Keys = case has_digit_key(Order) of
+        false -> Order;
+        true -> tsbeam_js:own_enumerable_keys(Obj)
+    end,
+    fast_json_obj_pairs(Keys, Props, Obj, Seen1, Ctx, []).
+
+fast_json_obj_pairs([], _Props, _Obj, _Seen, _Ctx, []) ->
+    <<"{}">>;
+fast_json_obj_pairs([], _Props, _Obj, _Seen, _Ctx, Acc) ->
+    [<<${>>, lists:reverse(Acc), <<$}>>];
+fast_json_obj_pairs([K | Rest], Props, Obj, Seen, Ctx, Acc) when is_binary(K) ->
+    case maps:find(K, Props) of
+        {ok, {v, V}} ->
+            case fast_json_val(K, V, Seen, Ctx) of
+                omit ->
+                    fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, Acc);
+                EncV ->
+                    Entry = case Acc of
+                        [] -> [json:encode(K), <<$:>>, EncV];
+                        _ -> [<<$,>>, json:encode(K), <<$:>>, EncV]
+                    end,
+                    fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, [Entry | Acc])
+            end;
+        {ok, {desc, #{enumerable := false}}} ->
+            fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, Acc);
+        {ok, {desc, #{value := V}}} ->
+            case fast_json_val(K, V, Seen, Ctx) of
+                omit ->
+                    fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, Acc);
+                EncV ->
+                    Entry = case Acc of
+                        [] -> [json:encode(K), <<$:>>, EncV];
+                        _ -> [<<$,>>, json:encode(K), <<$:>>, EncV]
+                    end,
+                    fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, [Entry | Acc])
+            end;
+        {ok, {desc, #{get := G}}} ->
+            V = case G of
+                {ts_fn, _} -> tsbeam_rt:call(G, Obj, []);
+                _ -> undefined
+            end,
+            case fast_json_val(K, V, Seen, Ctx) of
+                omit ->
+                    fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, Acc);
+                EncV ->
+                    Entry = case Acc of
+                        [] -> [json:encode(K), <<$:>>, EncV];
+                        _ -> [<<$,>>, json:encode(K), <<$:>>, EncV]
+                    end,
+                    fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, [Entry | Acc])
+            end;
+        {ok, {desc, _}} ->
+            fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, Acc);
+        error ->
+            fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, Acc)
+    end;
+fast_json_obj_pairs([_Sym | Rest], Props, Obj, Seen, Ctx, Acc) ->
+    fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, Acc).
 
 json_str_prop(Key, Holder, RepSpec, Gap, Indent, Seen) ->
     Val0 = tsbeam_js:get_prop(Holder, Key),

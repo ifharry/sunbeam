@@ -107,6 +107,7 @@
     get_state/1,
     get_state/2,
     put_state/2,
+    register_fn_call/3,
     capture_als/0,
     install_als/1,
     with_als/2
@@ -147,6 +148,9 @@ reset() ->
     ets:delete_all_objects(tsbeam_heap),
     ets:delete_all_objects(tsbeam_modules),
     ets:delete_all_objects(tsbeam_state),
+    ets:delete_all_objects(tsbeam_fn_call),
+    ets:delete_all_objects(tsbeam_proto_cache),
+    ets:delete_all_objects(tsbeam_cached_protos),
     lists:foreach(
         fun
             ({{tsbeam_pt, _} = K, _}) -> persistent_term:erase(K);
@@ -180,6 +184,9 @@ ets_owner_loop(Caller, Tag) ->
             _ = ets:new(tsbeam_heap, Opts),
             _ = ets:new(tsbeam_modules, Opts),
             _ = ets:new(tsbeam_state, Opts),
+            _ = ets:new(tsbeam_fn_call, Opts),
+            _ = ets:new(tsbeam_proto_cache, Opts),
+            _ = ets:new(tsbeam_cached_protos, Opts),
             Caller ! {ets_ready, Tag},
             ets_owner_wait()
     catch
@@ -238,6 +245,10 @@ put_state({proto, _} = Key, Val) ->
     ok;
 put_state(Key, Val) ->
     ets:insert(tsbeam_state, {Key, Val}),
+    ok.
+
+register_fn_call(Ref, Kind, CallSpec) ->
+    ets:insert(tsbeam_fn_call, {Ref, Kind, CallSpec}),
     ok.
 
 capture_als() ->
@@ -852,13 +863,14 @@ make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
         extensible => true
     },
     ets:insert(tsbeam_heap, {Ref, Entry}),
+    ets:insert(tsbeam_fn_call, {Ref, Kind, CallSpec}),
     {ts_fn, Ref}.
 
 call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{kind := arrow, call := {fun2, BeamFun2}}}] ->
+    case ets:lookup(tsbeam_fn_call, Ref) of
+        [{Ref, arrow, {fun2, BeamFun2}}] ->
             BeamFun2(ThisVal, ArgsList);
-        [{Ref, #{kind := method, call := {native, NativeFun}}}] ->
+        [{Ref, method, {native, NativeFun}}] ->
             case get(tsbeam_new_target) of
                 undefined -> NativeFun(ThisVal, ArgsList);
                 PrevNT ->
@@ -867,7 +879,7 @@ call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
                     after put(tsbeam_new_target, PrevNT)
                     end
             end;
-        [{Ref, #{kind := regular, call := {fun2, BeamFun2}}}] ->
+        [{Ref, regular, {fun2, BeamFun2}}] ->
             case get(tsbeam_new_target) of
                 undefined -> BeamFun2(ThisVal, ArgsList);
                 PrevNT ->
@@ -876,10 +888,22 @@ call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
                     after put(tsbeam_new_target, PrevNT)
                     end
             end;
-        [{Ref, Entry}] ->
-            invoke_entry(Entry, ThisVal, ArgsList, false);
+        [{Ref, method, {fun2, BeamFun2}}] ->
+            case get(tsbeam_new_target) of
+                undefined -> BeamFun2(ThisVal, ArgsList);
+                PrevNT ->
+                    erase(tsbeam_new_target),
+                    try BeamFun2(ThisVal, ArgsList)
+                    after put(tsbeam_new_target, PrevNT)
+                    end
+            end;
+        [{Ref, Kind, CallSpec}] ->
+            invoke_entry(#{kind => Kind, call => CallSpec}, ThisVal, ArgsList, false);
         [] ->
-            throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, Entry}] -> invoke_entry(Entry, ThisVal, ArgsList, false);
+                [] -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
     end;
 call({ts_proxy, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
     case ets:lookup(tsbeam_heap, Ref) of

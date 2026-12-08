@@ -1163,17 +1163,17 @@ install_string(GlobalObj, StrProto) ->
     def_fn(StrProto, <<"charAt">>, 1, fun(This, Args) ->
         S = tsbeam_js:to_string(This),
         Idx = trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
-        utf16_slice(S, Idx, Idx + 1)
+        if Idx < 0 -> <<>>;
+           true -> utf16_slice(S, Idx, Idx + 1)
+        end
     end),
     def_fn(StrProto, <<"charCodeAt">>, 1, fun(This, Args) ->
         S = tsbeam_js:to_string(This),
         Idx = trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
-        U16 = wtf8_to_utf16(S),
-        Len = byte_size(U16) div 2,
-        if Idx < 0 orelse Idx >= Len -> {ts_num, nan};
+        if Idx < 0 ->
+               {ts_num, nan};
            true ->
-               <<_:Idx/unit:16, CU:16/big-unsigned-integer, _/binary>> = U16,
-               CU
+               utf16_char_code_at(S, Idx)
         end
     end),
     def_fn(StrProto, <<"codePointAt">>, 1, fun(This, Args) ->
@@ -1240,10 +1240,10 @@ install_string(GlobalObj, StrProto) ->
         )
     end),
     def_fn(StrProto, <<"toLowerCase">>, 0, fun(This, _) ->
-        string:lowercase(tsbeam_js:to_string(This))
+        fast_lowercase(tsbeam_js:to_string(This))
     end),
     def_fn(StrProto, <<"toLocaleLowerCase">>, 0, fun(This, _) ->
-        string:lowercase(tsbeam_js:to_string(This))
+        fast_lowercase(tsbeam_js:to_string(This))
     end),
     def_fn(StrProto, <<"toUpperCase">>, 0, fun(This, _) ->
         string:uppercase(tsbeam_js:to_string(This))
@@ -1304,27 +1304,48 @@ install_string(GlobalObj, StrProto) ->
     def_fn(StrProto, <<"startsWith">>, 1, fun(This, Args) ->
         S = tsbeam_js:to_string(This),
         Needle = tsbeam_js:to_string(arg(Args, 0)),
-        Pos = max(0, trunc(tsbeam_js:to_number_raw(arg(Args, 1, 0)))),
-        Sub = utf16_slice(S, Pos, utf16_len(S)),
         NLen = byte_size(Needle),
-        case Sub of
-            <<Needle:NLen/binary, _/binary>> -> true;
-            _ -> false
+        case arg(Args, 1) of
+            undefined ->
+                case S of
+                    <<Needle:NLen/binary, _/binary>> -> true;
+                    _ -> false
+                end;
+            PosArg ->
+                Pos = max(0, trunc(tsbeam_js:to_number_raw(PosArg))),
+                case Pos of
+                    0 ->
+                        case S of
+                            <<Needle:NLen/binary, _/binary>> -> true;
+                            _ -> false
+                        end;
+                    _ ->
+                        Sub = utf16_slice(S, Pos, utf16_len(S)),
+                        case Sub of
+                            <<Needle:NLen/binary, _/binary>> -> true;
+                            _ -> false
+                        end
+                end
         end
     end),
     def_fn(StrProto, <<"endsWith">>, 1, fun(This, Args) ->
         S = tsbeam_js:to_string(This),
         Needle = tsbeam_js:to_string(arg(Args, 0)),
-        Len = utf16_len(S),
-        EndPos = case arg(Args, 1) of
-            undefined -> Len;
-            V -> max(0, min(Len, trunc(tsbeam_js:to_number_raw(V))))
-        end,
-        Sub = utf16_slice(S, 0, EndPos),
         NLen = byte_size(Needle),
-        SLen = byte_size(Sub),
-        if NLen > SLen -> false;
-           true -> binary:part(Sub, SLen - NLen, NLen) =:= Needle
+        case arg(Args, 1) of
+            undefined ->
+                SLen = byte_size(S),
+                if NLen > SLen -> false;
+                   true -> binary:part(S, SLen - NLen, NLen) =:= Needle
+                end;
+            V ->
+                Len = utf16_len(S),
+                EndPos = max(0, min(Len, trunc(tsbeam_js:to_number_raw(V)))),
+                Sub = utf16_slice(S, 0, EndPos),
+                SLen = byte_size(Sub),
+                if NLen > SLen -> false;
+                   true -> binary:part(Sub, SLen - NLen, NLen) =:= Needle
+                end
         end
     end),
     def_fn(StrProto, <<"split">>, 2, fun(This, Args) ->
@@ -1412,17 +1433,87 @@ wtf8_to_utf16_slow(<<B, Rest/binary>>, Acc) ->
     wtf8_to_utf16_slow(Rest, [<<B:16/big>> | Acc]).
 
 utf16_len(Bin) ->
-    byte_size(wtf8_to_utf16(Bin)) div 2.
+    tsbeam_js:string_utf16_len(Bin).
+
+utf16_char_code_at(Bin, Idx) ->
+    try tsbeam_nif:utf16_char_code_at(Bin, Idx) of
+        undefined -> {ts_num, nan};
+        CU -> CU
+    catch
+        error:_ ->
+            case is_ascii_bin(Bin) of
+                true ->
+                    if Idx >= byte_size(Bin) -> {ts_num, nan};
+                       true -> binary:at(Bin, Idx)
+                    end;
+                false ->
+                    U16 = wtf8_to_utf16(Bin),
+                    Len = byte_size(U16) div 2,
+                    if Idx >= Len -> {ts_num, nan};
+                       true ->
+                           <<_:Idx/unit:16, CU:16/big-unsigned-integer, _/binary>> = U16,
+                           CU
+                    end
+            end
+    end.
 
 utf16_slice(Bin, Start, End) ->
-    U16 = wtf8_to_utf16(Bin),
-    Len = byte_size(U16) div 2,
-    S = max(0, min(Len, Start)),
-    E = max(S, min(Len, End)),
-    Count = E - S,
-    Slice16 = binary:part(U16, S * 2, Count * 2),
-    Units = [U || <<U:16/big-unsigned-integer>> <= Slice16],
-    encode_utf16_units_wtf8(Units, []).
+    try tsbeam_nif:utf16_slice(Bin, Start, End)
+    catch
+        error:_ ->
+            case is_ascii_bin(Bin) of
+                true ->
+                    Len = byte_size(Bin),
+                    S = max(0, min(Len, Start)),
+                    E = max(S, min(Len, End)),
+                    if S =:= 0, E =:= Len -> Bin;
+                       true -> binary:part(Bin, S, E - S)
+                    end;
+                false ->
+                    U16 = wtf8_to_utf16(Bin),
+                    Len = byte_size(U16) div 2,
+                    S = max(0, min(Len, Start)),
+                    E = max(S, min(Len, End)),
+                    Count = E - S,
+                    Slice16 = binary:part(U16, S * 2, Count * 2),
+                    Units = [U || <<U:16/big-unsigned-integer>> <= Slice16],
+                    encode_utf16_units_wtf8(Units, [])
+            end
+    end.
+
+fast_lowercase(Bin) ->
+    try
+        case tsbeam_nif:is_ascii(Bin) of
+            true -> tsbeam_nif:ascii_lowercase(Bin);
+            false -> string:lowercase(Bin)
+        end
+    catch
+        error:_ -> string:lowercase(Bin)
+    end.
+
+fast_ascii_lowercase(Bin) ->
+    try tsbeam_nif:ascii_lowercase(Bin)
+    catch
+        error:_ -> string:lowercase(Bin)
+    end.
+
+is_ascii_bin(Bin) ->
+    try tsbeam_nif:is_ascii(Bin)
+    catch
+        error:_ -> is_ascii_swar(Bin)
+    end.
+
+is_ascii_swar(<<W:64/unsigned-integer, Rest/binary>>) ->
+    case (W band 16#8080808080808080) of
+        0 -> is_ascii_swar(Rest);
+        _ -> false
+    end;
+is_ascii_swar(<<B, Rest/binary>>) when B < 128 ->
+    is_ascii_swar(Rest);
+is_ascii_swar(<<>>) ->
+    true;
+is_ascii_swar(_) ->
+    false.
 
 str_pad(S, TargetLenArg, PadArg, Side) ->
     TargetLen = trunc(tsbeam_js:to_number_raw(TargetLenArg)),
@@ -1449,12 +1540,24 @@ str_pad(S, TargetLenArg, PadArg, Side) ->
 str_index_of(S, <<>>, From) ->
     min(From, utf16_len(S));
 str_index_of(S, Needle, From) ->
-    U16S = wtf8_to_utf16(S),
-    U16N = wtf8_to_utf16(Needle),
-    Len = byte_size(U16S) div 2,
-    if From > Len -> -1;
-       true ->
-           find_u16_aligned(U16S, U16N, From * 2)
+    case is_ascii_bin(S) andalso is_ascii_bin(Needle) of
+        true ->
+            Size = byte_size(S),
+            if From > Size -> -1;
+               true ->
+                   case binary:match(S, Needle, [{scope, {From, Size - From}}]) of
+                       nomatch -> -1;
+                       {Pos, _} -> Pos
+                   end
+            end;
+        false ->
+            U16S = wtf8_to_utf16(S),
+            U16N = wtf8_to_utf16(Needle),
+            Len = byte_size(U16S) div 2,
+            if From > Len -> -1;
+               true ->
+                   find_u16_aligned(U16S, U16N, From * 2)
+            end
     end.
 
 find_u16_aligned(U16S, U16N, ByteOff) ->
@@ -1472,12 +1575,32 @@ find_u16_aligned(U16S, U16N, ByteOff) ->
 str_last_index_of(S, <<>>, From) ->
     min(From, utf16_len(S));
 str_last_index_of(S, Needle, From) ->
-    U16S = wtf8_to_utf16(S),
-    U16N = wtf8_to_utf16(Needle),
-    Matches = [Pos div 2 || {Pos, _} <- binary:matches(U16S, U16N), (Pos rem 2) =:= 0, (Pos div 2) =< From],
-    case Matches of
-        [] -> -1;
-        _ -> lists:last(Matches)
+    case is_ascii_bin(S) andalso is_ascii_bin(Needle) of
+        true ->
+            Size = byte_size(S),
+            NLen = byte_size(Needle),
+            MaxPos = min(From, Size - NLen),
+            if MaxPos < 0 -> -1;
+               true -> find_last_bin_match(S, Needle, 0, Size, MaxPos, -1)
+            end;
+        false ->
+            U16S = wtf8_to_utf16(S),
+            U16N = wtf8_to_utf16(Needle),
+            Matches = [Pos div 2 || {Pos, _} <- binary:matches(U16S, U16N), (Pos rem 2) =:= 0, (Pos div 2) =< From],
+            case Matches of
+                [] -> -1;
+                _ -> lists:last(Matches)
+            end
+    end.
+
+find_last_bin_match(_S, _Needle, Start, _Size, MaxPos, Best) when Start > MaxPos ->
+    Best;
+find_last_bin_match(S, Needle, Start, Size, MaxPos, Best) ->
+    case binary:match(S, Needle, [{scope, {Start, Size - Start}}]) of
+        nomatch -> Best;
+        {Pos, _} when Pos =< MaxPos ->
+            find_last_bin_match(S, Needle, Pos + 1, Size, MaxPos, Pos);
+        _ -> Best
     end.
 
 str_split(S, undefined, _) ->
@@ -1624,16 +1747,16 @@ install_number(GlobalObj, NumProto) ->
 num_to_radix({ts_num, _} = N, _Radix) -> tsbeam_js:format_number(N);
 num_to_radix(N, 10) -> tsbeam_js:format_number(N);
 num_to_radix(I, Radix) when is_integer(I) ->
-    string:lowercase(integer_to_binary(I, Radix));
+    fast_ascii_lowercase(integer_to_binary(I, Radix));
 num_to_radix(F, Radix) when is_float(F) ->
     case trunc(F) of
-        I when I == F -> string:lowercase(integer_to_binary(I, Radix));
+        I when I == F -> fast_ascii_lowercase(integer_to_binary(I, Radix));
         _ ->
             Sign = if F < 0 -> <<"-">>; true -> <<>> end,
             AbsF = abs(F),
             IntPart = trunc(AbsF),
             FracPart = AbsF - IntPart,
-            IntBin = string:lowercase(integer_to_binary(IntPart, Radix)),
+            IntBin = fast_ascii_lowercase(integer_to_binary(IntPart, Radix)),
             FracBin = frac_to_radix(FracPart, Radix, 16, []),
             <<Sign/binary, IntBin/binary, ".", FracBin/binary>>
     end.
