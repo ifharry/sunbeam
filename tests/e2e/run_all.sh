@@ -377,7 +377,7 @@ done
 echo "  All key OTP 29 modules verified in generated .d.ts!"
 
 echo ""
-echo "[6/8] Verifying Bun-like CLI UX (init + shorthand execution), docs-site, and hygiene..."
+echo "[6/8] Verifying Bun-like CLI UX (init, shorthand, add/remove), docs-site, and hygiene..."
 INIT_DIR="$TMP_E2E/starter_app"
 "$TSBEAM" init "$INIT_DIR"
 test -f "$INIT_DIR/package.json"
@@ -386,6 +386,9 @@ test -f "$INIT_DIR/tsbeam.d.ts"
 test -f "$INIT_DIR/src/index.ts"
 echo "  [shorthand] $TSBEAM $INIT_DIR/src/index.ts"
 "$TSBEAM" "$INIT_DIR/src/index.ts"
+
+echo "  [add/remove] tsbeam add / remove in starter_app"
+(cd "$INIT_DIR" && "$TSBEAM" add is-number && grep -q '"is-number"' package.json && "$TSBEAM" remove is-number && ! grep -q '"is-number"' package.json)
 
 # Hygiene: verify ZERO legacy GenServer wrapper references remain anywhere in git
 LEGACY_MOD="tsbeam_gen""_server"

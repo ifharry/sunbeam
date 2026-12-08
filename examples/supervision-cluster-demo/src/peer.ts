@@ -2,6 +2,7 @@ import process from "node:process";
 import { GenServer, Supervisor, Cluster } from "tsbeam";
 
 const prefix = process.argv[2] || "sup_demo_";
+let supRef: ReturnType<typeof Supervisor.startLink> | null = null;
 const keepalive = setInterval(() => {}, 1000);
 
 const PeerWorker: GenServer<number> = {
@@ -18,6 +19,11 @@ const PeerWorker: GenServer<number> = {
     }
     if (msg.type === "shutdown") {
       clearInterval(keepalive);
+      setTimeout(() => {
+        if (supRef && supRef.alive()) {
+          supRef.stop();
+        }
+      }, 20);
       return { stop: "normal", reply: "bye", state };
     }
     return { reply: { error: "unknown" }, state };
@@ -38,6 +44,7 @@ const sup = Supervisor.startLink({
     }),
   ],
 });
+supRef = sup;
 
 const peerRef = GenServer.whereis("peer_counter");
 if (!sup.alive() || !peerRef) {
