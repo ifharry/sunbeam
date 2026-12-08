@@ -2523,10 +2523,16 @@ install_binary_data(GlobalObj) ->
     tsbeam_rt:put_state({proto, array_buffer}, ABProto),
     def_const(ABProto, TagSym, <<"ArrayBuffer">>),
     def_fn(ABProto, <<"slice">>, 2, fun({ts_buf, Ref}, Args) ->
-        #{bin := Bin, byte_offset := Off, byte_length := BLen} = tsbeam_js:get_heap(Ref),
+        Entry = #{byte_offset := Off, byte_length := BLen} = tsbeam_js:get_heap(Ref),
         S = resolve_slice_idx(arg(Args, 0, 0), BLen),
         E = resolve_slice_idx(arg(Args, 1, BLen), BLen),
-        Sub = if S >= E -> <<>>; true -> binary:part(Bin, Off + S, E - S) end,
+        Sub = if S >= E -> <<>>;
+                 true ->
+                     case Entry of
+                         #{mutbuf := Res} -> tsbeam_nif:mutbuf_to_bin(Res, Off + S, E - S);
+                         #{bin := Bin} -> binary:part(Bin, Off + S, E - S)
+                     end
+              end,
         buf_new(Sub, array_buffer)
     end),
     ABCtor = tsbeam_rt:make_native_ctor(fun(_This, Args) ->
@@ -2554,10 +2560,16 @@ install_binary_data(GlobalObj) ->
     tsbeam_rt:put_state({proto, shared_array_buffer}, SABProto),
     def_const(SABProto, TagSym, <<"SharedArrayBuffer">>),
     def_fn(SABProto, <<"slice">>, 2, fun({ts_buf, Ref}, Args) ->
-        #{bin := Bin, byte_offset := Off, byte_length := BLen} = tsbeam_js:get_heap(Ref),
+        Entry = #{byte_offset := Off, byte_length := BLen} = tsbeam_js:get_heap(Ref),
         S = resolve_slice_idx(arg(Args, 0, 0), BLen),
         E = resolve_slice_idx(arg(Args, 1, BLen), BLen),
-        Sub = if S >= E -> <<>>; true -> binary:part(Bin, Off + S, E - S) end,
+        Sub = if S >= E -> <<>>;
+                 true ->
+                     case Entry of
+                         #{mutbuf := Res} -> tsbeam_nif:mutbuf_to_bin(Res, Off + S, E - S);
+                         #{bin := Bin} -> binary:part(Bin, Off + S, E - S)
+                     end
+              end,
         buf_new(Sub, shared_array_buffer)
     end),
     SABCtor = tsbeam_rt:make_native_ctor(fun(_This, Args) ->
@@ -2574,19 +2586,23 @@ install_binary_data(GlobalObj) ->
     def_const(DVProto, TagSym, <<"DataView">>),
     DVCtor = tsbeam_rt:make_native_ctor(fun(_This, Args) ->
         {ts_buf, BRef} = arg(Args, 0),
-        #{bin := Bin, byte_length := BLen} = tsbeam_js:get_heap(BRef),
+        BEntry = #{byte_length := BLen} = tsbeam_js:get_heap(BRef),
         Off = max(0, trunc(tsbeam_js:to_number_raw(arg(Args, 1, 0)))),
         Len = case arg(Args, 2) of
             undefined -> BLen - Off;
             L -> trunc(tsbeam_js:to_number_raw(L))
         end,
         Ref = tsbeam_js:alloc_ref(),
-        Entry = #{
-            type => buf, kind => data_view, bin => Bin,
+        BaseEntry = #{
+            type => buf, kind => data_view,
             byte_offset => Off, byte_length => Len, underlying => BRef,
             props => #{}, order => [], proto => DVProto, extensible => true
         },
-        tsbeam_js:put_heap(Ref, Entry),
+        Entry = case BEntry of
+            #{mutbuf := Res} -> BaseEntry#{mutbuf => Res};
+            #{bin := Bin} -> BaseEntry#{bin => Bin}
+        end,
+        tsbeam_js:put_heap_new(Ref, Entry),
         {ts_buf, Ref}
     end, <<"DataView">>, 1),
     def_const(DVCtor, <<"prototype">>, DVProto),
