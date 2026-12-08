@@ -409,6 +409,97 @@ strip_vt_and_utf8_test() ->
     %% Truncated valid 3-byte prefix followed by ASCII 'x' -> single U+FFFD + 'x'
     ?assertEqual(<<Rep/binary, "x">>, tsbeam_nif:utf8_valid_replace(<<16#E2, 16#82, "x">>)).
 
+utf16_and_ascii_test() ->
+    %% is_ascii & utf16_len
+    ?assertEqual(true, tsbeam_nif:is_ascii(<<"hello world 0123456789!@#$%^&*()">>)),
+    ?assertEqual(false, tsbeam_nif:is_ascii(<<"hello 世界"/utf8>>)),
+    ?assertEqual(0, tsbeam_nif:utf16_len(<<>>)),
+    ?assertEqual(32, tsbeam_nif:utf16_len(<<"01234567890123456789012345678901">>)),
+    %% "a" (1) + "世" (1) + "🚀" (2) + "b" (1) = 5 UTF-16 code units
+    Uni = <<"a世🚀b"/utf8>>,
+    ?assertEqual(5, tsbeam_nif:utf16_len(Uni)),
+    %% Lone WTF-8 surrogate counts as 1 UTF-16 code unit
+    ?assertEqual(2, tsbeam_nif:utf16_len(<<"a", 16#ED, 16#A0, 16#80>>)),
+
+    %% ascii_lowercase
+    ?assertEqual(<<"content-type">>, tsbeam_nif:ascii_lowercase(<<"Content-Type">>)),
+    ?assertEqual(<<"already-lower-0123456789-abcdefghijklmnopqrstuvwxyz">>,
+                 tsbeam_nif:ascii_lowercase(<<"already-lower-0123456789-abcdefghijklmnopqrstuvwxyz">>)),
+    ?assertEqual(<<"x-custom-header-with-long-ascii-name-0123456789">>,
+                 tsbeam_nif:ascii_lowercase(<<"X-CUSTOM-HEADER-WITH-LONG-ASCII-NAME-0123456789">>)),
+
+    %% utf16_char_code_at
+    ?assertEqual($a, tsbeam_nif:utf16_char_code_at(Uni, 0)),
+    ?assertEqual(16#4E16, tsbeam_nif:utf16_char_code_at(Uni, 1)),
+    ?assertEqual(16#D83D, tsbeam_nif:utf16_char_code_at(Uni, 2)),
+    ?assertEqual(16#DE80, tsbeam_nif:utf16_char_code_at(Uni, 3)),
+    ?assertEqual($b, tsbeam_nif:utf16_char_code_at(Uni, 4)),
+    ?assertEqual(undefined, tsbeam_nif:utf16_char_code_at(Uni, 5)),
+    ?assertEqual(undefined, tsbeam_nif:utf16_char_code_at(Uni, -1)),
+
+    %% utf16_slice
+    ?assertEqual(<<"llo">>, tsbeam_nif:utf16_slice(<<"hello world">>, 2, 5)),
+    ?assertEqual(<<"世🚀"/utf8>>, tsbeam_nif:utf16_slice(Uni, 1, 4)),
+    ?assertEqual(<<"🚀b"/utf8>>, tsbeam_nif:utf16_slice(Uni, 2, 10)).
+
+sqlite_native_test() ->
+    ?assertEqual(true, tsbeam_nif:sqlite_available()),
+    {ok, Db} = tsbeam_nif:sqlite_open(<<":memory:">>),
+    ok = tsbeam_nif:sqlite_exec(Db, <<
+        "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, score REAL, raw BLOB, note TEXT);"
+    >>),
+
+    {ok, Ins} = tsbeam_nif:sqlite_prepare(Db, <<"INSERT INTO users (name, score, raw, note) VALUES (?, ?, ?, ?)">>),
+    ?assertEqual({ok, 1, 1}, tsbeam_nif:sqlite_run(Ins, [<<"Alice">>, 95.5, {blob, <<1,2,3>>}, null])),
+    ?assertEqual({ok, 1, 2}, tsbeam_nif:sqlite_run(Ins, [<<"Bob">>, 80, {blob, <<>>}, <<"ok">>])),
+
+    {ok, GetByName} = tsbeam_nif:sqlite_prepare(Db, <<"SELECT id, name, score, raw, note FROM users WHERE name = ?">>),
+    ?assertEqual(
+        {ok, [{<<"id">>, 1}, {<<"name">>, <<"Alice">>}, {<<"score">>, 95.5}, {<<"raw">>, {blob, <<1,2,3>>}}, {<<"note">>, null}]},
+        tsbeam_nif:sqlite_get(GetByName, [<<"Alice">>])
+    ),
+    ?assertEqual(
+        {ok, #{<<"id">> => 1, <<"name">> => <<"Alice">>, <<"score">> => 95.5, <<"raw">> => {blob, <<1,2,3>>}, <<"note">> => null}},
+        tsbeam_nif:sqlite_get_map(GetByName, [<<"Alice">>])
+    ),
+    ?assertEqual({ok, undefined}, tsbeam_nif:sqlite_get(GetByName, [<<"Nobody">>])),
+
+    %% Named parameters (map + {named, Pairs}) with :, $, @ prefixes
+    {ok, NamedIns} = tsbeam_nif:sqlite_prepare(Db, <<"INSERT INTO users (name, score) VALUES (:name, $score)">>),
+    ?assertEqual({ok, 1, 3}, tsbeam_nif:sqlite_run(NamedIns, #{<<"name">> => <<"Carol">>, <<"score">> => 90})),
+    ?assertEqual({ok, 1, 4}, tsbeam_nif:sqlite_run(NamedIns, {named, [{<<"name">>, <<"Dave">>}, {<<"$score">>, 85}]})),
+
+    {ok, TopAll} = tsbeam_nif:sqlite_prepare(Db, <<"SELECT name, score FROM users ORDER BY score DESC LIMIT ?">>),
+    {ok, Rows} = tsbeam_nif:sqlite_all(TopAll, [2]),
+    ?assertEqual([
+        [{<<"name">>, <<"Alice">>}, {<<"score">>, 95.5}],
+        [{<<"name">>, <<"Carol">>}, {<<"score">>, 90.0}]
+    ], Rows),
+    {ok, Maps} = tsbeam_nif:sqlite_all_maps(TopAll, [2]),
+    ?assertEqual([
+        #{<<"name">> => <<"Alice">>, <<"score">> => 95.5},
+        #{<<"name">> => <<"Carol">>, <<"score">> => 90.0}
+    ], Maps),
+
+    ok = tsbeam_nif:sqlite_finalize(Ins),
+    ok = tsbeam_nif:sqlite_close(Db),
+    %% Operations on closed DB return {error, MsgBin}
+    ?assertMatch({error, _}, tsbeam_nif:sqlite_exec(Db, <<"SELECT 1">>)),
+
+    %% File-backed persistence
+    TmpDb = <<"/tmp/tsbeam_nif_test_db_", (integer_to_binary(erlang:unique_integer([positive])))/binary, ".sqlite">>,
+    try
+        {ok, D1} = tsbeam_nif:sqlite_open(TmpDb),
+        ok = tsbeam_nif:sqlite_exec(D1, <<"CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES ('a', '1');">>),
+        ok = tsbeam_nif:sqlite_close(D1),
+        {ok, D2} = tsbeam_nif:sqlite_open(TmpDb, true),
+        {ok, Sel} = tsbeam_nif:sqlite_prepare(D2, <<"SELECT v FROM kv WHERE k = :k">>),
+        ?assertEqual({ok, #{<<"v">> => <<"1">>}}, tsbeam_nif:sqlite_get_map(Sel, #{<<"k">> => <<"a">>})),
+        ok = tsbeam_nif:sqlite_close(D2)
+    after
+        _ = file:delete(binary_to_list(TmpDb))
+    end.
+
 %%====================================================================
 %% 6. 16-Core Parallel Concurrency Stress Test
 %%====================================================================
@@ -504,6 +595,39 @@ bench() ->
     io:format("path_posix_normalize (100k):         ~.2fms (~.1f ns/op)~n", [T_path, T_path * 10.0]),
     io:format("qs_parse (100k):                     ~.2fms (~.1f ns/op)~n", [T_qs, T_qs * 10.0]),
     io:format("url_parse_fast (100k):               ~.2fms (~.1f ns/op)~n", [T_url, T_url * 10.0]),
+
+    %% 6. utf16_len & ascii_lowercase (100k ops)
+    SampleStr = <<"Content-Type: application/json; charset=utf-8; X-Request-Id=12345">>,
+    T_u16 = time_loop(100000, fun() -> tsbeam_nif:utf16_len(SampleStr) end),
+    T_low = time_loop(100000, fun() -> tsbeam_nif:ascii_lowercase(SampleStr) end),
+    io:format("utf16_len (100k):                    ~.2fms (~.1f ns/op)~n", [T_u16, T_u16 * 10.0]),
+    io:format("ascii_lowercase (100k):              ~.2fms (~.1f ns/op)~n", [T_low, T_low * 10.0]),
+
+    %% 7. Exact 13-sqlite workload (2000 INSERT + 2000 SELECT get + 200 UPDATE + 200 ORDER BY LIMIT all)
+    T_sq0 = erlang:monotonic_time(microsecond),
+    {ok, SqDb} = tsbeam_nif:sqlite_open(<<":memory:">>),
+    ok = tsbeam_nif:sqlite_exec(SqDb, <<"CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, code TEXT NOT NULL, category INTEGER NOT NULL, score INTEGER NOT NULL);">>),
+    {ok, SqIns} = tsbeam_nif:sqlite_prepare(SqDb, <<"INSERT INTO items (code, category, score) VALUES (?, ?, ?)">>),
+    {ok, SqGet} = tsbeam_nif:sqlite_prepare(SqDb, <<"SELECT id, code, score FROM items WHERE id = ?">>),
+    {ok, SqUpd} = tsbeam_nif:sqlite_prepare(SqDb, <<"UPDATE items SET score = ? WHERE id = ?">>),
+    {ok, SqTop} = tsbeam_nif:sqlite_prepare(SqDb, <<"SELECT id, score FROM items WHERE category = ? ORDER BY score DESC LIMIT ?">>),
+    lists:foreach(fun(I) ->
+        {ok, 1, _} = tsbeam_nif:sqlite_run(SqIns, [<<"item-", (integer_to_binary(I))/binary>>, I band 15, (I * 37) rem 10000])
+    end, lists:seq(1, 2000)),
+    lists:foreach(fun(I) ->
+        {ok, #{<<"id">> := I}} = tsbeam_nif:sqlite_get_map(SqGet, [I])
+    end, lists:seq(1, 2000)),
+    lists:foreach(fun(I) ->
+        Id = ((I * 7) rem 2000) + 1,
+        {ok, 1, _} = tsbeam_nif:sqlite_run(SqUpd, [(I * 101) rem 10000, Id])
+    end, lists:seq(1, 200)),
+    lists:foreach(fun(I) ->
+        {ok, _} = tsbeam_nif:sqlite_all_maps(SqTop, [I band 15, 5])
+    end, lists:seq(0, 199)),
+    ok = tsbeam_nif:sqlite_close(SqDb),
+    T_sq1 = erlang:monotonic_time(microsecond),
+    io:format("sqlite 13-sqlite workload (4400 ops):~.2fms (vs 7347ms pure-Erlang / 14.14ms Bun!)~n",
+              [(T_sq1 - T_sq0) / 1000.0]),
 
     _ = file:delete(TmpStr),
     ok.

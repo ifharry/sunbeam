@@ -16,6 +16,7 @@
 #include <erl_nif.h>
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -103,6 +104,9 @@ static struct {
     ERL_NIF_TERM a_true;
     ERL_NIF_TERM a_false;
     ERL_NIF_TERM undefined;
+    ERL_NIF_TERM null_atom;
+    ERL_NIF_TERM blob;
+    ERL_NIF_TERM named;
 
     /* File types */
     ERL_NIF_TERM regular;
@@ -189,6 +193,9 @@ static void init_atoms(ErlNifEnv *env) {
     ATOM(a_true, "true");
     ATOM(a_false, "false");
     ATOM(undefined, "undefined");
+    ATOM(null_atom, "null");
+    ATOM(blob, "blob");
+    ATOM(named, "named");
 
     ATOM(regular, "regular");
     ATOM(directory, "directory");
@@ -3294,14 +3301,974 @@ slow_replace:
 }
 
 /* =========================================================================
+ * 6. Ultra-Fast String / UTF-16 / ASCII SIMD NIFs
+ * ========================================================================= */
+
+static inline bool bytes_are_ascii(const unsigned char *s, size_t n) {
+    size_t i = 0;
+#ifdef __AVX2__
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(s + i));
+        if (_mm256_movemask_epi8(v) != 0) return false;
+    }
+#endif
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        memcpy(&w, s + i, 8);
+        if (w & 0x8080808080808080ULL) return false;
+    }
+    for (; i < n; i++) {
+        if (s[i] & 0x80) return false;
+    }
+    return true;
+}
+
+static ERL_NIF_TERM nif_is_ascii(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[0], &in)) {
+        return enif_make_badarg(env);
+    }
+    return bytes_are_ascii(in.data, in.size) ? A.a_true : A.a_false;
+}
+
+static ERL_NIF_TERM nif_utf16_len(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[0], &in)) {
+        return enif_make_badarg(env);
+    }
+    const unsigned char *s = in.data;
+    size_t n = in.size;
+    size_t i = 0;
+    size_t units = 0;
+
+#ifdef __AVX2__
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(s + i));
+        if (_mm256_movemask_epi8(v) != 0) break;
+        units += 32;
+    }
+#endif
+    while (i < n) {
+        while (i + 8 <= n) {
+            uint64_t w;
+            memcpy(&w, s + i, 8);
+            if (w & 0x8080808080808080ULL) break;
+            i += 8;
+            units += 8;
+        }
+        if (i >= n) break;
+        unsigned char b = s[i];
+        if (b < 0x80) {
+            units += 1;
+            i += 1;
+        } else if ((b & 0xE0) == 0xC0) {
+            units += 1;
+            i += (i + 2 <= n) ? 2 : 1;
+        } else if ((b & 0xF0) == 0xE0) {
+            /* BMP or WTF-8 lone surrogate = 1 UTF-16 code unit */
+            units += 1;
+            i += (i + 3 <= n) ? 3 : 1;
+        } else if ((b & 0xF8) == 0xF0) {
+            /* Supplementary plane (>= U+10000) = 2 UTF-16 code units */
+            units += 2;
+            i += (i + 4 <= n) ? 4 : 1;
+        } else {
+            /* Stray continuation or invalid byte */
+            units += 1;
+            i += 1;
+        }
+    }
+    return enif_make_uint64(env, (ErlNifUInt64)units);
+}
+
+static ERL_NIF_TERM nif_ascii_lowercase(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[0], &in)) {
+        return enif_make_badarg(env);
+    }
+    const unsigned char *s = in.data;
+    size_t n = in.size;
+
+    /* Fast scan: if no uppercase ASCII 'A'..'Z', return original binary ZERO-COPY! */
+    size_t first_upper = n;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] >= 'A' && s[i] <= 'Z') {
+            first_upper = i;
+            break;
+        }
+    }
+    if (first_upper == n) {
+        return argv[0];
+    }
+
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, n, &res);
+    if (first_upper > 0) {
+        memcpy(out, s, first_upper);
+    }
+    size_t i = first_upper;
+#ifdef __AVX2__
+    const __m256i v_A = _mm256_set1_epi8('A' - 128);
+    const __m256i v_Z = _mm256_set1_epi8('Z' - 128);
+    const __m256i v_bias = _mm256_set1_epi8((char)-128);
+    const __m256i v_diff = _mm256_set1_epi8(32);
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(s + i));
+        __m256i biased = _mm256_add_epi8(v, v_bias);
+        __m256i ge_A = _mm256_cmpgt_epi8(biased, _mm256_sub_epi8(v_A, _mm256_set1_epi8(1)));
+        __m256i le_Z = _mm256_cmpgt_epi8(_mm256_add_epi8(v_Z, _mm256_set1_epi8(1)), biased);
+        __m256i mask = _mm256_and_si256(ge_A, le_Z);
+        __m256i lowered = _mm256_add_epi8(v, _mm256_and_si256(mask, v_diff));
+        _mm256_storeu_si256((__m256i *)(out + i), lowered);
+    }
+#endif
+    for (; i < n; i++) {
+        unsigned char c = s[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
+    }
+    return res;
+}
+
+static ERL_NIF_TERM nif_utf16_char_code_at(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    ErlNifSInt64 idx = 0;
+    if (!enif_inspect_binary(env, argv[0], &in) || !enif_get_int64(env, argv[1], &idx)) {
+        return enif_make_badarg(env);
+    }
+    if (idx < 0) return A.undefined;
+    size_t target = (size_t)idx;
+    const unsigned char *s = in.data;
+    size_t n = in.size;
+
+    /* Fast check: if prefix up to target is pure ASCII, O(1) byte lookup */
+    if (target < n && bytes_are_ascii(s, target + 1)) {
+        return enif_make_uint(env, (unsigned int)s[target]);
+    }
+
+    size_t i = 0;
+    size_t u = 0;
+    while (i < n) {
+        unsigned char b = s[i];
+        uint32_t cp = 0;
+        size_t adv = 1;
+        if (b < 0x80) {
+            cp = b;
+            adv = 1;
+        } else if ((b & 0xE0) == 0xC0 && i + 1 < n) {
+            cp = (((uint32_t)(b & 0x1F)) << 6) | (uint32_t)(s[i + 1] & 0x3F);
+            adv = 2;
+        } else if ((b & 0xF0) == 0xE0 && i + 2 < n) {
+            cp = (((uint32_t)(b & 0x0F)) << 12) |
+                 (((uint32_t)(s[i + 1] & 0x3F)) << 6) |
+                 (uint32_t)(s[i + 2] & 0x3F);
+            adv = 3;
+        } else if ((b & 0xF8) == 0xF0 && i + 3 < n) {
+            cp = (((uint32_t)(b & 0x07)) << 18) |
+                 (((uint32_t)(s[i + 1] & 0x3F)) << 12) |
+                 (((uint32_t)(s[i + 2] & 0x3F)) << 6) |
+                 (uint32_t)(s[i + 3] & 0x3F);
+            adv = 4;
+        } else {
+            cp = b;
+            adv = 1;
+        }
+        if (cp <= 0xFFFFu) {
+            if (u == target) return enif_make_uint(env, cp);
+            u += 1;
+        } else {
+            uint32_t off = cp - 0x10000u;
+            if (u == target) return enif_make_uint(env, 0xD800u + (off >> 10));
+            if (u + 1 == target) return enif_make_uint(env, 0xDC00u + (off & 0x3FFu));
+            u += 2;
+        }
+        i += adv;
+    }
+    return A.undefined;
+}
+
+static ERL_NIF_TERM nif_utf16_slice(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    ErlNifSInt64 s_arg = 0, e_arg = 0;
+    if (!enif_inspect_binary(env, argv[0], &in) ||
+        !enif_get_int64(env, argv[1], &s_arg) ||
+        !enif_get_int64(env, argv[2], &e_arg)) {
+        return enif_make_badarg(env);
+    }
+    if (s_arg < 0) s_arg = 0;
+    if (e_arg <= s_arg) return make_empty_bin(env);
+
+    const unsigned char *s = in.data;
+    size_t n = in.size;
+    size_t u_start = (size_t)s_arg;
+    size_t u_end = (size_t)e_arg;
+
+    /* Fast path: pure ASCII -> ZERO-COPY sub-binary */
+    if (bytes_are_ascii(s, n)) {
+        if (u_start >= n) return make_empty_bin(env);
+        if (u_end > n) u_end = n;
+        if (u_start == 0 && u_end == n) return argv[0];
+        return enif_make_sub_binary(env, argv[0], u_start, u_end - u_start);
+    }
+
+    /* Non-ASCII UTF-8 / WTF-8 code-unit slice */
+    size_t max_out = n + 6;
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, max_out, &res);
+    unsigned char *d = out;
+    size_t i = 0, u = 0;
+    while (i < n && u < u_end) {
+        unsigned char b = s[i];
+        size_t adv = 1;
+        uint32_t cp = b;
+        if (b < 0x80) {
+            adv = 1;
+        } else if ((b & 0xE0) == 0xC0 && i + 1 < n) {
+            adv = 2;
+            cp = (((uint32_t)(b & 0x1F)) << 6) | (uint32_t)(s[i + 1] & 0x3F);
+        } else if ((b & 0xF0) == 0xE0 && i + 2 < n) {
+            adv = 3;
+            cp = (((uint32_t)(b & 0x0F)) << 12) |
+                 (((uint32_t)(s[i + 1] & 0x3F)) << 6) |
+                 (uint32_t)(s[i + 2] & 0x3F);
+        } else if ((b & 0xF8) == 0xF0 && i + 3 < n) {
+            adv = 4;
+            cp = (((uint32_t)(b & 0x07)) << 18) |
+                 (((uint32_t)(s[i + 1] & 0x3F)) << 12) |
+                 (((uint32_t)(s[i + 2] & 0x3F)) << 6) |
+                 (uint32_t)(s[i + 3] & 0x3F);
+        }
+        if (cp <= 0xFFFFu) {
+            if (u >= u_start && u < u_end) {
+                memcpy(d, s + i, adv);
+                d += adv;
+            }
+            u += 1;
+        } else {
+            bool take_hi = (u >= u_start && u < u_end);
+            bool take_lo = (u + 1 >= u_start && u + 1 < u_end);
+            if (take_hi && take_lo) {
+                memcpy(d, s + i, 4);
+                d += 4;
+            } else if (take_hi || take_lo) {
+                uint32_t off = cp - 0x10000u;
+                uint32_t sur = take_hi ? (0xD800u + (off >> 10)) : (0xDC00u + (off & 0x3FFu));
+                d[0] = 0xED;
+                d[1] = (unsigned char)(0xA0u + ((sur - 0xD800u) >> 6));
+                d[2] = (unsigned char)(0x80u + (sur & 0x3Fu));
+                d += 3;
+            }
+            u += 2;
+        }
+        i += adv;
+    }
+    size_t out_len = (size_t)(d - out);
+    if (out_len < max_out) {
+        return enif_make_sub_binary(env, res, 0, out_len);
+    }
+    return res;
+}
+
+/* =========================================================================
+ * 7. Native SQLite3 NIF via dlopen("libsqlite3.so.0")
+ * ========================================================================= */
+
+typedef struct sqlite3 sqlite3;
+typedef struct sqlite3_stmt sqlite3_stmt;
+
+#define SQLITE_OK             0
+#define SQLITE_ROW            100
+#define SQLITE_DONE           101
+#define SQLITE_INTEGER        1
+#define SQLITE_FLOAT          2
+#define SQLITE_TEXT           3
+#define SQLITE_BLOB           4
+#define SQLITE_NULL           5
+#define SQLITE_OPEN_READONLY  0x00000001
+#define SQLITE_OPEN_READWRITE 0x00000002
+#define SQLITE_OPEN_CREATE    0x00000004
+#define SQLITE_OPEN_NOMUTEX   0x00008000
+#define SQLITE_STATIC         ((void(*)(void *))0)
+
+static struct {
+    bool loaded;
+    void *handle;
+    int (*open_v2)(const char *, sqlite3 **, int, const char *);
+    int (*close_v2)(sqlite3 *);
+    int (*exec)(sqlite3 *, const char *, int (*)(void *, int, char **, char **), void *, char **);
+    void (*sfree)(void *);
+    int (*prepare_v2)(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
+    int (*step)(sqlite3_stmt *);
+    int (*reset)(sqlite3_stmt *);
+    int (*clear_bindings)(sqlite3_stmt *);
+    int (*finalize)(sqlite3_stmt *);
+    int (*changes)(sqlite3 *);
+    int64_t (*last_insert_rowid)(sqlite3 *);
+    const char *(*errmsg)(sqlite3 *);
+    int (*column_count)(sqlite3_stmt *);
+    const char *(*column_name)(sqlite3_stmt *, int);
+    int (*column_type)(sqlite3_stmt *, int);
+    int64_t (*column_int64)(sqlite3_stmt *, int);
+    double (*column_double)(sqlite3_stmt *, int);
+    const unsigned char *(*column_text)(sqlite3_stmt *, int);
+    int (*column_bytes)(sqlite3_stmt *, int);
+    const void *(*column_blob)(sqlite3_stmt *, int);
+    int (*bind_null)(sqlite3_stmt *, int);
+    int (*bind_int64)(sqlite3_stmt *, int, int64_t);
+    int (*bind_double)(sqlite3_stmt *, int, double);
+    int (*bind_text)(sqlite3_stmt *, int, const char *, int, void (*)(void *));
+    int (*bind_blob)(sqlite3_stmt *, int, const void *, int, void (*)(void *));
+    int (*bind_parameter_index)(sqlite3_stmt *, const char *);
+    char *(*expanded_sql)(sqlite3_stmt *);
+} S3;
+
+static ErlNifResourceType *g_sqlite_db_rt = NULL;
+static ErlNifResourceType *g_sqlite_stmt_rt = NULL;
+
+typedef struct {
+    sqlite3 *db;
+    pthread_mutex_t mu;
+    bool open;
+} SqliteDbRes;
+
+typedef struct {
+    SqliteDbRes *db_res;
+    sqlite3_stmt *stmt;
+    bool finalized;
+} SqliteStmtRes;
+
+static void sqlite_db_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    SqliteDbRes *r = (SqliteDbRes *)obj;
+    pthread_mutex_lock(&r->mu);
+    if (r->db) {
+        S3.close_v2(r->db);
+        r->db = NULL;
+    }
+    r->open = false;
+    pthread_mutex_unlock(&r->mu);
+    pthread_mutex_destroy(&r->mu);
+}
+
+static void sqlite_stmt_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    SqliteStmtRes *r = (SqliteStmtRes *)obj;
+    if (r->db_res) {
+        pthread_mutex_lock(&r->db_res->mu);
+        if (r->stmt && !r->finalized) {
+            S3.finalize(r->stmt);
+            r->stmt = NULL;
+            r->finalized = true;
+        }
+        pthread_mutex_unlock(&r->db_res->mu);
+        enif_release_resource(r->db_res);
+        r->db_res = NULL;
+    }
+}
+
+static void init_sqlite3_dl(void) {
+    if (S3.loaded) return;
+    void *h = dlopen("libsqlite3.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libsqlite3.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return;
+
+#define LOAD_SYM(field, sym) \
+    do { \
+        void *p = dlsym(h, sym); \
+        if (!p) { dlclose(h); return; } \
+        memcpy(&S3.field, &p, sizeof(p)); \
+    } while (0)
+
+    LOAD_SYM(open_v2, "sqlite3_open_v2");
+    LOAD_SYM(close_v2, "sqlite3_close_v2");
+    LOAD_SYM(exec, "sqlite3_exec");
+    LOAD_SYM(sfree, "sqlite3_free");
+    LOAD_SYM(prepare_v2, "sqlite3_prepare_v2");
+    LOAD_SYM(step, "sqlite3_step");
+    LOAD_SYM(reset, "sqlite3_reset");
+    LOAD_SYM(clear_bindings, "sqlite3_clear_bindings");
+    LOAD_SYM(finalize, "sqlite3_finalize");
+    LOAD_SYM(changes, "sqlite3_changes");
+    LOAD_SYM(last_insert_rowid, "sqlite3_last_insert_rowid");
+    LOAD_SYM(errmsg, "sqlite3_errmsg");
+    LOAD_SYM(column_count, "sqlite3_column_count");
+    LOAD_SYM(column_name, "sqlite3_column_name");
+    LOAD_SYM(column_type, "sqlite3_column_type");
+    LOAD_SYM(column_int64, "sqlite3_column_int64");
+    LOAD_SYM(column_double, "sqlite3_column_double");
+    LOAD_SYM(column_text, "sqlite3_column_text");
+    LOAD_SYM(column_bytes, "sqlite3_column_bytes");
+    LOAD_SYM(column_blob, "sqlite3_column_blob");
+    LOAD_SYM(bind_null, "sqlite3_bind_null");
+    LOAD_SYM(bind_int64, "sqlite3_bind_int64");
+    LOAD_SYM(bind_double, "sqlite3_bind_double");
+    LOAD_SYM(bind_text, "sqlite3_bind_text");
+    LOAD_SYM(bind_blob, "sqlite3_bind_blob");
+    LOAD_SYM(bind_parameter_index, "sqlite3_bind_parameter_index");
+#undef LOAD_SYM
+
+    {
+        void *p = dlsym(h, "sqlite3_expanded_sql");
+        if (p) memcpy(&S3.expanded_sql, &p, sizeof(p));
+    }
+    S3.handle = h;
+    S3.loaded = true;
+}
+
+static ERL_NIF_TERM sqlite_make_err_str(ErlNifEnv *env, const char *msg) {
+    if (!msg) msg = "sqlite3 error";
+    return make_err(env, make_bin_copy(env, msg, strlen(msg)));
+}
+
+static ERL_NIF_TERM nif_sqlite_available(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)env; (void)argc; (void)argv;
+    return S3.loaded ? A.a_true : A.a_false;
+}
+
+static ERL_NIF_TERM sqlite_open_impl(ErlNifEnv *env, ERL_NIF_TERM loc_term, bool readonly) {
+    if (!S3.loaded) return sqlite_make_err_str(env, "libsqlite3 not available");
+    char stack_path[PATH_MAX];
+    const char *path = NULL;
+    char *heap_path = NULL;
+    int pr = path_from_term(env, loc_term, stack_path, sizeof(stack_path), &path, &heap_path);
+    if (pr == 0) return enif_make_badarg(env);
+    if (pr < 0) return sqlite_make_err_str(env, "invalid database path");
+
+    sqlite3 *db = NULL;
+    /* Thread safety is enforced by SqliteDbRes.mu, so SQLITE_OPEN_NOMUTEX avoids double-locking. */
+    int flags = SQLITE_OPEN_NOMUTEX |
+                (readonly ? SQLITE_OPEN_READONLY : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE));
+    int rc = S3.open_v2(path, &db, flags, NULL);
+    if (heap_path) enif_free(heap_path);
+
+    if (rc != SQLITE_OK) {
+        ERL_NIF_TERM err = sqlite_make_err_str(env, db ? S3.errmsg(db) : "failed to open database");
+        if (db) S3.close_v2(db);
+        return err;
+    }
+
+    SqliteDbRes *res = (SqliteDbRes *)enif_alloc_resource(g_sqlite_db_rt, sizeof(SqliteDbRes));
+    if (!res) {
+        S3.close_v2(db);
+        return sqlite_make_err_str(env, "out of memory");
+    }
+    res->db = db;
+    res->open = true;
+    pthread_mutex_init(&res->mu, NULL);
+    ERL_NIF_TERM term = enif_make_resource(env, res);
+    enif_release_resource(res);
+    return make_ok(env, term);
+}
+
+static ERL_NIF_TERM nif_sqlite_open1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return sqlite_open_impl(env, argv[0], false);
+}
+
+static ERL_NIF_TERM nif_sqlite_open2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    bool ro = false;
+    if (!get_bool_arg(argv[1], &ro)) return enif_make_badarg(env);
+    return sqlite_open_impl(env, argv[0], ro);
+}
+
+static ERL_NIF_TERM nif_sqlite_close(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    SqliteDbRes *r = NULL;
+    if (!enif_get_resource(env, argv[0], g_sqlite_db_rt, (void **)&r)) {
+        return enif_make_badarg(env);
+    }
+    pthread_mutex_lock(&r->mu);
+    if (r->db) {
+        int rc = S3.close_v2(r->db);
+        if (rc != SQLITE_OK) {
+            ERL_NIF_TERM err = sqlite_make_err_str(env, S3.errmsg(r->db));
+            pthread_mutex_unlock(&r->mu);
+            return err;
+        }
+        r->db = NULL;
+    }
+    r->open = false;
+    pthread_mutex_unlock(&r->mu);
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_sqlite_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    SqliteDbRes *r = NULL;
+    ErlNifBinary sql;
+    if (!enif_get_resource(env, argv[0], g_sqlite_db_rt, (void **)&r) ||
+        !enif_inspect_binary(env, argv[1], &sql)) {
+        return enif_make_badarg(env);
+    }
+    char stack_sql[4096];
+    char *sql_z = (sql.size < sizeof(stack_sql)) ? stack_sql : (char *)enif_alloc(sql.size + 1);
+    if (!sql_z) return sqlite_make_err_str(env, "out of memory");
+    if (sql.size > 0) memcpy(sql_z, sql.data, sql.size);
+    sql_z[sql.size] = '\0';
+
+    pthread_mutex_lock(&r->mu);
+    if (!r->open || !r->db) {
+        pthread_mutex_unlock(&r->mu);
+        if (sql_z != stack_sql) enif_free(sql_z);
+        return sqlite_make_err_str(env, "database is not open");
+    }
+    char *errmsg = NULL;
+    int rc = S3.exec(r->db, sql_z, NULL, NULL, &errmsg);
+    pthread_mutex_unlock(&r->mu);
+    if (sql_z != stack_sql) enif_free(sql_z);
+
+    if (rc != SQLITE_OK) {
+        ERL_NIF_TERM err = sqlite_make_err_str(env, errmsg ? errmsg : "sqlite exec failed");
+        if (errmsg) S3.sfree(errmsg);
+        return err;
+    }
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_sqlite_prepare(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    SqliteDbRes *db_res = NULL;
+    ErlNifBinary sql;
+    if (!enif_get_resource(env, argv[0], g_sqlite_db_rt, (void **)&db_res) ||
+        !enif_inspect_binary(env, argv[1], &sql) ||
+        sql.size > (size_t)INT_MAX) {
+        return enif_make_badarg(env);
+    }
+
+    pthread_mutex_lock(&db_res->mu);
+    if (!db_res->open || !db_res->db) {
+        pthread_mutex_unlock(&db_res->mu);
+        return sqlite_make_err_str(env, "database is not open");
+    }
+    sqlite3_stmt *stmt = NULL;
+    int rc = S3.prepare_v2(db_res->db, (const char *)sql.data, (int)sql.size, &stmt, NULL);
+    if (rc != SQLITE_OK || !stmt) {
+        ERL_NIF_TERM err = sqlite_make_err_str(env, S3.errmsg(db_res->db));
+        pthread_mutex_unlock(&db_res->mu);
+        return err;
+    }
+    pthread_mutex_unlock(&db_res->mu);
+
+    SqliteStmtRes *sres = (SqliteStmtRes *)enif_alloc_resource(g_sqlite_stmt_rt, sizeof(SqliteStmtRes));
+    if (!sres) {
+        pthread_mutex_lock(&db_res->mu);
+        S3.finalize(stmt);
+        pthread_mutex_unlock(&db_res->mu);
+        return sqlite_make_err_str(env, "out of memory");
+    }
+    enif_keep_resource(db_res);
+    sres->db_res = db_res;
+    sres->stmt = stmt;
+    sres->finalized = false;
+    ERL_NIF_TERM term = enif_make_resource(env, sres);
+    enif_release_resource(sres);
+    return make_ok(env, term);
+}
+
+static ERL_NIF_TERM nif_sqlite_finalize(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    SqliteStmtRes *sr = NULL;
+    if (!enif_get_resource(env, argv[0], g_sqlite_stmt_rt, (void **)&sr)) {
+        return enif_make_badarg(env);
+    }
+    pthread_mutex_lock(&sr->db_res->mu);
+    if (sr->stmt && !sr->finalized) {
+        S3.finalize(sr->stmt);
+        sr->stmt = NULL;
+        sr->finalized = true;
+    }
+    pthread_mutex_unlock(&sr->db_res->mu);
+    return A.ok;
+}
+
+static int sqlite_bind_one(ErlNifEnv *env, sqlite3_stmt *stmt, int idx, ERL_NIF_TERM val) {
+    if (enif_is_identical(val, A.null_atom) || enif_is_identical(val, A.undefined)) {
+        return S3.bind_null(stmt, idx);
+    }
+    if (enif_is_identical(val, A.a_true)) {
+        return S3.bind_int64(stmt, idx, 1);
+    }
+    if (enif_is_identical(val, A.a_false)) {
+        return S3.bind_int64(stmt, idx, 0);
+    }
+    ErlNifSInt64 iv = 0;
+    if (enif_get_int64(env, val, &iv)) {
+        return S3.bind_int64(stmt, idx, (int64_t)iv);
+    }
+    double dv = 0.0;
+    if (enif_get_double(env, val, &dv)) {
+        return S3.bind_double(stmt, idx, dv);
+    }
+    ErlNifBinary bin;
+    if (enif_inspect_binary(env, val, &bin)) {
+        return S3.bind_text(stmt, idx, (const char *)bin.data, (int)bin.size, SQLITE_STATIC);
+    }
+    int arity = 0;
+    const ERL_NIF_TERM *elems = NULL;
+    if (enif_get_tuple(env, val, &arity, &elems) && arity == 2 &&
+        enif_is_identical(elems[0], A.blob) &&
+        enif_inspect_binary(env, elems[1], &bin)) {
+        return S3.bind_blob(stmt, idx, bin.data, (int)bin.size, SQLITE_STATIC);
+    }
+    return -1;
+}
+
+static int sqlite_find_named_idx(sqlite3_stmt *stmt, const unsigned char *key, size_t klen) {
+    char stack_k[256];
+    char *buf = (klen + 2 <= sizeof(stack_k)) ? stack_k : (char *)enif_alloc(klen + 2);
+    if (!buf) return 0;
+
+    memcpy(buf, key, klen);
+    buf[klen] = '\0';
+    int idx = S3.bind_parameter_index(stmt, buf);
+    if (idx == 0 && klen > 0 && key[0] != ':' && key[0] != '$' && key[0] != '@') {
+        static const char prefixes[3] = {':', '$', '@'};
+        memcpy(buf + 1, key, klen);
+        buf[klen + 1] = '\0';
+        for (int p = 0; p < 3 && idx == 0; p++) {
+            buf[0] = prefixes[p];
+            idx = S3.bind_parameter_index(stmt, buf);
+        }
+    }
+    if (buf != stack_k) enif_free(buf);
+    return idx;
+}
+
+/*
+ * Bind params onto a locked, reset statement.
+ * Supports:
+ *   - list of positional values: [V1, V2, ...]
+ *   - map of named parameters: #{<<"k">> => V, ...}
+ *   - tagged tuple {named, [{<<"k">>, V}, ...]}
+ * Returns SQLITE_OK on success, -1 on badarg, or SQLite error code.
+ */
+static int sqlite_bind_params(ErlNifEnv *env, sqlite3_stmt *stmt, ERL_NIF_TERM params) {
+    S3.reset(stmt);
+    S3.clear_bindings(stmt);
+
+    if (enif_is_empty_list(env, params)) {
+        return SQLITE_OK;
+    }
+    if (enif_is_list(env, params)) {
+        ERL_NIF_TERM cur = params, head, tail;
+        int idx = 1;
+        while (enif_get_list_cell(env, cur, &head, &tail)) {
+            int rc = sqlite_bind_one(env, stmt, idx, head);
+            if (rc != SQLITE_OK) return rc;
+            idx++;
+            cur = tail;
+        }
+        return enif_is_empty_list(env, cur) ? SQLITE_OK : -1;
+    }
+    if (enif_is_map(env, params)) {
+        ErlNifMapIterator iter;
+        if (!enif_map_iterator_create(env, params, &iter, ERL_NIF_MAP_ITERATOR_FIRST)) {
+            return -1;
+        }
+        ERL_NIF_TERM k, v;
+        int rc = SQLITE_OK;
+        while (enif_map_iterator_get_pair(env, &iter, &k, &v)) {
+            ErlNifBinary kb;
+            if (!enif_inspect_binary(env, k, &kb)) {
+                rc = -1;
+                break;
+            }
+            int idx = sqlite_find_named_idx(stmt, kb.data, kb.size);
+            if (idx > 0) {
+                rc = sqlite_bind_one(env, stmt, idx, v);
+                if (rc != SQLITE_OK) break;
+            }
+            enif_map_iterator_next(env, &iter);
+        }
+        enif_map_iterator_destroy(env, &iter);
+        return rc;
+    }
+    int arity = 0;
+    const ERL_NIF_TERM *elems = NULL;
+    if (enif_get_tuple(env, params, &arity, &elems) && arity == 2 &&
+        enif_is_identical(elems[0], A.named) && enif_is_list(env, elems[1])) {
+        ERL_NIF_TERM cur = elems[1], head, tail;
+        while (enif_get_list_cell(env, cur, &head, &tail)) {
+            int pair_arity = 0;
+            const ERL_NIF_TERM *pe = NULL;
+            ErlNifBinary kb;
+            if (!enif_get_tuple(env, head, &pair_arity, &pe) || pair_arity != 2 ||
+                !enif_inspect_binary(env, pe[0], &kb)) {
+                return -1;
+            }
+            int idx = sqlite_find_named_idx(stmt, kb.data, kb.size);
+            if (idx > 0) {
+                int rc = sqlite_bind_one(env, stmt, idx, pe[1]);
+                if (rc != SQLITE_OK) return rc;
+            }
+            cur = tail;
+        }
+        return enif_is_empty_list(env, cur) ? SQLITE_OK : -1;
+    }
+    return -1;
+}
+
+static ERL_NIF_TERM sqlite_read_col_val(ErlNifEnv *env, sqlite3_stmt *stmt, int col) {
+    switch (S3.column_type(stmt, col)) {
+        case SQLITE_INTEGER:
+            return enif_make_int64(env, (ErlNifSInt64)S3.column_int64(stmt, col));
+        case SQLITE_FLOAT:
+            return enif_make_double(env, S3.column_double(stmt, col));
+        case SQLITE_TEXT: {
+            const unsigned char *txt = S3.column_text(stmt, col);
+            int len = S3.column_bytes(stmt, col);
+            return make_bin_copy(env, txt ? txt : (const unsigned char *)"", (size_t)(len > 0 ? len : 0));
+        }
+        case SQLITE_BLOB: {
+            const void *blob = S3.column_blob(stmt, col);
+            int len = S3.column_bytes(stmt, col);
+            ERL_NIF_TERM b = make_bin_copy(env, blob ? blob : "", (size_t)(len > 0 ? len : 0));
+            return enif_make_tuple2(env, A.blob, b);
+        }
+        case SQLITE_NULL:
+        default:
+            return A.null_atom;
+    }
+}
+
+static ERL_NIF_TERM sqlite_row_pairs(ErlNifEnv *env, sqlite3_stmt *stmt, int ncols, const ERL_NIF_TERM *col_names) {
+    ERL_NIF_TERM list = enif_make_list(env, 0);
+    for (int i = ncols - 1; i >= 0; i--) {
+        ERL_NIF_TERM val = sqlite_read_col_val(env, stmt, i);
+        list = enif_make_list_cell(env, enif_make_tuple2(env, col_names[i], val), list);
+    }
+    return list;
+}
+
+static ERL_NIF_TERM sqlite_row_map(ErlNifEnv *env, sqlite3_stmt *stmt, int ncols, ERL_NIF_TERM *col_names) {
+    ERL_NIF_TERM stack_vals[32];
+    ERL_NIF_TERM *vals = (ncols <= 32) ? stack_vals : (ERL_NIF_TERM *)enif_alloc((size_t)ncols * sizeof(ERL_NIF_TERM));
+    for (int i = 0; i < ncols; i++) {
+        vals[i] = sqlite_read_col_val(env, stmt, i);
+    }
+    ERL_NIF_TERM map;
+    if (!enif_make_map_from_arrays(env, col_names, vals, (size_t)ncols, &map)) {
+        /* Duplicate column names fallback: last column wins (Node.js behavior) */
+        map = enif_make_new_map(env);
+        for (int i = 0; i < ncols; i++) {
+            enif_make_map_put(env, map, col_names[i], vals[i], &map);
+        }
+    }
+    if (vals != stack_vals) enif_free(vals);
+    return map;
+}
+
+static ERL_NIF_TERM nif_sqlite_run(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    SqliteStmtRes *sr = NULL;
+    if (!enif_get_resource(env, argv[0], g_sqlite_stmt_rt, (void **)&sr)) {
+        return enif_make_badarg(env);
+    }
+    SqliteDbRes *db_res = sr->db_res;
+    pthread_mutex_lock(&db_res->mu);
+    if (!db_res->open || !db_res->db || sr->finalized || !sr->stmt) {
+        pthread_mutex_unlock(&db_res->mu);
+        return sqlite_make_err_str(env, "database or statement is closed");
+    }
+
+    int brc = sqlite_bind_params(env, sr->stmt, argv[1]);
+    if (brc != SQLITE_OK) {
+        ERL_NIF_TERM err = (brc < 0) ? enif_make_badarg(env) : sqlite_make_err_str(env, S3.errmsg(db_res->db));
+        S3.reset(sr->stmt);
+        S3.clear_bindings(sr->stmt);
+        pthread_mutex_unlock(&db_res->mu);
+        return err;
+    }
+
+    int rc;
+    do {
+        rc = S3.step(sr->stmt);
+    } while (rc == SQLITE_ROW);
+
+    if (rc != SQLITE_DONE) {
+        ERL_NIF_TERM err = sqlite_make_err_str(env, S3.errmsg(db_res->db));
+        S3.reset(sr->stmt);
+        S3.clear_bindings(sr->stmt);
+        pthread_mutex_unlock(&db_res->mu);
+        return err;
+    }
+
+    int changes = S3.changes(db_res->db);
+    int64_t last_id = S3.last_insert_rowid(db_res->db);
+    S3.reset(sr->stmt);
+    S3.clear_bindings(sr->stmt);
+    pthread_mutex_unlock(&db_res->mu);
+
+    return enif_make_tuple3(
+        env, A.ok,
+        enif_make_int(env, changes),
+        enif_make_int64(env, (ErlNifSInt64)last_id)
+    );
+}
+
+static ERL_NIF_TERM sqlite_query_impl(ErlNifEnv *env, ERL_NIF_TERM stmt_term, ERL_NIF_TERM params, bool single, bool as_map) {
+    SqliteStmtRes *sr = NULL;
+    if (!enif_get_resource(env, stmt_term, g_sqlite_stmt_rt, (void **)&sr)) {
+        return enif_make_badarg(env);
+    }
+    SqliteDbRes *db_res = sr->db_res;
+    pthread_mutex_lock(&db_res->mu);
+    if (!db_res->open || !db_res->db || sr->finalized || !sr->stmt) {
+        pthread_mutex_unlock(&db_res->mu);
+        return sqlite_make_err_str(env, "database or statement is closed");
+    }
+
+    int brc = sqlite_bind_params(env, sr->stmt, params);
+    if (brc != SQLITE_OK) {
+        ERL_NIF_TERM err = (brc < 0) ? enif_make_badarg(env) : sqlite_make_err_str(env, S3.errmsg(db_res->db));
+        S3.reset(sr->stmt);
+        S3.clear_bindings(sr->stmt);
+        pthread_mutex_unlock(&db_res->mu);
+        return err;
+    }
+
+    int ncols = S3.column_count(sr->stmt);
+    ERL_NIF_TERM stack_names[32];
+    ERL_NIF_TERM *col_names = NULL;
+    bool names_built = false;
+
+    if (single) {
+        int rc = S3.step(sr->stmt);
+        if (rc == SQLITE_DONE) {
+            S3.reset(sr->stmt);
+            S3.clear_bindings(sr->stmt);
+            pthread_mutex_unlock(&db_res->mu);
+            return make_ok(env, A.undefined);
+        }
+        if (rc != SQLITE_ROW) {
+            ERL_NIF_TERM err = sqlite_make_err_str(env, S3.errmsg(db_res->db));
+            S3.reset(sr->stmt);
+            S3.clear_bindings(sr->stmt);
+            pthread_mutex_unlock(&db_res->mu);
+            return err;
+        }
+        col_names = (ncols <= 32) ? stack_names : (ERL_NIF_TERM *)enif_alloc((size_t)ncols * sizeof(ERL_NIF_TERM));
+        for (int i = 0; i < ncols; i++) {
+            const char *cname = S3.column_name(sr->stmt, i);
+            col_names[i] = make_bin_copy(env, cname ? cname : "", cname ? strlen(cname) : 0);
+        }
+        ERL_NIF_TERM row = as_map ? sqlite_row_map(env, sr->stmt, ncols, col_names)
+                                  : sqlite_row_pairs(env, sr->stmt, ncols, col_names);
+        if (col_names != stack_names) enif_free(col_names);
+        S3.reset(sr->stmt);
+        S3.clear_bindings(sr->stmt);
+        pthread_mutex_unlock(&db_res->mu);
+        return make_ok(env, row);
+    }
+
+    ERL_NIF_TERM rows_rev = enif_make_list(env, 0);
+    int rc;
+    while ((rc = S3.step(sr->stmt)) == SQLITE_ROW) {
+        if (!names_built) {
+            col_names = (ncols <= 32) ? stack_names : (ERL_NIF_TERM *)enif_alloc((size_t)ncols * sizeof(ERL_NIF_TERM));
+            for (int i = 0; i < ncols; i++) {
+                const char *cname = S3.column_name(sr->stmt, i);
+                col_names[i] = make_bin_copy(env, cname ? cname : "", cname ? strlen(cname) : 0);
+            }
+            names_built = true;
+        }
+        ERL_NIF_TERM row = as_map ? sqlite_row_map(env, sr->stmt, ncols, col_names)
+                                  : sqlite_row_pairs(env, sr->stmt, ncols, col_names);
+        rows_rev = enif_make_list_cell(env, row, rows_rev);
+    }
+    if (names_built && col_names != stack_names) enif_free(col_names);
+
+    if (rc != SQLITE_DONE) {
+        ERL_NIF_TERM err = sqlite_make_err_str(env, S3.errmsg(db_res->db));
+        S3.reset(sr->stmt);
+        S3.clear_bindings(sr->stmt);
+        pthread_mutex_unlock(&db_res->mu);
+        return err;
+    }
+
+    S3.reset(sr->stmt);
+    S3.clear_bindings(sr->stmt);
+    pthread_mutex_unlock(&db_res->mu);
+
+    ERL_NIF_TERM rows;
+    enif_make_reverse_list(env, rows_rev, &rows);
+    return make_ok(env, rows);
+}
+
+static ERL_NIF_TERM nif_sqlite_get(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return sqlite_query_impl(env, argv[0], argv[1], true, false);
+}
+
+static ERL_NIF_TERM nif_sqlite_all(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return sqlite_query_impl(env, argv[0], argv[1], false, false);
+}
+
+static ERL_NIF_TERM nif_sqlite_get_map(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return sqlite_query_impl(env, argv[0], argv[1], true, true);
+}
+
+static ERL_NIF_TERM nif_sqlite_all_maps(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return sqlite_query_impl(env, argv[0], argv[1], false, true);
+}
+
+static ERL_NIF_TERM nif_sqlite_expanded_sql(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    SqliteStmtRes *sr = NULL;
+    if (!enif_get_resource(env, argv[0], g_sqlite_stmt_rt, (void **)&sr)) {
+        return enif_make_badarg(env);
+    }
+    if (!S3.expanded_sql) {
+        return sqlite_make_err_str(env, "sqlite3_expanded_sql not available");
+    }
+    SqliteDbRes *db_res = sr->db_res;
+    pthread_mutex_lock(&db_res->mu);
+    if (!db_res->open || !db_res->db || sr->finalized || !sr->stmt) {
+        pthread_mutex_unlock(&db_res->mu);
+        return sqlite_make_err_str(env, "database or statement is closed");
+    }
+    char *exp = S3.expanded_sql(sr->stmt);
+    pthread_mutex_unlock(&db_res->mu);
+    if (!exp) {
+        return sqlite_make_err_str(env, "failed to expand sql");
+    }
+    ERL_NIF_TERM res = make_bin_copy(env, exp, strlen(exp));
+    S3.sfree(exp);
+    return make_ok(env, res);
+}
+
+/* =========================================================================
  * NIF Module Registration
  * ========================================================================= */
+
+static int init_resources(ErlNifEnv *env) {
+    ErlNifResourceFlags tried;
+    g_sqlite_db_rt = enif_open_resource_type(
+        env, NULL, "tsbeam_sqlite_db", sqlite_db_dtor,
+        ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, &tried
+    );
+    g_sqlite_stmt_rt = enif_open_resource_type(
+        env, NULL, "tsbeam_sqlite_stmt", sqlite_stmt_dtor,
+        ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, &tried
+    );
+    if (!g_sqlite_db_rt || !g_sqlite_stmt_rt) return -1;
+    init_sqlite3_dl();
+    return 0;
+}
 
 static int nif_load(ErlNifEnv *env, void **priv_data, ERL_NIF_TERM load_info) {
     (void)priv_data;
     (void)load_info;
     init_atoms(env);
-    return 0;
+    return init_resources(env);
 }
 
 static int nif_upgrade(ErlNifEnv *env, void **priv_data, void **old_priv_data, ERL_NIF_TERM load_info) {
@@ -3309,7 +4276,7 @@ static int nif_upgrade(ErlNifEnv *env, void **priv_data, void **old_priv_data, E
     (void)old_priv_data;
     (void)load_info;
     init_atoms(env);
-    return 0;
+    return init_resources(env);
 }
 
 static ErlNifFunc nif_funcs[] = {
@@ -3368,9 +4335,29 @@ static ErlNifFunc nif_funcs[] = {
     {"zlib_inflate_raw",     1, nif_zlib_inflate_raw,     0},
     {"zlib_unzip",           1, nif_zlib_unzip,           0},
 
-    /* Native util / text */
+    /* Native util / text / SIMD string helpers */
     {"strip_vt",             1, nif_strip_vt,             0},
-    {"utf8_valid_replace",   1, nif_utf8_valid_replace,   0}
+    {"utf8_valid_replace",   1, nif_utf8_valid_replace,   0},
+    {"is_ascii",             1, nif_is_ascii,             0},
+    {"utf16_len",            1, nif_utf16_len,            0},
+    {"ascii_lowercase",      1, nif_ascii_lowercase,      0},
+    {"utf16_char_code_at",   2, nif_utf16_char_code_at,   0},
+    {"utf16_slice",          3, nif_utf16_slice,          0},
+
+    /* Native SQLite3 via dlopen("libsqlite3.so.0") */
+    {"sqlite_available",     0, nif_sqlite_available,     0},
+    {"sqlite_open",          1, nif_sqlite_open1,         0},
+    {"sqlite_open",          2, nif_sqlite_open2,         0},
+    {"sqlite_close",         1, nif_sqlite_close,         0},
+    {"sqlite_exec",          2, nif_sqlite_exec,          0},
+    {"sqlite_prepare",       2, nif_sqlite_prepare,       0},
+    {"sqlite_finalize",      1, nif_sqlite_finalize,      0},
+    {"sqlite_run",           2, nif_sqlite_run,           0},
+    {"sqlite_get",           2, nif_sqlite_get,           0},
+    {"sqlite_all",           2, nif_sqlite_all,           0},
+    {"sqlite_get_map",       2, nif_sqlite_get_map,       0},
+    {"sqlite_all_maps",      2, nif_sqlite_all_maps,      0},
+    {"sqlite_expanded_sql",  1, nif_sqlite_expanded_sql,  0}
 };
 
 ERL_NIF_INIT(tsbeam_nif, nif_funcs, nif_load, NULL, nif_upgrade, NULL)

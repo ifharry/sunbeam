@@ -66,9 +66,29 @@
     zlib_inflate_raw/1,
     zlib_unzip/1,
 
-    %% 5. Native util / text helpers
+    %% 5. Native util / text / SIMD string helpers
     strip_vt/1,
-    utf8_valid_replace/1
+    utf8_valid_replace/1,
+    is_ascii/1,
+    utf16_len/1,
+    ascii_lowercase/1,
+    utf16_char_code_at/2,
+    utf16_slice/3,
+
+    %% 6. Native SQLite3 (dlopen libsqlite3.so.0)
+    sqlite_available/0,
+    sqlite_open/1,
+    sqlite_open/2,
+    sqlite_close/1,
+    sqlite_exec/2,
+    sqlite_prepare/2,
+    sqlite_finalize/1,
+    sqlite_run/2,
+    sqlite_get/2,
+    sqlite_all/2,
+    sqlite_get_map/2,
+    sqlite_all_maps/2,
+    sqlite_expanded_sql/1
 ]).
 
 %%====================================================================
@@ -176,3 +196,22 @@ zlib_unzip(_Bin) -> erlang:nif_error(nif_not_loaded).
 
 strip_vt(_Bin) -> erlang:nif_error(nif_not_loaded).
 utf8_valid_replace(_Bin) -> erlang:nif_error(nif_not_loaded).
+is_ascii(_Bin) -> erlang:nif_error(nif_not_loaded).
+utf16_len(_Bin) -> erlang:nif_error(nif_not_loaded).
+ascii_lowercase(_Bin) -> erlang:nif_error(nif_not_loaded).
+utf16_char_code_at(_Bin, _Index) -> erlang:nif_error(nif_not_loaded).
+utf16_slice(_Bin, _Start, _End) -> erlang:nif_error(nif_not_loaded).
+
+sqlite_available() -> false.
+sqlite_open(_LocationBin) -> erlang:nif_error(nif_not_loaded).
+sqlite_open(_LocationBin, _ReadOnlyBool) -> erlang:nif_error(nif_not_loaded).
+sqlite_close(_DbRef) -> erlang:nif_error(nif_not_loaded).
+sqlite_exec(_DbRef, _SqlBin) -> erlang:nif_error(nif_not_loaded).
+sqlite_prepare(_DbRef, _SqlBin) -> erlang:nif_error(nif_not_loaded).
+sqlite_finalize(_StmtRef) -> erlang:nif_error(nif_not_loaded).
+sqlite_run(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
+sqlite_get(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
+sqlite_all(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
+sqlite_get_map(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
+sqlite_all_maps(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
+sqlite_expanded_sql(_StmtRef) -> erlang:nif_error(nif_not_loaded).

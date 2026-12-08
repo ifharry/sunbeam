@@ -74,7 +74,7 @@ if [[ "$NEED_SO" -eq 1 ]]; then
 
     TMP_SO="$OUT_SO.tmp.$$"
     # shellcheck disable=SC2086
-    "$CC_BIN" -O3 -march=native -flto -shared -fPIC \
+    "$CC_BIN" -O3 -march=native -flto=auto -shared -fPIC \
         -Wall -Wextra -Werror \
         -I"$ERL_INCLUDE_DIR" $EXTRA_CFLAGS \
         "$SRC_C" -o "$TMP_SO" $EXTRA_LIBS
