@@ -28,8 +28,12 @@
     cjs_finish/1,
     import_mod/1,
     import_node/1,
+    import_tsbeam/1,
     import_otp/1,
     import_extern/1,
+    reload_module/1,
+    get_mod_atom_for_fn/1,
+    get_mod_atom_for_handler/1,
     dynamic_import/2,
     require/2,
     reexport_all/2,
@@ -856,6 +860,8 @@ cjs_require_with_fallback_dir(SpecBin, ImporterMod, BaseDir) ->
             import_mod(TargetAtom);
         {ok, {node, BareSpec}} ->
             import_node(BareSpec);
+        {ok, {tsbeam, TsbeamSpec}} ->
+            import_tsbeam(TsbeamSpec);
         {ok, {otp, OtpAtom}} ->
             import_otp(OtpAtom);
         {ok, {extern, ExtAtom, _ResolvedPath}} ->
@@ -876,6 +882,10 @@ cjs_require_dynamic(<<"otp:", Rest/binary>>, _BaseDir) ->
     import_otp(binary_to_atom(Rest, utf8));
 cjs_require_dynamic(<<"node:", Rest/binary>>, _BaseDir) ->
     import_node(Rest);
+cjs_require_dynamic(<<"tsbeam">>, _BaseDir) ->
+    import_tsbeam(<<"tsbeam">>);
+cjs_require_dynamic(<<"tsbeam/", _/binary>> = SpecBin, _BaseDir) ->
+    import_tsbeam(SpecBin);
 cjs_require_dynamic(SpecBin, BaseDir) ->
     case is_node_builtin(SpecBin) of
         true ->
@@ -1001,6 +1011,7 @@ cjs_resolve_with_dir(SpecBin, ImporterMod, BaseDir) ->
         {ok, {mod, _TargetAtom, ResolvedPath}} -> ResolvedPath;
         {ok, {mod, TargetAtom}} -> cjs_filename(TargetAtom);
         {ok, {node, BareSpec}} -> BareSpec;
+        {ok, {tsbeam, TsbeamSpec}} -> TsbeamSpec;
         {ok, {otp, OtpAtom}} -> <<"otp:", (atom_to_binary(OtpAtom, utf8))/binary>>;
         {ok, {extern, _ExtAtom, ResolvedPath}} -> ResolvedPath;
         {ok, {extern, ExtAtom}} -> atom_to_binary(ExtAtom, utf8);
@@ -1065,6 +1076,141 @@ import_node(SpecBin) when is_binary(SpecBin) ->
     end;
 import_node(Spec) ->
     import_node(tsbeam_js:to_string(Spec)).
+
+import_tsbeam(SpecBin) when is_binary(SpecBin) ->
+    case get_state({tsbeam_mod, SpecBin}) of
+        {ok, Cached} ->
+            Cached;
+        undefined ->
+            case code:ensure_loaded(tsbeam_std_registry) of
+                {module, tsbeam_std_registry} ->
+                    ModExports = tsbeam_std_registry:import_tsbeam(SpecBin),
+                    put_state({tsbeam_mod, SpecBin}, ModExports),
+                    promote_node_module({tsbeam, SpecBin}, ModExports),
+                    ModExports;
+                _ ->
+                    throw_js(make_error(<<"Error">>, <<"tsbeam OTP stdlib module not loaded: ", SpecBin/binary>>))
+            end
+    end;
+import_tsbeam(Spec) ->
+    import_tsbeam(tsbeam_js:to_string(Spec)).
+
+%% Re-evaluate a freshly hot-loaded BEAM module so its updated exports &
+%% classes are immediately visible to live GenServer code_change / callers.
+reload_module(ModBin) when is_binary(ModBin) ->
+    reload_module(binary_to_atom(ModBin, utf8));
+reload_module(ModAtom) when is_atom(ModAtom) ->
+    case ets:take(tsbeam_modules, ModAtom) of
+        [{ModAtom, _, OldExports, _}] ->
+            case OldExports of
+                {_, OldRef} -> invalidate_promoted_static(OldRef);
+                _ -> ok
+            end;
+        _ ->
+            ok
+    end,
+    invalidate_promoted_protos(),
+    {_ExportsObj, _ModuleObj} = ensure_module_slot(ModAtom),
+    case code:ensure_loaded(ModAtom) of
+        {module, ModAtom} ->
+            _ = ModAtom:'__tsbeam_init'(),
+            cjs_finish(ModAtom);
+        {error, Reason} ->
+            ets:delete(tsbeam_modules, ModAtom),
+            Err = make_error(<<"Error">>, iolist_to_binary(
+                io_lib:format("Cannot reload module '~p': ~p", [ModAtom, Reason])
+            )),
+            tsbeam_js:set_prop(Err, <<"code">>, <<"MODULE_NOT_FOUND">>),
+            throw_js(Err)
+    end.
+
+%% Inspect a JS function / class constructor to find its defining BEAM module atom.
+get_mod_atom_for_fn({ts_fn, Ref}) ->
+    CallSpec = case ets:lookup(tsbeam_fn_call, Ref) of
+        [{Ref, _Kind, Spec}] -> Spec;
+        [] ->
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, #{call := Spec}}] -> Spec;
+                _ -> undefined
+            end
+    end,
+    callspec_to_mod(CallSpec);
+get_mod_atom_for_fn(Fun) when is_function(Fun) ->
+    case erlang:fun_info(Fun, module) of
+        {module, M} -> {ok, M};
+        _ -> undefined
+    end;
+get_mod_atom_for_fn(_) ->
+    undefined.
+
+callspec_to_mod({mfa, Mod, _Fun, _Env}) ->
+    {ok, Mod};
+callspec_to_mod({fun2, BeamFun}) when is_function(BeamFun) ->
+    case erlang:fun_info(BeamFun, module) of
+        {module, M} -> {ok, M};
+        _ -> undefined
+    end;
+callspec_to_mod({class, CtorFn, _Super}) ->
+    get_mod_atom_for_fn(CtorFn);
+callspec_to_mod({bound, TargetFn, _This, _Args}) ->
+    get_mod_atom_for_fn(TargetFn);
+callspec_to_mod(_) ->
+    undefined.
+
+%% Find the user TS module atom that defines a GenServer handler (class, instance, or plain object).
+get_mod_atom_for_handler({ts_fn, _} = Ctor) ->
+    case get_mod_atom_for_fn(Ctor) of
+        {ok, M} ->
+            case is_user_ts_mod(M) of
+                true -> {ok, M};
+                false -> find_mod_in_obj_methods(tsbeam_js:get_prop(Ctor, <<"prototype">>))
+            end;
+        undefined ->
+            find_mod_in_obj_methods(tsbeam_js:get_prop(Ctor, <<"prototype">>))
+    end;
+get_mod_atom_for_handler({ts_obj, _} = Obj) ->
+    find_mod_in_obj_methods(Obj);
+get_mod_atom_for_handler(_) ->
+    undefined.
+
+find_mod_in_obj_methods(Obj) ->
+    case tsbeam_js:is_object_like(Obj) of
+        false -> undefined;
+        true ->
+            Candidates = [<<"handleCall">>, <<"init">>, <<"handleCast">>, <<"handleInfo">>, <<"codeChange">>, <<"terminate">>],
+            case find_first_user_mod(Obj, Candidates) of
+                {ok, _} = Found -> Found;
+                undefined ->
+                    OwnKeys = tsbeam_js:own_string_keys(Obj),
+                    find_first_user_mod(Obj, OwnKeys)
+            end
+    end.
+
+find_first_user_mod(_Obj, []) ->
+    undefined;
+find_first_user_mod(Obj, [K | Rest]) ->
+    case (try tsbeam_js:get_prop(Obj, K) catch _:_ -> undefined end) of
+        {ts_fn, _} = Fn ->
+            case get_mod_atom_for_fn(Fn) of
+                {ok, M} ->
+                    case is_user_ts_mod(M) of
+                        true -> {ok, M};
+                        false -> find_first_user_mod(Obj, Rest)
+                    end;
+                undefined ->
+                    find_first_user_mod(Obj, Rest)
+            end;
+        _ ->
+            find_first_user_mod(Obj, Rest)
+    end.
+
+is_user_ts_mod(ModAtom) when is_atom(ModAtom) ->
+    Bin = atom_to_binary(ModAtom, utf8),
+    case Bin of
+        <<"tsbeam$mod$", _/binary>> -> true;
+        <<"tsbeam_", _/binary>> -> false;
+        _ -> true
+    end.
 
 import_otp(ModAtom) when is_atom(ModAtom) ->
     tsbeam_otp:import_otp(ModAtom);

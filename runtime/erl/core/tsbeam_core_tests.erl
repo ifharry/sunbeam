@@ -22,13 +22,13 @@ abi_exports_test() ->
     {module, tsbeam_otp} = code:ensure_loaded(tsbeam_otp),
     {module, tsbeam_builtins} = code:ensure_loaded(tsbeam_builtins),
     {module, tsbeam_event_loop} = code:ensure_loaded(tsbeam_event_loop),
-    {module, tsbeam_gen_server} = code:ensure_loaded(tsbeam_gen_server),
     RtExpected = [
         {init, 0}, {run_entry, 1},
         {module_exports, 1}, {module_object, 1}, {finish_module, 1},
         {cjs_init, 2}, {cjs_init, 3}, {cjs_require, 2}, {cjs_resolve, 2},
         {cjs_require_fn, 1}, {cjs_filename, 1}, {cjs_dirname, 1}, {cjs_finish, 1},
-        {import_mod, 1}, {import_node, 1}, {import_otp, 1}, {import_extern, 1},
+        {import_mod, 1}, {import_node, 1}, {import_tsbeam, 1}, {import_otp, 1}, {import_extern, 1},
+        {reload_module, 1}, {get_mod_atom_for_fn, 1}, {get_mod_atom_for_handler, 1},
         {dynamic_import, 2}, {require, 2}, {reexport_all, 2}, {meta_url, 1},
         {global_this, 0}, {get_global, 1}, {set_global, 2}, {typeof_global, 1},
         {cell_new, 1}, {cell_get, 1}, {cell_set, 2},
@@ -787,75 +787,59 @@ cjs_lifecycle_test() ->
     ?assertEqual(true, tsbeam_js:get_prop(tsbeam_rt:module_object(Mod), <<"loaded">>)).
 
 %%====================================================================
-%% 14. TypeScript OTP gen_server ("otp:tsbeam_gen_server")
+%% 14. Distributed Erlang Marshaling, Handler Module Inspection & Hot Reload
 %%====================================================================
 
-tsbeam_gen_server_test() ->
+tsbeam_disterl_and_reload_test() ->
     setup(),
-    Gs = tsbeam_rt:import_otp(tsbeam_gen_server),
-    Interop = tsbeam_rt:import_otp(interop),
-
-    %% Callbacks using a real JS Map inside state!
+    %% 1. Distributed Erlang wire marshaling (ZERO ETS refs on the wire!)
     MapCtor = tsbeam_rt:get_global(<<"Map">>),
-    Callbacks = tsbeam_js:new_object([
-        {<<"init">>, tsbeam_rt:make_fn(fun(_, [StartCount | _]) ->
-            M = tsbeam_rt:construct(MapCtor, []),
-            tsbeam_rt:call_method(M, <<"set">>, [<<"count">>, StartCount]),
-            tsbeam_js:new_object([{<<"ok">>, M}])
-        end, <<"init">>, 1, method)},
-        {<<"handleCall">>, tsbeam_rt:make_fn(fun(_, [Req, _From, State | _]) ->
-            case tsbeam_js:strict_eq(Req, <<"get">>) of
-                true ->
-                    V = tsbeam_rt:call_method(State, <<"get">>, [<<"count">>]),
-                    tsbeam_js:new_object([{<<"reply">>, V}, {<<"state">>, State}]);
-                false ->
-                    case tsbeam_js:strict_eq(Req, <<"shutdown">>) of
-                        true ->
-                            tsbeam_js:new_object([{<<"stop">>, <<"normal">>}, {<<"reply">>, <<"bye">>}, {<<"state">>, State}]);
-                        false ->
-                            %% {inc, N} tuple
-                            Tag = tsbeam_js:get_prop(Req, 0),
-                            case tsbeam_js:strict_eq(Tag, <<"inc">>) of
-                                true ->
-                                    Delta = tsbeam_js:get_prop(Req, 1),
-                                    Cur = tsbeam_rt:call_method(State, <<"get">>, [<<"count">>]),
-                                    Next = Cur + Delta,
-                                    tsbeam_rt:call_method(State, <<"set">>, [<<"count">>, Next]),
-                                    tsbeam_js:new_object([{<<"reply">>, Next}, {<<"state">>, State}]);
-                                false ->
-                                    tsbeam_js:new_object([{<<"reply">>, <<"unknown">>}, {<<"state">>, State}])
-                            end
-                    end
-            end
-        end, <<"handleCall">>, 3, method)},
-        {<<"handleCast">>, tsbeam_rt:make_fn(fun(_, [Msg, State | _]) ->
-            case tsbeam_js:strict_eq(Msg, <<"reset">>) of
-                true ->
-                    tsbeam_rt:call_method(State, <<"set">>, [<<"count">>, 0]),
-                    tsbeam_js:new_object([{<<"noreply">>, State}]);
-                false ->
-                    tsbeam_js:new_object([{<<"noreply">>, State}])
-            end
-        end, <<"handleCast">>, 2, method)}
+    SetCtor = tsbeam_rt:get_global(<<"Set">>),
+    M = tsbeam_rt:construct(MapCtor, []),
+    tsbeam_rt:call_method(M, <<"set">>, [<<"k">>, 99]),
+    S = tsbeam_rt:construct(SetCtor, []),
+    tsbeam_rt:call_method(S, <<"add">>, [<<"tag1">>]),
+    Payload = tsbeam_js:new_object([
+        {<<"type">>, <<"inc">>},
+        {<<"by">>, 5},
+        {<<"items">>, tsbeam_js:new_array([1, <<"two">>, true, null])},
+        {<<"nested">>, tsbeam_js:new_object([{<<"pid">>, self()}, {<<"big">>, {ts_bigint, 123456789012345678901234567890}}])},
+        {<<"map">>, M},
+        {<<"set">>, S},
+        {<<"nan">>, {ts_num, nan}},
+        {<<"ignoredFn">>, tsbeam_rt:make_fn(fun(_, _) -> 1 end, <<>>, 0, arrow)}
     ]),
+    Wire = tsbeam_otp:to_erlang_disterl(Payload),
+    %% Verify wire term is pure Erlang map with zero ts_obj / ts_arr / ts_map / ts_set / ts_fn tuples
+    ?assert(is_map(Wire)),
+    ?assertEqual(<<"inc">>, maps:get(<<"type">>, Wire)),
+    ?assertEqual(5, maps:get(<<"by">>, Wire)),
+    ?assertEqual([1, <<"two">>, true, null], maps:get(<<"items">>, Wire)),
+    ?assertNot(maps:is_key(<<"ignoredFn">>, Wire)),
+    %% Round-trip back to fresh JS objects on the receiving side
+    Back = tsbeam_otp:from_erlang_disterl(Wire),
+    ?assertEqual(<<"inc">>, tsbeam_js:get_prop(Back, <<"type">>)),
+    ?assertEqual(5, tsbeam_js:get_prop(Back, <<"by">>)),
+    ?assertEqual([1, <<"two">>, true, null], tsbeam_js:array_to_list(tsbeam_js:get_prop(Back, <<"items">>))),
+    ?assertEqual(self(), tsbeam_js:get_prop(tsbeam_js:get_prop(Back, <<"nested">>), <<"pid">>)),
+    ?assertEqual({ts_bigint, 123456789012345678901234567890}, tsbeam_js:get_prop(tsbeam_js:get_prop(Back, <<"nested">>), <<"big">>)),
+    ?assertEqual(99, tsbeam_rt:call_method(tsbeam_js:get_prop(Back, <<"map">>), <<"get">>, [<<"k">>])),
+    ?assertEqual(true, tsbeam_rt:call_method(tsbeam_js:get_prop(Back, <<"set">>), <<"has">>, [<<"tag1">>])),
+    ?assertEqual({ts_num, nan}, tsbeam_js:get_prop(Back, <<"nan">>)),
+    %% Native Erlang atoms & tuples arrive cleanly without otp:interop
+    ?assertEqual(<<"ok">>, tsbeam_otp:from_erlang_disterl(ok)),
+    TupArr = tsbeam_otp:from_erlang_disterl({reply, 42}),
+    ?assertEqual([<<"reply">>, 42], tsbeam_js:array_to_list(TupArr)),
 
-    Name = tsbeam_rt:call_method(Interop, <<"atom">>, [<<"tsbeam_test_counter">>]),
-    StartRes = tsbeam_rt:call_method(Gs, <<"start_link">>, [Name, Callbacks, 10]),
-    ?assertEqual(true, tsbeam_js:strict_eq(tsbeam_js:get_prop(StartRes, 0), <<"ok">>)),
-    Pid = tsbeam_js:get_prop(StartRes, 1),
-    ?assert(is_pid(Pid)),
-
-    %% Direct Erlang gen_server:call (simulating a remote BEAM/disterl caller!)
-    ?assertEqual(10, gen_server:call(tsbeam_test_counter, get)),
-    ?assertEqual(15, gen_server:call(tsbeam_test_counter, {inc, 5})),
-    ok = gen_server:cast(tsbeam_test_counter, reset),
-    ?assertEqual(0, gen_server:call(tsbeam_test_counter, get)),
-
-    %% Clean shutdown stops server and releases event-loop active handle
-    ?assertEqual(<<"bye">>, gen_server:call(tsbeam_test_counter, shutdown)),
-    timer:sleep(20),
-    ?assertEqual(false, is_process_alive(Pid)),
-    ok = tsbeam_event_loop:drain().
+    %% 2. get_mod_atom_for_fn & get_mod_atom_for_handler
+    TestFn = tsbeam_rt:make_fn(fun(_, _) -> 1 end, <<"f">>, 0, method),
+    ?assertEqual({ok, tsbeam_core_tests}, tsbeam_rt:get_mod_atom_for_fn(TestFn)),
+    MfaFn = tsbeam_rt:make_fn_mfa('tsbeam$mod$counter_ts_1234', handle_call, {}, <<"handleCall">>, 3, method),
+    ?assertEqual({ok, 'tsbeam$mod$counter_ts_1234'}, tsbeam_rt:get_mod_atom_for_fn(MfaFn)),
+    HandlerObj = tsbeam_js:new_object([{<<"handleCall">>, MfaFn}]),
+    ?assertEqual({ok, 'tsbeam$mod$counter_ts_1234'}, tsbeam_rt:get_mod_atom_for_handler(HandlerObj)),
+    ?assert(erlang:function_exported(tsbeam_rt, reload_module, 1)),
+    ?assert(erlang:function_exported(tsbeam_rt, import_tsbeam, 1)).
 
 %%====================================================================
 %% 15. Wave 2 Perf Paths: Proto Cache Invalidation, Fast JSON, Fast String

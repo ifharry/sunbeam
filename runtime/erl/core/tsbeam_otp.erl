@@ -10,6 +10,8 @@
     import_extern/1,
     to_erlang/1,
     from_erlang/1,
+    to_erlang_disterl/1,
+    from_erlang_disterl/1,
     wrap_js_fun/2,
     interop_module/0,
     list_otp_modules/0
@@ -116,18 +118,6 @@ invoke_erlang_export(ModAtom, FunAtom, Arities, JsArgs) ->
 %% Marshal call arguments, supplying expected callback arity hints for
 %% common higher-order OTP functions when JS callbacks have 0 declared arity
 %% (e.g. rest params or variadic wrappers).
-%% Special pass-through for tsbeam_gen_server:start*/start_link* so CallbacksObj
-%% stays a live JS object (preserving rich JS state like Map/Set/class instances
-%% on the owning BEAM node while replies/requests marshal cleanly over disterl!).
-marshal_call_args(tsbeam_gen_server, Fun, 2, [CallbacksObj, InitArg]) when
-    Fun =:= start_link; Fun =:= startLink; Fun =:= start ->
-    [CallbacksObj, {js_init_arg, InitArg}];
-marshal_call_args(tsbeam_gen_server, Fun, 3, [NameSpec, CallbacksObj, InitArg]) when
-    Fun =:= start_link; Fun =:= startLink; Fun =:= start ->
-    [to_erlang(NameSpec), CallbacksObj, {js_init_arg, InitArg}];
-marshal_call_args(tsbeam_gen_server, Fun, 4, [NameSpec, CallbacksObj, InitArg, Opts]) when
-    Fun =:= start_link; Fun =:= startLink; Fun =:= start ->
-    [to_erlang(NameSpec), CallbacksObj, {js_init_arg, InitArg}, to_erlang(Opts)];
 marshal_call_args(Mod, Fun, Arity, JsArgs) ->
     {Mapped, _} = lists:mapfoldl(
         fun(Arg, Idx) ->
@@ -440,6 +430,145 @@ erl_key_to_js(K) when is_binary(K) -> K;
 erl_key_to_js(K) when is_atom(K) -> atom_to_binary(K, utf8);
 erl_key_to_js(K) when is_integer(K) -> integer_to_binary(K);
 erl_key_to_js(K) -> iolist_to_binary(io_lib:format("~p", [K])).
+
+%%====================================================================
+%% Distributed Erlang (disterl) Wire Marshaling (ZERO local ETS refs!)
+%%====================================================================
+
+to_erlang_disterl(Val) ->
+    to_disterl(Val, #{}).
+
+to_disterl(N, _Seen) when is_integer(N); is_float(N) -> N;
+to_disterl(true, _Seen) -> true;
+to_disterl(false, _Seen) -> false;
+to_disterl(null, _Seen) -> null;
+to_disterl(undefined, _Seen) -> undefined;
+to_disterl(B, _Seen) when is_binary(B) -> B;
+to_disterl(Pid, _Seen) when is_pid(Pid) -> Pid;
+to_disterl(Ref, _Seen) when is_reference(Ref) -> Ref;
+to_disterl(Port, _Seen) when is_port(Port) -> Port;
+to_disterl({ts_num, Special}, _Seen) -> {tsbeam_wire_num, Special};
+to_disterl({ts_bigint, I}, _Seen) -> {tsbeam_wire_bigint, I};
+to_disterl({ts_otp_atom, A}, _Seen) -> A;
+to_disterl({ts_otp_charlist, L}, _Seen) -> L;
+to_disterl({ts_otp_bin, B}, _Seen) -> {tsbeam_wire_bin, B};
+to_disterl({ts_otp_tuple, T}, Seen) ->
+    list_to_tuple([to_disterl(E, Seen) || E <- tuple_to_list(T)]);
+to_disterl({ts_otp_list, L}, _Seen) -> L;
+to_disterl({ts_buf, _} = Buf, _Seen) ->
+    {tsbeam_wire_buf, tsbeam_builtins:buf_bytes(Buf)};
+to_disterl({ts_typed_arr, _} = TA, _Seen) ->
+    {tsbeam_wire_buf, tsbeam_builtins:buf_bytes(TA)};
+to_disterl({ts_date, Ref}, _Seen) ->
+    #{ms := Ms} = tsbeam_js:get_heap(Ref),
+    {tsbeam_wire_date, Ms};
+to_disterl({ts_err, Ref}, _Seen) ->
+    #{name := Name, message := Msg} = tsbeam_js:get_heap(Ref),
+    {tsbeam_wire_err, Name, Msg};
+to_disterl({ts_arr, Ref} = Arr, Seen) ->
+    check_disterl_cycle(Ref, Seen),
+    Seen1 = Seen#{Ref => true},
+    [to_disterl(E, Seen1) || E <- tsbeam_js:array_to_list(Arr)];
+to_disterl({ts_map, Ref}, Seen) ->
+    check_disterl_cycle(Ref, Seen),
+    Seen1 = Seen#{Ref => true},
+    #{items := Items, order := Order} = tsbeam_js:get_heap(Ref),
+    Entries = [
+        begin
+            {K, V} = maps:get(NK, Items),
+            {to_disterl(K, Seen1), to_disterl(V, Seen1)}
+        end || NK <- Order
+    ],
+    {tsbeam_wire_map, Entries};
+to_disterl({ts_set, Ref}, Seen) ->
+    check_disterl_cycle(Ref, Seen),
+    Seen1 = Seen#{Ref => true},
+    #{items := Items, order := Order} = tsbeam_js:get_heap(Ref),
+    {tsbeam_wire_set, [to_disterl(maps:get(NK, Items), Seen1) || NK <- Order]};
+to_disterl({ts_obj, Ref} = Obj, Seen) ->
+    check_disterl_cycle(Ref, Seen),
+    Seen1 = Seen#{Ref => true},
+    Keys = tsbeam_js:own_enumerable_keys(Obj),
+    lists:foldl(
+        fun(K, Acc) ->
+            case tsbeam_js:get_prop(Obj, K) of
+                {ts_fn, _} -> Acc;
+                V -> Acc#{K => to_disterl(V, Seen1)}
+            end
+        end,
+        #{},
+        Keys
+    );
+to_disterl({ts_fn, _}, _Seen) ->
+    undefined;
+to_disterl(Other, _Seen) ->
+    Other.
+
+check_disterl_cycle(Ref, Seen) ->
+    case maps:is_key(Ref, Seen) of
+        true ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot serialize circular structure across BEAM nodes">>));
+        false ->
+            ok
+    end.
+
+from_erlang_disterl(N) when is_integer(N); is_float(N) -> N;
+from_erlang_disterl(true) -> true;
+from_erlang_disterl(false) -> false;
+from_erlang_disterl(null) -> null;
+from_erlang_disterl(undefined) -> undefined;
+from_erlang_disterl(Pid) when is_pid(Pid) -> Pid;
+from_erlang_disterl(Ref) when is_reference(Ref) -> Ref;
+from_erlang_disterl(Port) when is_port(Port) -> Port;
+from_erlang_disterl({tsbeam_wire_num, S}) -> {ts_num, S};
+from_erlang_disterl({tsbeam_wire_bigint, I}) -> {ts_bigint, I};
+from_erlang_disterl({tsbeam_wire_bin, B}) -> {ts_otp_bin, B};
+from_erlang_disterl({tsbeam_wire_buf, Bin}) ->
+    case code:ensure_loaded(tsbeam_node_buffer) of
+        {module, tsbeam_node_buffer} -> tsbeam_node_buffer:from_binary(Bin);
+        _ -> tsbeam_builtins:typed_array_new(uint8, Bin)
+    end;
+from_erlang_disterl({tsbeam_wire_date, Ms}) ->
+    tsbeam_builtins:make_date(Ms);
+from_erlang_disterl({tsbeam_wire_err, Name, Msg}) ->
+    tsbeam_rt:make_error(Name, Msg);
+from_erlang_disterl({tsbeam_wire_map, Entries}) ->
+    MapCtor = tsbeam_rt:get_global(<<"Map">>),
+    M = tsbeam_rt:construct(MapCtor, []),
+    lists:foreach(
+        fun({K, V}) ->
+            tsbeam_rt:call_method(M, <<"set">>, [from_erlang_disterl(K), from_erlang_disterl(V)])
+        end,
+        Entries
+    ),
+    M;
+from_erlang_disterl({tsbeam_wire_set, Items}) ->
+    SetCtor = tsbeam_rt:get_global(<<"Set">>),
+    S = tsbeam_rt:construct(SetCtor, []),
+    lists:foreach(
+        fun(V) -> tsbeam_rt:call_method(S, <<"add">>, [from_erlang_disterl(V)]) end,
+        Items
+    ),
+    S;
+from_erlang_disterl(A) when is_atom(A) ->
+    atom_to_binary(A, utf8);
+from_erlang_disterl(B) when is_binary(B) ->
+    case unicode:characters_to_binary(B, utf8) of
+        B -> B;
+        _ -> {ts_otp_bin, B}
+    end;
+from_erlang_disterl(L) when is_list(L) ->
+    case is_proper_list(L) of
+        true -> tsbeam_js:new_array([from_erlang_disterl(E) || E <- L]);
+        false -> {ts_otp_list, L}
+    end;
+from_erlang_disterl(M) when is_map(M) ->
+    Pairs = [{erl_key_to_js(K), from_erlang_disterl(V)} || {K, V} <- maps:to_list(M)],
+    tsbeam_js:new_object(Pairs);
+from_erlang_disterl(T) when is_tuple(T) ->
+    tsbeam_js:new_array([from_erlang_disterl(E) || E <- tuple_to_list(T)]);
+from_erlang_disterl(Other) ->
+    Other.
 
 %%====================================================================
 %% JS Closure -> Erlang Fun Callback Wrapper (Arity 0..8)
