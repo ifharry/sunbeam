@@ -177,6 +177,7 @@ static struct {
     ERL_NIF_TERM null_atom;
     ERL_NIF_TERM blob;
     ERL_NIF_TERM named;
+    ERL_NIF_TERM incomplete;
 
     /* File types */
     ERL_NIF_TERM regular;
@@ -266,6 +267,7 @@ static void init_atoms(ErlNifEnv *env) {
     ATOM(null_atom, "null");
     ATOM(blob, "blob");
     ATOM(named, "named");
+    ATOM(incomplete, "incomplete");
 
     ATOM(regular, "regular");
     ATOM(directory, "directory");
@@ -5030,6 +5032,146 @@ static ERL_NIF_TERM nif_mutbuf_b64_encode(ErlNifEnv *env, int argc, const ERL_NI
 }
 
 /* =========================================================================
+ * 9. Zero-Copy HTTP/1.1 Request & Response Head Parsers
+ * ========================================================================= */
+
+static ERL_NIF_TERM http_parse_headers_slice(
+    ErlNifEnv *env,
+    ERL_NIF_TERM raw_term,
+    const unsigned char *s,
+    size_t pos,
+    size_t hdr_end
+) {
+    ERL_NIF_TERM rev = enif_make_list(env, 0);
+    while (pos < hdr_end) {
+        const unsigned char *eol = (const unsigned char *)memmem(s + pos, hdr_end - pos, "\r\n", 2);
+        size_t line_end = eol ? (size_t)(eol - s) : hdr_end;
+        size_t line_len = line_end - pos;
+        if (line_len > 0) {
+            const unsigned char *colon = (const unsigned char *)memchr(s + pos, ':', line_len);
+            if (colon) {
+                size_t col_idx = (size_t)(colon - s);
+                size_t ns = pos, ne = col_idx;
+                while (ns < ne && (s[ns] == ' ' || s[ns] == '\t')) ns++;
+                while (ne > ns && (s[ne - 1] == ' ' || s[ne - 1] == '\t')) ne--;
+                size_t vs = col_idx + 1, ve = line_end;
+                while (vs < ve && (s[vs] == ' ' || s[vs] == '\t')) vs++;
+                while (ve > vs && (s[ve - 1] == ' ' || s[ve - 1] == '\t')) ve--;
+                ERL_NIF_TERM name_t = enif_make_sub_binary(env, raw_term, ns, ne - ns);
+                ERL_NIF_TERM val_t = enif_make_sub_binary(env, raw_term, vs, ve - vs);
+                rev = enif_make_list_cell(env, enif_make_tuple2(env, name_t, val_t), rev);
+            }
+        }
+        if (!eol) break;
+        pos = line_end + 2;
+    }
+    ERL_NIF_TERM pairs;
+    enif_make_reverse_list(env, rev, &pairs);
+    return pairs;
+}
+
+/*
+ * http_parse_request(RawBin) ->
+ *   {ok, MethodBin, TargetBin, VerBin, [{NameBin, ValBin}], RestBin} | incomplete | error
+ */
+static ERL_NIF_TERM nif_http_parse_request(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[0], &in)) return enif_make_badarg(env);
+    if (in.size < 4) return A.incomplete;
+
+    const unsigned char *s = in.data;
+    const unsigned char *sep = (const unsigned char *)memmem(s, in.size, "\r\n\r\n", 4);
+    if (!sep) return A.incomplete;
+
+    size_t hdr_end = (size_t)(sep - s);
+    size_t body_off = hdr_end + 4;
+
+    /* First line: METHOD SP TARGET [SP HTTP/VER] */
+    const unsigned char *eol = (const unsigned char *)memmem(s, hdr_end, "\r\n", 2);
+    size_t line_end = eol ? (size_t)(eol - s) : hdr_end;
+
+    const unsigned char *sp1 = (const unsigned char *)memchr(s, ' ', line_end);
+    if (!sp1 || sp1 == s) return A.error;
+    size_t m_len = (size_t)(sp1 - s);
+
+    size_t t_start = m_len + 1;
+    if (t_start >= line_end) return A.error;
+    const unsigned char *sp2 = (const unsigned char *)memchr(s + t_start, ' ', line_end - t_start);
+    size_t t_end = sp2 ? (size_t)(sp2 - s) : line_end;
+    if (t_end <= t_start) return A.error;
+
+    ERL_NIF_TERM ver_t;
+    if (sp2 && (line_end - (t_end + 1)) >= 5 && memcmp(s + t_end + 1, "HTTP/", 5) == 0) {
+        size_t v_start = t_end + 6;
+        size_t v_end = line_end;
+        const unsigned char *sp3 = (const unsigned char *)memchr(s + v_start, ' ', v_end - v_start);
+        if (sp3) v_end = (size_t)(sp3 - s);
+        ver_t = enif_make_sub_binary(env, argv[0], v_start, v_end - v_start);
+    } else {
+        ver_t = make_bin_copy(env, "1.1", 3);
+    }
+
+    ERL_NIF_TERM method_t = enif_make_sub_binary(env, argv[0], 0, m_len);
+    ERL_NIF_TERM target_t = enif_make_sub_binary(env, argv[0], t_start, t_end - t_start);
+    ERL_NIF_TERM hdrs_t = eol ? http_parse_headers_slice(env, argv[0], s, line_end + 2, hdr_end)
+                              : enif_make_list(env, 0);
+    ERL_NIF_TERM rest_t = enif_make_sub_binary(env, argv[0], body_off, in.size - body_off);
+
+    return enif_make_tuple6(env, A.ok, method_t, target_t, ver_t, hdrs_t, rest_t);
+}
+
+/*
+ * http_parse_response(RawBin) ->
+ *   {ok, VerBin, StatusCodeInt, StatusTextBin, [{NameBin, ValBin}], RestBin} | incomplete | error
+ */
+static ERL_NIF_TERM nif_http_parse_response(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[0], &in)) return enif_make_badarg(env);
+    if (in.size < 4) return A.incomplete;
+
+    const unsigned char *s = in.data;
+    const unsigned char *sep = (const unsigned char *)memmem(s, in.size, "\r\n\r\n", 4);
+    if (!sep) return A.incomplete;
+
+    size_t hdr_end = (size_t)(sep - s);
+    size_t body_off = hdr_end + 4;
+
+    /* Status line: HTTP/VER SP CODE [SP REASON] */
+    const unsigned char *eol = (const unsigned char *)memmem(s, hdr_end, "\r\n", 2);
+    size_t line_end = eol ? (size_t)(eol - s) : hdr_end;
+
+    if (line_end < 9 || memcmp(s, "HTTP/", 5) != 0) return A.error;
+    const unsigned char *sp1 = (const unsigned char *)memchr(s + 5, ' ', line_end - 5);
+    if (!sp1) return A.error;
+    size_t v_end = (size_t)(sp1 - s);
+
+    size_t c_start = v_end + 1;
+    if (c_start >= line_end) return A.error;
+    const unsigned char *sp2 = (const unsigned char *)memchr(s + c_start, ' ', line_end - c_start);
+    size_t c_end = sp2 ? (size_t)(sp2 - s) : line_end;
+
+    int code = 0;
+    bool valid_code = (c_end > c_start && (c_end - c_start) <= 5);
+    for (size_t i = c_start; i < c_end && valid_code; i++) {
+        if (s[i] < '0' || s[i] > '9') valid_code = false;
+        else code = code * 10 + (s[i] - '0');
+    }
+    if (!valid_code) code = 200;
+
+    ERL_NIF_TERM ver_t = enif_make_sub_binary(env, argv[0], 5, v_end - 5);
+    ERL_NIF_TERM reason_t = sp2
+        ? enif_make_sub_binary(env, argv[0], c_end + 1, line_end - (c_end + 1))
+        : make_empty_bin(env);
+    ERL_NIF_TERM hdrs_t = eol ? http_parse_headers_slice(env, argv[0], s, line_end + 2, hdr_end)
+                              : enif_make_list(env, 0);
+    ERL_NIF_TERM rest_t = enif_make_sub_binary(env, argv[0], body_off, in.size - body_off);
+
+    return enif_make_tuple6(env, A.ok, ver_t, enif_make_int(env, code), reason_t, hdrs_t, rest_t);
+}
+
+/* =========================================================================
  * NIF Module Registration
  * ========================================================================= */
 
@@ -5181,7 +5323,11 @@ static ErlNifFunc nif_funcs[] = {
     {"mutbuf_compare",       6, nif_mutbuf_compare,       0},
     {"mutbuf_index_of",      5, nif_mutbuf_index_of,      0},
     {"mutbuf_hex_encode",    3, nif_mutbuf_hex_encode,    0},
-    {"mutbuf_b64_encode",    4, nif_mutbuf_b64_encode,    0}
+    {"mutbuf_b64_encode",    4, nif_mutbuf_b64_encode,    0},
+
+    /* Zero-Copy HTTP/1.1 Head Parsers */
+    {"http_parse_request",   1, nif_http_parse_request,   0},
+    {"http_parse_response",  1, nif_http_parse_response,  0}
 };
 
 ERL_NIF_INIT(tsbeam_nif, nif_funcs, nif_load, NULL, nif_upgrade, NULL)

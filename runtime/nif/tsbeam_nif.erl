@@ -123,7 +123,11 @@
     mutbuf_compare/6,
     mutbuf_index_of/5,
     mutbuf_hex_encode/3,
-    mutbuf_b64_encode/4
+    mutbuf_b64_encode/4,
+
+    %% 8. Zero-Copy HTTP/1.1 Head Parsers
+    http_parse_request/1,
+    http_parse_response/1
 ]).
 
 %%====================================================================
@@ -284,3 +288,6 @@ mutbuf_compare(_ResA, _OffA, _LenA, _ResB, _OffB, _LenB) -> erlang:nif_error(nif
 mutbuf_index_of(_Res, _Off, _Len, _NeedleBin, _StartOff) -> erlang:nif_error(nif_not_loaded).
 mutbuf_hex_encode(_Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
 mutbuf_b64_encode(_Res, _Off, _Len, _UrlSafeBool) -> erlang:nif_error(nif_not_loaded).
+
+http_parse_request(_RawBin) -> erlang:nif_error(nif_not_loaded).
+http_parse_response(_RawBin) -> erlang:nif_error(nif_not_loaded).

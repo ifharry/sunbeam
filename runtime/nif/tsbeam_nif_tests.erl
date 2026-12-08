@@ -549,6 +549,27 @@ mutbuf_test() ->
     ?assertEqual(5, tsbeam_nif:mutbuf_copy(R1, R1, 2, 0, 5)),
     ?assertEqual(<<"hehelloorld">>, tsbeam_nif:mutbuf_to_bin(R1)).
 
+http_parse_test() ->
+    Req = <<"POST /api/v1/items?x=1 HTTP/1.1\r\nHost: localhost:8080\r\nContent-Length: 5\r\nX-Empty:\r\n\r\nhello">>,
+    ?assertEqual(
+        {ok, <<"POST">>, <<"/api/v1/items?x=1">>, <<"1.1">>,
+         [{<<"Host">>, <<"localhost:8080">>}, {<<"Content-Length">>, <<"5">>}, {<<"X-Empty">>, <<>>}],
+         <<"hello">>},
+        tsbeam_nif:http_parse_request(Req)
+    ),
+    ?assertEqual(incomplete, tsbeam_nif:http_parse_request(<<"GET / HTTP/1.1\r\nHost: a\r\n">>)),
+    ?assertEqual(error, tsbeam_nif:http_parse_request(<<"BADLINE\r\n\r\n">>)),
+
+    Resp = <<"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}">>,
+    ?assertEqual(
+        {ok, <<"1.1">>, 200, <<"OK">>,
+         [{<<"Content-Type">>, <<"application/json">>}, {<<"Content-Length">>, <<"2">>}],
+         <<"{}">>},
+        tsbeam_nif:http_parse_response(Resp)
+    ),
+    ?assertEqual(incomplete, tsbeam_nif:http_parse_response(<<"HTTP/1.1 200 OK\r\n">>)),
+    ?assertEqual(error, tsbeam_nif:http_parse_response(<<"NOTHTTP 200\r\n\r\n">>)).
+
 %%====================================================================
 %% 6. 16-Core Parallel Concurrency Stress Test
 %%====================================================================
@@ -683,6 +704,10 @@ bench() ->
     T_mb = time_loop(524288, fun() -> tsbeam_nif:mutbuf_write_u32_be(Mb64, 16, 16#12345678) end),
     io:format("mutbuf_write_u32_be (524k on 64KB):  ~.2fms (~.1f ns/op vs 7900ms immutable!)~n",
               [T_mb, (T_mb * 1000000.0) / 524288.0]),
+
+    SampleReq = <<"GET /api/v1/items/42 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: keep-alive\r\nAccept: application/json\r\n\r\n">>,
+    T_hp = time_loop(100000, fun() -> tsbeam_nif:http_parse_request(SampleReq) end),
+    io:format("http_parse_request (100k):           ~.2fms (~.1f ns/op)~n", [T_hp, T_hp * 10.0]),
 
     _ = file:delete(TmpStr),
     ok.
