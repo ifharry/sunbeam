@@ -85,13 +85,7 @@ impl<'a> FuncCompiler<'a> {
                 let else_lbl = self.new_label();
                 let end_lbl = self.new_label();
 
-                self.emit_expr_truthy(cond)?;
-                // `x0` is boolean (`true` or `false`). Jump to `else_lbl` if `x0 =/= true`.
-                self.emit(Instruction::IsEqExact {
-                    fail: else_lbl,
-                    a: Operand::X(0),
-                    b: Operand::atom("true"),
-                });
+                self.emit_branch_if_falsy(cond, else_lbl)?;
 
                 self.emit_stmts(then_branch)?;
                 if !self.terminated {
@@ -116,12 +110,7 @@ impl<'a> FuncCompiler<'a> {
                 self.emit_jump(cond_lbl);
                 self.emit_label(cond_lbl);
 
-                self.emit_expr_truthy(cond)?;
-                self.emit(Instruction::IsEqExact {
-                    fail: end_lbl,
-                    a: Operand::X(0),
-                    b: Operand::atom("true"),
-                });
+                self.emit_branch_if_falsy(cond, end_lbl)?;
 
                 self.control_stack.push(ControlFrame::Loop {
                     label: effective_label,
@@ -161,13 +150,7 @@ impl<'a> FuncCompiler<'a> {
                     self.emit_jump(cond_lbl);
                 }
                 self.emit_label(cond_lbl);
-                self.emit_expr_truthy(cond)?;
-                // Jump back to `body_lbl` if `x0 == true` (`is_ne_exact` jumps on `x0 =:= true`)
-                self.emit(Instruction::IsNeExact {
-                    fail: body_lbl,
-                    a: Operand::X(0),
-                    b: Operand::atom("true"),
-                });
+                self.emit_branch_if_truthy(cond, body_lbl)?;
 
                 self.emit_label(end_lbl);
                 Ok(())
@@ -192,12 +175,7 @@ impl<'a> FuncCompiler<'a> {
 
                 self.emit_label(cond_lbl);
                 if let Some(cond_expr) = cond {
-                    self.emit_expr_truthy(cond_expr)?;
-                    self.emit(Instruction::IsEqExact {
-                        fail: end_lbl,
-                        a: Operand::X(0),
-                        b: Operand::atom("true"),
-                    });
+                    self.emit_branch_if_falsy(cond_expr, end_lbl)?;
                 }
 
                 self.control_stack.push(ControlFrame::Loop {
@@ -698,13 +676,6 @@ impl<'a> FuncCompiler<'a> {
         self.free_temp(y_exc_cls);
         self.free_temp(y_ret);
         self.free_temp(y_mode);
-        Ok(())
-    }
-
-    /// Evaluate `expr` and coerce to BEAM boolean (`true` | `false`) in `x0`.
-    pub(crate) fn emit_expr_truthy(&mut self, expr: &IrExpr) -> Result<(), CodegenError> {
-        self.emit_expr(expr)?;
-        self.emit_call_ext("tsbeam_js", "to_bool", 1);
         Ok(())
     }
 

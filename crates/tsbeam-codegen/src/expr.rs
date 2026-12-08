@@ -35,6 +35,531 @@ enum EvaluatedTarget {
 }
 
 impl<'a> FuncCompiler<'a> {
+    /// If `expr` is a side-effect-free value already directly representable as a BEAM `Operand`
+    /// (literal, `this`, non-cell local, or non-cell capture), return it without allocating a temp Y slot.
+    pub(crate) fn try_simple_operand(&self, expr: &IrExpr) -> Option<Operand> {
+        match &expr.kind {
+            IrExprKind::Undefined => Some(Operand::atom("undefined")),
+            IrExprKind::Null => Some(Operand::atom("null")),
+            IrExprKind::Bool(b) => Some(Operand::atom(if *b { "true" } else { "false" })),
+            IrExprKind::Int(n) => Some(Operand::Int(*n)),
+            IrExprKind::Float(f) => Some(js_float_operand(*f)),
+            IrExprKind::String(s) => Some(Operand::string(s)),
+            IrExprKind::This => Some(Operand::Y(self.y_this)),
+            IrExprKind::Local(id) => self.local_y(*id).ok().map(Operand::Y),
+            IrExprKind::Capture(id) => self.capture_y(*id).ok().map(Operand::Y),
+            _ => None,
+        }
+    }
+
+    /// True if `expr` is guaranteed to evaluate to a BEAM boolean (`true` | `false`).
+    pub(crate) fn is_known_bool(expr: &IrExpr) -> bool {
+        match &expr.kind {
+            IrExprKind::Bool(_)
+            | IrExprKind::Delete { .. }
+            | IrExprKind::Unary {
+                op: UnaryOp::LogNot,
+                ..
+            } => true,
+            IrExprKind::Binary { op, .. } => matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Neq
+                    | BinaryOp::StrictEq
+                    | BinaryOp::StrictNeq
+                    | BinaryOp::Lt
+                    | BinaryOp::Lte
+                    | BinaryOp::Gt
+                    | BinaryOp::Gte
+                    | BinaryOp::In
+                    | BinaryOp::Instanceof
+            ),
+            _ => false,
+        }
+    }
+
+    /// True if `expr` is a compile-time JS atom (`undefined`, `null`, `true`, `false`) whose
+    /// `===` comparison is 100% equivalent to BEAM `=:=`.
+    fn exact_atom_operand(expr: &IrExpr) -> Option<Operand> {
+        match &expr.kind {
+            IrExprKind::Undefined => Some(Operand::atom("undefined")),
+            IrExprKind::Null => Some(Operand::atom("null")),
+            IrExprKind::Bool(true) => Some(Operand::atom("true")),
+            IrExprKind::Bool(false) => Some(Operand::atom("false")),
+            _ => None,
+        }
+    }
+
+    /// Emit code jumping to `nullish_lbl` if `val` is `undefined` or `null` (inline, zero calls!).
+    fn emit_jump_if_nullish(&mut self, val: Operand, nullish_lbl: u32) {
+        self.emit(Instruction::IsNeExact {
+            fail: nullish_lbl,
+            a: val.clone(),
+            b: Operand::atom("undefined"),
+        });
+        self.emit(Instruction::IsNeExact {
+            fail: nullish_lbl,
+            a: val,
+            b: Operand::atom("null"),
+        });
+    }
+
+    /// Emit code jumping to `not_nullish_lbl` if `val` is NEITHER `undefined` NOR `null`.
+    fn emit_jump_if_not_nullish(&mut self, val: Operand, not_nullish_lbl: u32) {
+        let is_nullish_lbl = self.new_label();
+        self.emit_jump_if_nullish(val, is_nullish_lbl);
+        self.emit_jump(not_nullish_lbl);
+        self.emit_label(is_nullish_lbl);
+    }
+
+    /// Evaluate `(left, right)` leaving `left` in `x0` and `right` in `x1`, avoiding temp Y spills
+    /// whenever `right` is a side-effect-free simple operand.
+    fn emit_pair_into_x0_x1(&mut self, left: &IrExpr, right: &IrExpr) -> Result<(), CodegenError> {
+        if let Some(rhs_op) = self.try_simple_operand(right) {
+            self.emit_expr(left)?;
+            self.emit_move(rhs_op, Reg::X(1));
+        } else {
+            let y_left = self.alloc_temp();
+            self.emit_expr(left)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_left));
+            self.emit_expr(right)?;
+            self.emit_move(Operand::X(0), Reg::X(1));
+            self.emit_move(Operand::Y(y_left), Reg::X(0));
+            self.free_temp(y_left);
+        }
+        Ok(())
+    }
+
+    /// Guard that `reg` is a BEAM integer in safe add/sub input range `[-2^52 + 1, 2^52 - 1]`
+    /// so `a ± b` is mathematically guaranteed exact in IEEE-754 double (`<= 2^53 - 1`).
+    fn emit_guard_safe_add_int(&mut self, fail: u32, reg: Operand) {
+        self.emit(Instruction::IsInteger {
+            fail,
+            src: reg.clone(),
+        });
+        self.emit(Instruction::IsGe {
+            fail,
+            a: reg.clone(),
+            b: Operand::Int(-4_503_599_627_370_495),
+        });
+        self.emit(Instruction::IsLt {
+            fail,
+            a: reg,
+            b: Operand::Int(4_503_599_627_370_496),
+        });
+    }
+
+    /// Guard that `reg` is a BEAM integer in safe mul input range `[-2^26 + 1, 2^26 - 1]`
+    /// so `a * b` is mathematically guaranteed exact in IEEE-754 double (`<= 2^52`).
+    fn emit_guard_safe_mul_int(&mut self, fail: u32, reg: Operand) {
+        self.emit(Instruction::IsInteger {
+            fail,
+            src: reg.clone(),
+        });
+        self.emit(Instruction::IsGe {
+            fail,
+            a: reg.clone(),
+            b: Operand::Int(-67_108_863),
+        });
+        self.emit(Instruction::IsLt {
+            fail,
+            a: reg,
+            b: Operand::Int(67_108_864),
+        });
+    }
+
+    /// Guard that `reg` is a BEAM integer in signed 32-bit range `[-2147483648, 2147483647]`.
+    fn emit_guard_int32(&mut self, fail: u32, reg: Operand) {
+        self.emit(Instruction::IsInteger {
+            fail,
+            src: reg.clone(),
+        });
+        self.emit(Instruction::IsGe {
+            fail,
+            a: reg.clone(),
+            b: Operand::Int(-2_147_483_648),
+        });
+        self.emit(Instruction::IsLt {
+            fail,
+            a: reg,
+            b: Operand::Int(2_147_483_648),
+        });
+    }
+
+    /// Guard that `reg` is a BEAM integer in shift-count range `[0, 31]`.
+    fn emit_guard_shift32(&mut self, fail: u32, reg: Operand) {
+        self.emit(Instruction::IsInteger {
+            fail,
+            src: reg.clone(),
+        });
+        self.emit(Instruction::IsGe {
+            fail,
+            a: reg.clone(),
+            b: Operand::Int(0),
+        });
+        self.emit(Instruction::IsLt {
+            fail,
+            a: reg,
+            b: Operand::Int(32),
+        });
+    }
+
+    /// Evaluate `cond` and jump to `false_lbl` if falsy, falling through if truthy.
+    pub(crate) fn emit_branch_if_falsy(
+        &mut self,
+        cond: &IrExpr,
+        false_lbl: u32,
+    ) -> Result<(), CodegenError> {
+        if self.terminated {
+            return Ok(());
+        }
+        self.emit_line(cond.span);
+        match &cond.kind {
+            IrExprKind::Bool(true) => Ok(()),
+            IrExprKind::Bool(false) | IrExprKind::Undefined | IrExprKind::Null => {
+                self.emit_jump(false_lbl);
+                Ok(())
+            }
+            IrExprKind::Unary {
+                op: UnaryOp::LogNot,
+                operand,
+            } => self.emit_branch_if_truthy(operand, false_lbl),
+            IrExprKind::Binary {
+                op: op @ (BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte),
+                left,
+                right,
+            } => {
+                self.emit_pair_into_x0_x1(left, right)?;
+                let slow_lbl = self.new_label();
+                let true_lbl = self.new_label();
+
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
+                match op {
+                    BinaryOp::Lt => self.emit(Instruction::IsLt {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    }),
+                    BinaryOp::Gte => self.emit(Instruction::IsGe {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    }),
+                    BinaryOp::Gt => self.emit(Instruction::IsLt {
+                        fail: false_lbl,
+                        a: Operand::X(1),
+                        b: Operand::X(0),
+                    }),
+                    BinaryOp::Lte => self.emit(Instruction::IsGe {
+                        fail: false_lbl,
+                        a: Operand::X(1),
+                        b: Operand::X(0),
+                    }),
+                    _ => unreachable!(),
+                }
+                self.emit_jump(true_lbl);
+
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(*op);
+                self.emit(Instruction::IsEqExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+                self.emit_label(true_lbl);
+                Ok(())
+            }
+            IrExprKind::Binary {
+                op: op @ (BinaryOp::StrictEq | BinaryOp::StrictNeq),
+                left,
+                right,
+            } => {
+                let is_eq = *op == BinaryOp::StrictEq;
+                if let Some(atom_op) = Self::exact_atom_operand(right) {
+                    self.emit_expr(left)?;
+                    if is_eq {
+                        self.emit(Instruction::IsEqExact {
+                            fail: false_lbl,
+                            a: Operand::X(0),
+                            b: atom_op,
+                        });
+                    } else {
+                        self.emit(Instruction::IsNeExact {
+                            fail: false_lbl,
+                            a: Operand::X(0),
+                            b: atom_op,
+                        });
+                    }
+                    return Ok(());
+                }
+                if let Some(atom_op) = Self::exact_atom_operand(left) {
+                    self.emit_expr(right)?;
+                    if is_eq {
+                        self.emit(Instruction::IsEqExact {
+                            fail: false_lbl,
+                            a: Operand::X(0),
+                            b: atom_op,
+                        });
+                    } else {
+                        self.emit(Instruction::IsNeExact {
+                            fail: false_lbl,
+                            a: Operand::X(0),
+                            b: atom_op,
+                        });
+                    }
+                    return Ok(());
+                }
+
+                self.emit_pair_into_x0_x1(left, right)?;
+                let try_bin_lbl = self.new_label();
+                let slow_lbl = self.new_label();
+                let true_lbl = self.new_label();
+
+                // Fast path 1: both integers
+                self.emit(Instruction::IsInteger {
+                    fail: try_bin_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
+                if is_eq {
+                    self.emit(Instruction::IsEqExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    });
+                } else {
+                    self.emit(Instruction::IsNeExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    });
+                }
+                self.emit_jump(true_lbl);
+
+                // Fast path 2: both binaries (JS strings)
+                self.emit_label(try_bin_lbl);
+                self.emit(Instruction::IsBinary {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsBinary {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
+                if is_eq {
+                    self.emit(Instruction::IsEqExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    });
+                } else {
+                    self.emit(Instruction::IsNeExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    });
+                }
+                self.emit_jump(true_lbl);
+
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(*op);
+                self.emit(Instruction::IsEqExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+                self.emit_label(true_lbl);
+                Ok(())
+            }
+            _ if Self::is_known_bool(cond) => {
+                self.emit_expr(cond)?;
+                self.emit(Instruction::IsEqExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+                Ok(())
+            }
+            _ => {
+                self.emit_expr(cond)?;
+                let true_lbl = self.new_label();
+                // Fast-path common booleans, nullish, and 0 without calling `tsbeam_js:to_bool/1`
+                self.emit(Instruction::IsNeExact {
+                    fail: true_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+                self.emit(Instruction::IsNeExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("false"),
+                });
+                self.emit(Instruction::IsNeExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("undefined"),
+                });
+                self.emit(Instruction::IsNeExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("null"),
+                });
+                self.emit(Instruction::IsNeExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::Int(0),
+                });
+                self.emit_call_ext("tsbeam_js", "to_bool", 1);
+                self.emit(Instruction::IsEqExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+                self.emit_label(true_lbl);
+                Ok(())
+            }
+        }
+    }
+
+    /// Evaluate `cond` and jump to `true_lbl` if truthy, falling through if falsy.
+    pub(crate) fn emit_branch_if_truthy(
+        &mut self,
+        cond: &IrExpr,
+        true_lbl: u32,
+    ) -> Result<(), CodegenError> {
+        if self.terminated {
+            return Ok(());
+        }
+        self.emit_line(cond.span);
+        match &cond.kind {
+            IrExprKind::Bool(true) => {
+                self.emit_jump(true_lbl);
+                Ok(())
+            }
+            IrExprKind::Bool(false) | IrExprKind::Undefined | IrExprKind::Null => Ok(()),
+            IrExprKind::Unary {
+                op: UnaryOp::LogNot,
+                operand,
+            } => self.emit_branch_if_falsy(operand, true_lbl),
+            IrExprKind::Binary {
+                op: op @ (BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte),
+                left,
+                right,
+            } => {
+                // Invert comparison to reuse direct integer fast path
+                let inv = match op {
+                    BinaryOp::Lt => BinaryOp::Gte,
+                    BinaryOp::Gte => BinaryOp::Lt,
+                    BinaryOp::Gt => BinaryOp::Lte,
+                    BinaryOp::Lte => BinaryOp::Gt,
+                    _ => unreachable!(),
+                };
+                self.emit_pair_into_x0_x1(left, right)?;
+                let slow_lbl = self.new_label();
+                let false_lbl = self.new_label();
+
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
+                match inv {
+                    BinaryOp::Lt => self.emit(Instruction::IsLt {
+                        fail: true_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    }),
+                    BinaryOp::Gte => self.emit(Instruction::IsGe {
+                        fail: true_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    }),
+                    BinaryOp::Gt => self.emit(Instruction::IsLt {
+                        fail: true_lbl,
+                        a: Operand::X(1),
+                        b: Operand::X(0),
+                    }),
+                    BinaryOp::Lte => self.emit(Instruction::IsGe {
+                        fail: true_lbl,
+                        a: Operand::X(1),
+                        b: Operand::X(0),
+                    }),
+                    _ => unreachable!(),
+                }
+                self.emit_jump(false_lbl);
+
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(*op);
+                self.emit(Instruction::IsNeExact {
+                    fail: true_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+                self.emit_label(false_lbl);
+                Ok(())
+            }
+            _ if Self::is_known_bool(cond) => {
+                self.emit_expr(cond)?;
+                self.emit(Instruction::IsNeExact {
+                    fail: true_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+                Ok(())
+            }
+            _ => {
+                self.emit_expr(cond)?;
+                let false_lbl = self.new_label();
+                self.emit(Instruction::IsNeExact {
+                    fail: true_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+                self.emit(Instruction::IsNeExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("false"),
+                });
+                self.emit(Instruction::IsNeExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("undefined"),
+                });
+                self.emit(Instruction::IsNeExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("null"),
+                });
+                self.emit(Instruction::IsNeExact {
+                    fail: false_lbl,
+                    a: Operand::X(0),
+                    b: Operand::Int(0),
+                });
+                self.emit_call_ext("tsbeam_js", "to_bool", 1);
+                self.emit(Instruction::IsNeExact {
+                    fail: true_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+                self.emit_label(false_lbl);
+                Ok(())
+            }
+        }
+    }
+
     /// Evaluate `expr` leaving its resulting `JsVal` in `x0`.
     pub(crate) fn emit_expr(&mut self, expr: &IrExpr) -> Result<(), CodegenError> {
         if self.terminated {
@@ -223,14 +748,8 @@ impl<'a> FuncCompiler<'a> {
 
             // --- Property access ---
             IrExprKind::Member { object, property } => {
-                let y_obj = self.alloc_temp();
-                self.emit_expr(object)?;
-                self.emit_move(Operand::X(0), Reg::Y(y_obj));
-                self.emit_expr(property)?;
-                self.emit_move(Operand::X(0), Reg::X(1));
-                self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                self.emit_pair_into_x0_x1(object, property)?;
                 self.emit_call_ext("tsbeam_js", "get_prop", 2);
-                self.free_temp(y_obj);
             }
             IrExprKind::PrivateMember {
                 object,
@@ -276,34 +795,65 @@ impl<'a> FuncCompiler<'a> {
 
             // --- Calls & construction ---
             IrExprKind::Call { callee, args } => {
-                let y_callee = self.alloc_temp();
-                self.emit_expr(callee)?;
-                self.emit_move(Operand::X(0), Reg::Y(y_callee));
-                self.emit_call_args_into_x0(args)?;
-                self.emit_move(Operand::X(0), Reg::X(2));
-                self.emit_move(Operand::Y(y_callee), Reg::X(0));
-                self.emit_move(Operand::atom("undefined"), Reg::X(1));
-                self.emit_call_ext("tsbeam_rt", "call", 3);
-                self.free_temp(y_callee);
+                if let (Some(callee_op), Some(arg_ops)) = (
+                    self.try_simple_operand(callee),
+                    self.try_simple_call_args(args),
+                ) {
+                    self.emit_list_from_operands_into(&arg_ops, Reg::X(2));
+                    self.emit_move(callee_op, Reg::X(0));
+                    self.emit_move(Operand::atom("undefined"), Reg::X(1));
+                    self.emit_call_ext("tsbeam_rt", "call", 3);
+                } else {
+                    let y_callee = self.alloc_temp();
+                    self.emit_expr(callee)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y_callee));
+                    self.emit_call_args_into_x0(args)?;
+                    self.emit_move(Operand::X(0), Reg::X(2));
+                    self.emit_move(Operand::Y(y_callee), Reg::X(0));
+                    self.emit_move(Operand::atom("undefined"), Reg::X(1));
+                    self.emit_call_ext("tsbeam_rt", "call", 3);
+                    self.free_temp(y_callee);
+                }
             }
             IrExprKind::MethodCall {
                 object,
                 property,
                 args,
             } => {
-                let y_obj = self.alloc_temp();
-                let y_prop = self.alloc_temp();
-                self.emit_expr(object)?;
-                self.emit_move(Operand::X(0), Reg::Y(y_obj));
-                self.emit_expr(property)?;
-                self.emit_move(Operand::X(0), Reg::Y(y_prop));
-                self.emit_call_args_into_x0(args)?;
-                self.emit_move(Operand::X(0), Reg::X(2));
-                self.emit_move(Operand::Y(y_obj), Reg::X(0));
-                self.emit_move(Operand::Y(y_prop), Reg::X(1));
-                self.emit_call_ext("tsbeam_rt", "call_method", 3);
-                self.free_temp(y_prop);
-                self.free_temp(y_obj);
+                if let (Some(obj_op), Some(prop_op), Some(arg_ops)) = (
+                    self.try_simple_operand(object),
+                    self.try_simple_operand(property),
+                    self.try_simple_call_args(args),
+                ) {
+                    self.emit_list_from_operands_into(&arg_ops, Reg::X(2));
+                    self.emit_move(obj_op, Reg::X(0));
+                    self.emit_move(prop_op, Reg::X(1));
+                    self.emit_call_ext("tsbeam_rt", "call_method", 3);
+                } else if let Some(prop_op) = self.try_simple_operand(property) {
+                    let y_obj = self.alloc_temp();
+                    self.emit_expr(object)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y_obj));
+                    self.emit_call_args_into_x0(args)?;
+                    self.emit_move(Operand::X(0), Reg::X(2));
+                    self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                    self.emit_move(prop_op, Reg::X(1));
+                    self.emit_call_ext("tsbeam_rt", "call_method", 3);
+                    self.free_temp(y_obj);
+                } else {
+                    let y_obj = self.alloc_temp();
+                    let y_prop = self.alloc_temp();
+                    self.emit_expr(object)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y_obj));
+                    self.emit_expr(property)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y_prop));
+                    self.emit_call_args_into_x0(args)?;
+                    self.emit_move(Operand::X(0), Reg::X(2));
+                    self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                    self.emit_move(Operand::Y(y_prop), Reg::X(1));
+                    self.emit_call_ext("tsbeam_rt", "call_method", 3);
+                    self.free_temp(y_prop);
+                    self.free_temp(y_obj);
+                }
             }
             IrExprKind::SuperCall { super_class, args } => {
                 let y_sup = self.alloc_temp();
@@ -356,33 +906,107 @@ impl<'a> FuncCompiler<'a> {
             IrExprKind::Unary { op, operand } => {
                 self.emit_expr(operand)?;
                 match op {
-                    UnaryOp::Neg => self.emit_call_ext("tsbeam_js", "neg", 1),
-                    UnaryOp::Pos => self.emit_call_ext("tsbeam_js", "pos", 1),
-                    UnaryOp::LogNot => self.emit_call_ext("tsbeam_js", "log_not", 1),
-                    UnaryOp::BitNot => self.emit_call_ext("tsbeam_js", "bit_not", 1),
+                    UnaryOp::Neg => {
+                        let slow_lbl = self.new_label();
+                        let done_lbl = self.new_label();
+                        self.emit(Instruction::IsInteger {
+                            fail: slow_lbl,
+                            src: Operand::X(0),
+                        });
+                        // Guard x != 0 so `-0` produces `-0.0` via `tsbeam_js:neg/1`
+                        self.emit(Instruction::IsNeExact {
+                            fail: slow_lbl,
+                            a: Operand::X(0),
+                            b: Operand::Int(0),
+                        });
+                        self.emit(Instruction::GcBif1 {
+                            fail: 0,
+                            live: 1,
+                            bif: "-".to_string(),
+                            arg: Operand::X(0),
+                            dst: Reg::X(0),
+                        });
+                        self.emit_jump(done_lbl);
+                        self.emit_label(slow_lbl);
+                        self.emit_call_ext("tsbeam_js", "neg", 1);
+                        self.emit_label(done_lbl);
+                    }
+                    UnaryOp::Pos => {
+                        let slow_lbl = self.new_label();
+                        let done_lbl = self.new_label();
+                        self.emit(Instruction::IsInteger {
+                            fail: slow_lbl,
+                            src: Operand::X(0),
+                        });
+                        self.emit_jump(done_lbl);
+                        self.emit_label(slow_lbl);
+                        self.emit_call_ext("tsbeam_js", "pos", 1);
+                        self.emit_label(done_lbl);
+                    }
+                    UnaryOp::LogNot => {
+                        let ret_true_lbl = self.new_label();
+                        let ret_false_lbl = self.new_label();
+                        let done_lbl = self.new_label();
+                        self.emit(Instruction::IsNeExact {
+                            fail: ret_false_lbl,
+                            a: Operand::X(0),
+                            b: Operand::atom("true"),
+                        });
+                        self.emit(Instruction::IsNeExact {
+                            fail: ret_true_lbl,
+                            a: Operand::X(0),
+                            b: Operand::atom("false"),
+                        });
+                        self.emit(Instruction::IsNeExact {
+                            fail: ret_true_lbl,
+                            a: Operand::X(0),
+                            b: Operand::atom("undefined"),
+                        });
+                        self.emit(Instruction::IsNeExact {
+                            fail: ret_true_lbl,
+                            a: Operand::X(0),
+                            b: Operand::atom("null"),
+                        });
+                        self.emit(Instruction::IsNeExact {
+                            fail: ret_true_lbl,
+                            a: Operand::X(0),
+                            b: Operand::Int(0),
+                        });
+                        self.emit_call_ext("tsbeam_js", "log_not", 1);
+                        self.emit_jump(done_lbl);
+                        self.emit_label(ret_true_lbl);
+                        self.emit_move(Operand::atom("true"), Reg::X(0));
+                        self.emit_jump(done_lbl);
+                        self.emit_label(ret_false_lbl);
+                        self.emit_move(Operand::atom("false"), Reg::X(0));
+                        self.emit_label(done_lbl);
+                    }
+                    UnaryOp::BitNot => {
+                        let slow_lbl = self.new_label();
+                        let done_lbl = self.new_label();
+                        self.emit_guard_int32(slow_lbl, Operand::X(0));
+                        self.emit(Instruction::GcBif1 {
+                            fail: 0,
+                            live: 1,
+                            bif: "bnot".to_string(),
+                            arg: Operand::X(0),
+                            dst: Reg::X(0),
+                        });
+                        self.emit_jump(done_lbl);
+                        self.emit_label(slow_lbl);
+                        self.emit_call_ext("tsbeam_js", "bit_not", 1);
+                        self.emit_label(done_lbl);
+                    }
                     UnaryOp::Typeof => self.emit_call_ext("tsbeam_js", "typeof", 1),
                     UnaryOp::Void => self.emit_move(Operand::atom("undefined"), Reg::X(0)),
                 }
             }
             IrExprKind::Delete { object, property } => {
-                let y_obj = self.alloc_temp();
-                self.emit_expr(object)?;
-                self.emit_move(Operand::X(0), Reg::Y(y_obj));
-                self.emit_expr(property)?;
-                self.emit_move(Operand::X(0), Reg::X(1));
-                self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                self.emit_pair_into_x0_x1(object, property)?;
                 self.emit_call_ext("tsbeam_js", "del_prop", 2);
-                self.free_temp(y_obj);
             }
             IrExprKind::Binary { op, left, right } => {
-                let y_left = self.alloc_temp();
-                self.emit_expr(left)?;
-                self.emit_move(Operand::X(0), Reg::Y(y_left));
-                self.emit_expr(right)?;
-                self.emit_move(Operand::X(0), Reg::X(1));
-                self.emit_move(Operand::Y(y_left), Reg::X(0));
-                self.emit_binary_op_call(*op);
-                self.free_temp(y_left);
+                self.emit_binary_expr(*op, left, right)?;
             }
             IrExprKind::Logical { op, left, right } => {
                 self.emit_logical(*op, left, right)?;
@@ -396,12 +1020,7 @@ impl<'a> FuncCompiler<'a> {
                 let end_lbl = self.new_label();
                 let y_res = self.alloc_temp();
 
-                self.emit_expr_truthy(cond)?;
-                self.emit(Instruction::IsEqExact {
-                    fail: alt_lbl,
-                    a: Operand::X(0),
-                    b: Operand::atom("true"),
-                });
+                self.emit_branch_if_falsy(cond, alt_lbl)?;
                 self.emit_expr(consequent)?;
                 self.emit_move(Operand::X(0), Reg::Y(y_res));
                 if !self.terminated {
@@ -893,10 +1512,47 @@ impl<'a> FuncCompiler<'a> {
         Ok(())
     }
 
+    /// If every argument is a non-spread simple operand, return them without temp Y spills.
+    fn try_simple_call_args(&self, args: &[IrCallArg]) -> Option<Vec<Operand>> {
+        let mut ops = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                IrCallArg::Expr(e) => ops.push(self.try_simple_operand(e)?),
+                IrCallArg::Spread(_) => return None,
+            }
+        }
+        Some(ops)
+    }
+
+    /// Build an Erlang list from already-available `Operand`s (literals / Y regs) into `dst`.
+    fn emit_list_from_operands_into(&mut self, ops: &[Operand], dst: Reg) {
+        if self.terminated {
+            return;
+        }
+        if ops.is_empty() {
+            self.emit_move(Operand::Nil, dst);
+            return;
+        }
+        self.emit_test_heap((ops.len() as u32) * 2, 0);
+        self.emit_move(Operand::Nil, dst);
+        let dst_op = Operand::from(dst);
+        for op in ops.iter().rev() {
+            self.emit(Instruction::PutList {
+                head: op.clone(),
+                tail: dst_op.clone(),
+                dst,
+            });
+        }
+    }
+
     /// Evaluate call arguments into an Erlang list in `x0` (handling `Spread` via `tsbeam_js:spread_args/1`).
     fn emit_call_args_into_x0(&mut self, args: &[IrCallArg]) -> Result<(), CodegenError> {
         if args.is_empty() {
             self.emit_move(Operand::Nil, Reg::X(0));
+            return Ok(());
+        }
+        if let Some(ops) = self.try_simple_call_args(args) {
+            self.emit_list_from_operands_into(&ops, Reg::X(0));
             return Ok(());
         }
 
@@ -991,31 +1647,23 @@ impl<'a> FuncCompiler<'a> {
             match op {
                 IrOptionalOp::Member { property, optional } => {
                     if *optional {
-                        self.emit_move(Operand::Y(y_val), Reg::X(0));
-                        self.emit_call_ext("tsbeam_js", "is_nullish", 1);
-                        // Jump to `undef_lbl` if `x0 =:= true`
-                        self.emit(Instruction::IsNeExact {
-                            fail: undef_lbl,
-                            a: Operand::X(0),
-                            b: Operand::atom("true"),
-                        });
+                        self.emit_jump_if_nullish(Operand::Y(y_val), undef_lbl);
                     }
                     self.emit_move(Operand::Y(y_val), Reg::Y(y_this));
-                    self.emit_expr(property)?;
-                    self.emit_move(Operand::X(0), Reg::X(1));
-                    self.emit_move(Operand::Y(y_val), Reg::X(0));
+                    if let Some(prop_op) = self.try_simple_operand(property) {
+                        self.emit_move(Operand::Y(y_val), Reg::X(0));
+                        self.emit_move(prop_op, Reg::X(1));
+                    } else {
+                        self.emit_expr(property)?;
+                        self.emit_move(Operand::X(0), Reg::X(1));
+                        self.emit_move(Operand::Y(y_val), Reg::X(0));
+                    }
                     self.emit_call_ext("tsbeam_js", "get_prop", 2);
                     self.emit_move(Operand::X(0), Reg::Y(y_val));
                 }
                 IrOptionalOp::Call { args, optional } => {
                     if *optional {
-                        self.emit_move(Operand::Y(y_val), Reg::X(0));
-                        self.emit_call_ext("tsbeam_js", "is_nullish", 1);
-                        self.emit(Instruction::IsNeExact {
-                            fail: undef_lbl,
-                            a: Operand::X(0),
-                            b: Operand::atom("true"),
-                        });
+                        self.emit_jump_if_nullish(Operand::Y(y_val), undef_lbl);
                     }
                     self.emit_call_args_into_x0(args)?;
                     self.emit_move(Operand::X(0), Reg::X(2));
@@ -1041,7 +1689,374 @@ impl<'a> FuncCompiler<'a> {
         Ok(())
     }
 
+    /// Evaluate `left op right` with inline BEAM JIT fast paths for integers/strings/atoms.
+    fn emit_binary_expr(
+        &mut self,
+        op: BinaryOp,
+        left: &IrExpr,
+        right: &IrExpr,
+    ) -> Result<(), CodegenError> {
+        // Compile-time exact atom equality (`x === undefined`, `x !== null`, `x === true`, etc.)
+        if matches!(op, BinaryOp::StrictEq | BinaryOp::StrictNeq) {
+            let is_eq = op == BinaryOp::StrictEq;
+            if let Some(atom_op) = Self::exact_atom_operand(right) {
+                self.emit_expr(left)?;
+                let false_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                if is_eq {
+                    self.emit(Instruction::IsEqExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: atom_op,
+                    });
+                } else {
+                    self.emit(Instruction::IsNeExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: atom_op,
+                    });
+                }
+                self.emit_move(Operand::atom("true"), Reg::X(0));
+                self.emit_jump(done_lbl);
+                self.emit_label(false_lbl);
+                self.emit_move(Operand::atom("false"), Reg::X(0));
+                self.emit_label(done_lbl);
+                return Ok(());
+            }
+            if let Some(atom_op) = Self::exact_atom_operand(left) {
+                self.emit_expr(right)?;
+                let false_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                if is_eq {
+                    self.emit(Instruction::IsEqExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: atom_op,
+                    });
+                } else {
+                    self.emit(Instruction::IsNeExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: atom_op,
+                    });
+                }
+                self.emit_move(Operand::atom("true"), Reg::X(0));
+                self.emit_jump(done_lbl);
+                self.emit_label(false_lbl);
+                self.emit_move(Operand::atom("false"), Reg::X(0));
+                self.emit_label(done_lbl);
+                return Ok(());
+            }
+        }
+
+        self.emit_pair_into_x0_x1(left, right)?;
+        self.emit_binary_op_call(op);
+        Ok(())
+    }
+
+    /// Execute `x0 op x1 -> x0` using inline BEAM JIT integer/bitwise/comparison fast paths,
+    /// falling back to `tsbeam_js` for floats, strings, objects, bigints, and edge cases.
     fn emit_binary_op_call(&mut self, op: BinaryOp) {
+        match op {
+            BinaryOp::Add | BinaryOp::Sub => {
+                let bif = match op {
+                    BinaryOp::Add => "+",
+                    BinaryOp::Sub => "-",
+                    _ => unreachable!(),
+                };
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                self.emit_guard_safe_add_int(slow_lbl, Operand::X(0));
+                self.emit_guard_safe_add_int(slow_lbl, Operand::X(1));
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 2,
+                    bif: bif.to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::X(1),
+                    dst: Reg::X(0),
+                });
+                self.emit_jump(done_lbl);
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(op);
+                self.emit_label(done_lbl);
+            }
+            BinaryOp::Mul => {
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                self.emit_guard_safe_mul_int(slow_lbl, Operand::X(0));
+                self.emit_guard_safe_mul_int(slow_lbl, Operand::X(1));
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 2,
+                    bif: "*".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::X(1),
+                    dst: Reg::X(0),
+                });
+                self.emit_jump(done_lbl);
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(op);
+                self.emit_label(done_lbl);
+            }
+            BinaryOp::Rem => {
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
+                // Guard x0 >= 0 (avoid `-0.0` on negative dividend divisible by divisor) and x1 != 0
+                self.emit(Instruction::IsGe {
+                    fail: slow_lbl,
+                    a: Operand::X(0),
+                    b: Operand::Int(0),
+                });
+                self.emit(Instruction::IsNeExact {
+                    fail: slow_lbl,
+                    a: Operand::X(1),
+                    b: Operand::Int(0),
+                });
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 2,
+                    bif: "rem".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::X(1),
+                    dst: Reg::X(0),
+                });
+                self.emit_jump(done_lbl);
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(op);
+                self.emit_label(done_lbl);
+            }
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                let bif = match op {
+                    BinaryOp::BitAnd => "band",
+                    BinaryOp::BitOr => "bor",
+                    BinaryOp::BitXor => "bxor",
+                    _ => unreachable!(),
+                };
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                self.emit_guard_int32(slow_lbl, Operand::X(0));
+                self.emit_guard_int32(slow_lbl, Operand::X(1));
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 2,
+                    bif: bif.to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::X(1),
+                    dst: Reg::X(0),
+                });
+                self.emit_jump(done_lbl);
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(op);
+                self.emit_label(done_lbl);
+            }
+            BinaryOp::Shr => {
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                self.emit_guard_int32(slow_lbl, Operand::X(0));
+                self.emit_guard_shift32(slow_lbl, Operand::X(1));
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 2,
+                    bif: "bsr".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::X(1),
+                    dst: Reg::X(0),
+                });
+                self.emit_jump(done_lbl);
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(op);
+                self.emit_label(done_lbl);
+            }
+            BinaryOp::Shl => {
+                let slow_lbl = self.new_label();
+                let neg_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                self.emit_guard_int32(slow_lbl, Operand::X(0));
+                self.emit_guard_shift32(slow_lbl, Operand::X(1));
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 2,
+                    bif: "bsl".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::X(1),
+                    dst: Reg::X(0),
+                });
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 1,
+                    bif: "band".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::Int(0xFFFF_FFFF),
+                    dst: Reg::X(0),
+                });
+                self.emit(Instruction::IsLt {
+                    fail: neg_lbl,
+                    a: Operand::X(0),
+                    b: Operand::Int(0x8000_0000),
+                });
+                self.emit_jump(done_lbl);
+                self.emit_label(neg_lbl);
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 1,
+                    bif: "-".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::Int(0x1_0000_0000),
+                    dst: Reg::X(0),
+                });
+                self.emit_jump(done_lbl);
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(op);
+                self.emit_label(done_lbl);
+            }
+            BinaryOp::Ushr => {
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                self.emit_guard_int32(slow_lbl, Operand::X(0));
+                self.emit_guard_shift32(slow_lbl, Operand::X(1));
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 2,
+                    bif: "band".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::Int(0xFFFF_FFFF),
+                    dst: Reg::X(0),
+                });
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 2,
+                    bif: "bsr".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::X(1),
+                    dst: Reg::X(0),
+                });
+                self.emit_jump(done_lbl);
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(op);
+                self.emit_label(done_lbl);
+            }
+            BinaryOp::Lt | BinaryOp::Lte | BinaryOp::Gt | BinaryOp::Gte => {
+                let slow_lbl = self.new_label();
+                let false_lbl = self.new_label();
+                let done_lbl = self.new_label();
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
+                match op {
+                    BinaryOp::Lt => self.emit(Instruction::IsLt {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    }),
+                    BinaryOp::Gte => self.emit(Instruction::IsGe {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    }),
+                    BinaryOp::Gt => self.emit(Instruction::IsLt {
+                        fail: false_lbl,
+                        a: Operand::X(1),
+                        b: Operand::X(0),
+                    }),
+                    BinaryOp::Lte => self.emit(Instruction::IsGe {
+                        fail: false_lbl,
+                        a: Operand::X(1),
+                        b: Operand::X(0),
+                    }),
+                    _ => unreachable!(),
+                }
+                self.emit_move(Operand::atom("true"), Reg::X(0));
+                self.emit_jump(done_lbl);
+                self.emit_label(false_lbl);
+                self.emit_move(Operand::atom("false"), Reg::X(0));
+                self.emit_jump(done_lbl);
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(op);
+                self.emit_label(done_lbl);
+            }
+            BinaryOp::StrictEq | BinaryOp::StrictNeq => {
+                let is_eq = op == BinaryOp::StrictEq;
+                let try_bin_lbl = self.new_label();
+                let slow_lbl = self.new_label();
+                let false_lbl = self.new_label();
+                let done_lbl = self.new_label();
+
+                self.emit(Instruction::IsInteger {
+                    fail: try_bin_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
+                if is_eq {
+                    self.emit(Instruction::IsEqExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    });
+                } else {
+                    self.emit(Instruction::IsNeExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    });
+                }
+                self.emit_move(Operand::atom("true"), Reg::X(0));
+                self.emit_jump(done_lbl);
+
+                self.emit_label(try_bin_lbl);
+                self.emit(Instruction::IsBinary {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsBinary {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
+                if is_eq {
+                    self.emit(Instruction::IsEqExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    });
+                } else {
+                    self.emit(Instruction::IsNeExact {
+                        fail: false_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    });
+                }
+                self.emit_move(Operand::atom("true"), Reg::X(0));
+                self.emit_jump(done_lbl);
+
+                self.emit_label(false_lbl);
+                self.emit_move(Operand::atom("false"), Reg::X(0));
+                self.emit_jump(done_lbl);
+
+                self.emit_label(slow_lbl);
+                self.emit_binary_op_fallback(op);
+                self.emit_label(done_lbl);
+            }
+            _ => self.emit_binary_op_fallback(op),
+        }
+    }
+
+    fn emit_binary_op_fallback(&mut self, op: BinaryOp) {
         let fun = match op {
             BinaryOp::Add => "add",
             BinaryOp::Sub => "sub",
@@ -1083,31 +2098,94 @@ impl<'a> FuncCompiler<'a> {
 
         match op {
             LogicalOp::And => {
-                // Short-circuit to `y_left` when `to_bool(left) == false`
-                self.emit_call_ext("tsbeam_js", "to_bool", 1);
-                self.emit(Instruction::IsEqExact {
-                    fail: done_lbl,
-                    a: Operand::X(0),
-                    b: Operand::atom("true"),
-                });
+                if Self::is_known_bool(left) {
+                    self.emit(Instruction::IsEqExact {
+                        fail: done_lbl,
+                        a: Operand::X(0),
+                        b: Operand::atom("true"),
+                    });
+                } else {
+                    let eval_rhs = self.new_label();
+                    self.emit(Instruction::IsNeExact {
+                        fail: eval_rhs,
+                        a: Operand::X(0),
+                        b: Operand::atom("true"),
+                    });
+                    self.emit(Instruction::IsNeExact {
+                        fail: done_lbl,
+                        a: Operand::X(0),
+                        b: Operand::atom("false"),
+                    });
+                    self.emit(Instruction::IsNeExact {
+                        fail: done_lbl,
+                        a: Operand::X(0),
+                        b: Operand::atom("undefined"),
+                    });
+                    self.emit(Instruction::IsNeExact {
+                        fail: done_lbl,
+                        a: Operand::X(0),
+                        b: Operand::atom("null"),
+                    });
+                    self.emit(Instruction::IsNeExact {
+                        fail: done_lbl,
+                        a: Operand::X(0),
+                        b: Operand::Int(0),
+                    });
+                    self.emit_call_ext("tsbeam_js", "to_bool", 1);
+                    self.emit(Instruction::IsEqExact {
+                        fail: done_lbl,
+                        a: Operand::X(0),
+                        b: Operand::atom("true"),
+                    });
+                    self.emit_label(eval_rhs);
+                }
             }
             LogicalOp::Or => {
-                // Short-circuit to `y_left` when `to_bool(left) == true`
-                self.emit_call_ext("tsbeam_js", "to_bool", 1);
-                self.emit(Instruction::IsNeExact {
-                    fail: done_lbl,
-                    a: Operand::X(0),
-                    b: Operand::atom("true"),
-                });
+                if Self::is_known_bool(left) {
+                    self.emit(Instruction::IsNeExact {
+                        fail: done_lbl,
+                        a: Operand::X(0),
+                        b: Operand::atom("true"),
+                    });
+                } else {
+                    let eval_rhs = self.new_label();
+                    self.emit(Instruction::IsNeExact {
+                        fail: done_lbl,
+                        a: Operand::X(0),
+                        b: Operand::atom("true"),
+                    });
+                    self.emit(Instruction::IsNeExact {
+                        fail: eval_rhs,
+                        a: Operand::X(0),
+                        b: Operand::atom("false"),
+                    });
+                    self.emit(Instruction::IsNeExact {
+                        fail: eval_rhs,
+                        a: Operand::X(0),
+                        b: Operand::atom("undefined"),
+                    });
+                    self.emit(Instruction::IsNeExact {
+                        fail: eval_rhs,
+                        a: Operand::X(0),
+                        b: Operand::atom("null"),
+                    });
+                    self.emit(Instruction::IsNeExact {
+                        fail: eval_rhs,
+                        a: Operand::X(0),
+                        b: Operand::Int(0),
+                    });
+                    self.emit_call_ext("tsbeam_js", "to_bool", 1);
+                    self.emit(Instruction::IsNeExact {
+                        fail: done_lbl,
+                        a: Operand::X(0),
+                        b: Operand::atom("true"),
+                    });
+                    self.emit_label(eval_rhs);
+                }
             }
             LogicalOp::NullishCoalesce => {
-                // Short-circuit to `y_left` when `is_nullish(left) == false`
-                self.emit_call_ext("tsbeam_js", "is_nullish", 1);
-                self.emit(Instruction::IsEqExact {
-                    fail: done_lbl,
-                    a: Operand::X(0),
-                    b: Operand::atom("true"),
-                });
+                // Inline: short-circuit to `done_lbl` if `x0` is neither `undefined` nor `null`
+                self.emit_jump_if_not_nullish(Operand::X(0), done_lbl);
             }
         }
 
@@ -1294,6 +2372,27 @@ impl<'a> FuncCompiler<'a> {
         target: &IrAssignTarget,
         value: &IrExpr,
     ) -> Result<(), CodegenError> {
+        // Fast paths avoiding temp Y spills for direct local/capture assignments
+        match target {
+            IrAssignTarget::Local(id) => {
+                let y = self.local_y(*id)?;
+                self.emit_expr(value)?;
+                self.emit_move(Operand::X(0), Reg::Y(y));
+                return Ok(());
+            }
+            IrAssignTarget::Capture(id) => {
+                let y = self.capture_y(*id)?;
+                self.emit_expr(value)?;
+                self.emit_move(Operand::X(0), Reg::Y(y));
+                return Ok(());
+            }
+            IrAssignTarget::Discard => {
+                self.emit_expr(value)?;
+                return Ok(());
+            }
+            _ => {}
+        }
+
         let eval_t = self.eval_target(target)?;
         let y_val = self.alloc_temp();
         self.emit_expr(value)?;
@@ -1310,6 +2409,18 @@ impl<'a> FuncCompiler<'a> {
         target: &IrAssignTarget,
         value: &IrExpr,
     ) -> Result<(), CodegenError> {
+        // Fast path for non-cell local with simple RHS (e.g. `sum += i`, `h |= 0`): zero temp Y spills!
+        if let IrAssignTarget::Local(id) = target {
+            if let Some(rhs_op) = self.try_simple_operand(value) {
+                let y = self.local_y(*id)?;
+                self.emit_move(Operand::Y(y), Reg::X(0));
+                self.emit_move(rhs_op, Reg::X(1));
+                self.emit_binary_op_call(op);
+                self.emit_move(Operand::X(0), Reg::Y(y));
+                return Ok(());
+            }
+        }
+
         let eval_t = self.eval_target(target)?;
         let y_old = self.alloc_temp();
         let y_new = self.alloc_temp();
@@ -1362,12 +2473,7 @@ impl<'a> FuncCompiler<'a> {
                 });
             }
             LogicalOp::NullishCoalesce => {
-                self.emit_call_ext("tsbeam_js", "is_nullish", 1);
-                self.emit(Instruction::IsEqExact {
-                    fail: done_lbl,
-                    a: Operand::X(0),
-                    b: Operand::atom("true"),
-                });
+                self.emit_jump_if_not_nullish(Operand::X(0), done_lbl);
             }
         }
 
@@ -1392,16 +2498,82 @@ impl<'a> FuncCompiler<'a> {
         prefix: bool,
         target: &IrAssignTarget,
     ) -> Result<(), CodegenError> {
+        let bif = match op {
+            UpdateOp::Increment => "+",
+            UpdateOp::Decrement => "-",
+        };
+
+        // Ultra-fast zero-call path for non-cell local counter (`i++`, `++i`, `i--`, `--i`)!
+        if let IrAssignTarget::Local(id) = target {
+            let y = self.local_y(*id)?;
+            let slow_lbl = self.new_label();
+            let done_lbl = self.new_label();
+
+            self.emit_move(Operand::Y(y), Reg::X(0));
+            self.emit_guard_safe_add_int(slow_lbl, Operand::X(0));
+            if prefix {
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 1,
+                    bif: bif.to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::Int(1),
+                    dst: Reg::X(0),
+                });
+                self.emit_move(Operand::X(0), Reg::Y(y));
+            } else {
+                // Keep old integer in x0, store new integer directly into y!
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 1,
+                    bif: bif.to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::Int(1),
+                    dst: Reg::Y(y),
+                });
+            }
+            self.emit_jump(done_lbl);
+
+            self.emit_label(slow_lbl);
+            let y_old = self.alloc_temp();
+            self.emit_call_ext("tsbeam_js", "to_number", 1);
+            self.emit_move(Operand::X(0), Reg::Y(y_old));
+            self.emit_move(Operand::Int(1), Reg::X(1));
+            match op {
+                UpdateOp::Increment => self.emit_call_ext("tsbeam_js", "add", 2),
+                UpdateOp::Decrement => self.emit_call_ext("tsbeam_js", "sub", 2),
+            }
+            self.emit_move(Operand::X(0), Reg::Y(y));
+            if !prefix {
+                self.emit_move(Operand::Y(y_old), Reg::X(0));
+            }
+            self.free_temp(y_old);
+            self.emit_label(done_lbl);
+            return Ok(());
+        }
+
         let eval_t = self.eval_target(target)?;
         let y_old = self.alloc_temp();
         let y_new = self.alloc_temp();
+        let slow_lbl = self.new_label();
+        let store_lbl = self.new_label();
 
         self.read_evaluated_target(&eval_t);
-        // Convert to numeric value first so `"5"++` produces `6` (and postfix returns `5`).
+        self.emit_guard_safe_add_int(slow_lbl, Operand::X(0));
+        self.emit_move(Operand::X(0), Reg::Y(y_old));
+        self.emit(Instruction::GcBif2 {
+            fail: 0,
+            live: 1,
+            bif: bif.to_string(),
+            arg1: Operand::X(0),
+            arg2: Operand::Int(1),
+            dst: Reg::Y(y_new),
+        });
+        self.emit_jump(store_lbl);
+
+        self.emit_label(slow_lbl);
         self.emit_call_ext("tsbeam_js", "to_number", 1);
         self.emit_move(Operand::X(0), Reg::Y(y_old));
-
-        self.emit_move(Operand::Y(y_old), Reg::X(0));
         self.emit_move(Operand::Int(1), Reg::X(1));
         match op {
             UpdateOp::Increment => self.emit_call_ext("tsbeam_js", "add", 2),
@@ -1409,6 +2581,7 @@ impl<'a> FuncCompiler<'a> {
         }
         self.emit_move(Operand::X(0), Reg::Y(y_new));
 
+        self.emit_label(store_lbl);
         self.write_evaluated_target(&eval_t, y_new);
 
         if prefix {
