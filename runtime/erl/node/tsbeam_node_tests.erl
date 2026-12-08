@@ -1,0 +1,492 @@
+%%%-------------------------------------------------------------------
+%%% @doc Comprehensive EUnit test suite for the tsbeam Node.js stdlib
+%%% (`runtime/erl/node/*.erl`) running on real Erlang/OTP 29.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(tsbeam_node_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+
+-define(H, tsbeam_node_helpers).
+
+setup_rt() ->
+    tsbeam_rt:init(),
+    tsbeam_event_loop:reset(),
+    ok.
+
+resolve_promise(P) ->
+    ResCell = tsbeam_rt:cell_new(pending),
+    tsbeam_builtins:promise_then(
+        P,
+        ?H:fn(fun(_, A) -> tsbeam_rt:cell_set(ResCell, {ok, ?H:arg(A, 0)}), undefined end, <<"ok">>),
+        ?H:fn(fun(_, A) -> tsbeam_rt:cell_set(ResCell, {err, ?H:arg(A, 0)}), undefined end, <<"err">>)
+    ),
+    tsbeam_event_loop:drain(),
+    case tsbeam_rt:cell_get(ResCell) of
+        {ok, Val} -> Val;
+        {err, E} -> error({promise_rejected, E});
+        pending -> error(promise_still_pending)
+    end.
+
+%%====================================================================
+%% 1. Registry & Globals
+%%====================================================================
+
+registry_and_globals_test() ->
+    setup_rt(),
+    Mods = tsbeam_node_registry:builtin_modules(),
+    ?assert(length(Mods) >= 50),
+    ?assert(tsbeam_node_registry:is_builtin(<<"fs">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"node:fs">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"node:fs/promises">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"path/posix">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"path/win32">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"stream/promises">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"stream/web">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"stream/consumers">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"timers/promises">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"assert/strict">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"dns/promises">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"readline/promises">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"util/types">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"node:test">>)),
+    ?assert(tsbeam_node_registry:is_builtin(<<"node:sqlite">>)),
+    ?assertNot(tsbeam_node_registry:is_builtin(<<"nonexistent_pkg">>)),
+
+    %% Verify all key globals are installed
+    Globals = [
+        <<"process">>, <<"Buffer">>, <<"console">>,
+        <<"setTimeout">>, <<"clearTimeout">>, <<"setInterval">>, <<"clearInterval">>,
+        <<"setImmediate">>, <<"clearImmediate">>,
+        <<"URL">>, <<"URLSearchParams">>, <<"TextEncoder">>, <<"TextDecoder">>,
+        <<"AbortController">>, <<"AbortSignal">>,
+        <<"Event">>, <<"EventTarget">>,
+        <<"Headers">>, <<"Request">>, <<"Response">>, <<"fetch">>, <<"FormData">>,
+        <<"Blob">>, <<"File">>,
+        <<"ReadableStream">>, <<"WritableStream">>, <<"TransformStream">>,
+        <<"crypto">>, <<"performance">>, <<"MessageChannel">>, <<"MessagePort">>
+    ],
+    lists:foreach(fun(G) ->
+        Val = tsbeam_rt:get_global(G),
+        ?assertNotEqual(undefined, Val)
+    end, Globals).
+
+%%====================================================================
+%% 2. Buffer, Blob, File
+%%====================================================================
+
+buffer_test() ->
+    setup_rt(),
+    BufMod = tsbeam_node_registry:import_node(<<"node:buffer">>),
+    Buffer = ?H:get(BufMod, <<"Buffer">>),
+
+    B1 = ?H:call_method(Buffer, <<"from">>, [<<"hello world">>, <<"utf8">>]),
+    ?assertEqual(true, ?H:call_method(Buffer, <<"isBuffer">>, [B1])),
+    ?assertEqual(<<"hello world">>, ?H:call_method(B1, <<"toString">>, [<<"utf8">>])),
+    ?assertEqual(<<"68656c6c6f20776f726c64">>, ?H:call_method(B1, <<"toString">>, [<<"hex">>])),
+    B64 = ?H:call_method(B1, <<"toString">>, [<<"base64">>]),
+    B2 = ?H:call_method(Buffer, <<"from">>, [B64, <<"base64">>]),
+    ?assertEqual(true, ?H:call_method(B1, <<"equals">>, [B2])),
+    ?assertEqual(0, ?H:call_method(Buffer, <<"compare">>, [B1, B2])),
+    ?assertEqual(6, ?H:call_method(B1, <<"indexOf">>, [<<"world">>])),
+    ?assertEqual(true, ?H:call_method(B1, <<"includes">>, [<<"world">>])),
+
+    %% Alloc, write numeric, read numeric
+    BNum = ?H:call_method(Buffer, <<"alloc">>, [16]),
+    ?H:call_method(BNum, <<"writeUInt32BE">>, [16#12345678, 0]),
+    ?assertEqual(16#12345678, ?H:call_method(BNum, <<"readUInt32BE">>, [0])),
+    ?H:call_method(BNum, <<"writeDoubleBE">>, [3.14159, 4]),
+    DVal = ?H:call_method(BNum, <<"readDoubleBE">>, [4]),
+    ?assert(abs(DVal - 3.14159) < 0.00001),
+    ?H:call_method(BNum, <<"writeBigInt64BE">>, [{ts_bigint, 9007199254740993}, 8]),
+    ?assertEqual({ts_bigint, 9007199254740993}, ?H:call_method(BNum, <<"readBigInt64BE">>, [8])),
+
+    %% Concat & slice
+    BA = ?H:call_method(Buffer, <<"from">>, [<<"foo">>]),
+    BB = ?H:call_method(Buffer, <<"from">>, [<<"bar">>]),
+    BC = ?H:call_method(Buffer, <<"concat">>, [?H:list_to_arr([BA, BB])]),
+    ?assertEqual(<<"foobar">>, ?H:call_method(BC, <<"toString">>, [])),
+    Sub = ?H:call_method(BC, <<"slice">>, [1, 4]),
+    ?assertEqual(<<"oob">>, ?H:call_method(Sub, <<"toString">>, [])),
+
+    %% Blob & File
+    BlobCtor = ?H:get(BufMod, <<"Blob">>),
+    Blob = ?H:construct(BlobCtor, [?H:list_to_arr([<<"hi ">>, <<"beam">>]), ?H:new_obj([{<<"type">>, <<"text/plain">>}])]),
+    ?assertEqual(7, ?H:get(Blob, <<"size">>)),
+    ?assertEqual(<<"text/plain">>, ?H:get(Blob, <<"type">>)),
+    ?assertEqual(<<"hi beam">>, resolve_promise(?H:call_method(Blob, <<"text">>, []))).
+
+%%====================================================================
+%% 3. Events, EventTarget, AbortController
+%%====================================================================
+
+events_test() ->
+    setup_rt(),
+    EvMod = tsbeam_node_registry:import_node(<<"node:events">>),
+    EE = ?H:get(EvMod, <<"EventEmitter">>),
+    Em = ?H:construct(EE, []),
+
+    AccRef = ?H:state_new([]),
+    L1 = ?H:fn(fun(_, A) ->
+        ?H:state_put(AccRef, [?H:arg(A, 0) | ?H:state_get(AccRef)]),
+        undefined
+    end, <<"l1">>),
+    L2 = ?H:fn(fun(_, A) ->
+        ?H:state_put(AccRef, [{once, ?H:arg(A, 0)} | ?H:state_get(AccRef)]),
+        undefined
+    end, <<"l2">>),
+
+    ?H:call_method(Em, <<"on">>, [<<"ping">>, L1]),
+    ?H:call_method(Em, <<"once">>, [<<"ping">>, L2]),
+    ?assertEqual(2, ?H:call_method(Em, <<"listenerCount">>, [<<"ping">>])),
+    ?H:call_method(Em, <<"emit">>, [<<"ping">>, 1]),
+    ?H:call_method(Em, <<"emit">>, [<<"ping">>, 2]),
+    ?assertEqual(1, ?H:call_method(Em, <<"listenerCount">>, [<<"ping">>])),
+    ?assertEqual([1, {once, 1}, 2], lists:reverse(?H:state_get(AccRef))),
+    ?H:call_method(Em, <<"off">>, [<<"ping">>, L1]),
+    ?assertEqual(0, ?H:call_method(Em, <<"listenerCount">>, [<<"ping">>])),
+    ?H:state_del(AccRef),
+
+    %% AbortController
+    ACCtor = tsbeam_rt:get_global(<<"AbortController">>),
+    AC = ?H:construct(ACCtor, []),
+    Sig = ?H:get(AC, <<"signal">>),
+    ?assertEqual(false, ?H:get(Sig, <<"aborted">>)),
+    ?H:call_method(AC, <<"abort">>, [<<"cancelled">>]),
+    ?assertEqual(true, ?H:get(Sig, <<"aborted">>)),
+    ?assertEqual(<<"cancelled">>, ?H:get(Sig, <<"reason">>)).
+
+%%====================================================================
+%% 4. Stream & Stream Consumers
+%%====================================================================
+
+stream_test() ->
+    setup_rt(),
+    StreamMod = tsbeam_node_registry:import_node(<<"node:stream">>),
+    ConsMod = tsbeam_node_registry:import_node(<<"node:stream/consumers">>),
+    Readable = ?H:get(StreamMod, <<"Readable">>),
+    Transform = ?H:get(StreamMod, <<"Transform">>),
+    PassThrough = ?H:get(StreamMod, <<"PassThrough">>),
+
+    Src = ?H:call_method(Readable, <<"from">>, [?H:list_to_arr([<<"hello ">>, <<"streams">>])]),
+    Upper = ?H:construct(Transform, [?H:new_obj([
+        {<<"transform">>, ?H:fn(fun(_, A) ->
+            Chunk = ?H:to_bin(?H:arg(A, 0)),
+            Cb = ?H:arg(A, 2),
+            ?H:call(Cb, undefined, [null, string:uppercase(Chunk)]),
+            undefined
+        end, <<"t">>)}
+    ])]),
+    PT = ?H:construct(PassThrough, []),
+    ?H:call_method(Src, <<"pipe">>, [Upper]),
+    ?H:call_method(Upper, <<"pipe">>, [PT]),
+    Txt = resolve_promise(?H:call_method(ConsMod, <<"text">>, [PT])),
+    ?assertEqual(<<"HELLO STREAMS">>, Txt).
+
+%%====================================================================
+%% 5. Path
+%%====================================================================
+
+path_test() ->
+    setup_rt(),
+    Path = tsbeam_node_registry:import_node(<<"node:path">>),
+    Posix = tsbeam_node_registry:import_node(<<"node:path/posix">>),
+    Win32 = tsbeam_node_registry:import_node(<<"node:path/win32">>),
+
+    ?assertEqual(<<"/a/c/d.txt">>, ?H:call_method(Posix, <<"join">>, [<<"/a">>, <<"b">>, <<"..">>, <<"c">>, <<"d.txt">>])),
+    ?assertEqual(<<"/a/c">>, ?H:call_method(Posix, <<"dirname">>, [<<"/a/c/d.txt">>])),
+    ?assertEqual(<<"d.txt">>, ?H:call_method(Posix, <<"basename">>, [<<"/a/c/d.txt">>])),
+    ?assertEqual(<<"d">>, ?H:call_method(Posix, <<"basename">>, [<<"/a/c/d.txt">>, <<".txt">>])),
+    ?assertEqual(<<".txt">>, ?H:call_method(Posix, <<"extname">>, [<<"/a/c/d.txt">>])),
+    ?assertEqual(<<>>, ?H:call_method(Posix, <<"extname">>, [<<".bashrc">>])),
+    ?assertEqual(true, ?H:call_method(Posix, <<"isAbsolute">>, [<<"/foo/bar">>])),
+    ?assertEqual(false, ?H:call_method(Posix, <<"isAbsolute">>, [<<"foo/bar">>])),
+    ?assertEqual(<<"../c/d">>, ?H:call_method(Posix, <<"relative">>, [<<"/a/b">>, <<"/a/c/d">>])),
+    Parsed = ?H:call_method(Posix, <<"parse">>, [<<"/home/user/file.ts">>]),
+    ?assertEqual(<<"/home/user/file.ts">>, ?H:call_method(Posix, <<"format">>, [Parsed])),
+    ?assertEqual(<<"\\">>, ?H:get(Win32, <<"sep">>)),
+    ?assertEqual(<<"/">>, ?H:get(Path, <<"sep">>)).
+
+%%====================================================================
+%% 6. FS & FS/Promises
+%%====================================================================
+
+fs_test() ->
+    setup_rt(),
+    Fs = tsbeam_node_registry:import_node(<<"node:fs">>),
+    FsP = tsbeam_node_registry:import_node(<<"node:fs/promises">>),
+
+    TmpDir = ?H:call_method(Fs, <<"mkdtempSync">>, [<<"/tmp/tsbeam_fs_test_">>]),
+    try
+        ?assertEqual(true, ?H:call_method(Fs, <<"existsSync">>, [TmpDir])),
+        SubDir = <<TmpDir/binary, "/nested/dir">>,
+        ?H:call_method(Fs, <<"mkdirSync">>, [SubDir, ?H:new_obj([{<<"recursive">>, true}])]),
+        FilePath = <<SubDir/binary, "/hello.txt">>,
+        ?H:call_method(Fs, <<"writeFileSync">>, [FilePath, <<"hello">>]),
+        ?H:call_method(Fs, <<"appendFileSync">>, [FilePath, <<" beam">>]),
+        Content = ?H:call_method(Fs, <<"readFileSync">>, [FilePath, <<"utf8">>]),
+        ?assertEqual(<<"hello beam">>, Content),
+
+        St = ?H:call_method(Fs, <<"statSync">>, [FilePath]),
+        ?assertEqual(true, ?H:call_method(St, <<"isFile">>, [])),
+        ?assertEqual(false, ?H:call_method(St, <<"isDirectory">>, [])),
+        ?assertEqual(10, ?H:get(St, <<"size">>)),
+
+        Entries = ?H:arr_to_list(?H:call_method(Fs, <<"readdirSync">>, [SubDir])),
+        ?assertEqual([<<"hello.txt">>], Entries),
+
+        %% fs/promises
+        PFile = <<TmpDir/binary, "/async.txt">>,
+        resolve_promise(?H:call_method(FsP, <<"writeFile">>, [PFile, <<"async ok">>])),
+        PData = resolve_promise(?H:call_method(FsP, <<"readFile">>, [PFile, <<"utf8">>])),
+        ?assertEqual(<<"async ok">>, PData)
+    after
+        ?H:call_method(Fs, <<"rmSync">>, [TmpDir, ?H:new_obj([{<<"recursive">>, true}, {<<"force">>, true}])])
+    end,
+    ?assertEqual(false, ?H:call_method(Fs, <<"existsSync">>, [TmpDir])).
+
+%%====================================================================
+%% 7. OS & Process
+%%====================================================================
+
+os_and_process_test() ->
+    setup_rt(),
+    Os = tsbeam_node_registry:import_node(<<"node:os">>),
+    Proc = tsbeam_node_registry:import_node(<<"node:process">>),
+
+    ?assert(is_binary(?H:call_method(Os, <<"platform">>, []))),
+    ?assert(is_binary(?H:call_method(Os, <<"arch">>, []))),
+    ?assert(is_binary(?H:call_method(Os, <<"hostname">>, []))),
+    ?assert(is_binary(?H:call_method(Os, <<"tmpdir">>, []))),
+    ?assert(?H:call_method(Os, <<"availableParallelism">>, []) >= 1),
+    ?assert(?H:call_method(Os, <<"totalmem">>, []) > 0),
+
+    ?assert(is_integer(?H:get(Proc, <<"pid">>))),
+    ?assert(is_binary(?H:call_method(Proc, <<"cwd">>, []))),
+    Hr = ?H:get(Proc, <<"hrtime">>),
+    {ts_bigint, Ns} = ?H:call_method(Hr, <<"bigint">>, []),
+    ?assert(is_integer(Ns)),
+    Mem = ?H:call_method(Proc, <<"memoryUsage">>, []),
+    ?assert(?H:get(Mem, <<"rss">>) > 0).
+
+%%====================================================================
+%% 8. Util, URL, Querystring, Assert
+%%====================================================================
+
+util_url_qs_assert_test() ->
+    setup_rt(),
+    Util = tsbeam_node_registry:import_node(<<"node:util">>),
+    Types = tsbeam_node_registry:import_node(<<"node:util/types">>),
+    UrlMod = tsbeam_node_registry:import_node(<<"node:url">>),
+    Qs = tsbeam_node_registry:import_node(<<"node:querystring">>),
+    Assert = tsbeam_node_registry:import_node(<<"node:assert/strict">>),
+
+    ?assertEqual(<<"hi Alice 42">>, ?H:call_method(Util, <<"format">>, [<<"hi %s %d">>, <<"Alice">>, 42])),
+    A1 = ?H:new_obj([{<<"a">>, 1}, {<<"b">>, ?H:list_to_arr([2, 3])}]),
+    A2 = ?H:new_obj([{<<"a">>, 1}, {<<"b">>, ?H:list_to_arr([2, 3])}]),
+    ?assertEqual(true, ?H:call_method(Util, <<"isDeepStrictEqual">>, [A1, A2])),
+    ?assertEqual(true, ?H:call_method(Types, <<"isNativeError">>, [?H:make_error(<<"Error">>, <<"boom">>)])),
+
+    %% TextEncoder / TextDecoder
+    TE = ?H:construct(?H:get(Util, <<"TextEncoder">>), []),
+    TD = ?H:construct(?H:get(Util, <<"TextDecoder">>), []),
+    Enc = ?H:call_method(TE, <<"encode">>, [<<"hello λ"/utf8>>]),
+    ?assertEqual(<<"hello λ"/utf8>>, ?H:call_method(TD, <<"decode">>, [Enc])),
+
+    %% URL & URLSearchParams
+    UrlCtor = ?H:get(UrlMod, <<"URL">>),
+    U = ?H:construct(UrlCtor, [<<"https://example.com:8080/foo/bar?a=1&b=two#top">>]),
+    ?assertEqual(<<"https:">>, ?H:get(U, <<"protocol">>)),
+    ?assertEqual(<<"example.com">>, ?H:get(U, <<"hostname">>)),
+    ?assertEqual(<<"8080">>, ?H:get(U, <<"port">>)),
+    ?assertEqual(<<"/foo/bar">>, ?H:get(U, <<"pathname">>)),
+    SP = ?H:get(U, <<"searchParams">>),
+    ?assertEqual(<<"two">>, ?H:call_method(SP, <<"get">>, [<<"b">>])),
+
+    %% Querystring
+    ParsedQs = ?H:call_method(Qs, <<"parse">>, [<<"x=1&y=hello%20world">>]),
+    ?assertEqual(<<"1">>, ?H:get(ParsedQs, <<"x">>)),
+    ?assertEqual(<<"hello world">>, ?H:get(ParsedQs, <<"y">>)),
+
+    %% Assert
+    ?H:call_method(Assert, <<"strictEqual">>, [1, 1]),
+    ?H:call_method(Assert, <<"deepStrictEqual">>, [A1, A2]),
+    ?assertThrow({ts_throw, _}, ?H:call_method(Assert, <<"strictEqual">>, [1, 2])).
+
+%%====================================================================
+%% 9. Crypto & Zlib
+%%====================================================================
+
+crypto_and_zlib_test() ->
+    setup_rt(),
+    Crypto = tsbeam_node_registry:import_node(<<"node:crypto">>),
+    Zlib = tsbeam_node_registry:import_node(<<"node:zlib">>),
+
+    %% SHA-256
+    Hash = ?H:call_method(Crypto, <<"createHash">>, [<<"sha256">>]),
+    ?H:call_method(Hash, <<"update">>, [<<"hello">>]),
+    Digest = ?H:call_method(Hash, <<"digest">>, [<<"hex">>]),
+    ?assertEqual(<<"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824">>, Digest),
+
+    %% HMAC-SHA256
+    Hmac = ?H:call_method(Crypto, <<"createHmac">>, [<<"sha256">>, <<"secret">>]),
+    ?H:call_method(Hmac, <<"update">>, [<<"message">>]),
+    MacHex = ?H:call_method(Hmac, <<"digest">>, [<<"hex">>]),
+    ?assertEqual(64, byte_size(MacHex)),
+
+    %% AES-256-GCM encrypt + decrypt
+    Key = ?H:call_method(Crypto, <<"randomBytes">>, [32]),
+    Iv = ?H:call_method(Crypto, <<"randomBytes">>, [12]),
+    Cipher = ?H:call_method(Crypto, <<"createCipheriv">>, [<<"aes-256-gcm">>, Key, Iv]),
+    C1 = ?H:call_method(Cipher, <<"update">>, [<<"top secret beam payload">>, <<"utf8">>, <<"hex">>]),
+    C2 = ?H:call_method(Cipher, <<"final">>, [<<"hex">>]),
+    Tag = ?H:call_method(Cipher, <<"getAuthTag">>, []),
+    Decipher = ?H:call_method(Crypto, <<"createDecipheriv">>, [<<"aes-256-gcm">>, Key, Iv]),
+    ?H:call_method(Decipher, <<"setAuthTag">>, [Tag]),
+    P1 = ?H:call_method(Decipher, <<"update">>, [<<C1/binary, C2/binary>>, <<"hex">>, <<"utf8">>]),
+    P2 = ?H:call_method(Decipher, <<"final">>, [<<"utf8">>]),
+    ?assertEqual(<<"top secret beam payload">>, <<P1/binary, P2/binary>>),
+
+    %% UUID & PBKDF2
+    Uuid = ?H:call_method(Crypto, <<"randomUUID">>, []),
+    ?assertEqual(36, byte_size(Uuid)),
+    DK = ?H:call_method(Crypto, <<"pbkdf2Sync">>, [<<"pass">>, <<"salt">>, 1000, 32, <<"sha256">>]),
+    ?assertEqual(32, byte_size(tsbeam_node_buffer:get_bytes(DK))),
+
+    %% Zlib gzip/gunzip + deflate/inflate
+    Orig = binary:copy(<<"tsbeam compression test! ">>, 20),
+    Gz = ?H:call_method(Zlib, <<"gzipSync">>, [Orig]),
+    ?assert(byte_size(tsbeam_node_buffer:get_bytes(Gz)) < byte_size(Orig)),
+    UnGz = ?H:call_method(Zlib, <<"gunzipSync">>, [Gz]),
+    ?assertEqual(Orig, tsbeam_node_buffer:get_bytes(UnGz)),
+
+    Def = ?H:call_method(Zlib, <<"deflateSync">>, [Orig]),
+    Inf = ?H:call_method(Zlib, <<"inflateSync">>, [Def]),
+    ?assertEqual(Orig, tsbeam_node_buffer:get_bytes(Inf)).
+
+%%====================================================================
+%% 10. Child Process
+%%====================================================================
+
+child_process_test() ->
+    setup_rt(),
+    CP = tsbeam_node_registry:import_node(<<"node:child_process">>),
+    Out = ?H:call_method(CP, <<"execSync">>, [<<"echo hello-beam">>, ?H:new_obj([{<<"encoding">>, <<"utf8">>}])]),
+    ?assertEqual(<<"hello-beam">>, string:trim(Out)),
+    Res = ?H:call_method(CP, <<"spawnSync">>, [<<"echo">>, ?H:list_to_arr([<<"spawn-ok">>]), ?H:new_obj([{<<"encoding">>, <<"utf8">>}])]),
+    ?assertEqual(0, ?H:get(Res, <<"status">>)),
+    ?assertEqual(<<"spawn-ok">>, string:trim(?H:get(Res, <<"stdout">>))).
+
+%%====================================================================
+%% 11. Net (TCP), Dgram (UDP), DNS, HTTP & Fetch
+%%====================================================================
+
+net_and_http_test() ->
+    setup_rt(),
+    Net = tsbeam_node_registry:import_node(<<"node:net">>),
+    Http = tsbeam_node_registry:import_node(<<"node:http">>),
+
+    ?assertEqual(4, ?H:call_method(Net, <<"isIP">>, [<<"127.0.0.1">>])),
+    ?assertEqual(6, ?H:call_method(Net, <<"isIP">>, [<<"::1">>])),
+    ?assertEqual(0, ?H:call_method(Net, <<"isIP">>, [<<"not-an-ip">>])),
+
+    %% Real HTTP server + fetch()
+    Handler = ?H:fn(fun(_, A) ->
+        Req = ?H:arg(A, 0),
+        Res = ?H:arg(A, 1),
+        Url = ?H:get(Req, <<"url">>),
+        ?H:call_method(Res, <<"writeHead">>, [200, ?H:new_obj([{<<"content-type">>, <<"application/json">>}])]),
+        Body = <<"{\"path\":\"", Url/binary, "\",\"ok\":true}">>,
+        ?H:call_method(Res, <<"end">>, [Body]),
+        undefined
+    end, <<"handler">>),
+    Server = ?H:call_method(Http, <<"createServer">>, [Handler]),
+    {ListenProm, ResolveListen, _} = ?H:make_deferred(),
+    ?H:call_method(Server, <<"listen">>, [0, <<"127.0.0.1">>, ?H:fn(fun(_, _) -> ResolveListen(ok), undefined end, <<"onListen">>)]),
+    ok = resolve_promise(ListenProm),
+    Addr = ?H:call_method(Server, <<"address">>, []),
+    Port = ?H:get(Addr, <<"port">>),
+    ?assert(Port > 0),
+
+    try
+        FetchFn = tsbeam_rt:get_global(<<"fetch">>),
+        PortBin = integer_to_binary(Port),
+        Resp = resolve_promise(?H:call(FetchFn, undefined, [<<"http://127.0.0.1:", PortBin/binary, "/hello">>])),
+        ?assertEqual(200, ?H:get(Resp, <<"status">>)),
+        ?assertEqual(true, ?H:get(Resp, <<"ok">>)),
+        Json = resolve_promise(?H:call_method(Resp, <<"json">>, [])),
+        ?assertEqual(<<"/hello">>, ?H:get(Json, <<"path">>)),
+        ?assertEqual(true, ?H:get(Json, <<"ok">>))
+    after
+        ?H:call_method(Server, <<"close">>, [])
+    end.
+
+%%====================================================================
+%% 12. Concurrency & Runtime Mods (AsyncLocalStorage, Perf, SQLite, StringDecoder)
+%%====================================================================
+
+concurrency_and_runtime_mods_test() ->
+    setup_rt(),
+    AsyncHooks = tsbeam_node_registry:import_node(<<"node:async_hooks">>),
+    PerfHooks = tsbeam_node_registry:import_node(<<"node:perf_hooks">>),
+    Diag = tsbeam_node_registry:import_node(<<"node:diagnostics_channel">>),
+    SDMod = tsbeam_node_registry:import_node(<<"node:string_decoder">>),
+    V8 = tsbeam_node_registry:import_node(<<"node:v8">>),
+    Sqlite = tsbeam_node_registry:import_node(<<"node:sqlite">>),
+    WT = tsbeam_node_registry:import_node(<<"node:worker_threads">>),
+
+    %% AsyncLocalStorage
+    ALS = ?H:construct(?H:get(AsyncHooks, <<"AsyncLocalStorage">>), []),
+    ?assertEqual(undefined, ?H:call_method(ALS, <<"getStore">>, [])),
+    Inside = ?H:call_method(ALS, <<"run">>, [<<"ctx-42">>, ?H:fn(fun(_, _) ->
+        ?H:call_method(ALS, <<"getStore">>, [])
+    end, <<"inAls">>)]),
+    ?assertEqual(<<"ctx-42">>, Inside),
+    ?assertEqual(undefined, ?H:call_method(ALS, <<"getStore">>, [])),
+
+    %% Performance
+    Perf = ?H:get(PerfHooks, <<"performance">>),
+    T0 = ?H:call_method(Perf, <<"now">>, []),
+    ?assert(is_number(T0) andalso T0 >= 0),
+
+    %% Diagnostics channel
+    Ch = ?H:call_method(Diag, <<"channel">>, [<<"tsbeam:test">>]),
+    SeenRef = ?H:state_new(undefined),
+    ?H:call_method(Ch, <<"subscribe">>, [?H:fn(fun(_, A) -> ?H:state_put(SeenRef, ?H:arg(A, 0)), undefined end, <<"sub">>)]),
+    ?H:call_method(Ch, <<"publish">>, [<<"hello-diag">>]),
+    ?assertEqual(<<"hello-diag">>, ?H:state_get(SeenRef)),
+    ?H:state_del(SeenRef),
+
+    %% MessageChannel
+    MC = ?H:construct(?H:get(WT, <<"MessageChannel">>), []),
+    P1 = ?H:get(MC, <<"port1">>),
+    P2 = ?H:get(MC, <<"port2">>),
+    {MsgProm, ResMsg, _} = ?H:make_deferred(),
+    ?H:call_method(P2, <<"on">>, [<<"message">>, ?H:fn(fun(_, A) -> ResMsg(?H:arg(A, 0)), undefined end, <<"onMsg">>)]),
+    ?H:call_method(P1, <<"postMessage">>, [<<"hello-port">>]),
+    ?assertEqual(<<"hello-port">>, resolve_promise(MsgProm)),
+
+    %% StringDecoder multi-byte UTF-8 split (€ = 0xE2 0x82 0xAC)
+    SD = ?H:construct(?H:get(SDMod, <<"StringDecoder">>), [<<"utf8">>]),
+    Part1 = ?H:call_method(SD, <<"write">>, [tsbeam_node_buffer:from_binary(<<16#e2, 16#82>>)]),
+    Part2 = ?H:call_method(SD, <<"write">>, [tsbeam_node_buffer:from_binary(<<16#ac>>)]),
+    ?assertEqual(<<>>, Part1),
+    ?assertEqual(<<"€"/utf8>>, Part2),
+
+    %% V8 serialize / deserialize
+    Ser = ?H:call_method(V8, <<"serialize">>, [<<"roundtrip">>]),
+    ?assertEqual(<<"roundtrip">>, ?H:call_method(V8, <<"deserialize">>, [Ser])),
+
+    %% SQLite DatabaseSync
+    DB = ?H:construct(?H:get(Sqlite, <<"DatabaseSync">>), [<<":memory:">>]),
+    ?H:call_method(DB, <<"exec">>, [<<"CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)">>]),
+    Ins = ?H:call_method(DB, <<"prepare">>, [<<"INSERT INTO users (id, name) VALUES (?, ?)">>]),
+    ?H:call_method(Ins, <<"run">>, [1, <<"Alice">>]),
+    ?H:call_method(Ins, <<"run">>, [2, <<"Bob">>]),
+    Sel = ?H:call_method(DB, <<"prepare">>, [<<"SELECT * FROM users WHERE id = ?">>]),
+    Row = ?H:call_method(Sel, <<"get">>, [2]),
+    ?assertEqual(<<"Bob">>, ?H:get(Row, <<"name">>)),
+    AllStmt = ?H:call_method(DB, <<"prepare">>, [<<"SELECT * FROM users">>]),
+    Rows = ?H:arr_to_list(?H:call_method(AllStmt, <<"all">>, [])),
+    ?assertEqual(2, length(Rows)),
+    ?H:call_method(DB, <<"close">>, []).

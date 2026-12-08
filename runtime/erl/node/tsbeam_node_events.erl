@@ -307,10 +307,25 @@ install_ee_methods_on_class(Ctor) ->
 attach_emitter_methods(Obj) ->
     init_emitter(Obj),
     EE = event_emitter_ctor(),
-    Proto = ?H:get(EE, <<"prototype">>),
-    case ?H:is_nullish(Proto) of
-        false -> tsbeam_js:set_proto(Obj, Proto);
-        true -> ok
+    EEProto = ?H:get(EE, <<"prototype">>),
+    case ?H:is_nullish(EEProto) of
+        true -> ok;
+        false ->
+            CurProto = tsbeam_js:get_proto(Obj),
+            ObjProto = ?H:get(tsbeam_rt:get_global(<<"Object">>), <<"prototype">>),
+            if
+                CurProto =:= EEProto ->
+                    ok;
+                CurProto =:= null; CurProto =:= undefined; CurProto =:= ObjProto ->
+                    tsbeam_js:set_proto(Obj, EEProto);
+                true ->
+                    %% Preserve Obj's class prototype (e.g. MessagePort.prototype)
+                    %% and inherit EventEmitter.prototype beneath it if not already chained
+                    case ?H:is_callable(?H:get(CurProto, <<"emit">>)) of
+                        true -> ok;
+                        false -> tsbeam_js:set_proto(CurProto, EEProto)
+                    end
+            end
     end,
     Obj.
 
