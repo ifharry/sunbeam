@@ -1,0 +1,5 @@
+*.so
+*.so.tmp.*
+*.beam
+*.o
+erl_crash.dump

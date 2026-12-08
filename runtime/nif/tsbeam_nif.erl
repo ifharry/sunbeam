@@ -1,0 +1,178 @@
+%%%-------------------------------------------------------------------
+%%% @doc Native C NIF wrapper for `tsbeam` high-performance Node.js stdlib.
+%%%
+%%% Automatically loads `tsbeam_nif.so` on module load. If the shared
+%%% library cannot be found or fails to load, `is_loaded/0` returns
+%%% `false` so callers in `runtime/erl/node/*` can fall back cleanly to
+%%% pure Erlang implementations without crashing.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(tsbeam_nif).
+
+-on_load(init/0).
+
+-export([
+    is_loaded/0,
+
+    %% 1. Direct POSIX fs NIFs
+    fs_read_file/1,
+    fs_write_file/2,
+    fs_append_file/2,
+    fs_stat/1,
+    fs_lstat/1,
+    fs_stat_full/1,
+    fs_lstat_full/1,
+    fs_exists/1,
+    fs_readdir/1,
+
+    %% 2. SIMD / Native Buffer NIFs
+    buf_hex_encode/1,
+    buf_hex_decode/1,
+    buf_b64_encode/2,
+    buf_b64_decode/2,
+    buf_index_of/3,
+    buf_last_index_of/3,
+    buf_swap16/1,
+    buf_swap32/1,
+    buf_swap64/1,
+    buf_fill/2,
+    buf_compare/2,
+    buf_concat/1,
+
+    %% 3. Native path, querystring & url NIFs
+    path_posix_normalize/1,
+    path_posix_join/1,
+    path_posix_dirname/1,
+    path_posix_basename/2,
+    path_posix_extname/1,
+    qs_escape/1,
+    qs_unescape/1,
+    qs_unescape/2,
+    qs_parse/4,
+    url_parse_fast/1,
+
+    %% 4. Native Multi-Core crypto & zlib NIFs
+    crypto_pbkdf2/5,
+    crypto_sha256/1,
+    crypto_hash/2,
+    crypto_hmac/3,
+    crypto_aes_gcm_enc/5,
+    crypto_aes_gcm_dec/6,
+    zlib_gzip/2,
+    zlib_gunzip/1,
+    zlib_deflate/2,
+    zlib_inflate/1,
+    zlib_deflate_raw/2,
+    zlib_inflate_raw/1,
+    zlib_unzip/1,
+
+    %% 5. Native util / text helpers
+    strip_vt/1,
+    utf8_valid_replace/1
+]).
+
+%%====================================================================
+%% NIF Loading
+%%====================================================================
+
+init() ->
+    Candidates = nif_candidates(),
+    _ = try_load_candidates(Candidates),
+    %% Always return `ok` so the module stays usable with `is_loaded/0 -> false`
+    %% if the shared library has not been built yet.
+    ok.
+
+nif_candidates() ->
+    EnvList = case os:getenv("TSBEAM_NIF_PATH") of
+        false -> [];
+        "" -> [];
+        EnvPath -> [strip_so_ext(EnvPath)]
+    end,
+    BeamDirList = case code:which(?MODULE) of
+        Path when is_list(Path) ->
+            Dir = filename:dirname(Path),
+            [
+                filename:join(Dir, "tsbeam_nif"),
+                filename:join([Dir, "..", "nif", "tsbeam_nif"]),
+                filename:join([Dir, "..", "..", "runtime", "nif", "tsbeam_nif"])
+            ];
+        _ ->
+            []
+    end,
+    PrivList = case code:priv_dir(tsbeam) of
+        {error, _} -> [];
+        PrivDir when is_list(PrivDir) -> [filename:join(PrivDir, "tsbeam_nif")]
+    end,
+    EnvList ++ BeamDirList ++ PrivList ++ ["runtime/nif/tsbeam_nif"].
+
+strip_so_ext(Path) ->
+    case lists:suffix(".so", Path) of
+        true -> lists:sublist(Path, length(Path) - 3);
+        false -> Path
+    end.
+
+try_load_candidates([]) ->
+    {error, not_found};
+try_load_candidates([Base | Rest]) ->
+    case erlang:load_nif(Base, 0) of
+        ok -> ok;
+        {error, {reload, _}} -> ok;
+        {error, _} -> try_load_candidates(Rest)
+    end.
+
+%%====================================================================
+%% Erlang Stubs (replaced atomically by C NIFs when loaded)
+%%====================================================================
+
+is_loaded() -> false.
+
+fs_read_file(_PathBin) -> erlang:nif_error(nif_not_loaded).
+fs_write_file(_PathBin, _DataBin) -> erlang:nif_error(nif_not_loaded).
+fs_append_file(_PathBin, _DataBin) -> erlang:nif_error(nif_not_loaded).
+fs_stat(_PathBin) -> erlang:nif_error(nif_not_loaded).
+fs_lstat(_PathBin) -> erlang:nif_error(nif_not_loaded).
+fs_stat_full(_PathBin) -> erlang:nif_error(nif_not_loaded).
+fs_lstat_full(_PathBin) -> erlang:nif_error(nif_not_loaded).
+fs_exists(_PathBin) -> erlang:nif_error(nif_not_loaded).
+fs_readdir(_PathBin) -> erlang:nif_error(nif_not_loaded).
+
+buf_hex_encode(_Bin) -> erlang:nif_error(nif_not_loaded).
+buf_hex_decode(_Bin) -> erlang:nif_error(nif_not_loaded).
+buf_b64_encode(_Bin, _UrlSafeBool) -> erlang:nif_error(nif_not_loaded).
+buf_b64_decode(_Bin, _UrlSafeBool) -> erlang:nif_error(nif_not_loaded).
+buf_index_of(_Haystack, _Needle, _StartOffset) -> erlang:nif_error(nif_not_loaded).
+buf_last_index_of(_Haystack, _Needle, _StartOffset) -> erlang:nif_error(nif_not_loaded).
+buf_swap16(_Bin) -> erlang:nif_error(nif_not_loaded).
+buf_swap32(_Bin) -> erlang:nif_error(nif_not_loaded).
+buf_swap64(_Bin) -> erlang:nif_error(nif_not_loaded).
+buf_fill(_Len, _PatternBin) -> erlang:nif_error(nif_not_loaded).
+buf_compare(_A, _B) -> erlang:nif_error(nif_not_loaded).
+buf_concat(_ListOfBins) -> erlang:nif_error(nif_not_loaded).
+
+path_posix_normalize(_Bin) -> erlang:nif_error(nif_not_loaded).
+path_posix_join(_ListOfBins) -> erlang:nif_error(nif_not_loaded).
+path_posix_dirname(_Bin) -> erlang:nif_error(nif_not_loaded).
+path_posix_basename(_Bin, _ExtBin) -> erlang:nif_error(nif_not_loaded).
+path_posix_extname(_Bin) -> erlang:nif_error(nif_not_loaded).
+qs_escape(_Bin) -> erlang:nif_error(nif_not_loaded).
+qs_unescape(_Bin) -> erlang:nif_error(nif_not_loaded).
+qs_unescape(_Bin, _DecodeSpacesBool) -> erlang:nif_error(nif_not_loaded).
+qs_parse(_StrBin, _SepBin, _EqBin, _MaxKeysInt) -> erlang:nif_error(nif_not_loaded).
+url_parse_fast(_UrlBin) -> erlang:nif_error(nif_not_loaded).
+
+crypto_pbkdf2(_AlgAtom, _PassBin, _SaltBin, _Iters, _KeyLen) -> erlang:nif_error(nif_not_loaded).
+crypto_sha256(_Bin) -> erlang:nif_error(nif_not_loaded).
+crypto_hash(_AlgAtom, _Bin) -> erlang:nif_error(nif_not_loaded).
+crypto_hmac(_AlgAtom, _KeyBin, _DataBin) -> erlang:nif_error(nif_not_loaded).
+crypto_aes_gcm_enc(_KeyBin, _IvBin, _PlainBin, _AadBin, _TagLen) -> erlang:nif_error(nif_not_loaded).
+crypto_aes_gcm_dec(_KeyBin, _IvBin, _CipherBin, _AadBin, _TagBin, _TagLen) -> erlang:nif_error(nif_not_loaded).
+zlib_gzip(_Bin, _Level) -> erlang:nif_error(nif_not_loaded).
+zlib_gunzip(_Bin) -> erlang:nif_error(nif_not_loaded).
+zlib_deflate(_Bin, _Level) -> erlang:nif_error(nif_not_loaded).
+zlib_inflate(_Bin) -> erlang:nif_error(nif_not_loaded).
+zlib_deflate_raw(_Bin, _Level) -> erlang:nif_error(nif_not_loaded).
+zlib_inflate_raw(_Bin) -> erlang:nif_error(nif_not_loaded).
+zlib_unzip(_Bin) -> erlang:nif_error(nif_not_loaded).
+
+strip_vt(_Bin) -> erlang:nif_error(nif_not_loaded).
+utf8_valid_replace(_Bin) -> erlang:nif_error(nif_not_loaded).
