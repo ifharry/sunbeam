@@ -389,6 +389,16 @@ impl<'a> ModuleLowerer<'a> {
         is_module_top: bool,
         out: &mut Vec<IrStmt>,
     ) -> Result<(), FrontendError> {
+        // Codegen prologue already initializes every non-parameter local in `func.locals` to
+        // `undefined` (or `cell_new(undefined)` when `is_cell == true`). Therefore, at the
+        // function/module root scope (`scopes.len() == 1`), we MUST NOT emit a duplicate
+        // `VarDecl` for hoisted vars, functions, or pre-declared lexical bindings — doing so
+        // would overwrite the prologue cell with a brand-new cell and orphan closures that
+        // already captured the prologue cell! Inside nested blocks (`scopes.len() > 1`, which
+        // may execute repeatedly inside a loop), emitting one `VarDecl(Undefined)` at block entry
+        // allocates a fresh per-iteration cell before any block-hoisted closures capture it.
+        let at_func_root = self.cur_fn().scopes.len() == 1;
+
         // Pass 1: hoist all `var` declarations within this function (not crossing nested functions).
         let mut var_names = Vec::new();
         for stmt in stmts {
@@ -400,15 +410,12 @@ impl<'a> ModuleLowerer<'a> {
             }
             let lid = self.cur_fn_mut().declare_hoisted(&name);
             self.register_module_export_names(&name, lid);
-            out.push(IrStmt::dummy(IrStmtKind::VarDecl {
-                local: lid,
-                init: Some(IrExpr::dummy(IrExprKind::Undefined)),
-                is_cell: false,
-            }));
+            self.cur_fn_mut().predeclared_locals.insert(lid);
         }
 
         // Pass 2: pre-declare all top-level function declarations in this statement list so
-        // mutually recursive functions resolve to each other's LocalIds before bodies are lowered.
+        // recursive & mutually recursive functions resolve to each other's LocalIds before
+        // bodies are lowered.
         enum ExportFnKind {
             None,
             Named,
@@ -420,12 +427,19 @@ impl<'a> ModuleLowerer<'a> {
                 Statement::FunctionDeclaration(func) if func.body.is_some() && !func.declare => {
                     if let Some(id) = &func.id {
                         let name = id.name.as_str();
-                        let lid = if is_module_top || self.cur_fn().scopes.len() == 1 {
+                        let lid = if is_module_top || at_func_root {
                             self.cur_fn_mut().declare_hoisted(name)
                         } else {
                             self.cur_fn_mut().declare_block(name)
                         };
                         self.register_module_export_names(name, lid);
+                        if self.cur_fn_mut().predeclared_locals.insert(lid) && !at_func_root {
+                            out.push(IrStmt::dummy(IrStmtKind::VarDecl {
+                                local: lid,
+                                init: Some(IrExpr::dummy(IrExprKind::Undefined)),
+                                is_cell: false,
+                            }));
+                        }
                         hoisted_fns.push((func, lid, ExportFnKind::None));
                     }
                 }
@@ -438,6 +452,7 @@ impl<'a> ModuleLowerer<'a> {
                         let name = id.name.as_str();
                         let lid = self.cur_fn_mut().declare_hoisted(name);
                         self.register_module_export_names(name, lid);
+                        self.cur_fn_mut().predeclared_locals.insert(lid);
                         hoisted_fns.push((func, lid, ExportFnKind::Named));
                     }
                 }
@@ -451,6 +466,7 @@ impl<'a> ModuleLowerer<'a> {
                         let name = id.name.as_str();
                         let lid = self.cur_fn_mut().declare_hoisted(name);
                         self.register_module_export_names(name, lid);
+                        self.cur_fn_mut().predeclared_locals.insert(lid);
                         hoisted_fns.push((func, lid, ExportFnKind::Default));
                     }
                 }
@@ -459,9 +475,8 @@ impl<'a> ModuleLowerer<'a> {
         }
 
         // Pass 2.5: pre-declare direct-child `let`/`const`/`class` bindings in the current scope
-        // and emit their initial `VarDecl(undefined)` slot BEFORE hoisted functions are built so
-        // hoisted functions and mutual-recursion closures capture the exact same `{ts_cell, Ref}`
-        // that the later declaration initializes via `Assign`.
+        // BEFORE hoisted functions are built so hoisted functions and mutual-recursion closures
+        // capture the exact same `{ts_cell, Ref}` that the later declaration initializes via `Assign`.
         let mut predecl_names = Vec::new();
         for stmt in stmts {
             match stmt {
@@ -515,24 +530,30 @@ impl<'a> ModuleLowerer<'a> {
             let lid = self.cur_fn_mut().declare_block(&name);
             self.register_module_export_names(&name, lid);
             self.cur_fn_mut().predeclared_locals.insert(lid);
-            out.push(IrStmt::dummy(IrStmtKind::VarDecl {
-                local: lid,
-                init: Some(IrExpr::dummy(IrExprKind::Undefined)),
-                is_cell: false,
-            }));
+            if !at_func_root {
+                out.push(IrStmt::dummy(IrStmtKind::VarDecl {
+                    local: lid,
+                    init: Some(IrExpr::dummy(IrExprKind::Undefined)),
+                    is_cell: false,
+                }));
+            }
         }
 
-        // Pass 3: lower the hoisted function bodies and emit their VarDecls at top.
+        // Pass 3: lower hoisted function bodies and assign them into their pre-allocated slots
+        // via `Assign` (which promotes to `CellLocal` -> `cell_set` when captured, preserving
+        // the exact cell already captured by recursive / mutually recursive closures!).
         for (func, lid, export_kind) in hoisted_fns {
             let span = self.span_of(func.span);
             let name = func.id.as_ref().map(|i| i.name.to_string()).unwrap_or_default();
             let closure = self.lower_function(func, &name, None, false)?;
             out.push(IrStmt::new(
-                IrStmtKind::VarDecl {
-                    local: lid,
-                    init: Some(closure),
-                    is_cell: false,
-                },
+                IrStmtKind::Expr(IrExpr::new(
+                    IrExprKind::Assign {
+                        target: IrAssignTarget::Local(lid),
+                        value: Box::new(closure),
+                    },
+                    span,
+                )),
                 span,
             ));
             match export_kind {
@@ -1888,17 +1909,19 @@ impl<'a> ModuleLowerer<'a> {
             body.insert(
                 0,
                 IrStmt::new(
-                    IrStmtKind::VarDecl {
-                        local: self_lid,
-                        init: Some(IrExpr::new(
-                            IrExprKind::MakeClosure {
-                                func_id,
-                                captures: self_caps,
-                            },
-                            span,
-                        )),
-                        is_cell: false,
-                    },
+                    IrStmtKind::Expr(IrExpr::new(
+                        IrExprKind::Assign {
+                            target: IrAssignTarget::Local(self_lid),
+                            value: Box::new(IrExpr::new(
+                                IrExprKind::MakeClosure {
+                                    func_id,
+                                    captures: self_caps,
+                                },
+                                span,
+                            )),
+                        },
+                        span,
+                    )),
                     span,
                 ),
             );

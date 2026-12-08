@@ -826,22 +826,11 @@ fn test_hoisting_var_and_functions() {
 
     let module = compile_source(src, "hoist.ts").expect("compile");
     let run = find_fn(&module, "run");
-    // `var hoisted` and `function helper` must both be initialized BEFORE `helper(3)` is called!
+    // `function helper` must be assigned BEFORE `helper(3)` is called!
     let closure_pos = run
         .body
         .iter()
-        .position(|s| {
-            matches!(
-                s.kind,
-                IrStmtKind::VarDecl {
-                    init: Some(IrExpr {
-                        kind: IrExprKind::MakeClosure { .. },
-                        ..
-                    }),
-                    ..
-                }
-            )
-        })
+        .position(|s| stmt_contains_expr(s, &|k| matches!(k, IrExprKind::MakeClosure { .. })))
         .expect("hoisted MakeClosure");
     let call_pos = run
         .body
@@ -849,6 +838,59 @@ fn test_hoisting_var_and_functions() {
         .position(|s| stmt_contains_expr(s, &|k| matches!(k, IrExprKind::Call { .. })))
         .expect("call to helper(3)");
     assert!(closure_pos < call_pos, "function helper must hoist above call");
+}
+
+#[test]
+fn test_recursive_hoisted_function_single_cell() {
+    let src = r#"
+        export const Fragment = "__frag__";
+        export function render(node: any): string {
+            if (typeof node === "string") return node;
+            if (node.tag === Fragment) return node.children.map(render).join("");
+            return render(node.child);
+        }
+        export function mutualA(n: number): number { return n <= 0 ? 0 : mutualB(n - 1); }
+        export function mutualB(n: number): number { return n <= 0 ? 1 : mutualA(n - 1); }
+    "#;
+    let module = compile_source(src, "recursive.ts").expect("compile recursive");
+    assert_eq!(validate_module(&module), Ok(()));
+
+    let init = &module.functions[module.init_fn.0 as usize];
+    // render, Fragment, mutualA, mutualB are all captured cells at module root:
+    // codegen prologue allocates each cell ONCE, so init.body must NOT emit ANY VarDecl
+    // for them (which would allocate a second cell and orphan the captured cell!).
+    // Instead, they must be initialized via Assign(CellLocal(id), ...)!
+    for name in ["Fragment", "render", "mutualA", "mutualB"] {
+        let loc = init
+            .locals
+            .iter()
+            .find(|l| l.name == name)
+            .unwrap_or_else(|| panic!("missing local {name}"));
+        assert!(loc.is_cell, "{name} must have is_cell=true");
+        let has_vardecl = init
+            .body
+            .iter()
+            .any(|s| matches!(s.kind, IrStmtKind::VarDecl { local, .. } if local == loc.id));
+        assert!(
+            !has_vardecl,
+            "{name} must not emit VarDecl at root (prologue already allocates cell)"
+        );
+        let has_cell_assign = init.body.iter().any(|s| {
+            stmt_contains_expr(s, &|k| {
+                matches!(
+                    k,
+                    IrExprKind::Assign {
+                        target: IrAssignTarget::CellLocal(id),
+                        ..
+                    } if *id == loc.id
+                )
+            })
+        });
+        assert!(
+            has_cell_assign,
+            "{name} must initialize its prologue cell via Assign(CellLocal)"
+        );
+    }
 }
 
 #[test]
@@ -867,7 +909,7 @@ fn test_forward_class_and_mutual_recursion_cell_capture() {
     assert_eq!(validate_module(&module), Ok(()));
 
     let init = &module.functions[module.init_fn.0 as usize];
-    // Widget, isEven, isOdd must all be pre-allocated as mutable cells!
+    // Widget, isEven, isOdd must all be prologue-allocated cells initialized via Assign(CellLocal)!
     for name in ["Widget", "isEven", "isOdd"] {
         let loc = init
             .locals
@@ -875,15 +917,24 @@ fn test_forward_class_and_mutual_recursion_cell_capture() {
             .find(|l| l.name == name)
             .unwrap_or_else(|| panic!("missing local {name}"));
         assert!(loc.is_cell, "{name} must be promoted to cell");
-        // Verify pre-declaration VarDecl with is_cell=true exists
-        assert!(init.body.iter().any(|s| matches!(
-            s.kind,
-            IrStmtKind::VarDecl {
-                local,
-                is_cell: true,
-                ..
-            } if local == loc.id
-        )));
+        assert!(
+            !init
+                .body
+                .iter()
+                .any(|s| matches!(s.kind, IrStmtKind::VarDecl { local, .. } if local == loc.id)),
+            "{name} must not emit duplicate VarDecl at module root"
+        );
+        assert!(init.body.iter().any(|s| {
+            stmt_contains_expr(s, &|k| {
+                matches!(
+                    k,
+                    IrExprKind::Assign {
+                        target: IrAssignTarget::CellLocal(id),
+                        ..
+                    } if *id == loc.id
+                )
+            })
+        }));
     }
 }
 
