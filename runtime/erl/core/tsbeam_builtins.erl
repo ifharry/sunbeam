@@ -2036,6 +2036,7 @@ typed_array_bpe(uint16) -> 2;
 typed_array_bpe(int16) -> 2;
 typed_array_bpe(uint32) -> 4;
 typed_array_bpe(int32) -> 4;
+typed_array_bpe(float16) -> 2;
 typed_array_bpe(float32) -> 4;
 typed_array_bpe(float64) -> 8;
 typed_array_bpe(bigint64) -> 8;
@@ -2098,6 +2099,7 @@ decode_typed_elem(uint16, <<V:16/little-unsigned>>) -> V;
 decode_typed_elem(int16, <<V:16/little-signed>>) -> V;
 decode_typed_elem(uint32, <<V:32/little-unsigned>>) -> V;
 decode_typed_elem(int32, <<V:32/little-signed>>) -> V;
+decode_typed_elem(float16, Bin) -> decode_f16(Bin, true);
 decode_typed_elem(float32, <<V:32/little-float>>) -> V;
 decode_typed_elem(float64, <<V:64/little-float>>) -> V;
 decode_typed_elem(bigint64, <<V:64/little-signed>>) -> {ts_bigint, V};
@@ -2113,6 +2115,7 @@ encode_typed_elem(uint16, V) -> <<(tsbeam_js:to_int32(V)):16/little-unsigned>>;
 encode_typed_elem(int16, V) -> <<(tsbeam_js:to_int32(V)):16/little-signed>>;
 encode_typed_elem(uint32, V) -> <<(tsbeam_js:to_uint32(V)):32/little-unsigned>>;
 encode_typed_elem(int32, V) -> <<(tsbeam_js:to_int32(V)):32/little-signed>>;
+encode_typed_elem(float16, V) -> encode_f16(V, true);
 encode_typed_elem(float32, V) -> <<(float(tsbeam_js:to_number_raw(V))):32/little-float>>;
 encode_typed_elem(float64, V) -> <<(float(tsbeam_js:to_number_raw(V))):64/little-float>>;
 encode_typed_elem(bigint64, V) ->
@@ -2121,6 +2124,38 @@ encode_typed_elem(bigint64, V) ->
 encode_typed_elem(biguint64, V) ->
     {ts_bigint, I} = tsbeam_js:new_bigint(V),
     <<I:64/little-unsigned>>.
+
+decode_f16(Bin, LE) ->
+    try
+        if LE -> <<V:16/little-float>> = Bin, V; true -> <<V:16/big-float>> = Bin, V end
+    catch
+        error:{badmatch, _} ->
+            Bits = if LE -> <<U:16/little-unsigned>> = Bin, U; true -> <<U:16/big-unsigned>> = Bin, U end,
+            Sign = Bits bsr 15,
+            Frac = Bits band 16#3FF,
+            if
+                Frac =/= 0 -> {ts_num, nan};
+                Sign =:= 0 -> {ts_num, inf};
+                true -> {ts_num, neg_inf}
+            end
+    end.
+
+encode_f16(V, LE) ->
+    case tsbeam_js:to_number(V) of
+        {ts_num, nan} -> if LE -> <<16#7E00:16/little-unsigned>>; true -> <<16#7E00:16/big-unsigned>> end;
+        {ts_num, inf} -> if LE -> <<16#7C00:16/little-unsigned>>; true -> <<16#7C00:16/big-unsigned>> end;
+        {ts_num, neg_inf} -> if LE -> <<16#FC00:16/little-unsigned>>; true -> <<16#FC00:16/big-unsigned>> end;
+        N ->
+            F = float(N),
+            try
+                if LE -> <<F:16/little-float>>; true -> <<F:16/big-float>> end
+            catch
+                _:_ ->
+                    if F >= 0 -> if LE -> <<16#7C00:16/little-unsigned>>; true -> <<16#7C00:16/big-unsigned>> end;
+                       true -> if LE -> <<16#FC00:16/little-unsigned>>; true -> <<16#FC00:16/big-unsigned>> end
+                    end
+            end
+    end.
 
 install_binary_data(GlobalObj) ->
     ObjProto = tsbeam_rt:get_state({proto, object}, null),
@@ -2280,7 +2315,7 @@ install_binary_data(GlobalObj) ->
         {<<"Uint8Array">>, uint8}, {<<"Int8Array">>, int8}, {<<"Uint8ClampedArray">>, uint8_clamped},
         {<<"Uint16Array">>, uint16}, {<<"Int16Array">>, int16},
         {<<"Uint32Array">>, uint32}, {<<"Int32Array">>, int32},
-        {<<"Float32Array">>, float32}, {<<"Float64Array">>, float64},
+        {<<"Float16Array">>, float16}, {<<"Float32Array">>, float32}, {<<"Float64Array">>, float64},
         {<<"BigInt64Array">>, bigint64}, {<<"BigUint64Array">>, biguint64}
     ],
     lists:foreach(
@@ -2340,6 +2375,7 @@ install_dataview_methods(DVProto) ->
         {<<"getUint16">>, 2, fun(B, LE) -> if LE -> <<V:16/little-unsigned>> = B, V; true -> <<V:16/big-unsigned>> = B, V end end},
         {<<"getInt32">>, 4, fun(B, LE) -> if LE -> <<V:32/little-signed>> = B, V; true -> <<V:32/big-signed>> = B, V end end},
         {<<"getUint32">>, 4, fun(B, LE) -> if LE -> <<V:32/little-unsigned>> = B, V; true -> <<V:32/big-unsigned>> = B, V end end},
+        {<<"getFloat16">>, 2, fun(B, LE) -> decode_f16(B, LE) end},
         {<<"getFloat32">>, 4, fun(B, LE) -> if LE -> <<V:32/little-float>> = B, V; true -> <<V:32/big-float>> = B, V end end},
         {<<"getFloat64">>, 8, fun(B, LE) -> if LE -> <<V:64/little-float>> = B, V; true -> <<V:64/big-float>> = B, V end end},
         {<<"getBigInt64">>, 8, fun(B, LE) -> if LE -> <<V:64/little-signed>> = B, {ts_bigint, V}; true -> <<V:64/big-signed>> = B, {ts_bigint, V} end end},
@@ -2364,6 +2400,7 @@ install_dataview_methods(DVProto) ->
         {<<"setUint16">>, 2, fun(V, LE) -> I = tsbeam_js:to_int32(V), if LE -> <<I:16/little-unsigned>>; true -> <<I:16/big-unsigned>> end end},
         {<<"setInt32">>, 4, fun(V, LE) -> I = tsbeam_js:to_int32(V), if LE -> <<I:32/little-signed>>; true -> <<I:32/big-signed>> end end},
         {<<"setUint32">>, 4, fun(V, LE) -> I = tsbeam_js:to_uint32(V), if LE -> <<I:32/little-unsigned>>; true -> <<I:32/big-unsigned>> end end},
+        {<<"setFloat16">>, 2, fun(V, LE) -> encode_f16(V, LE) end},
         {<<"setFloat32">>, 4, fun(V, LE) -> F = float(tsbeam_js:to_number_raw(V)), if LE -> <<F:32/little-float>>; true -> <<F:32/big-float>> end end},
         {<<"setFloat64">>, 8, fun(V, LE) -> F = float(tsbeam_js:to_number_raw(V)), if LE -> <<F:64/little-float>>; true -> <<F:64/big-float>> end end},
         {<<"setBigInt64">>, 8, fun(V, LE) -> {ts_bigint, I} = tsbeam_js:new_bigint(V), if LE -> <<I:64/little-signed>>; true -> <<I:64/big-signed>> end end},
