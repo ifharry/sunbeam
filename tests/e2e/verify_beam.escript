@@ -46,7 +46,7 @@ verify_file(File) ->
             io:format(standard_error, "FAIL [magic]: ~s is not a valid IFF FOR1/BEAM file~n", [File]),
             halt(1)
     end,
-    case beam_lib:chunks(File, [atoms, exports, imports, code]) of
+    case beam_lib:chunks(File, [atoms, exports, imports, "Code"]) of
         {ok, {Mod, Chunks}} ->
             case beam_disasm:file(File) of
                 {beam_file, Mod, Exports, _Attr, _CompInfo, Code} when is_list(Code), length(Code) > 0 ->

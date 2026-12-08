@@ -349,9 +349,10 @@ async function testChildProcessWorkersHooksAndExtras() {
   mc.port2.close();
 
   const workerResult = await new Promise<any>((resolve, reject) => {
-    const w = new Worker((data: any) => data.x * 2, {
+    const w = new Worker("parentPort.postMessage(workerData.x * 2)", {
+      eval: true,
       workerData: { x: 21 },
-    } as any);
+    });
     w.on("message", (msg: any) => resolve(msg));
     w.on("error", reject);
   });
