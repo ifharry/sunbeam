@@ -188,6 +188,7 @@ fn test_literals_and_exports_validate_otp29() {
         format: ModuleFormat::Esm,
         is_strict: true,
         imports: vec![],
+        require_map: vec![],
         init_fn: FuncId(0),
         functions: vec![init],
     };
@@ -292,6 +293,7 @@ fn test_closures_and_mutable_cells_validate_otp29() {
         format: ModuleFormat::Esm,
         is_strict: true,
         imports: vec![],
+        require_map: vec![],
         init_fn: FuncId(0),
         functions: vec![init, inc],
     };
@@ -426,6 +428,7 @@ fn test_all_control_flow_and_try_catch_finally_validate_otp29() {
         format: ModuleFormat::Esm,
         is_strict: true,
         imports: vec![],
+        require_map: vec![],
         init_fn: FuncId(0),
         functions: vec![init],
     };
@@ -571,6 +574,7 @@ fn test_classes_optional_chaining_imports_async_gen_validate_otp29() {
         format: ModuleFormat::Esm,
         is_strict: true,
         imports: vec![],
+        require_map: vec![],
         init_fn: FuncId(0),
         functions: vec![init, ctor, async_method, gen_fn],
     };
@@ -585,7 +589,8 @@ fn test_execute_compiled_closure_and_try_finally_on_otp29() {
 
     // Minimal mock tsbeam_rt + tsbeam_js to execute our compiled `.beam` end-to-end on OTP 29!
     let mock_rt = r#"-module(tsbeam_rt).
--export([module_exports/1, module_object/1, finish_module/1, cell_new/1, cell_get/1, cell_set/2,
+-export([module_exports/1, module_object/1, finish_module/1, cjs_init/3, cjs_finish/1,
+         cell_new/1, cell_get/1, cell_set/2,
          make_fn/4, call/3, arg_at/2, rest_args/2, throw_js/1, catch_error/3, rethrow/3]).
 
 ensure_ets() ->
@@ -594,6 +599,8 @@ ensure_ets() ->
         _ -> ok
     end.
 
+cjs_init(_Mod, _Path, _ReqMap) -> ensure_ets(), ok.
+cjs_finish(Mod) -> finish_module(Mod).
 module_exports(Mod) -> ensure_ets(), {exports, Mod}.
 module_object(Mod) -> ensure_ets(), {module_obj, Mod}.
 finish_module(Mod) ->
@@ -784,6 +791,7 @@ to_number(N) when is_number(N) -> N.
         format: ModuleFormat::Esm,
         is_strict: true,
         imports: vec![],
+        require_map: vec![],
         init_fn: FuncId(0),
         functions: vec![init, make_counter, inc, try_fn],
     };
@@ -829,4 +837,108 @@ halt(0).
         out.status.success() && stdout.contains("EXEC_OK"),
         "OTP 29 execution failed!\nstdout: {stdout}\nstderr: {stderr}"
     );
+}
+
+#[test]
+fn test_cjs_require_map_large_json_and_formal_arity_validate_otp29() {
+    let mod_atom = module_atom_name("node_modules/fake-express/index.js");
+
+    // Generate a large >60KB JSON string (like mime-db/db.json) to prove JsonLiteral stays tiny & fast
+    let mut big_json = String::from("{");
+    for i in 0..1500 {
+        if i > 0 {
+            big_json.push(',');
+        }
+        big_json.push_str(&format!("\"application/x-type-{i}\":{{\"compressible\":true,\"extensions\":[\"e{i}\"]}}"));
+    }
+    big_json.push('}');
+    assert!(big_json.len() > 60_000);
+
+    let mut init = empty_fn(0, "__fn_0_init", FunctionKind::ModuleInit);
+    init.body = vec![
+        s(IrStmtKind::Expr(e(IrExprKind::CjsFilename))),
+        s(IrStmtKind::Expr(e(IrExprKind::CjsDirname))),
+        s(IrStmtKind::Expr(e(IrExprKind::RequireFunction))),
+        s(IrStmtKind::Expr(e(IrExprKind::Require(Box::new(e(
+            IrExprKind::String("node:http".into()),
+        )))))),
+        s(IrStmtKind::Expr(e(IrExprKind::RequireResolve(Box::new(e(
+            IrExprKind::String("./router".into()),
+        )))))),
+        s(IrStmtKind::ExportNamed {
+            name: "db".into(),
+            value: e(IrExprKind::JsonLiteral(big_json)),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "errHandler".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(1),
+                captures: vec![],
+            }),
+        }),
+    ];
+
+    // 4-arg Express error middleware `(err, req, res, next)` with formal arity = 4
+    let mut err_mw = empty_fn(1, "__fn_1_errHandler", FunctionKind::Regular);
+    err_mw.js_name = "errHandler".into();
+    err_mw.arity = 4;
+    err_mw.locals = vec![
+        IrLocal { id: LocalId(0), name: "err".into(), is_cell: false },
+        IrLocal { id: LocalId(1), name: "req".into(), is_cell: false },
+        IrLocal { id: LocalId(2), name: "res".into(), is_cell: false },
+        IrLocal { id: LocalId(3), name: "next".into(), is_cell: false },
+    ];
+    err_mw.params = (0..4)
+        .map(|i| IrParam {
+            local: LocalId(i),
+            name: format!("p{i}"),
+            is_cell: false,
+            is_rest: false,
+            default: None,
+        })
+        .collect();
+    err_mw.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Local(LocalId(0))))))];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "/tmp/node_modules/fake-express/index.js".into(),
+        format: ModuleFormat::Cjs,
+        is_strict: false,
+        imports: vec![],
+        require_map: vec![
+            (
+                "./router".into(),
+                ImportSource::Relative {
+                    module_atom: module_atom_name("node_modules/fake-express/router.js"),
+                    resolved_path: "/tmp/node_modules/fake-express/router.js".into(),
+                },
+            ),
+            (
+                "node:http".into(),
+                ImportSource::NodeBuiltin {
+                    specifier: "http".into(),
+                },
+            ),
+            (
+                "otp:lists".into(),
+                ImportSource::OtpModule {
+                    module_atom: "lists".into(),
+                },
+            ),
+            (
+                "./ext.erl".into(),
+                ImportSource::ErlExtern {
+                    module_atom: "ext".into(),
+                    source_path: Some("/tmp/ext.erl".into()),
+                },
+            ),
+        ],
+        init_fn: FuncId(0),
+        functions: vec![init, err_mw],
+    };
+
+    let bytes = compile_module(&module).expect("compile cjs + large json");
+    // Compressed LitT keeps a >60KB JSON module compact (~5-15KB .beam)
+    assert!(bytes.len() < 30_000, "expected compressed beam < 30KB, got {}", bytes.len());
+    assert_valid_otp29_beam(&mod_atom, &bytes);
 }

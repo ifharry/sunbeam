@@ -81,6 +81,10 @@ impl<'a> FuncCompiler<'a> {
                 self.emit_move(Operand::string(flags), Reg::X(1));
                 self.emit_call_ext("tsbeam_js", "new_regexp", 2);
             }
+            IrExprKind::JsonLiteral(raw_json) => {
+                self.emit_move(Operand::string(raw_json), Reg::X(0));
+                self.emit_call_ext("tsbeam_js", "json_parse", 1);
+            }
 
             // --- Scope & special bindings ---
             IrExprKind::This => {
@@ -107,6 +111,21 @@ impl<'a> FuncCompiler<'a> {
             }
             IrExprKind::ExportsObject => {
                 self.emit_load_exports_into_x0();
+            }
+            IrExprKind::RequireFunction => {
+                let mod_atom = self.module.module_atom.clone();
+                self.emit_move(Operand::atom(mod_atom), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "cjs_require_fn", 1);
+            }
+            IrExprKind::CjsFilename => {
+                let mod_atom = self.module.module_atom.clone();
+                self.emit_move(Operand::atom(mod_atom), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "cjs_filename", 1);
+            }
+            IrExprKind::CjsDirname => {
+                let mod_atom = self.module.module_atom.clone();
+                self.emit_move(Operand::atom(mod_atom), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "cjs_dirname", 1);
             }
             IrExprKind::Local(id) => {
                 let y = self.local_y(*id)?;
@@ -149,7 +168,13 @@ impl<'a> FuncCompiler<'a> {
                 self.emit_expr(spec_expr)?;
                 let mod_atom = self.module.module_atom.clone();
                 self.emit_move(Operand::atom(mod_atom), Reg::X(1));
-                self.emit_call_ext("tsbeam_rt", "require", 2);
+                self.emit_call_ext("tsbeam_rt", "cjs_require", 2);
+            }
+            IrExprKind::RequireResolve(spec_expr) => {
+                self.emit_expr(spec_expr)?;
+                let mod_atom = self.module.module_atom.clone();
+                self.emit_move(Operand::atom(mod_atom), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "cjs_resolve", 2);
             }
 
             // --- Closures & classes ---

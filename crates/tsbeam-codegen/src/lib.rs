@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use tsbeam_beam::{BeamError, BeamModuleBuilder, EtfTerm, FuncDecl, Operand, Reg};
-use tsbeam_ir::{FuncId, IrModule, IrProject, IrValidationError, ModuleFormat, validate_module};
+use tsbeam_ir::{
+    FuncId, ImportSource, IrModule, IrProject, IrValidationError, ModuleFormat, validate_module,
+};
 
 use crate::func::compile_ir_function;
 
@@ -110,6 +112,43 @@ pub fn compile_project(project: &IrProject, out_dir: &Path) -> Result<Vec<PathBu
     Ok(paths)
 }
 
+/// Encode `IrModule::require_map` into the constant ETF list expected by `tsbeam_rt:cjs_init/3`.
+fn encode_require_map_etf(require_map: &[(String, ImportSource)]) -> EtfTerm {
+    let entries = require_map
+        .iter()
+        .map(|(spec, target)| {
+            let target_term = match target {
+                ImportSource::Relative {
+                    module_atom,
+                    resolved_path,
+                } => EtfTerm::Tuple(vec![
+                    EtfTerm::Atom("mod".into()),
+                    EtfTerm::Atom(module_atom.clone()),
+                    EtfTerm::utf8_binary(resolved_path),
+                ]),
+                ImportSource::NodeBuiltin { specifier } => EtfTerm::Tuple(vec![
+                    EtfTerm::Atom("node".into()),
+                    EtfTerm::utf8_binary(specifier),
+                ]),
+                ImportSource::OtpModule { module_atom } => EtfTerm::Tuple(vec![
+                    EtfTerm::Atom("otp".into()),
+                    EtfTerm::Atom(module_atom.clone()),
+                ]),
+                ImportSource::ErlExtern {
+                    module_atom,
+                    source_path,
+                } => EtfTerm::Tuple(vec![
+                    EtfTerm::Atom("extern".into()),
+                    EtfTerm::Atom(module_atom.clone()),
+                    EtfTerm::utf8_binary(source_path.as_deref().unwrap_or("")),
+                ]),
+            };
+            EtfTerm::Tuple(vec![EtfTerm::utf8_binary(spec), target_term])
+        })
+        .collect();
+    EtfTerm::List(entries)
+}
+
 /// Emit `'__tsbeam_init'/0`, `'__tsbeam_exports'/0`, and `'__tsbeam_main'/0`.
 fn emit_module_entrypoints(
     mb: &mut BeamModuleBuilder,
@@ -117,13 +156,21 @@ fn emit_module_entrypoints(
     init_decl: &FuncDecl,
 ) {
     let mod_atom = module.module_atom.clone();
+    let req_map_etf = encode_require_map_etf(&module.require_map);
 
     // '__tsbeam_init'/0:
-    //   Determine top-level `this` (CJS -> exports, Script -> globalThis, ESM -> undefined),
-    //   call init_fn(This, [], {}), then tail-call tsbeam_rt:finish_module(?MODULE).
+    //   1. Register module path & CJS require map via `tsbeam_rt:cjs_init(?MODULE, SourcePath, ReqMap)`.
+    //   2. Determine top-level `this` (CJS -> exports, Script -> globalThis, ESM -> undefined).
+    //   3. Call `init_fn(This, [], {})`.
+    //   4. Tail-call `tsbeam_rt:cjs_finish(?MODULE)`.
     {
         let mut f = mb.begin_function("__tsbeam_init", 0, true);
         f.allocate(0, 0);
+        f.move_op(Operand::atom(mod_atom.clone()), Reg::X(0));
+        f.move_op(Operand::string(&module.source_path), Reg::X(1));
+        f.move_op(Operand::Literal(req_map_etf), Reg::X(2));
+        f.call_ext("tsbeam_rt", "cjs_init", 3);
+
         match module.format {
             ModuleFormat::Cjs => {
                 f.move_op(Operand::atom(mod_atom.clone()), Reg::X(0));
@@ -140,7 +187,7 @@ fn emit_module_entrypoints(
         f.move_op(Operand::Literal(EtfTerm::Tuple(Vec::new())), Reg::X(2));
         f.call(3, init_decl.entry_label);
         f.move_op(Operand::atom(mod_atom.clone()), Reg::X(0));
-        f.call_ext_last("tsbeam_rt", "finish_module", 1, 0);
+        f.call_ext_last("tsbeam_rt", "cjs_finish", 1, 0);
         f.finish();
     }
 

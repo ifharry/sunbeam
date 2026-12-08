@@ -4,6 +4,7 @@ mod build;
 mod disasm;
 mod erl;
 mod otp_types;
+mod test_runner;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -55,6 +56,18 @@ enum Commands {
         /// Optional build/cache directory (defaults to a deterministic temp cache dir).
         #[arg(short = 'o', long = "out-dir")]
         out_dir: Option<PathBuf>,
+        /// Distributed Erlang short node name (`erl -sname <SNAME>`).
+        #[arg(long = "sname", conflicts_with = "name")]
+        sname: Option<String>,
+        /// Distributed Erlang long node name (`erl -name <NAME>`).
+        #[arg(long = "name", conflicts_with = "sname")]
+        name: Option<String>,
+        /// Distributed Erlang magic cookie (`erl -setcookie <COOKIE>`).
+        #[arg(long = "cookie")]
+        cookie: Option<String>,
+        /// Repeatable extra argument passed directly to `erl`.
+        #[arg(long = "erl-arg")]
+        erl_arg: Vec<String>,
         /// Arguments passed to the TypeScript program (`process.argv`).
         #[arg(last = true)]
         script_args: Vec<String>,
@@ -67,6 +80,24 @@ enum Commands {
         /// Explicit path to `tsconfig.json`.
         #[arg(long = "tsconfig")]
         tsconfig: Option<PathBuf>,
+    },
+
+    /// Discover and run TypeScript/JavaScript tests on Erlang/OTP 29 BEAM (`node --test` compatible).
+    Test {
+        /// Optional test files or directories (defaults to discovering tests in current directory).
+        paths: Vec<PathBuf>,
+        /// Explicit path to `tsconfig.json`.
+        #[arg(long = "tsconfig")]
+        tsconfig: Option<PathBuf>,
+        /// Additional directory containing `.erl` extern modules to compile with `erlc`.
+        #[arg(long = "extern-dir")]
+        extern_dir: Vec<PathBuf>,
+        /// Only run test files whose path contains this substring.
+        #[arg(short = 'f', long = "filter")]
+        filter: Option<String>,
+        /// Stop on the first failing test file.
+        #[arg(long = "bail")]
+        bail: bool,
     },
 
     /// Disassemble a `.beam` file using OTP `beam_disasm:file/1`.
@@ -137,8 +168,20 @@ fn run_cli(cli: Cli) -> Result<i32> {
             tsconfig,
             extern_dir,
             out_dir,
+            sname,
+            name,
+            cookie,
+            erl_arg,
             script_args,
-        } => build::run_project(&entry, tsconfig, &extern_dir, out_dir, &script_args),
+        } => {
+            let erl_opts = erl::ErlRunOptions {
+                sname,
+                name,
+                cookie,
+                erl_args: erl_arg,
+            };
+            build::run_project(&entry, tsconfig, &extern_dir, out_dir, &erl_opts, &script_args)
+        }
         Commands::Check { entry, tsconfig } => {
             let project = build::check_project(&entry, tsconfig)?;
             println!(
@@ -149,6 +192,13 @@ fn run_cli(cli: Cli) -> Result<i32> {
             );
             Ok(0)
         }
+        Commands::Test {
+            paths,
+            tsconfig,
+            extern_dir,
+            filter,
+            bail,
+        } => test_runner::run_tests(&paths, tsconfig, &extern_dir, filter.as_deref(), bail),
         Commands::Disasm { file } => {
             let output = disasm::run_disasm(&file)?;
             print!("{output}");

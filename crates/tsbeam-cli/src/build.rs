@@ -8,7 +8,10 @@ use serde::Serialize;
 use tsbeam_frontend::FrontendOptions;
 use tsbeam_ir::IrProject;
 
-use crate::erl::{collect_erl_sources, compile_erl_files, compile_runtime, escape_erlang_atom, run_beam_entry};
+use crate::erl::{
+    ErlRunOptions, collect_erl_sources, compile_erl_files, compile_runtime, escape_erlang_atom,
+    run_beam_entry,
+};
 
 /// JSON manifest written to `<out-dir>/tsbeam-manifest.json` on `tsbeam build`.
 #[derive(Debug, Serialize)]
@@ -271,6 +274,7 @@ pub fn run_project(
     tsconfig: Option<PathBuf>,
     extern_dirs: &[PathBuf],
     out_dir_override: Option<PathBuf>,
+    erl_opts: &ErlRunOptions,
     script_args: &[String],
 ) -> Result<i32> {
     let entry_file = resolve_entry_file(entry_or_dir)?;
@@ -302,7 +306,7 @@ pub fn run_project(
     full_args.push(built.entry_file.display().to_string());
     full_args.extend(script_args.iter().cloned());
 
-    run_beam_entry(&built.project.entry_module, &code_dirs, &full_args)
+    run_beam_entry(&built.project.entry_module, &code_dirs, &full_args, erl_opts)
 }
 
 #[cfg(test)]

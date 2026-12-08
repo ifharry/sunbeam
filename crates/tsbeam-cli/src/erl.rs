@@ -219,7 +219,26 @@ pub fn compile_erl_files(
 }
 
 /// Compile the `tsbeam` Erlang runtime (`runtime/erl/core` and `runtime/erl/node`) into `out_rt_dir`.
+///
+/// Acquires an exclusive advisory file lock on `<out_rt_dir>.lock` so concurrent `tsbeam run`
+/// invocations (e.g., two distributed Erlang nodes booting simultaneously) never race on `erlc`.
 pub fn compile_runtime(out_rt_dir: &Path) -> Result<Vec<PathBuf>> {
+    if let Some(parent) = out_rt_dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let lock_path = out_rt_dir.with_extension("lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open runtime lock {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("failed to lock {}", lock_path.display()))?;
+
     let rt_dir = find_runtime_dir()?;
     let core_dir = rt_dir.join("core");
     let node_dir = rt_dir.join("node");
@@ -228,7 +247,9 @@ pub fn compile_runtime(out_rt_dir: &Path) -> Result<Vec<PathBuf>> {
     sources.extend(collect_erl_sources(&node_dir, false)?);
 
     let include_dirs = vec![rt_dir.clone(), core_dir, node_dir];
-    compile_erl_files(&sources, out_rt_dir, &include_dirs)
+    let result = compile_erl_files(&sources, out_rt_dir, &include_dirs);
+    let _ = lock_file.unlock();
+    result
 }
 
 /// Escape an Erlang atom for single-quoted literal syntax `'...'`.
@@ -246,6 +267,19 @@ pub fn escape_erlang_atom(atom: &str) -> String {
     out
 }
 
+/// Erlang VM / distributed Erlang (`disterl`) options for `tsbeam run`.
+#[derive(Debug, Clone, Default)]
+pub struct ErlRunOptions {
+    /// Short distributed node name (`-sname <sname>`).
+    pub sname: Option<String>,
+    /// Long distributed node name (`-name <name>`).
+    pub name: Option<String>,
+    /// Erlang distribution magic cookie (`-setcookie <cookie>`).
+    pub cookie: Option<String>,
+    /// Additional raw arguments passed directly to `erl`.
+    pub erl_args: Vec<String>,
+}
+
 /// Execute a compiled `tsbeam` entrypoint module on Erlang/OTP 29 `erl`.
 ///
 /// Inherits stdin/stdout/stderr and returns the exact process exit code.
@@ -253,10 +287,25 @@ pub fn run_beam_entry(
     entry_module: &str,
     code_dirs: &[PathBuf],
     script_args: &[String],
+    erl_opts: &ErlRunOptions,
 ) -> Result<i32> {
     let erl = find_otp_tool("erl")?;
     let mut cmd = Command::new(&erl);
     cmd.arg("-noshell");
+
+    if let Some(sname) = &erl_opts.sname {
+        cmd.arg("-sname").arg(sname);
+    }
+    if let Some(name) = &erl_opts.name {
+        cmd.arg("-name").arg(name);
+    }
+    if let Some(cookie) = &erl_opts.cookie {
+        cmd.arg("-setcookie").arg(cookie);
+    }
+    for extra in &erl_opts.erl_args {
+        cmd.arg(extra);
+    }
+
     for dir in code_dirs {
         cmd.arg("-pa").arg(dir);
     }

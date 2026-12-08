@@ -817,6 +817,7 @@ fn expr_max_try_depth(expr: &tsbeam_ir::IrExpr) -> u32 {
         }
         IrExprKind::DynamicImport(e)
         | IrExprKind::Require(e)
+        | IrExprKind::RequireResolve(e)
         | IrExprKind::Unary { operand: e, .. }
         | IrExprKind::Await(e)
         | IrExprKind::ArrayRest { iterable: e, .. }
