@@ -254,26 +254,39 @@ posix_relative(From, To) ->
 posix_dirname(<<>>) ->
     <<".">>;
 posix_dirname(Path) ->
-    Trimmed = strip_trailing_slashes(Path),
-    case Trimmed of
-        <<>> -> <<"/">>;
+    HasRoot = binary:at(Path, 0) =:= $/,
+    End = find_dirname_end_posix(Path, byte_size(Path) - 1, true),
+    if
+        End =:= -1 ->
+            case HasRoot of
+                true -> <<"/">>;
+                false -> <<".">>
+            end;
+        HasRoot andalso End =:= 1 ->
+            <<"//">>;
+        true ->
+            binary:part(Path, 0, End)
+    end.
+
+find_dirname_end_posix(_Path, Idx, _MatchedSlash) when Idx < 1 ->
+    -1;
+find_dirname_end_posix(Path, Idx, MatchedSlash) ->
+    case binary:at(Path, Idx) of
+        $/ ->
+            case MatchedSlash of
+                false -> Idx;
+                true -> find_dirname_end_posix(Path, Idx - 1, true)
+            end;
         _ ->
-            case last_index_of(Trimmed, $/) of
-                nomatch -> <<".">>;
-                0 -> <<"/">>;
-                Idx ->
-                    Prefix = binary:part(Trimmed, 0, Idx),
-                    case strip_trailing_slashes(Prefix) of
-                        <<>> -> <<"/">>;
-                        Clean -> Clean
-                    end
-            end
+            find_dirname_end_posix(Path, Idx - 1, false)
     end.
 
 posix_basename(Path) ->
     posix_basename(Path, undefined).
 
 posix_basename(<<>>, _Ext) ->
+    <<>>;
+posix_basename(Path, Ext) when is_binary(Ext), byte_size(Ext) > 0, Ext =:= Path ->
     <<>>;
 posix_basename(Path, Ext) ->
     Trimmed = strip_trailing_slashes(Path),
@@ -340,10 +353,13 @@ win32_split_device(Path) ->
     %% Returns {Device, IsAbs, Tail}
     %% Device includes drive ("C:") or UNC ("\\server\share")
     case Path of
-        <<S1:8, S2:8, Rest/binary>> when (S1 =:= $/ orelse S1 =:= $\\), (S2 =:= $/ orelse S2 =:= $\\) ->
-            %% UNC path or double slash
-            RestNoLead = strip_leading_win_seps(Rest),
-            case split_first_win_sep(RestNoLead) of
+        <<S1:8, S2:8, C3:8, _/binary>>
+          when (S1 =:= $/ orelse S1 =:= $\\),
+               (S2 =:= $/ orelse S2 =:= $\\),
+               (C3 =/= $/ andalso C3 =/= $\\) ->
+            %% Potential UNC path (exact two leading separators followed by non-sep)
+            Rest = binary:part(Path, 2, byte_size(Path) - 2),
+            case split_first_win_sep_strict(Rest) of
                 {Server, AfterServer} when Server =/= <<>> ->
                     AfterServerClean = strip_leading_win_seps(AfterServer),
                     case split_first_win_sep(AfterServerClean) of
@@ -351,13 +367,13 @@ win32_split_device(Path) ->
                             Dev = <<"\\\\", Server/binary, "\\", Share/binary>>,
                             {Dev, true, Tail};
                         _ ->
-                            {<<"\\">>, true, RestNoLead}
+                            {<<>>, true, Rest}
                     end;
-                _ ->
-                    {<<>>, true, RestNoLead}
+                nomatch ->
+                    {<<>>, true, Rest}
             end;
         <<S1:8, Rest/binary>> when S1 =:= $/ orelse S1 =:= $\\ ->
-            {<<>>, true, Rest};
+            {<<>>, true, strip_leading_win_seps(Rest)};
         <<Drive:8, $:, S:8, Rest/binary>>
           when ((Drive >= $A andalso Drive =< $Z) orelse (Drive >= $a andalso Drive =< $z)),
                (S =:= $/ orelse S =:= $\\) ->
@@ -378,24 +394,40 @@ win32_normalize(Path) ->
     Parts = binary:split(NormTail, <<"\\">>, [global]),
     AllowAboveRoot = not IsAbs,
     Resolved = resolve_segments(Parts, AllowAboveRoot, []),
-    Joined = join_bins(Resolved, <<"\\">>),
+    Joined0 = join_bins(Resolved, <<"\\">>),
     Root = case {Device, IsAbs} of
         {<<>>, true} -> <<"\\">>;
         {<<>>, false} -> <<>>;
         {D, true} -> <<D/binary, "\\">>;
         {D, false} -> D
     end,
+    Joined = case Root of
+        <<>> ->
+            case needs_dot_prefix_win32(Joined0) of
+                true -> <<".\\", Joined0/binary>>;
+                false -> Joined0
+            end;
+        _ ->
+            Joined0
+    end,
     case {Root, Joined, HasTrailing} of
         {<<>>, <<>>, true} -> <<".\\">>;
         {<<>>, <<>>, false} -> <<".">>;
-        {R, <<>>, _} ->
-            case IsAbs of
-                true -> R;
-                false -> <<R/binary, ".">>
-            end;
+        {R, <<>>, true} when not IsAbs -> <<R/binary, ".\\">>;
+        {R, <<>>, false} when not IsAbs -> <<R/binary, ".">>;
+        {R, <<>>, _} -> R;
         {R, J, true} -> <<R/binary, J/binary, "\\">>;
         {R, J, false} -> <<R/binary, J/binary>>
     end.
+
+needs_dot_prefix_win32(<<Drive:8, $:, _/binary>>)
+  when (Drive >= $A andalso Drive =< $Z) orelse (Drive >= $a andalso Drive =< $z) ->
+    true;
+needs_dot_prefix_win32(<<"??\\", Drive:8, $:, _/binary>>)
+  when (Drive >= $A andalso Drive =< $Z) orelse (Drive >= $a andalso Drive =< $z) ->
+    true;
+needs_dot_prefix_win32(_) ->
+    false.
 
 win32_join([]) ->
     <<".">>;
@@ -403,8 +435,62 @@ win32_join(Parts) ->
     NonEmpty = [P || P <- Parts, P =/= <<>>],
     case NonEmpty of
         [] -> <<".">>;
-        _ -> win32_normalize(join_bins(NonEmpty, <<"\\">>))
+        [FirstPart | _] ->
+            Joined0 = join_bins(NonEmpty, <<"\\">>),
+            NeedsReplace = case FirstPart of
+                <<S1:8, S2:8, C3:8, _/binary>>
+                  when (S1 =:= $/ orelse S1 =:= $\\),
+                       (S2 =:= $/ orelse S2 =:= $\\),
+                       (C3 =/= $/ andalso C3 =/= $\\) ->
+                    false;
+                _ ->
+                    true
+            end,
+            Joined = case NeedsReplace of
+                false -> Joined0;
+                true ->
+                    SlashCount = count_leading_win_seps(Joined0, 0),
+                    case SlashCount >= 2 of
+                        true ->
+                            Rest = binary:part(Joined0, SlashCount, byte_size(Joined0) - SlashCount),
+                            <<"\\", Rest/binary>>;
+                        false ->
+                            Joined0
+                    end
+            end,
+            case has_win32_reserved_device(NonEmpty) of
+                true -> Joined;
+                false -> win32_normalize(Joined)
+            end
     end.
+
+has_win32_reserved_device(Parts) ->
+    lists:any(fun(Part) ->
+        Segs = binary:split(binary:replace(Part, <<"/">>, <<"\\">>, [global]), <<"\\">>, [global]),
+        lists:any(fun is_win32_reserved_device_seg/1, Segs)
+    end, Parts).
+
+is_win32_reserved_device_seg(Seg) ->
+    case binary:split(Seg, <<":">>) of
+        [Name, _After] ->
+            Upper = string:uppercase(Name),
+            is_win32_reserved_name(Upper);
+        _ ->
+            false
+    end.
+
+is_win32_reserved_name(<<"CON">>) -> true;
+is_win32_reserved_name(<<"PRN">>) -> true;
+is_win32_reserved_name(<<"AUX">>) -> true;
+is_win32_reserved_name(<<"NUL">>) -> true;
+is_win32_reserved_name(<<"COM", D:8>>) when D >= $1, D =< $9 -> true;
+is_win32_reserved_name(<<"LPT", D:8>>) when D >= $1, D =< $9 -> true;
+is_win32_reserved_name(_) -> false.
+
+count_leading_win_seps(<<C:8, Rest/binary>>, N) when C =:= $/ orelse C =:= $\\ ->
+    count_leading_win_seps(Rest, N + 1);
+count_leading_win_seps(_, N) ->
+    N.
 
 win32_resolve(Parts) ->
     {Device, Tail, IsAbs} = win32_resolve_rtl(lists:reverse(Parts), <<>>, <<>>, false),
@@ -466,16 +552,34 @@ win32_relative(From, To) ->
             case string:lowercase(FromAbs) =:= string:lowercase(ToAbs) of
                 true -> <<>>;
                 false ->
-                    {FDev, _, FTail} = win32_split_device(FromAbs),
-                    {TDev, _, TTail} = win32_split_device(ToAbs),
-                    case string:lowercase(FDev) =:= string:lowercase(TDev) of
-                        false -> ToAbs;
-                        true ->
-                            FSegs = [S || S <- binary:split(FTail, <<"\\">>, [global]), S =/= <<>>],
-                            TSegs = [S || S <- binary:split(TTail, <<"\\">>, [global]), S =/= <<>>],
-                            {RemF, RemT} = drop_common_prefix_ci(FSegs, TSegs),
-                            Ups = lists:duplicate(length(RemF), <<"..">>),
-                            join_bins(Ups ++ RemT, <<"\\">>)
+                    case {FromAbs, ToAbs} of
+                        {<<FD:8, $:, $\\, FTail/binary>>, <<TD:8, $:, $\\, TTail/binary>>} ->
+                            case string:lowercase(<<FD:8>>) =:= string:lowercase(<<TD:8>>) of
+                                false -> ToAbs;
+                                true ->
+                                    FSegs = [S || S <- binary:split(FTail, <<"\\">>, [global]), S =/= <<>>],
+                                    TSegs = [S || S <- binary:split(TTail, <<"\\">>, [global]), S =/= <<>>],
+                                    {RemF, RemT} = drop_common_prefix_ci(FSegs, TSegs),
+                                    Ups = lists:duplicate(length(RemF), <<"..">>),
+                                    join_bins(Ups ++ RemT, <<"\\">>)
+                            end;
+                        {<<"\\\\", FRest/binary>>, <<"\\\\", TRest/binary>>} ->
+                            FSegsAll = [S || S <- binary:split(FRest, <<"\\">>, [global]), S =/= <<>>],
+                            TSegsAll = [S || S <- binary:split(TRest, <<"\\">>, [global]), S =/= <<>>],
+                            case {FSegsAll, TSegsAll} of
+                                {[FHost | FRestSegs], [THost | TRestSegs]} ->
+                                    case string:lowercase(FHost) =:= string:lowercase(THost) of
+                                        false -> ToAbs;
+                                        true ->
+                                            {RemF, RemT} = drop_common_prefix_ci(FRestSegs, TRestSegs),
+                                            Ups = lists:duplicate(length(RemF), <<"..">>),
+                                            join_bins(Ups ++ RemT, <<"\\">>)
+                                    end;
+                                _ ->
+                                    ToAbs
+                            end;
+                        _ ->
+                            ToAbs
                     end
             end
     end.
@@ -483,41 +587,115 @@ win32_relative(From, To) ->
 win32_dirname(<<>>) ->
     <<".">>;
 win32_dirname(Path) ->
-    {Device, IsAbs, Tail} = win32_split_device(Path),
-    Root = case {Device, IsAbs} of
-        {<<>>, true} -> <<"\\">>;
-        {<<>>, false} -> <<>>;
-        {D, true} -> <<D/binary, "\\">>;
-        {D, false} -> D
-    end,
-    TrimmedTail = strip_trailing_win_seps(Tail),
-    case TrimmedTail of
-        <<>> ->
-            case Root of
-                <<>> -> <<".">>;
-                _ -> Root
-            end;
-        _ ->
-            case last_win_sep_idx(TrimmedTail) of
-                nomatch ->
-                    case Root of
-                        <<>> -> <<".">>;
-                        _ -> Root
+    Len = byte_size(Path),
+    Code0 = binary:at(Path, 0),
+    case win32_dirname_root(Path, Len, Code0) of
+        {exact, Exact} ->
+            Exact;
+        {RootEnd, Offset} ->
+            End = find_dirname_end_win32(Path, Len - 1, Offset, true),
+            if
+                End =:= -1 ->
+                    if
+                        RootEnd =:= -1 -> <<".">>;
+                        true -> binary:part(Path, 0, RootEnd)
                     end;
-                Idx ->
-                    Prefix = strip_trailing_win_seps(binary:part(TrimmedTail, 0, Idx)),
-                    case {Root, Prefix} of
-                        {<<>>, <<>>} -> <<".">>;
-                        {R, <<>>} -> R;
-                        {R, P} -> <<R/binary, P/binary>>
-                    end
+                true ->
+                    binary:part(Path, 0, End)
             end
+    end.
+
+win32_dirname_root(Path, Len, Code0) ->
+    case is_win_sep(Code0) of
+        true ->
+            if
+                Len > 1 ->
+                    case is_win_sep(binary:at(Path, 1)) of
+                        true ->
+                            %% Scan hostname after \\
+                            J1 = skip_win_non_seps(Path, 2, Len),
+                            if
+                                J1 > 2 andalso J1 < Len ->
+                                    J2 = skip_win_seps(Path, J1, Len),
+                                    J3 = skip_win_non_seps(Path, J2, Len),
+                                    if
+                                        J3 =:= Len -> {exact, Path};
+                                        J3 > J2 -> {J3 + 1, J3 + 1};
+                                        true -> {1, 1}
+                                    end;
+                                true ->
+                                    {1, 1}
+                            end;
+                        false ->
+                            {1, 1}
+                    end;
+                true ->
+                    {1, 1}
+            end;
+        false ->
+            if
+                Len >= 2 andalso
+                ((Code0 >= $A andalso Code0 =< $Z) orelse (Code0 >= $a andalso Code0 =< $z)) ->
+                    case binary:at(Path, 1) of
+                        $: ->
+                            if
+                                Len > 2 ->
+                                    case is_win_sep(binary:at(Path, 2)) of
+                                        true -> {3, 3};
+                                        false -> {2, 2}
+                                    end;
+                                true ->
+                                    {2, 2}
+                            end;
+                        _ ->
+                            {-1, 0}
+                    end;
+                true ->
+                    {-1, 0}
+            end
+    end.
+
+skip_win_non_seps(Path, Idx, Len) when Idx < Len ->
+    case is_win_sep(binary:at(Path, Idx)) of
+        true -> Idx;
+        false -> skip_win_non_seps(Path, Idx + 1, Len)
+    end;
+skip_win_non_seps(_Path, Idx, _Len) ->
+    Idx.
+
+skip_win_seps(Path, Idx, Len) when Idx < Len ->
+    case is_win_sep(binary:at(Path, Idx)) of
+        true -> skip_win_seps(Path, Idx + 1, Len);
+        false -> Idx
+    end;
+skip_win_seps(_Path, Idx, _Len) ->
+    Idx.
+
+find_dirname_end_win32(_Path, Idx, Offset, _MatchedSlash) when Idx < Offset ->
+    -1;
+find_dirname_end_win32(Path, Idx, Offset, MatchedSlash) ->
+    case is_win_sep(binary:at(Path, Idx)) of
+        true ->
+            case MatchedSlash of
+                false -> Idx;
+                true -> find_dirname_end_win32(Path, Idx - 1, Offset, true)
+            end;
+        false ->
+            find_dirname_end_win32(Path, Idx - 1, Offset, false)
     end.
 
 win32_basename(<<>>, _Ext) ->
     <<>>;
+win32_basename(Path, Ext) when is_binary(Ext), byte_size(Ext) > 0, Ext =:= Path ->
+    <<>>;
 win32_basename(Path, Ext) ->
-    {_Device, _IsAbs, Tail} = win32_split_device(Path),
+    Tail = case Path of
+        <<Drive:8, $:, Rest/binary>>
+          when (Drive >= $A andalso Drive =< $Z) orelse (Drive >= $a andalso Drive =< $z) ->
+            Rest;
+        _ ->
+            Path
+    end,
     Trimmed = strip_trailing_win_seps(Tail),
     Base = case Trimmed of
         <<>> -> <<>>;
@@ -658,7 +836,7 @@ strip_ext(Base, <<>>) -> Base;
 strip_ext(Base, Ext) ->
     BLen = byte_size(Base),
     ELen = byte_size(Ext),
-    case BLen >= ELen of
+    case BLen > ELen of
         true ->
             Tail = binary:part(Base, BLen - ELen, ELen),
             case Tail =:= Ext of
@@ -739,6 +917,19 @@ split_first_win_sep(Bin, Idx, Len) ->
             {binary:part(Bin, 0, Idx), binary:part(Bin, Idx + 1, Len - Idx - 1)};
         false ->
             split_first_win_sep(Bin, Idx + 1, Len)
+    end.
+
+split_first_win_sep_strict(Bin) ->
+    split_first_win_sep_strict(Bin, 0, byte_size(Bin)).
+
+split_first_win_sep_strict(_Bin, Idx, Len) when Idx >= Len ->
+    nomatch;
+split_first_win_sep_strict(Bin, Idx, Len) ->
+    case is_win_sep(binary:at(Bin, Idx)) of
+        true ->
+            {binary:part(Bin, 0, Idx), binary:part(Bin, Idx + 1, Len - Idx - 1)};
+        false ->
+            split_first_win_sep_strict(Bin, Idx + 1, Len)
     end.
 
 last_index_of(Bin, Byte) ->

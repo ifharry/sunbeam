@@ -17,13 +17,15 @@
 
 exports() ->
     SearchParamsCtor = url_search_params_ctor(),
-    UrlCtor = url_ctor(SearchParamsCtor),
+    UrlCtor = url_ctor(),
+    LegacyUrlCtor = legacy_url_ctor(),
     ?H:make_module([
         {<<"URL">>, UrlCtor},
+        {<<"Url">>, LegacyUrlCtor},
         {<<"URLSearchParams">>, SearchParamsCtor},
         {<<"fileURLToPath">>, ?H:fn(fun fn_file_url_to_path/2, <<"fileURLToPath">>, 1)},
         {<<"pathToFileURL">>, ?H:fn(fun(_, Args) -> fn_path_to_file_url(Args, UrlCtor) end, <<"pathToFileURL">>, 1)},
-        {<<"parse">>, ?H:fn(fun fn_legacy_parse/2, <<"parse">>, 3)},
+        {<<"parse">>, ?H:fn(fun(T, A) -> fn_legacy_parse(T, A, LegacyUrlCtor) end, <<"parse">>, 3)},
         {<<"format">>, ?H:fn(fun fn_legacy_format/2, <<"format">>, 1)},
         {<<"resolve">>, ?H:fn(fun fn_legacy_resolve/2, <<"resolve">>, 2)},
         {<<"domainToASCII">>, ?H:fn(fun fn_domain_to_ascii/2, <<"domainToASCII">>, 1)},
@@ -32,13 +34,47 @@ exports() ->
     ]).
 
 url_ctor() ->
-    url_ctor(url_search_params_ctor()).
+    case ?H:state_get(ctor_url) of
+        undefined ->
+            Ctor = build_url_ctor(url_search_params_ctor()),
+            ?H:state_put(ctor_url, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+legacy_url_ctor() ->
+    case ?H:state_get(ctor_legacy_url) of
+        undefined ->
+            Cls = ?H:ctor(<<"Url">>, fun(This, _Args) ->
+                ?H:set(This, <<"protocol">>, null),
+                ?H:set(This, <<"slashes">>, null),
+                ?H:set(This, <<"auth">>, null),
+                ?H:set(This, <<"host">>, null),
+                ?H:set(This, <<"port">>, null),
+                ?H:set(This, <<"hostname">>, null),
+                ?H:set(This, <<"hash">>, null),
+                ?H:set(This, <<"search">>, null),
+                ?H:set(This, <<"query">>, null),
+                ?H:set(This, <<"pathname">>, null),
+                ?H:set(This, <<"path">>, null),
+                ?H:set(This, <<"href">>, null),
+                This
+            end, undefined),
+            ?H:method(Cls, <<"format">>, fun(This, _Args) ->
+                format_url_object(This)
+            end),
+            ?H:state_put(ctor_legacy_url, Cls),
+            Cls;
+        Cached ->
+            Cached
+    end.
 
 %%====================================================================
 %% WHATWG URL Class
 %%====================================================================
 
-url_ctor(SearchParamsCtor) ->
+build_url_ctor(SearchParamsCtor) ->
     Cls = ?H:ctor(<<"URL">>, fun(This, Args) ->
         Input = ?H:arg(Args, 0),
         Base = ?H:arg(Args, 1),
@@ -290,6 +326,16 @@ throw_invalid_url(InputBin) ->
 %%====================================================================
 
 url_search_params_ctor() ->
+    case ?H:state_get(ctor_url_search_params) of
+        undefined ->
+            Ctor = build_url_search_params_ctor(),
+            ?H:state_put(ctor_url_search_params, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+build_url_search_params_ctor() ->
     Cls = ?H:ctor(<<"URLSearchParams">>, fun(This, Args) ->
         Init = ?H:arg(Args, 0),
         Entries = init_usp_entries(Init),
@@ -298,26 +344,29 @@ url_search_params_ctor() ->
     end, undefined),
 
     ?H:class_getter(Cls, <<"size">>, fun(This, _) ->
-        length(?H:obj_state_get(usp_entries, This, []))
+        length(assert_usp_this(This))
     end),
 
     ?H:method(Cls, <<"append">>, fun(This, Args) ->
-        K = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-        V = ?H:to_bin(?H:arg(Args, 1, <<>>)),
-        Entries = ?H:obj_state_get(usp_entries, This, []) ++ [{K, V}],
+        Entries0 = assert_usp_this(This),
+        assert_min_args(Args, 2, [<<"name">>, <<"value">>]),
+        K = ?H:to_bin(lists:nth(1, Args)),
+        V = ?H:to_bin(lists:nth(2, Args)),
+        Entries = Entries0 ++ [{K, V}],
         ?H:obj_state_put(usp_entries, This, Entries),
         sync_url_from_sp(This, Entries),
         undefined
     end),
 
     ?H:method(Cls, <<"delete">>, fun(This, Args) ->
-        K = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-        HasVal = length(Args) >= 2 andalso ?H:arg(Args, 1) =/= undefined,
+        Entries0 = assert_usp_this(This),
+        assert_min_args(Args, 1, [<<"name">>]),
+        K = ?H:to_bin(lists:nth(1, Args)),
+        HasVal = length(Args) >= 2 andalso lists:nth(2, Args) =/= undefined,
         ValFilter = case HasVal of
-            true -> ?H:to_bin(?H:arg(Args, 1));
+            true -> ?H:to_bin(lists:nth(2, Args));
             false -> undefined
         end,
-        Entries0 = ?H:obj_state_get(usp_entries, This, []),
         Entries = lists:filter(fun({EK, EV}) ->
             case HasVal of
                 true -> not (EK =:= K andalso EV =:= ValFilter);
@@ -330,8 +379,9 @@ url_search_params_ctor() ->
     end),
 
     ?H:method(Cls, <<"get">>, fun(This, Args) ->
-        K = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-        Entries = ?H:obj_state_get(usp_entries, This, []),
+        Entries = assert_usp_this(This),
+        assert_min_args(Args, 1, [<<"name">>]),
+        K = ?H:to_bin(lists:nth(1, Args)),
         case lists:keyfind(K, 1, Entries) of
             {_, V} -> V;
             false -> null
@@ -339,18 +389,20 @@ url_search_params_ctor() ->
     end),
 
     ?H:method(Cls, <<"getAll">>, fun(This, Args) ->
-        K = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-        Entries = ?H:obj_state_get(usp_entries, This, []),
+        Entries = assert_usp_this(This),
+        assert_min_args(Args, 1, [<<"name">>]),
+        K = ?H:to_bin(lists:nth(1, Args)),
         ?H:list_to_arr([V || {EK, V} <- Entries, EK =:= K])
     end),
 
     ?H:method(Cls, <<"has">>, fun(This, Args) ->
-        K = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-        HasVal = length(Args) >= 2 andalso ?H:arg(Args, 1) =/= undefined,
-        Entries = ?H:obj_state_get(usp_entries, This, []),
+        Entries = assert_usp_this(This),
+        assert_min_args(Args, 1, [<<"name">>]),
+        K = ?H:to_bin(lists:nth(1, Args)),
+        HasVal = length(Args) >= 2 andalso lists:nth(2, Args) =/= undefined,
         case HasVal of
             true ->
-                V = ?H:to_bin(?H:arg(Args, 1)),
+                V = ?H:to_bin(lists:nth(2, Args)),
                 lists:any(fun({EK, EV}) -> EK =:= K andalso EV =:= V end, Entries);
             false ->
                 lists:keymember(K, 1, Entries)
@@ -358,9 +410,10 @@ url_search_params_ctor() ->
     end),
 
     ?H:method(Cls, <<"set">>, fun(This, Args) ->
-        K = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-        V = ?H:to_bin(?H:arg(Args, 1, <<>>)),
-        Entries0 = ?H:obj_state_get(usp_entries, This, []),
+        Entries0 = assert_usp_this(This),
+        assert_min_args(Args, 2, [<<"name">>, <<"value">>]),
+        K = ?H:to_bin(lists:nth(1, Args)),
+        V = ?H:to_bin(lists:nth(2, Args)),
         Entries = usp_set_entry(Entries0, K, V, false, []),
         ?H:obj_state_put(usp_entries, This, Entries),
         sync_url_from_sp(This, Entries),
@@ -368,7 +421,7 @@ url_search_params_ctor() ->
     end),
 
     ?H:method(Cls, <<"sort">>, fun(This, _Args) ->
-        Entries0 = ?H:obj_state_get(usp_entries, This, []),
+        Entries0 = assert_usp_this(This),
         %% Stable sort by key
         Indexed = lists:zip(Entries0, lists:seq(1, length(Entries0))),
         Sorted = lists:sort(fun({{K1, _}, I1}, {{K2, _}, I2}) ->
@@ -384,11 +437,11 @@ url_search_params_ctor() ->
     end),
 
     ?H:method(Cls, <<"toString">>, fun(This, _Args) ->
-        serialize_usp(?H:obj_state_get(usp_entries, This, []))
+        serialize_usp(assert_usp_this(This))
     end),
 
     EntriesFn = fun(This, _Args) ->
-        Entries = ?H:obj_state_get(usp_entries, This, []),
+        Entries = assert_usp_this(This),
         Items = [?H:list_to_arr([K, V]) || {K, V} <- Entries],
         make_js_iterator(Items)
     end,
@@ -396,19 +449,19 @@ url_search_params_ctor() ->
     ?H:method(Cls, ?SYM_ITERATOR, EntriesFn),
 
     ?H:method(Cls, <<"keys">>, fun(This, _Args) ->
-        Entries = ?H:obj_state_get(usp_entries, This, []),
+        Entries = assert_usp_this(This),
         make_js_iterator([K || {K, _} <- Entries])
     end),
 
     ?H:method(Cls, <<"values">>, fun(This, _Args) ->
-        Entries = ?H:obj_state_get(usp_entries, This, []),
+        Entries = assert_usp_this(This),
         make_js_iterator([V || {_, V} <- Entries])
     end),
 
     ?H:method(Cls, <<"forEach">>, fun(This, Args) ->
+        Entries = assert_usp_this(This),
         Cb = ?H:arg(Args, 0),
         ThisArg = ?H:arg(Args, 1),
-        Entries = ?H:obj_state_get(usp_entries, This, []),
         lists:foreach(fun({K, V}) ->
             ?H:call(Cb, ThisArg, [V, K, This])
         end, Entries),
@@ -416,6 +469,30 @@ url_search_params_ctor() ->
     end),
 
     Cls.
+
+assert_usp_this(This) ->
+    case ?H:obj_state_get(usp_entries, This) of
+        Entries when is_list(Entries) ->
+            Entries;
+        _ ->
+            throw_invalid_this(<<"URLSearchParams">>)
+    end.
+
+throw_invalid_this(TypeName) ->
+    Err = ?H:make_error(<<"TypeError">>, <<"Value of \"this\" must be of type ", TypeName/binary>>),
+    ?H:set(Err, <<"code">>, <<"ERR_INVALID_THIS">>),
+    tsbeam_rt:throw_js(Err).
+
+assert_min_args(Args, Min, _Names) when is_list(Args), length(Args) >= Min ->
+    ok;
+assert_min_args(_Args, _Min, [Name1]) ->
+    Err = ?H:make_error(<<"TypeError">>, <<"The \"", Name1/binary, "\" argument must be specified">>),
+    ?H:set(Err, <<"code">>, <<"ERR_MISSING_ARGS">>),
+    tsbeam_rt:throw_js(Err);
+assert_min_args(_Args, _Min, [Name1, Name2]) ->
+    Err = ?H:make_error(<<"TypeError">>, <<"The \"", Name1/binary, "\" and \"", Name2/binary, "\" arguments must be specified">>),
+    ?H:set(Err, <<"code">>, <<"ERR_MISSING_ARGS">>),
+    tsbeam_rt:throw_js(Err).
 
 usp_set_entry([], K, V, false, Acc) ->
     lists:reverse([{K, V} | Acc]);
@@ -487,15 +564,17 @@ form_encode_loop(<<C, Rest/binary>>, Acc) ->
     form_encode_loop(Rest, <<Acc/binary, $%, Hex/binary>>).
 
 make_js_iterator(Items) ->
-    StateRef = ?H:state_new(Items),
     IterObj = ?H:new_obj(),
-    NextFn = ?H:fn(fun(_, _) ->
-        case ?H:state_get(StateRef, []) of
+    ?H:obj_state_put(usp_iter_state, IterObj, Items),
+    NextFn = ?H:fn(fun(This, _) ->
+        case ?H:obj_state_get(usp_iter_state, This) of
             [H | T] ->
-                ?H:state_put(StateRef, T),
+                ?H:obj_state_put(usp_iter_state, This, T),
                 ?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]);
             [] ->
-                ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}])
+                ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]);
+            _ ->
+                throw_invalid_this(<<"URLSearchParamsIterator">>)
         end
     end, <<"next">>, 0),
     ?H:set(IterObj, <<"next">>, NextFn),
@@ -969,7 +1048,7 @@ fn_path_to_file_url(Args, UrlCtor) ->
     Encoded = pct_encode_path(AbsPath),
     ?H:construct(UrlCtor, [<<"file://", Encoded/binary>>]).
 
-fn_legacy_parse(_This, Args) ->
+fn_legacy_parse(_This, Args, LegacyUrlCtor) ->
     UrlStr = ?H:to_bin(?H:arg(Args, 0, <<>>)),
     ParseQuery = ?H:to_bool(?H:arg(Args, 1, false)),
     Map = case parse_url_map_safe(UrlStr) of
@@ -1022,20 +1101,24 @@ fn_legacy_parse(_This, Args) ->
     end,
     SearchVal = case Search of <<>> -> null; S0 -> S0 end,
     HashVal = case Hash of <<>> -> null; H0 -> H0 end,
-    ?H:new_obj([
-        {<<"protocol">>, Proto},
-        {<<"slashes">>, maps:get(has_authority, Map, false)},
-        {<<"auth">>, Auth},
-        {<<"host">>, maps:get(host, Map)},
-        {<<"port">>, PortVal},
-        {<<"hostname">>, maps:get(hostname, Map)},
-        {<<"hash">>, HashVal},
-        {<<"search">>, SearchVal},
-        {<<"query">>, Query},
-        {<<"pathname">>, Pathname},
-        {<<"path">>, Path},
-        {<<"href">>, maps:get(href, Map)}
-    ]).
+    SlashesVal = case maps:get(has_authority, Map, false) of
+        true -> true;
+        false -> null
+    end,
+    Obj = ?H:construct(LegacyUrlCtor, []),
+    ?H:set(Obj, <<"protocol">>, Proto),
+    ?H:set(Obj, <<"slashes">>, SlashesVal),
+    ?H:set(Obj, <<"auth">>, Auth),
+    ?H:set(Obj, <<"host">>, maps:get(host, Map)),
+    ?H:set(Obj, <<"port">>, PortVal),
+    ?H:set(Obj, <<"hostname">>, maps:get(hostname, Map)),
+    ?H:set(Obj, <<"hash">>, HashVal),
+    ?H:set(Obj, <<"search">>, SearchVal),
+    ?H:set(Obj, <<"query">>, Query),
+    ?H:set(Obj, <<"pathname">>, Pathname),
+    ?H:set(Obj, <<"path">>, Path),
+    ?H:set(Obj, <<"href">>, maps:get(href, Map)),
+    Obj.
 
 fn_legacy_format(_This, Args) ->
     Arg = ?H:arg(Args, 0),
@@ -1245,39 +1328,65 @@ adapt_loop(D, K) ->
 
 fn_url_to_http_options(_This, Args) ->
     UrlObj = ?H:arg(Args, 0),
-    St = case ?H:obj_state_get(url_state, UrlObj) of
-        M when is_map(M) -> M;
-        undefined -> parse_url_map(?H:to_bin(UrlObj))
-    end,
-    Pathname = maps:get(pathname, St),
-    Search = maps:get(search, St),
-    Path = <<Pathname/binary, Search/binary>>,
-    Hostname0 = maps:get(hostname, St),
-    Hostname = case Hostname0 of
-        <<"[", Rest/binary>> ->
-            case binary:last(Rest) of
-                $] -> binary:part(Rest, 0, byte_size(Rest) - 1);
+    case UrlObj =/= null andalso tsbeam_js:typeof(UrlObj) =:= <<"object">> of
+        false ->
+            Received = format_invalid_arg_received(UrlObj),
+            Err = ?H:make_error(<<"TypeError">>, <<"The \"url\" argument must be of type object. Received ", Received/binary>>),
+            ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_TYPE">>),
+            tsbeam_rt:throw_js(Err);
+        true ->
+            Protocol = ?H:get(UrlObj, <<"protocol">>),
+            Hostname0 = ?H:get(UrlObj, <<"hostname">>),
+            Hostname = case Hostname0 of
+                <<"[", Rest/binary>> when byte_size(Rest) > 0 ->
+                    case binary:last(Rest) of
+                        $] -> binary:part(Rest, 0, byte_size(Rest) - 1);
+                        _ -> Hostname0
+                    end;
                 _ -> Hostname0
-            end;
-        _ -> Hostname0
-    end,
-    Opts = ?H:new_obj([
-        {<<"protocol">>, maps:get(protocol, St)},
-        {<<"hostname">>, Hostname},
-        {<<"hash">>, maps:get(hash, St)},
-        {<<"search">>, Search},
-        {<<"pathname">>, Pathname},
-        {<<"path">>, Path},
-        {<<"href">>, maps:get(href, St)}
-    ]),
-    case maps:get(port, St) of
-        <<>> -> ok;
-        P -> ?H:set(Opts, <<"port">>, binary_to_integer(P))
-    end,
-    case {maps:get(username, St), maps:get(password, St)} of
-        {<<>>, <<>>} -> ok;
-        {U, P2} ->
-            ?H:set(Opts, <<"username">>, U),
-            ?H:set(Opts, <<"password">>, P2)
-    end,
-    Opts.
+            end,
+            Hash = ?H:get(UrlObj, <<"hash">>),
+            Search = ?H:get(UrlObj, <<"search">>),
+            Pathname = ?H:get(UrlObj, <<"pathname">>),
+            Href = ?H:get(UrlObj, <<"href">>),
+            PathnameBin = case ?H:to_bool(Pathname) of
+                true -> ?H:to_bin(Pathname);
+                false -> <<>>
+            end,
+            SearchBin = case ?H:to_bool(Search) of
+                true -> ?H:to_bin(Search);
+                false -> <<>>
+            end,
+            Path = <<PathnameBin/binary, SearchBin/binary>>,
+            Opts = ?H:new_obj([
+                {<<"protocol">>, Protocol},
+                {<<"hostname">>, Hostname},
+                {<<"hash">>, Hash},
+                {<<"search">>, Search},
+                {<<"pathname">>, Pathname},
+                {<<"path">>, Path},
+                {<<"href">>, Href}
+            ]),
+            Port = ?H:get(UrlObj, <<"port">>),
+            case Port of
+                <<>> -> ok;
+                _ -> ?H:set(Opts, <<"port">>, tsbeam_js:to_number(Port))
+            end,
+            Username = ?H:get(UrlObj, <<"username">>),
+            Password = ?H:get(UrlObj, <<"password">>),
+            case ?H:to_bool(Username) orelse ?H:to_bool(Password) of
+                false -> ok;
+                true ->
+                    UBin = case ?H:is_nullish(Username) of true -> <<>>; false -> pct_decode(?H:to_bin(Username)) end,
+                    PBin = case ?H:is_nullish(Password) of true -> <<>>; false -> pct_decode(?H:to_bin(Password)) end,
+                    ?H:set(Opts, <<"auth">>, <<UBin/binary, ":", PBin/binary>>)
+            end,
+            Opts
+    end.
+
+format_invalid_arg_received(undefined) -> <<"undefined">>;
+format_invalid_arg_received(null) -> <<"null">>;
+format_invalid_arg_received(B) when is_binary(B) -> <<"type string ('", B/binary, "')">>;
+format_invalid_arg_received(Val) ->
+    T = tsbeam_js:typeof(Val),
+    <<"type ", T/binary>>.

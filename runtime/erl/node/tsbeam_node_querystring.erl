@@ -68,7 +68,7 @@ qs_stringify(_This, Args) ->
     stringify_qs(Obj, Sep, Eq, Opts).
 
 qs_escape(_This, Args) ->
-    escape_bin(?H:to_bin(?H:arg(Args, 0, <<>>))).
+    escape_bin(?H:to_bin(?H:arg(Args, 0))).
 
 qs_unescape(_This, Args) ->
     unescape_bin(?H:to_bin(?H:arg(Args, 0, <<>>))).
@@ -77,51 +77,69 @@ qs_unescape(_This, Args) ->
 %% Core Parse & Stringify
 %%====================================================================
 
+new_null_proto_obj() ->
+    tsbeam_js:new_object_with_proto(null).
+
 parse_qs(<<>>, _Sep, _Eq, _Opts) ->
-    ?H:new_obj();
+    new_null_proto_obj();
 parse_qs(Str, Sep, Eq, Opts) ->
     MaxKeys = case ?H:is_nullish(Opts) of
         true -> 1000;
-        false -> ?H:to_int(?H:get(Opts, <<"maxKeys">>, 1000), 1000)
+        false ->
+            case ?H:get(Opts, <<"maxKeys">>) of
+                {ts_num, inf} -> unlimited;
+                {ts_num, neg_inf} -> unlimited;
+                {ts_num, nan} -> unlimited;
+                N when is_integer(N), N > 0 -> N;
+                N when is_integer(N) -> unlimited;
+                F when is_float(F), F >= 1.0 -> trunc(F);
+                F when is_float(F) -> unlimited;
+                _ -> 1000
+            end
     end,
     DecodeFn = case ?H:is_nullish(Opts) of
         true -> undefined;
         false ->
-            F = ?H:get(Opts, <<"decodeURIComponent">>),
-            case ?H:is_callable(F) of
-                true -> F;
+            F0 = ?H:get(Opts, <<"decodeURIComponent">>),
+            case ?H:is_callable(F0) of
+                true -> F0;
                 false -> undefined
             end
     end,
     RawParts = binary:split(Str, Sep, [global]),
     Parts = case MaxKeys of
-        N when is_integer(N), N > 0 -> lists:sublist(RawParts, N);
+        N2 when is_integer(N2), N2 > 0 -> lists:sublist(RawParts, N2);
+        unlimited -> RawParts;
         _ -> RawParts
     end,
-    ResObj = ?H:new_obj(),
-    lists:foldl(fun
+    ResObj = new_null_proto_obj(),
+    {ValMap, RevOrder} = lists:foldl(fun
         (<<>>, Acc) ->
             Acc;
-        (Part, Acc) ->
+        (Part, {MapAcc, OrdAcc}) ->
             {RawK, RawV} = case binary:split(Part, Eq) of
                 [K0, V0] -> {K0, V0};
                 [K0] -> {K0, <<>>}
             end,
             K = apply_decode(RawK, DecodeFn),
             V = apply_decode(RawV, DecodeFn),
-            case maps:find(K, Acc) of
+            case maps:find(K, MapAcc) of
                 error ->
-                    ?H:set(ResObj, K, V),
-                    Acc#{K => {single, V}};
+                    {MapAcc#{K => {single, V}}, [K | OrdAcc]};
                 {ok, {single, First}} ->
-                    Arr = ?H:list_to_arr([First, V]),
-                    ?H:set(ResObj, K, Arr),
-                    Acc#{K => {multi, Arr}};
-                {ok, {multi, Arr}} ->
-                    tsbeam_js:array_push(Arr, V),
-                    Acc
+                    {MapAcc#{K => {multi, [V, First]}}, OrdAcc};
+                {ok, {multi, RevVals}} ->
+                    {MapAcc#{K => {multi, [V | RevVals]}}, OrdAcc}
             end
-    end, #{}, Parts),
+    end, {#{}, []}, Parts),
+    Order = lists:reverse(RevOrder),
+    Props = maps:map(fun
+        (_K, {single, V}) -> {v, V};
+        (_K, {multi, RevVals}) -> {v, ?H:list_to_arr(lists:reverse(RevVals))}
+    end, ValMap),
+    {ts_obj, Ref} = ResObj,
+    Entry = tsbeam_js:get_heap(Ref),
+    tsbeam_js:put_heap(Ref, Entry#{props => Props, order => Order}),
     ResObj.
 
 stringify_qs(Obj, Sep, Eq, Opts) ->
@@ -190,9 +208,57 @@ escape_loop(<<C, Rest/binary>>, Acc) when
     C =:= $-; C =:= $_; C =:= $.; C =:= $!; C =:= $~;
     C =:= $*; C =:= $'; C =:= $(; C =:= $) ->
     escape_loop(Rest, <<Acc/binary, C>>);
+escape_loop(<<16#ED, B2, B3, Rest/binary>>, Acc)
+  when B2 >= 16#A0, B2 =< 16#BF, B3 >= 16#80, B3 =< 16#BF ->
+    %% WTF-8 encoded lone UTF-16 surrogate (0xD800..0xDFFF)
+    U = 16#D800 + ((B2 - 16#A0) bsl 6) + (B3 - 16#80),
+    if
+        U >= 16#DC00 ->
+            throw_uri_malformed();
+        true ->
+            %% High surrogate: pair with next UTF-16 code unit (matching Node.js querystring.escape)
+            case next_utf16_unit(Rest) of
+                eof ->
+                    throw_uri_malformed();
+                {ok, C2, Rest2} ->
+                    CP = 16#10000 + ((U band 16#3FF) bsl 10) + (C2 band 16#3FF),
+                    Utf8 = <<CP/utf8>>,
+                    escape_loop(Rest2, pct_encode_bytes(Utf8, Acc))
+            end
+    end;
 escape_loop(<<C, Rest/binary>>, Acc) ->
     Hex = hex_byte(C),
     escape_loop(Rest, <<Acc/binary, $%, Hex/binary>>).
+
+next_utf16_unit(<<>>) ->
+    eof;
+next_utf16_unit(<<16#ED, B2, B3, Rest/binary>>)
+  when B2 >= 16#A0, B2 =< 16#BF, B3 >= 16#80, B3 =< 16#BF ->
+    U = 16#D800 + ((B2 - 16#A0) bsl 6) + (B3 - 16#80),
+    {ok, U, Rest};
+next_utf16_unit(<<CP/utf8, Rest/binary>>) when CP =< 16#FFFF ->
+    {ok, CP, Rest};
+next_utf16_unit(<<CP/utf8, Rest/binary>>) ->
+    %% Supplementary plane char (> 0xFFFF): its first UTF-16 code unit is its high surrogate,
+    %% and the low surrogate remains as a WTF-8 unit in front of Rest.
+    Off = CP - 16#10000,
+    Hi = 16#D800 + (Off bsr 10),
+    Lo = 16#DC00 + (Off band 16#3FF),
+    LoB2 = 16#A0 + ((Lo - 16#D800) bsr 6),
+    LoB3 = 16#80 + (Lo band 16#3F),
+    {ok, Hi, <<16#ED, LoB2, LoB3, Rest/binary>>};
+next_utf16_unit(<<B:8, Rest/binary>>) ->
+    {ok, B, Rest}.
+
+pct_encode_bytes(<<>>, Acc) -> Acc;
+pct_encode_bytes(<<B:8, Rest/binary>>, Acc) ->
+    Hex = hex_byte(B),
+    pct_encode_bytes(Rest, <<Acc/binary, $%, Hex/binary>>).
+
+throw_uri_malformed() ->
+    Err = ?H:make_error(<<"URIError">>, <<"URI malformed">>),
+    ?H:set(Err, <<"code">>, <<"ERR_INVALID_URI">>),
+    tsbeam_rt:throw_js(Err).
 
 hex_byte(B) ->
     Hi = hex_nibble((B bsr 4) band 16#0F),

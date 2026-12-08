@@ -24,87 +24,101 @@
 %%====================================================================
 
 exports() ->
-    Types = types_exports(),
-    TextEncoder = text_encoder_ctor(),
-    TextDecoder = text_decoder_ctor(),
-    Promisify = make_promisify_fn(),
-    Inspect = make_inspect_fn(),
-    ?H:make_module([
-        {<<"format">>, ?H:fn(fun util_format/2, <<"format">>, 1)},
-        {<<"formatWithOptions">>, ?H:fn(fun util_format_with_options/2, <<"formatWithOptions">>, 2)},
-        {<<"inspect">>, Inspect},
-        {<<"promisify">>, Promisify},
-        {<<"callbackify">>, ?H:fn(fun util_callbackify/2, <<"callbackify">>, 1)},
-        {<<"inherits">>, ?H:fn(fun util_inherits/2, <<"inherits">>, 2)},
-        {<<"deprecate">>, ?H:fn(fun util_deprecate/2, <<"deprecate">>, 2)},
-        {<<"debuglog">>, ?H:fn(fun util_debuglog/2, <<"debuglog">>, 1)},
-        {<<"debug">>, ?H:fn(fun util_debuglog/2, <<"debug">>, 1)},
-        {<<"isDeepStrictEqual">>, ?H:fn(fun util_is_deep_strict_equal/2, <<"isDeepStrictEqual">>, 2)},
-        {<<"TextEncoder">>, TextEncoder},
-        {<<"TextDecoder">>, TextDecoder},
-        {<<"parseArgs">>, ?H:fn(fun util_parse_args/2, <<"parseArgs">>, 1)},
-        {<<"stripVTControlCharacters">>, ?H:fn(fun util_strip_vt/2, <<"stripVTControlCharacters">>, 1)},
-        {<<"styleText">>, ?H:fn(fun util_style_text/2, <<"styleText">>, 2)},
-        {<<"toUSVString">>, ?H:fn(fun util_to_usv_string/2, <<"toUSVString">>, 1)},
-        {<<"getSystemErrorName">>, ?H:fn(fun util_get_sys_err_name/2, <<"getSystemErrorName">>, 1)},
-        {<<"getCallSites">>, ?H:fn(fun util_get_call_sites/2, <<"getCallSites">>, 2)},
-        {<<"types">>, Types},
-        %% Legacy type predicates still occasionally used
-        {<<"isArray">>, ?H:fn(fun(_, Args) -> is_js_array(?H:arg(Args, 0)) end, <<"isArray">>, 1)},
-        {<<"isBoolean">>, ?H:fn(fun(_, Args) -> is_boolean(?H:arg(Args, 0)) end, <<"isBoolean">>, 1)},
-        {<<"isNull">>, ?H:fn(fun(_, Args) -> ?H:arg(Args, 0) =:= null end, <<"isNull">>, 1)},
-        {<<"isNullOrUndefined">>, ?H:fn(fun(_, Args) -> ?H:is_nullish(?H:arg(Args, 0)) end, <<"isNullOrUndefined">>, 1)},
-        {<<"isNumber">>, ?H:fn(fun(_, Args) -> is_js_number(?H:arg(Args, 0)) end, <<"isNumber">>, 1)},
-        {<<"isString">>, ?H:fn(fun(_, Args) -> is_binary(?H:arg(Args, 0)) end, <<"isString">>, 1)},
-        {<<"isSymbol">>, ?H:fn(fun(_, Args) -> is_js_symbol(?H:arg(Args, 0)) end, <<"isSymbol">>, 1)},
-        {<<"isUndefined">>, ?H:fn(fun(_, Args) -> ?H:arg(Args, 0) =:= undefined end, <<"isUndefined">>, 1)},
-        {<<"isObject">>, ?H:fn(fun(_, Args) -> is_js_object(?H:arg(Args, 0)) end, <<"isObject">>, 1)},
-        {<<"isFunction">>, ?H:fn(fun(_, Args) -> ?H:is_callable(?H:arg(Args, 0)) end, <<"isFunction">>, 1)},
-        {<<"isDate">>, ?H:fn(fun(_, Args) -> type_is_date(?H:arg(Args, 0)) end, <<"isDate">>, 1)},
-        {<<"isRegExp">>, ?H:fn(fun(_, Args) -> type_is_regexp(?H:arg(Args, 0)) end, <<"isRegExp">>, 1)},
-        {<<"isError">>, ?H:fn(fun(_, Args) -> type_is_native_error(?H:arg(Args, 0)) end, <<"isError">>, 1)},
-        {<<"isBuffer">>, ?H:fn(fun(_, Args) -> ?H:is_buffer(?H:arg(Args, 0)) end, <<"isBuffer">>, 1)},
-        {<<"isPrimitive">>, ?H:fn(fun(_, Args) -> is_js_primitive(?H:arg(Args, 0)) end, <<"isPrimitive">>, 1)}
-    ]).
+    case ?H:state_get(mod_util) of
+        undefined ->
+            Types = types_exports(),
+            TextEncoder = text_encoder_ctor(),
+            TextDecoder = text_decoder_ctor(),
+            Promisify = make_promisify_fn(),
+            Inspect = make_inspect_fn(),
+            Mod = ?H:make_module([
+                {<<"format">>, ?H:fn(fun util_format/2, <<"format">>, 1)},
+                {<<"formatWithOptions">>, ?H:fn(fun util_format_with_options/2, <<"formatWithOptions">>, 2)},
+                {<<"inspect">>, Inspect},
+                {<<"promisify">>, Promisify},
+                {<<"callbackify">>, ?H:fn(fun util_callbackify/2, <<"callbackify">>, 1)},
+                {<<"inherits">>, ?H:fn(fun util_inherits/2, <<"inherits">>, 2)},
+                {<<"deprecate">>, ?H:fn(fun util_deprecate/2, <<"deprecate">>, 2)},
+                {<<"debuglog">>, ?H:fn(fun util_debuglog/2, <<"debuglog">>, 1)},
+                {<<"debug">>, ?H:fn(fun util_debuglog/2, <<"debug">>, 1)},
+                {<<"isDeepStrictEqual">>, ?H:fn(fun util_is_deep_strict_equal/2, <<"isDeepStrictEqual">>, 2)},
+                {<<"TextEncoder">>, TextEncoder},
+                {<<"TextDecoder">>, TextDecoder},
+                {<<"parseArgs">>, ?H:fn(fun util_parse_args/2, <<"parseArgs">>, 1)},
+                {<<"stripVTControlCharacters">>, ?H:fn(fun util_strip_vt/2, <<"stripVTControlCharacters">>, 1)},
+                {<<"styleText">>, ?H:fn(fun util_style_text/2, <<"styleText">>, 2)},
+                {<<"toUSVString">>, ?H:fn(fun util_to_usv_string/2, <<"toUSVString">>, 1)},
+                {<<"getSystemErrorName">>, ?H:fn(fun util_get_sys_err_name/2, <<"getSystemErrorName">>, 1)},
+                {<<"getCallSites">>, ?H:fn(fun util_get_call_sites/2, <<"getCallSites">>, 2)},
+                {<<"types">>, Types},
+                %% Legacy type predicates still occasionally used
+                {<<"isArray">>, ?H:fn(fun(_, Args) -> is_js_array(?H:arg(Args, 0)) end, <<"isArray">>, 1)},
+                {<<"isBoolean">>, ?H:fn(fun(_, Args) -> is_boolean(?H:arg(Args, 0)) end, <<"isBoolean">>, 1)},
+                {<<"isNull">>, ?H:fn(fun(_, Args) -> ?H:arg(Args, 0) =:= null end, <<"isNull">>, 1)},
+                {<<"isNullOrUndefined">>, ?H:fn(fun(_, Args) -> ?H:is_nullish(?H:arg(Args, 0)) end, <<"isNullOrUndefined">>, 1)},
+                {<<"isNumber">>, ?H:fn(fun(_, Args) -> is_js_number(?H:arg(Args, 0)) end, <<"isNumber">>, 1)},
+                {<<"isString">>, ?H:fn(fun(_, Args) -> is_binary(?H:arg(Args, 0)) end, <<"isString">>, 1)},
+                {<<"isSymbol">>, ?H:fn(fun(_, Args) -> is_js_symbol(?H:arg(Args, 0)) end, <<"isSymbol">>, 1)},
+                {<<"isUndefined">>, ?H:fn(fun(_, Args) -> ?H:arg(Args, 0) =:= undefined end, <<"isUndefined">>, 1)},
+                {<<"isObject">>, ?H:fn(fun(_, Args) -> is_js_object(?H:arg(Args, 0)) end, <<"isObject">>, 1)},
+                {<<"isFunction">>, ?H:fn(fun(_, Args) -> ?H:is_callable(?H:arg(Args, 0)) end, <<"isFunction">>, 1)},
+                {<<"isDate">>, ?H:fn(fun(_, Args) -> type_is_date(?H:arg(Args, 0)) end, <<"isDate">>, 1)},
+                {<<"isRegExp">>, ?H:fn(fun(_, Args) -> type_is_regexp(?H:arg(Args, 0)) end, <<"isRegExp">>, 1)},
+                {<<"isError">>, ?H:fn(fun(_, Args) -> type_is_native_error(?H:arg(Args, 0)) end, <<"isError">>, 1)},
+                {<<"isBuffer">>, ?H:fn(fun(_, Args) -> ?H:is_buffer(?H:arg(Args, 0)) end, <<"isBuffer">>, 1)},
+                {<<"isPrimitive">>, ?H:fn(fun(_, Args) -> is_js_primitive(?H:arg(Args, 0)) end, <<"isPrimitive">>, 1)}
+            ]),
+            ?H:state_put(mod_util, Mod),
+            Mod;
+        Cached ->
+            Cached
+    end.
 
 types_exports() ->
-    ?H:make_module([
-        {<<"isDate">>, ?H:fn(fun(_, A) -> type_is_date(?H:arg(A, 0)) end, <<"isDate">>, 1)},
-        {<<"isRegExp">>, ?H:fn(fun(_, A) -> type_is_regexp(?H:arg(A, 0)) end, <<"isRegExp">>, 1)},
-        {<<"isPromise">>, ?H:fn(fun(_, A) -> type_is_promise(?H:arg(A, 0)) end, <<"isPromise">>, 1)},
-        {<<"isMap">>, ?H:fn(fun(_, A) -> type_is_map(?H:arg(A, 0)) end, <<"isMap">>, 1)},
-        {<<"isSet">>, ?H:fn(fun(_, A) -> type_is_set(?H:arg(A, 0)) end, <<"isSet">>, 1)},
-        {<<"isUint8Array">>, ?H:fn(fun(_, A) -> type_is_uint8_array(?H:arg(A, 0)) end, <<"isUint8Array">>, 1)},
-        {<<"isTypedArray">>, ?H:fn(fun(_, A) -> type_is_typed_array(?H:arg(A, 0)) end, <<"isTypedArray">>, 1)},
-        {<<"isArrayBuffer">>, ?H:fn(fun(_, A) -> type_is_array_buffer(?H:arg(A, 0)) end, <<"isArrayBuffer">>, 1)},
-        {<<"isAnyArrayBuffer">>, ?H:fn(fun(_, A) -> type_is_any_array_buffer(?H:arg(A, 0)) end, <<"isAnyArrayBuffer">>, 1)},
-        {<<"isSharedArrayBuffer">>, ?H:fn(fun(_, A) -> type_is_shared_array_buffer(?H:arg(A, 0)) end, <<"isSharedArrayBuffer">>, 1)},
-        {<<"isDataView">>, ?H:fn(fun(_, A) -> type_is_data_view(?H:arg(A, 0)) end, <<"isDataView">>, 1)},
-        {<<"isNativeError">>, ?H:fn(fun(_, A) -> type_is_native_error(?H:arg(A, 0)) end, <<"isNativeError">>, 1)},
-        {<<"isAsyncFunction">>, ?H:fn(fun(_, A) -> type_is_async_fn(?H:arg(A, 0)) end, <<"isAsyncFunction">>, 1)},
-        {<<"isGeneratorFunction">>, ?H:fn(fun(_, A) -> type_is_generator_fn(?H:arg(A, 0)) end, <<"isGeneratorFunction">>, 1)},
-        {<<"isGeneratorObject">>, ?H:fn(fun(_, A) -> type_is_generator_obj(?H:arg(A, 0)) end, <<"isGeneratorObject">>, 1)},
-        {<<"isBoxedPrimitive">>, ?H:fn(fun(_, A) -> type_is_boxed_primitive(?H:arg(A, 0)) end, <<"isBoxedPrimitive">>, 1)},
-        {<<"isNumberObject">>, ?H:fn(fun(_, A) -> type_is_boxed_type(?H:arg(A, 0), <<"Number">>) end, <<"isNumberObject">>, 1)},
-        {<<"isStringObject">>, ?H:fn(fun(_, A) -> type_is_boxed_type(?H:arg(A, 0), <<"String">>) end, <<"isStringObject">>, 1)},
-        {<<"isBooleanObject">>, ?H:fn(fun(_, A) -> type_is_boxed_type(?H:arg(A, 0), <<"Boolean">>) end, <<"isBooleanObject">>, 1)},
-        {<<"isBigIntObject">>, ?H:fn(fun(_, A) -> type_is_boxed_type(?H:arg(A, 0), <<"BigInt">>) end, <<"isBigIntObject">>, 1)},
-        {<<"isSymbolObject">>, ?H:fn(fun(_, A) -> type_is_boxed_type(?H:arg(A, 0), <<"Symbol">>) end, <<"isSymbolObject">>, 1)},
-        {<<"isProxy">>, ?H:fn(fun(_, A) -> type_is_proxy(?H:arg(A, 0)) end, <<"isProxy">>, 1)},
-        {<<"isWeakMap">>, ?H:fn(fun(_, A) -> type_is_weak_map(?H:arg(A, 0)) end, <<"isWeakMap">>, 1)},
-        {<<"isWeakSet">>, ?H:fn(fun(_, A) -> type_is_weak_set(?H:arg(A, 0)) end, <<"isWeakSet">>, 1)},
-        {<<"isArrayBufferView">>, ?H:fn(fun(_, A) -> type_is_array_buffer_view(?H:arg(A, 0)) end, <<"isArrayBufferView">>, 1)},
-        {<<"isInt8Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Int8Array">>) end, <<"isInt8Array">>, 1)},
-        {<<"isUint8ClampedArray">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Uint8ClampedArray">>) end, <<"isUint8ClampedArray">>, 1)},
-        {<<"isInt16Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Int16Array">>) end, <<"isInt16Array">>, 1)},
-        {<<"isUint16Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Uint16Array">>) end, <<"isUint16Array">>, 1)},
-        {<<"isInt32Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Int32Array">>) end, <<"isInt32Array">>, 1)},
-        {<<"isUint32Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Uint32Array">>) end, <<"isUint32Array">>, 1)},
-        {<<"isFloat32Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Float32Array">>) end, <<"isFloat32Array">>, 1)},
-        {<<"isFloat64Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Float64Array">>) end, <<"isFloat64Array">>, 1)},
-        {<<"isBigInt64Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"BigInt64Array">>) end, <<"isBigInt64Array">>, 1)},
-        {<<"isBigUint64Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"BigUint64Array">>) end, <<"isBigUint64Array">>, 1)}
-    ]).
+    case ?H:state_get(mod_util_types) of
+        undefined ->
+            Mod = ?H:make_module([
+                {<<"isDate">>, ?H:fn(fun(_, A) -> type_is_date(?H:arg(A, 0)) end, <<"isDate">>, 1)},
+                {<<"isRegExp">>, ?H:fn(fun(_, A) -> type_is_regexp(?H:arg(A, 0)) end, <<"isRegExp">>, 1)},
+                {<<"isPromise">>, ?H:fn(fun(_, A) -> type_is_promise(?H:arg(A, 0)) end, <<"isPromise">>, 1)},
+                {<<"isMap">>, ?H:fn(fun(_, A) -> type_is_map(?H:arg(A, 0)) end, <<"isMap">>, 1)},
+                {<<"isSet">>, ?H:fn(fun(_, A) -> type_is_set(?H:arg(A, 0)) end, <<"isSet">>, 1)},
+                {<<"isUint8Array">>, ?H:fn(fun(_, A) -> type_is_uint8_array(?H:arg(A, 0)) end, <<"isUint8Array">>, 1)},
+                {<<"isTypedArray">>, ?H:fn(fun(_, A) -> type_is_typed_array(?H:arg(A, 0)) end, <<"isTypedArray">>, 1)},
+                {<<"isArrayBuffer">>, ?H:fn(fun(_, A) -> type_is_array_buffer(?H:arg(A, 0)) end, <<"isArrayBuffer">>, 1)},
+                {<<"isAnyArrayBuffer">>, ?H:fn(fun(_, A) -> type_is_any_array_buffer(?H:arg(A, 0)) end, <<"isAnyArrayBuffer">>, 1)},
+                {<<"isSharedArrayBuffer">>, ?H:fn(fun(_, A) -> type_is_shared_array_buffer(?H:arg(A, 0)) end, <<"isSharedArrayBuffer">>, 1)},
+                {<<"isDataView">>, ?H:fn(fun(_, A) -> type_is_data_view(?H:arg(A, 0)) end, <<"isDataView">>, 1)},
+                {<<"isNativeError">>, ?H:fn(fun(_, A) -> type_is_native_error(?H:arg(A, 0)) end, <<"isNativeError">>, 1)},
+                {<<"isAsyncFunction">>, ?H:fn(fun(_, A) -> type_is_async_fn(?H:arg(A, 0)) end, <<"isAsyncFunction">>, 1)},
+                {<<"isGeneratorFunction">>, ?H:fn(fun(_, A) -> type_is_generator_fn(?H:arg(A, 0)) end, <<"isGeneratorFunction">>, 1)},
+                {<<"isGeneratorObject">>, ?H:fn(fun(_, A) -> type_is_generator_obj(?H:arg(A, 0)) end, <<"isGeneratorObject">>, 1)},
+                {<<"isBoxedPrimitive">>, ?H:fn(fun(_, A) -> type_is_boxed_primitive(?H:arg(A, 0)) end, <<"isBoxedPrimitive">>, 1)},
+                {<<"isNumberObject">>, ?H:fn(fun(_, A) -> type_is_boxed_type(?H:arg(A, 0), <<"Number">>) end, <<"isNumberObject">>, 1)},
+                {<<"isStringObject">>, ?H:fn(fun(_, A) -> type_is_boxed_type(?H:arg(A, 0), <<"String">>) end, <<"isStringObject">>, 1)},
+                {<<"isBooleanObject">>, ?H:fn(fun(_, A) -> type_is_boxed_type(?H:arg(A, 0), <<"Boolean">>) end, <<"isBooleanObject">>, 1)},
+                {<<"isBigIntObject">>, ?H:fn(fun(_, A) -> type_is_boxed_type(?H:arg(A, 0), <<"BigInt">>) end, <<"isBigIntObject">>, 1)},
+                {<<"isSymbolObject">>, ?H:fn(fun(_, A) -> type_is_boxed_type(?H:arg(A, 0), <<"Symbol">>) end, <<"isSymbolObject">>, 1)},
+                {<<"isProxy">>, ?H:fn(fun(_, A) -> type_is_proxy(?H:arg(A, 0)) end, <<"isProxy">>, 1)},
+                {<<"isWeakMap">>, ?H:fn(fun(_, A) -> type_is_weak_map(?H:arg(A, 0)) end, <<"isWeakMap">>, 1)},
+                {<<"isWeakSet">>, ?H:fn(fun(_, A) -> type_is_weak_set(?H:arg(A, 0)) end, <<"isWeakSet">>, 1)},
+                {<<"isArrayBufferView">>, ?H:fn(fun(_, A) -> type_is_array_buffer_view(?H:arg(A, 0)) end, <<"isArrayBufferView">>, 1)},
+                {<<"isInt8Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Int8Array">>) end, <<"isInt8Array">>, 1)},
+                {<<"isUint8ClampedArray">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Uint8ClampedArray">>) end, <<"isUint8ClampedArray">>, 1)},
+                {<<"isInt16Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Int16Array">>) end, <<"isInt16Array">>, 1)},
+                {<<"isUint16Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Uint16Array">>) end, <<"isUint16Array">>, 1)},
+                {<<"isInt32Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Int32Array">>) end, <<"isInt32Array">>, 1)},
+                {<<"isUint32Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Uint32Array">>) end, <<"isUint32Array">>, 1)},
+                {<<"isFloat32Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Float32Array">>) end, <<"isFloat32Array">>, 1)},
+                {<<"isFloat64Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"Float64Array">>) end, <<"isFloat64Array">>, 1)},
+                {<<"isBigInt64Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"BigInt64Array">>) end, <<"isBigInt64Array">>, 1)},
+                {<<"isBigUint64Array">>, ?H:fn(fun(_, A) -> type_is_named_typed_array(?H:arg(A, 0), <<"BigUint64Array">>) end, <<"isBigUint64Array">>, 1)}
+            ]),
+            ?H:state_put(mod_util_types, Mod),
+            Mod;
+        Cached ->
+            Cached
+    end.
 
 %%====================================================================
 %% util.format & util.formatWithOptions
@@ -656,27 +670,57 @@ util_callbackify(_This, Args) ->
 util_inherits(_This, Args) ->
     Ctor = ?H:arg(Args, 0),
     SuperCtor = ?H:arg(Args, 1),
-    case ?H:is_nullish(Ctor) orelse ?H:is_nullish(SuperCtor) of
-        true -> ?H:throw_type_error(<<"ctor and superCtor must not be null or undefined">>);
+    case ?H:is_nullish(Ctor) of
+        true ->
+            throw_invalid_arg_type(<<"ctor">>, <<"argument">>, <<"function">>, Ctor);
+        false -> ok
+    end,
+    case ?H:is_nullish(SuperCtor) of
+        true ->
+            throw_invalid_arg_type(<<"superCtor">>, <<"argument">>, <<"function">>, SuperCtor);
+        false -> ok
+    end,
+    SuperProto = ?H:get(SuperCtor, <<"prototype">>),
+    case SuperProto =:= undefined of
+        true ->
+            throw_invalid_arg_type(<<"superCtor.prototype">>, <<"property">>, <<"object">>, SuperProto);
+        false -> ok
+    end,
+    tsbeam_js:define_property(Ctor, <<"super_">>, #{
+        value => SuperCtor,
+        writable => true,
+        enumerable => false,
+        configurable => true
+    }),
+    ObjectGlobal = tsbeam_rt:get_global(<<"Object">>),
+    case ?H:is_nullish(ObjectGlobal) of
+        true -> ok;
         false ->
-            ?H:set(Ctor, <<"super_">>, SuperCtor),
-            SuperProto = ?H:get(SuperCtor, <<"prototype">>),
-            ObjectGlobal = tsbeam_rt:get_global(<<"Object">>),
-            case ?H:is_nullish(SuperProto) orelse ?H:is_nullish(ObjectGlobal) of
-                true -> ok;
+            CtorProto = ?H:get(Ctor, <<"prototype">>),
+            case ?H:is_nullish(CtorProto) of
+                true ->
+                    NewProto = ?H:call_method(ObjectGlobal, <<"create">>, [SuperProto]),
+                    ?H:set(NewProto, <<"constructor">>, Ctor),
+                    ?H:set(Ctor, <<"prototype">>, NewProto);
                 false ->
-                    CtorProto = ?H:get(Ctor, <<"prototype">>),
-                    case ?H:is_nullish(CtorProto) of
-                        true ->
-                            NewProto = ?H:call_method(ObjectGlobal, <<"create">>, [SuperProto]),
-                            ?H:set(NewProto, <<"constructor">>, Ctor),
-                            ?H:set(Ctor, <<"prototype">>, NewProto);
-                        false ->
-                            ?H:call_method(ObjectGlobal, <<"setPrototypeOf">>, [CtorProto, SuperProto])
-                    end
-            end,
-            undefined
-    end.
+                    ?H:call_method(ObjectGlobal, <<"setPrototypeOf">>, [CtorProto, SuperProto])
+            end
+    end,
+    undefined.
+
+throw_invalid_arg_type(Name, Kind, Expected, Received) ->
+    RecStr = case Received of
+        undefined -> <<"undefined">>;
+        null -> <<"null">>;
+        B when is_binary(B) -> <<"type string ('", B/binary, "')">>;
+        Other ->
+            T = tsbeam_js:typeof(Other),
+            <<"type ", T/binary>>
+    end,
+    Msg = <<"The \"", Name/binary, "\" ", Kind/binary, " must be of type ", Expected/binary, ". Received ", RecStr/binary>>,
+    Err = ?H:make_error(<<"TypeError">>, Msg),
+    ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_TYPE">>),
+    tsbeam_rt:throw_js(Err).
 
 util_deprecate(_This, Args) ->
     Fn = ?H:arg(Args, 0),
@@ -731,141 +775,225 @@ is_debug_enabled(Section) ->
 %%====================================================================
 
 util_is_deep_strict_equal(_This, Args) ->
-    is_deep_strict_equal(?H:arg(Args, 0), ?H:arg(Args, 1)).
+    SkipProto = ?H:to_bool(?H:arg(Args, 2, false)),
+    deep_eq(?H:arg(Args, 0), ?H:arg(Args, 1), #{}, SkipProto).
 
 is_deep_strict_equal(A, B) ->
-    deep_eq(A, B, #{}).
+    deep_eq(A, B, #{}, false).
 
-deep_eq({ts_num, nan}, {ts_num, nan}, _Seen) -> true;
-deep_eq(A, B, _Seen) when is_float(A), is_float(B) ->
+deep_eq({ts_num, nan}, {ts_num, nan}, _Seen, _SkipProto) -> true;
+deep_eq(A, B, _Seen, _SkipProto) when is_float(A), is_float(B) ->
     %% Distinguish +0.0 and -0.0 like Object.is
     case {<<A/float>>, <<B/float>>} of
         {<<0:64>>, <<1:1, 0:63>>} -> false;
         {<<1:1, 0:63>>, <<0:64>>} -> false;
         _ -> A == B
     end;
-deep_eq(A, B, _Seen) when is_integer(A), is_float(B) ->
+deep_eq(A, B, _Seen, _SkipProto) when is_integer(A), is_float(B) ->
     case <<B/float>> of
         <<1:1, 0:63>> when A =:= 0 -> false;
         _ -> A == B
     end;
-deep_eq(A, B, _Seen) when is_float(A), is_integer(B) ->
+deep_eq(A, B, _Seen, _SkipProto) when is_float(A), is_integer(B) ->
     case <<A/float>> of
         <<1:1, 0:63>> when B =:= 0 -> false;
         _ -> A == B
     end;
-deep_eq(A, A, _Seen) -> true;
-deep_eq({ts_bigint, I1}, {ts_bigint, I2}, _Seen) -> I1 =:= I2;
-deep_eq({ts_date, _} = D1, {ts_date, _} = D2, _Seen) ->
-    T1 = ?H:call_method(D1, <<"getTime">>, []),
-    T2 = ?H:call_method(D2, <<"getTime">>, []),
-    deep_eq(T1, T2, #{});
-deep_eq({ts_regexp, _} = R1, {ts_regexp, _} = R2, _Seen) ->
-    ?H:get(R1, <<"source">>) =:= ?H:get(R2, <<"source">>) andalso
-    ?H:get(R1, <<"flags">>) =:= ?H:get(R2, <<"flags">>);
-deep_eq({ts_buf, _} = B1, {ts_buf, _} = B2, _Seen) ->
-    get_ctor_name(B1) =:= get_ctor_name(B2) andalso
-    tsbeam_node_buffer:get_bytes(B1) =:= tsbeam_node_buffer:get_bytes(B2);
-deep_eq({ts_typed_arr, _} = T1, {ts_typed_arr, _} = T2, _Seen) ->
-    get_ctor_name(T1) =:= get_ctor_name(T2) andalso
-    tsbeam_node_buffer:get_bytes(T1) =:= tsbeam_node_buffer:get_bytes(T2);
-deep_eq({ts_arr, R1} = A1, {ts_arr, R2} = A2, Seen) ->
+deep_eq(A, A, _Seen, _SkipProto) -> true;
+deep_eq({ts_bigint, I1}, {ts_bigint, I2}, _Seen, _SkipProto) -> I1 =:= I2;
+deep_eq({ts_date, R1} = D1, {ts_date, R2} = D2, Seen, SkipProto) ->
+    proto_eq(D1, D2, SkipProto) andalso
+    deep_eq(?H:call_method(D1, <<"getTime">>, []), ?H:call_method(D2, <<"getTime">>, []), #{}, SkipProto) andalso
+    deep_eq_obj_props(D1, D2, Seen#{{R1, R2} => true}, SkipProto);
+deep_eq({ts_regexp, R1} = Reg1, {ts_regexp, R2} = Reg2, Seen, SkipProto) ->
+    proto_eq(Reg1, Reg2, SkipProto) andalso
+    ?H:get(Reg1, <<"source">>) =:= ?H:get(Reg2, <<"source">>) andalso
+    ?H:get(Reg1, <<"flags">>) =:= ?H:get(Reg2, <<"flags">>) andalso
+    deep_eq_obj_props(Reg1, Reg2, Seen#{{R1, R2} => true}, SkipProto);
+deep_eq({ts_buf, R1} = B1, {ts_buf, R2} = B2, Seen, SkipProto) ->
+    proto_eq(B1, B2, SkipProto) andalso
+    tsbeam_node_buffer:get_bytes(B1) =:= tsbeam_node_buffer:get_bytes(B2) andalso
+    deep_eq_obj_props(B1, B2, Seen#{{R1, R2} => true}, SkipProto);
+deep_eq({ts_typed_arr, R1} = T1, {ts_typed_arr, R2} = T2, Seen, SkipProto) ->
+    proto_eq(T1, T2, SkipProto) andalso
+    tsbeam_node_buffer:get_bytes(T1) =:= tsbeam_node_buffer:get_bytes(T2) andalso
+    deep_eq_obj_props(T1, T2, Seen#{{R1, R2} => true}, SkipProto);
+deep_eq({ts_typed_arr, R1} = T1, {ts_buf, R2} = B2, Seen, SkipProto) ->
+    ?H:is_buffer(B2) andalso
+    proto_eq(T1, B2, SkipProto) andalso
+    tsbeam_node_buffer:get_bytes(T1) =:= tsbeam_node_buffer:get_bytes(B2) andalso
+    deep_eq_obj_props(T1, B2, Seen#{{R1, R2} => true}, SkipProto);
+deep_eq({ts_buf, R1} = B1, {ts_typed_arr, R2} = T2, Seen, SkipProto) ->
+    ?H:is_buffer(B1) andalso
+    proto_eq(B1, T2, SkipProto) andalso
+    tsbeam_node_buffer:get_bytes(B1) =:= tsbeam_node_buffer:get_bytes(T2) andalso
+    deep_eq_obj_props(B1, T2, Seen#{{R1, R2} => true}, SkipProto);
+deep_eq({ts_arr, R1} = A1, {ts_arr, R2} = A2, Seen, SkipProto) ->
     Pair = {R1, R2},
     case maps:is_key(Pair, Seen) of
         true -> true;
         false ->
-            L1 = ?H:arr_to_list(A1),
-            L2 = ?H:arr_to_list(A2),
-            length(L1) =:= length(L2) andalso
-                deep_eq_lists(L1, L2, Seen#{Pair => true})
+            proto_eq(A1, A2, SkipProto) andalso
+            begin
+                L1 = ?H:arr_to_list(A1),
+                L2 = ?H:arr_to_list(A2),
+                Seen2 = Seen#{Pair => true},
+                length(L1) =:= length(L2) andalso
+                    deep_eq_lists(L1, L2, Seen2, SkipProto) andalso
+                    deep_eq_obj_props(A1, A2, Seen2, SkipProto)
+            end
     end;
-deep_eq({ts_map, R1} = M1, {ts_map, R2} = M2, Seen) ->
+deep_eq({ts_map, R1} = M1, {ts_map, R2} = M2, Seen, SkipProto) ->
     Pair = {R1, R2},
     case maps:is_key(Pair, Seen) of
         true -> true;
         false ->
-            E1 = collect_map_entries(M1),
-            E2 = collect_map_entries(M2),
-            length(E1) =:= length(E2) andalso
-                deep_eq_map_entries(E1, E2, Seen#{Pair => true})
+            proto_eq(M1, M2, SkipProto) andalso
+            begin
+                E1 = collect_map_entries(M1),
+                E2 = collect_map_entries(M2),
+                Seen2 = Seen#{Pair => true},
+                length(E1) =:= length(E2) andalso
+                    deep_eq_map_entries(E1, E2, Seen2, SkipProto) andalso
+                    deep_eq_obj_props(M1, M2, Seen2, SkipProto)
+            end
     end;
-deep_eq({ts_set, R1} = S1, {ts_set, R2} = S2, Seen) ->
+deep_eq({ts_set, R1} = S1, {ts_set, R2} = S2, Seen, SkipProto) ->
     Pair = {R1, R2},
     case maps:is_key(Pair, Seen) of
         true -> true;
         false ->
-            E1 = collect_set_values(S1),
-            E2 = collect_set_values(S2),
-            length(E1) =:= length(E2) andalso
-                deep_eq_set_values(E1, E2, Seen#{Pair => true})
+            proto_eq(S1, S2, SkipProto) andalso
+            begin
+                E1 = collect_set_values(S1),
+                E2 = collect_set_values(S2),
+                Seen2 = Seen#{Pair => true},
+                length(E1) =:= length(E2) andalso
+                    deep_eq_set_values(E1, E2, Seen2, SkipProto) andalso
+                    deep_eq_obj_props(S1, S2, Seen2, SkipProto)
+            end
     end;
-deep_eq({ts_err, _} = E1, {ts_err, _} = E2, Seen) ->
+deep_eq({ts_err, R1} = E1, {ts_err, R2} = E2, Seen, SkipProto) ->
+    proto_eq(E1, E2, SkipProto) andalso
     ?H:get(E1, <<"name">>) =:= ?H:get(E2, <<"name">>) andalso
     ?H:get(E1, <<"message">>) =:= ?H:get(E2, <<"message">>) andalso
-    deep_eq_obj_props(E1, E2, Seen);
-deep_eq({ts_obj, R1} = O1, {ts_obj, R2} = O2, Seen) ->
+    deep_eq_obj_props(E1, E2, Seen#{{R1, R2} => true}, SkipProto);
+deep_eq({ts_obj, R1} = O1, {ts_obj, R2} = O2, Seen, SkipProto) ->
     case {?H:is_buffer(O1), ?H:is_buffer(O2)} of
         {true, true} ->
-            tsbeam_node_buffer:get_bytes(O1) =:= tsbeam_node_buffer:get_bytes(O2);
+            proto_eq(O1, O2, SkipProto) andalso
+            tsbeam_node_buffer:get_bytes(O1) =:= tsbeam_node_buffer:get_bytes(O2) andalso
+            deep_eq_obj_props(O1, O2, Seen#{{R1, R2} => true}, SkipProto);
         {false, false} ->
             Pair = {R1, R2},
             case maps:is_key(Pair, Seen) of
                 true -> true;
                 false ->
-                    get_ctor_name(O1) =:= get_ctor_name(O2) andalso
-                        deep_eq_obj_props(O1, O2, Seen#{Pair => true})
+                    Seen2 = Seen#{Pair => true},
+                    case {get_boxed_prim(O1), get_boxed_prim(O2)} of
+                        {{ok, P1}, {ok, P2}} ->
+                            boxed_prim_eq(P1, P2) andalso
+                            proto_eq(O1, O2, SkipProto) andalso
+                            deep_eq_obj_props(O1, O2, Seen2, SkipProto);
+                        {none, none} ->
+                            proto_eq(O1, O2, SkipProto) andalso
+                            deep_eq_obj_props(O1, O2, Seen2, SkipProto);
+                        _ ->
+                            false
+                    end
             end;
         _ ->
             false
     end;
-deep_eq(A, B, _Seen) ->
+deep_eq(A, B, _Seen, SkipProto) ->
     case {?H:is_buffer(A), ?H:is_buffer(B)} of
         {true, true} ->
+            proto_eq(A, B, SkipProto) andalso
             tsbeam_node_buffer:get_bytes(A) =:= tsbeam_node_buffer:get_bytes(B);
         _ ->
             false
     end.
 
-deep_eq_lists([], [], _Seen) -> true;
-deep_eq_lists([H1 | T1], [H2 | T2], Seen) ->
-    deep_eq(H1, H2, Seen) andalso deep_eq_lists(T1, T2, Seen);
-deep_eq_lists(_, _, _) -> false.
+proto_eq(_A, _B, true) -> true;
+proto_eq(A, B, false) -> tsbeam_js:get_proto(A) =:= tsbeam_js:get_proto(B).
 
-deep_eq_obj_props(O1, O2, Seen) ->
-    K1 = lists:sort(?H:obj_keys(O1)),
-    K2 = lists:sort(?H:obj_keys(O2)),
-    K1 =:= K2 andalso lists:all(fun(K) ->
-        deep_eq(?H:get(O1, K), ?H:get(O2, K), Seen)
-    end, K1).
-
-deep_eq_map_entries([], [], _Seen) -> true;
-deep_eq_map_entries([{K1, V1} | Rest1], Entries2, Seen) ->
-    case take_matching_entry(K1, V1, Entries2, Seen, []) of
-        {ok, Rem2} -> deep_eq_map_entries(Rest1, Rem2, Seen);
-        not_found -> false
+get_boxed_prim({ts_obj, Ref}) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{primitive_value := Prim} -> {ok, Prim};
+        _ -> none
     end;
-deep_eq_map_entries(_, _, _) -> false.
+get_boxed_prim(_) ->
+    none.
 
-take_matching_entry(_K, _V, [], _Seen, _Acc) -> not_found;
-take_matching_entry(K1, V1, [{K2, V2} | T], Seen, Acc) ->
-    case deep_eq(K1, K2, Seen) andalso deep_eq(V1, V2, Seen) of
-        true -> {ok, lists:reverse(Acc, T)};
-        false -> take_matching_entry(K1, V1, T, Seen, [{K2, V2} | Acc])
+boxed_prim_eq(P1, P2) when is_boolean(P1), is_boolean(P2) -> P1 =:= P2;
+boxed_prim_eq(P1, P2) when is_binary(P1), is_binary(P2) -> P1 =:= P2;
+boxed_prim_eq({ts_sym, Id1, _}, {ts_sym, Id2, _}) -> Id1 =:= Id2;
+boxed_prim_eq({ts_bigint, I1}, {ts_bigint, I2}) -> I1 =:= I2;
+boxed_prim_eq(P1, P2) ->
+    case is_js_number(P1) andalso is_js_number(P2) of
+        true -> deep_eq(P1, P2, #{}, false);
+        false -> false
     end.
 
-deep_eq_set_values([], [], _Seen) -> true;
-deep_eq_set_values([V1 | Rest1], Vals2, Seen) ->
-    case take_matching_val(V1, Vals2, Seen, []) of
-        {ok, Rem2} -> deep_eq_set_values(Rest1, Rem2, Seen);
+deep_eq_lists([], [], _Seen, _SkipProto) -> true;
+deep_eq_lists([H1 | T1], [H2 | T2], Seen, SkipProto) ->
+    deep_eq(H1, H2, Seen, SkipProto) andalso deep_eq_lists(T1, T2, Seen, SkipProto);
+deep_eq_lists(_, _, _, _) -> false.
+
+deep_eq_obj_props(O1, O2, Seen, SkipProto) ->
+    K1 = lists:sort(tsbeam_js:own_enumerable_keys(O1)),
+    K2 = lists:sort(tsbeam_js:own_enumerable_keys(O2)),
+    K1 =:= K2 andalso
+    lists:all(fun(K) ->
+        deep_eq(?H:get(O1, K), ?H:get(O2, K), Seen, SkipProto)
+    end, K1) andalso
+    begin
+        S1 = own_enumerable_symbols(O1),
+        S2 = own_enumerable_symbols(O2),
+        length(S1) =:= length(S2) andalso
+        lists:all(fun(Sym) ->
+            lists:member(Sym, S2) andalso
+            deep_eq(?H:get(O1, Sym), ?H:get(O2, Sym), Seen, SkipProto)
+        end, S1)
+    end.
+
+own_enumerable_symbols(Obj) ->
+    [S || S <- tsbeam_js:own_symbol_keys(Obj), is_own_sym_enumerable(Obj, S)].
+
+is_own_sym_enumerable(Obj, Sym) ->
+    case tsbeam_js:get_own_property_descriptor(Obj, Sym) of
+        undefined -> false;
+        Desc -> ?H:get(Desc, <<"enumerable">>, false) =:= true
+    end.
+
+deep_eq_map_entries([], [], _Seen, _SkipProto) -> true;
+deep_eq_map_entries([{K1, V1} | Rest1], Entries2, Seen, SkipProto) ->
+    case take_matching_entry(K1, V1, Entries2, Seen, SkipProto, []) of
+        {ok, Rem2} -> deep_eq_map_entries(Rest1, Rem2, Seen, SkipProto);
         not_found -> false
     end;
-deep_eq_set_values(_, _, _) -> false.
+deep_eq_map_entries(_, _, _, _) -> false.
 
-take_matching_val(_V, [], _Seen, _Acc) -> not_found;
-take_matching_val(V1, [V2 | T], Seen, Acc) ->
-    case deep_eq(V1, V2, Seen) of
+take_matching_entry(_K, _V, [], _Seen, _SkipProto, _Acc) -> not_found;
+take_matching_entry(K1, V1, [{K2, V2} | T], Seen, SkipProto, Acc) ->
+    case deep_eq(K1, K2, Seen, SkipProto) andalso deep_eq(V1, V2, Seen, SkipProto) of
         true -> {ok, lists:reverse(Acc, T)};
-        false -> take_matching_val(V1, T, Seen, [V2 | Acc])
+        false -> take_matching_entry(K1, V1, T, Seen, SkipProto, [{K2, V2} | Acc])
+    end.
+
+deep_eq_set_values([], [], _Seen, _SkipProto) -> true;
+deep_eq_set_values([V1 | Rest1], Vals2, Seen, SkipProto) ->
+    case take_matching_val(V1, Vals2, Seen, SkipProto, []) of
+        {ok, Rem2} -> deep_eq_set_values(Rest1, Rem2, Seen, SkipProto);
+        not_found -> false
+    end;
+deep_eq_set_values(_, _, _, _) -> false.
+
+take_matching_val(_V, [], _Seen, _SkipProto, _Acc) -> not_found;
+take_matching_val(V1, [V2 | T], Seen, SkipProto, Acc) ->
+    case deep_eq(V1, V2, Seen, SkipProto) of
+        true -> {ok, lists:reverse(Acc, T)};
+        false -> take_matching_val(V1, T, Seen, SkipProto, [V2 | Acc])
     end.
 
 %%====================================================================
@@ -873,29 +1001,35 @@ take_matching_val(V1, [V2 | T], Seen, Acc) ->
 %%====================================================================
 
 text_encoder_ctor() ->
-    Cls = ?H:ctor(<<"TextEncoder">>, fun(This, _Args) ->
-        ?H:set(This, <<"encoding">>, <<"utf-8">>),
-        This
-    end, undefined),
-    ?H:method(Cls, <<"encode">>, fun(_This, Args) ->
-        Str = case ?H:arg(Args, 0) of
-            undefined -> <<>>;
-            V -> ?H:to_bin(V)
-        end,
-        ?H:from_bytes(Str)
-    end),
-    ?H:method(Cls, <<"encodeInto">>, fun(_This, Args) ->
-        Src = case ?H:arg(Args, 0) of
-            undefined -> <<>>;
-            V -> ?H:to_bin(V)
-        end,
-        Dest = ?H:arg(Args, 1),
-        DestLen = ?H:to_int(?H:get(Dest, <<"length">>, 0), 0),
-        {Read, Written, OutBytes} = encode_into_chars(Src, DestLen, 0, 0, []),
-        write_bytes_to_dest(Dest, OutBytes, 0),
-        ?H:new_obj([{<<"read">>, Read}, {<<"written">>, Written}])
-    end),
-    Cls.
+    case ?H:state_get(ctor_text_encoder) of
+        undefined ->
+            Cls = ?H:ctor(<<"TextEncoder">>, fun(This, _Args) ->
+                ?H:set(This, <<"encoding">>, <<"utf-8">>),
+                This
+            end, undefined),
+            ?H:method(Cls, <<"encode">>, fun(_This, Args) ->
+                Str = case ?H:arg(Args, 0) of
+                    undefined -> <<>>;
+                    V -> ?H:to_bin(V)
+                end,
+                ?H:from_bytes(Str)
+            end),
+            ?H:method(Cls, <<"encodeInto">>, fun(_This, Args) ->
+                Src = case ?H:arg(Args, 0) of
+                    undefined -> <<>>;
+                    V -> ?H:to_bin(V)
+                end,
+                Dest = ?H:arg(Args, 1),
+                DestLen = ?H:to_int(?H:get(Dest, <<"length">>, 0), 0),
+                {Read, Written, OutBytes} = encode_into_chars(Src, DestLen, 0, 0, []),
+                write_bytes_to_dest(Dest, OutBytes, 0),
+                ?H:new_obj([{<<"read">>, Read}, {<<"written">>, Written}])
+            end),
+            ?H:state_put(ctor_text_encoder, Cls),
+            Cls;
+        Cached ->
+            Cached
+    end.
 
 encode_into_chars(<<>>, _Limit, Read, Written, Acc) ->
     {Read, Written, iolist_to_binary(lists:reverse(Acc))};
@@ -927,46 +1061,52 @@ write_bytes_to_dest(Dest, <<B:8, Rest/binary>>, Idx) ->
     write_bytes_to_dest(Dest, Rest, Idx + 1).
 
 text_decoder_ctor() ->
-    Cls = ?H:ctor(<<"TextDecoder">>, fun(This, Args) ->
-        Label = case ?H:arg(Args, 0) of
-            undefined -> <<"utf-8">>;
-            L -> normalize_td_encoding(?H:to_bin(L))
-        end,
-        Opts = ?H:arg(Args, 1),
-        Fatal = case ?H:is_nullish(Opts) of
-            true -> false;
-            false -> ?H:to_bool(?H:get(Opts, <<"fatal">>, false))
-        end,
-        IgnoreBOM = case ?H:is_nullish(Opts) of
-            true -> false;
-            false -> ?H:to_bool(?H:get(Opts, <<"ignoreBOM">>, false))
-        end,
-        ?H:set(This, <<"encoding">>, Label),
-        ?H:set(This, <<"fatal">>, Fatal),
-        ?H:set(This, <<"ignoreBOM">>, IgnoreBOM),
-        ?H:obj_state_put(td_pending, This, <<>>),
-        This
-    end, undefined),
-    ?H:method(Cls, <<"decode">>, fun(This, Args) ->
-        Input = ?H:arg(Args, 0),
-        Opts = ?H:arg(Args, 1),
-        Stream = case ?H:is_nullish(Opts) of
-            true -> false;
-            false -> ?H:to_bool(?H:get(Opts, <<"stream">>, false))
-        end,
-        Enc = ?H:get(This, <<"encoding">>, <<"utf-8">>),
-        Fatal = ?H:to_bool(?H:get(This, <<"fatal">>, false)),
-        IgnoreBOM = ?H:to_bool(?H:get(This, <<"ignoreBOM">>, false)),
-        Prev = ?H:obj_state_get(td_pending, This, <<>>),
-        NewBytes = case ?H:is_nullish(Input) of
-            true -> <<>>;
-            false -> ?H:to_bytes(Input)
-        end,
-        Combined = <<Prev/binary, NewBytes/binary>>,
-        Res = decode_td_bytes(Combined, Enc, Fatal, IgnoreBOM, Stream, This),
-        Res
-    end),
-    Cls.
+    case ?H:state_get(ctor_text_decoder) of
+        undefined ->
+            Cls = ?H:ctor(<<"TextDecoder">>, fun(This, Args) ->
+                Label = case ?H:arg(Args, 0) of
+                    undefined -> <<"utf-8">>;
+                    L -> normalize_td_encoding(?H:to_bin(L))
+                end,
+                Opts = ?H:arg(Args, 1),
+                Fatal = case ?H:is_nullish(Opts) of
+                    true -> false;
+                    false -> ?H:to_bool(?H:get(Opts, <<"fatal">>, false))
+                end,
+                IgnoreBOM = case ?H:is_nullish(Opts) of
+                    true -> false;
+                    false -> ?H:to_bool(?H:get(Opts, <<"ignoreBOM">>, false))
+                end,
+                ?H:set(This, <<"encoding">>, Label),
+                ?H:set(This, <<"fatal">>, Fatal),
+                ?H:set(This, <<"ignoreBOM">>, IgnoreBOM),
+                ?H:obj_state_put(td_pending, This, <<>>),
+                This
+            end, undefined),
+            ?H:method(Cls, <<"decode">>, fun(This, Args) ->
+                Input = ?H:arg(Args, 0),
+                Opts = ?H:arg(Args, 1),
+                Stream = case ?H:is_nullish(Opts) of
+                    true -> false;
+                    false -> ?H:to_bool(?H:get(Opts, <<"stream">>, false))
+                end,
+                Enc = ?H:get(This, <<"encoding">>, <<"utf-8">>),
+                Fatal = ?H:to_bool(?H:get(This, <<"fatal">>, false)),
+                IgnoreBOM = ?H:to_bool(?H:get(This, <<"ignoreBOM">>, false)),
+                Prev = ?H:obj_state_get(td_pending, This, <<>>),
+                NewBytes = case ?H:is_nullish(Input) of
+                    true -> <<>>;
+                    false -> ?H:to_bytes(Input)
+                end,
+                Combined = <<Prev/binary, NewBytes/binary>>,
+                Res = decode_td_bytes(Combined, Enc, Fatal, IgnoreBOM, Stream, This),
+                Res
+            end),
+            ?H:state_put(ctor_text_decoder, Cls),
+            Cls;
+        Cached ->
+            Cached
+    end.
 
 normalize_td_encoding(Label) ->
     Lower = string:trim(string:lowercase(Label)),
@@ -1442,15 +1582,23 @@ type_is_proxy({ts_proxy, _}) -> true;
 type_is_proxy(_) -> false.
 
 type_is_boxed_type({ts_obj, _} = O, Name) ->
-    get_ctor_name(O) =:= Name;
+    case get_boxed_prim(O) of
+        {ok, Prim} ->
+            case Name of
+                <<"Number">> -> is_js_number(Prim);
+                <<"String">> -> is_binary(Prim);
+                <<"Boolean">> -> is_boolean(Prim);
+                <<"BigInt">> -> is_tuple(Prim) andalso element(1, Prim) =:= ts_bigint;
+                <<"Symbol">> -> is_js_symbol(Prim);
+                _ -> false
+            end;
+        none ->
+            false
+    end;
 type_is_boxed_type(_, _) -> false.
 
 type_is_boxed_primitive(V) ->
-    type_is_boxed_type(V, <<"Number">>) orelse
-    type_is_boxed_type(V, <<"String">>) orelse
-    type_is_boxed_type(V, <<"Boolean">>) orelse
-    type_is_boxed_type(V, <<"BigInt">>) orelse
-    type_is_boxed_type(V, <<"Symbol">>).
+    get_boxed_prim(V) =/= none.
 
 %%====================================================================
 %% Internal Helpers
