@@ -1141,6 +1141,48 @@ fn test_dual_esm_cjs_exports_and_scoped_package_resolution() {
 }
 
 #[test]
+fn test_cjs_reassigned_exports_binding_debug_idiom() {
+    let src = r#"
+        function createDebug() {}
+        exports = module.exports = createDebug;
+        exports.formatters = {};
+        function getFormatters() {
+            return exports.formatters;
+        }
+        exports.getFormatters = getFormatters;
+    "#;
+    let module = compile_source(src, "debug.js").expect("compile debug.js idiom");
+    assert_eq!(module.format, ModuleFormat::Cjs);
+    assert_eq!(validate_module(&module), Ok(()));
+
+    let init = &module.functions[module.init_fn.0 as usize];
+    // `exports` must be a local variable (promoted to cell because `getFormatters` captures it),
+    // NOT a global assignment!
+    let exp_local = init
+        .locals
+        .iter()
+        .find(|l| l.name == "exports")
+        .expect("exports local");
+    assert!(exp_local.is_cell, "captured exports must be a mutable cell");
+    assert!(!contains_expr(&init.body, &|k| matches!(
+        k,
+        IrExprKind::Assign {
+            target: IrAssignTarget::Global(g),
+            ..
+        } if g == "exports"
+    )));
+    // Subsequent `exports.formatters = {}` must read CellLocal(exports), NOT ExportsObject!
+    assert!(contains_expr(&init.body, &|k| matches!(
+        k,
+        IrExprKind::Assign {
+            target: IrAssignTarget::Member { object, property },
+            ..
+        } if matches!(object.kind, IrExprKind::CellLocal(id) if id == exp_local.id)
+            && matches!(&property.kind, IrExprKind::String(s) if s == "formatters")
+    )));
+}
+
+#[test]
 fn test_real_express_api_project_compiles_cleanly_if_installed() {
     let express_entry =
         PathBuf::from("/home/harry/development/tsbeam/examples/express-api/src/index.ts");

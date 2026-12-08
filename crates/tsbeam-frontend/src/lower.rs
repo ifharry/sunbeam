@@ -123,6 +123,32 @@ impl<'a> ModuleLowerer<'a> {
 
         let mut body = Vec::new();
 
+        // 0. For CommonJS modules, bind `exports`, `module`, `__filename`, `__dirname` as real
+        // mutable locals in the module's root scope (matching Node.js's CJS wrapper
+        // `(function(exports, require, module, __filename, __dirname) { ... })`), so idioms like
+        // `exports = module.exports = createDebug; exports.formatters = {};` work 100% faithfully!
+        if self.format == ModuleFormat::Cjs {
+            for (name, init_kind) in [
+                ("exports", IrExprKind::ExportsObject),
+                ("module", IrExprKind::ModuleObject),
+                ("__filename", IrExprKind::CjsFilename),
+                ("__dirname", IrExprKind::CjsDirname),
+            ] {
+                let lid = self.cur_fn_mut().declare_hoisted(name);
+                self.cur_fn_mut().predeclared_locals.insert(lid);
+                body.push(IrStmt::new(
+                    IrStmtKind::Expr(IrExpr::new(
+                        IrExprKind::Assign {
+                            target: IrAssignTarget::Local(lid),
+                            value: Box::new(IrExpr::new(init_kind, init_span)),
+                        },
+                        init_span,
+                    )),
+                    init_span,
+                ));
+            }
+        }
+
         // 1. Lower all static ESM `import` declarations first (ESM hoisting semantics).
         for stmt in &program.body {
             if let Statement::ImportDeclaration(import_decl) = stmt {
