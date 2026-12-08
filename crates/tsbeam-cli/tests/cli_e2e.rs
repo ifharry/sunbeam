@@ -158,3 +158,85 @@ fn test_cli_gen_otp_types() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_test_subcommand_and_disterl_flags() {
+    let dir = temp_dir("test_and_disterl");
+
+    // 1. Test `tsbeam test` discovery, pass, filter, and failure exit code
+    std::fs::write(
+        dir.join("math.test.ts"),
+        "if (2 + 2 !== 4) throw new Error('math broken');\nconsole.log('math ok');\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("fail.test.ts"),
+        "throw new Error('expected test failure');\n",
+    )
+    .unwrap();
+
+    // Filtered run hitting only passing test -> exit 0
+    let pass_run = Command::new(tsbeam_bin())
+        .arg("test")
+        .arg(&dir)
+        .arg("--filter")
+        .arg("math.test.ts")
+        .output()
+        .expect("run tsbeam test --filter");
+    let pass_out = String::from_utf8_lossy(&pass_run.stdout);
+    let pass_err = String::from_utf8_lossy(&pass_run.stderr);
+    assert!(
+        pass_run.status.success(),
+        "filtered tsbeam test failed!\nstdout: {pass_out}\nstderr: {pass_err}"
+    );
+    assert!(pass_out.contains("PASS") && pass_out.contains("1 passed, 0 failed"));
+
+    // Unfiltered run hits both math.test.ts and fail.test.ts -> exit non-zero
+    let mixed_run = Command::new(tsbeam_bin())
+        .arg("test")
+        .arg(&dir)
+        .output()
+        .expect("run tsbeam test unfiltered");
+    assert!(!mixed_run.status.success());
+    let mixed_out = String::from_utf8_lossy(&mixed_run.stdout);
+    assert!(mixed_out.contains("1 passed, 1 failed"));
+
+    // 2. Test `tsbeam run --sname ... --cookie ...` distributed Erlang flags!
+    // Ensure epmd is running so `-sname` boots cleanly.
+    let _ = Command::new("epmd").arg("-daemon").status();
+    let dist_script = dir.join("node_info.ts");
+    std::fs::write(
+        &dist_script,
+        r#"
+import * as erl from "otp:erlang";
+const nodeName = String(erl.node());
+const cookie = String(erl.get_cookie());
+console.log(`NODE=${nodeName} COOKIE=${cookie}`);
+"#,
+    )
+    .unwrap();
+
+    let sname = format!("tsb_cli_{}", std::process::id());
+    let dist_run = Command::new(tsbeam_bin())
+        .arg("run")
+        .arg("--sname")
+        .arg(&sname)
+        .arg("--cookie")
+        .arg("secret_cli_cookie")
+        .arg(&dist_script)
+        .output()
+        .expect("run tsbeam run --sname --cookie");
+    let dist_out = String::from_utf8_lossy(&dist_run.stdout);
+    let dist_err = String::from_utf8_lossy(&dist_run.stderr);
+    assert!(
+        dist_run.status.success(),
+        "disterl run failed!\nstdout: {dist_out}\nstderr: {dist_err}"
+    );
+    assert!(
+        dist_out.contains(&format!("NODE={sname}@"))
+            && dist_out.contains("COOKIE=secret_cli_cookie"),
+        "unexpected disterl output!\nstdout: {dist_out}\nstderr: {dist_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
