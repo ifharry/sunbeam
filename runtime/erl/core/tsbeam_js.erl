@@ -949,28 +949,46 @@ set_heap_prop(Obj, Ref, #{props := Props, order := Order, extensible := Ext} = E
             end
     end.
 
+set_own_on_receiver({ts_proxy, PRef}, PropKey, Val) ->
+    case get_heap(PRef) of
+        #{revoked := true} ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'defineProperty' on a proxy that has been revoked">>));
+        #{target := Target, handler := Handler} ->
+            case get_prop(Handler, <<"defineProperty">>) of
+                undefined -> set_own_on_receiver(Target, PropKey, Val);
+                null -> set_own_on_receiver(Target, PropKey, Val);
+                Trap ->
+                    DescObj = desc_map_to_js(#{value => Val, writable => true, enumerable => true, configurable => true}),
+                    _ = tsbeam_rt:call(Trap, Handler, [Target, PropKey, DescObj]),
+                    Val
+            end
+    end;
 set_own_on_receiver(Recv, PropKey, Val) ->
     case is_object_like(Recv) of
         false -> Val;
         true ->
             RRef = heap_ref(Recv),
-            REntry = #{props := RProps, order := ROrder, extensible := RExt} = get_heap(RRef),
-            case maps:find(PropKey, RProps) of
-                {ok, {v, _}} ->
-                    put_heap(RRef, REntry#{props => RProps#{PropKey => {v, Val}}}),
-                    Val;
-                {ok, {desc, #{writable := true} = DM}} ->
-                    put_heap(RRef, REntry#{props => RProps#{PropKey => {desc, DM#{value => Val}}}}),
-                    Val;
-                {ok, _} ->
-                    Val;
-                error when RExt ->
-                    put_heap(RRef, REntry#{
-                        props => RProps#{PropKey => {v, Val}},
-                        order => ROrder ++ [PropKey]
-                    }),
-                    Val;
-                error ->
+            case get_heap(RRef) of
+                #{props := RProps, order := ROrder, extensible := RExt} = REntry ->
+                    case maps:find(PropKey, RProps) of
+                        {ok, {v, _}} ->
+                            put_heap(RRef, REntry#{props => RProps#{PropKey => {v, Val}}}),
+                            Val;
+                        {ok, {desc, #{writable := true} = DM}} ->
+                            put_heap(RRef, REntry#{props => RProps#{PropKey => {desc, DM#{value => Val}}}}),
+                            Val;
+                        {ok, _} ->
+                            Val;
+                        error when RExt ->
+                            put_heap(RRef, REntry#{
+                                props => RProps#{PropKey => {v, Val}},
+                                order => ROrder ++ [PropKey]
+                            }),
+                            Val;
+                        error ->
+                            Val
+                    end;
+                _ ->
                     Val
             end
     end.

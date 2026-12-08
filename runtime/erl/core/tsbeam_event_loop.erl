@@ -44,6 +44,7 @@
 -record(state, {
     next_timer_id = 1 :: pos_integer(),
     timers = #{} :: #{pos_integer() => map()},
+    cancelled_timers = #{} :: #{pos_integer() => true},
     next_ticks = queue:new() :: queue:queue(),
     microtasks = queue:new() :: queue:queue(),
     callbacks = queue:new() :: queue:queue(),
@@ -265,16 +266,18 @@ handle_call({set_timer, Kind, Fun, Delay}, _From, State = #state{next_timer_id =
     },
     {reply, Id, wake_waiter(State1)};
 
-handle_call({clear_timer, TimerId}, _From, State = #state{timers = Timers}) ->
+handle_call({clear_timer, TimerId}, _From, State = #state{timers = Timers, cancelled_timers = Cancelled}) ->
     State1 = case maps:take(TimerId, Timers) of
         {#{tref := TRef}, Rest} ->
             case TRef of
                 undefined -> ok;
                 _ -> erlang:cancel_timer(TRef)
             end,
-            State#state{timers = Rest};
+            State#state{timers = Rest, cancelled_timers = Cancelled#{TimerId => true}};
         error ->
-            State
+            %% Timer may already have fired into the `callbacks` queue (e.g. setImmediate);
+            %% record it as cancelled so it is skipped when popped!
+            State#state{cancelled_timers = Cancelled#{TimerId => true}}
     end,
     {reply, ok, wake_waiter(State1)};
 
@@ -320,22 +323,24 @@ handle_call(pop_microtask, _From, State = #state{next_ticks = NT, microtasks = M
 handle_call({next_action, WaiterPid}, _From, State = #state{
     next_ticks = NT,
     microtasks = MT,
-    callbacks = CB
+    callbacks = CB,
+    cancelled_timers = Cancelled
 }) ->
     case queue:is_empty(NT) andalso queue:is_empty(MT) of
         false ->
             %% Microtask arrived right before next_action; wake immediately
             {reply, {run_callback, fun() -> ok end}, State#state{waiter = undefined}};
         true ->
-            case queue:out(CB) of
-                {{value, Fun}, CB1} ->
-                    {reply, {run_callback, Fun}, State#state{callbacks = CB1, waiter = undefined}};
-                {empty, _} ->
-                    case is_active(State) of
+            case pop_live_callback(CB, Cancelled) of
+                {ok, Fun, CB1, Cancelled1} ->
+                    {reply, {run_callback, Fun}, State#state{callbacks = CB1, cancelled_timers = Cancelled1, waiter = undefined}};
+                {empty, CB1, Cancelled1} ->
+                    State1 = State#state{callbacks = CB1, cancelled_timers = Cancelled1},
+                    case is_active(State1) of
                         true ->
-                            {reply, {wait}, State#state{waiter = WaiterPid}};
+                            {reply, {wait}, State1#state{waiter = WaiterPid}};
                         false ->
-                            {reply, done, State#state{waiter = undefined}}
+                            {reply, done, State1#state{waiter = undefined}}
                     end
             end
     end;
@@ -390,11 +395,11 @@ handle_info({timer_fired, TimerId}, State = #state{timers = Timers, callbacks = 
         {ok, Entry = #{kind := interval, cb := Fun, delay := Delay}} ->
             NewTRef = erlang:send_after(Delay, self(), {timer_fired, TimerId}),
             Timers1 = Timers#{TimerId => Entry#{tref => NewTRef}},
-            CB1 = queue:in(Fun, CB),
+            CB1 = queue:in({timer_cb, TimerId, Fun}, CB),
             {noreply, wake_waiter(State#state{timers = Timers1, callbacks = CB1})};
         {ok, #{cb := Fun}} ->
             Timers1 = maps:remove(TimerId, Timers),
-            CB1 = queue:in(Fun, CB),
+            CB1 = queue:in({timer_cb, TimerId, Fun}, CB),
             {noreply, wake_waiter(State#state{timers = Timers1, callbacks = CB1})};
         error ->
             %% Timer was cleared
@@ -421,6 +426,21 @@ code_change(_OldVsn, State, _Extra) ->
 normalize_delay(Ms) when is_integer(Ms), Ms >= 0 -> Ms;
 normalize_delay(Ms) when is_float(Ms), Ms >= 0.0 -> trunc(Ms);
 normalize_delay(_) -> 0.
+
+pop_live_callback(CB, Cancelled) ->
+    case queue:out(CB) of
+        {{value, {timer_cb, TimerId, Fun}}, CB1} ->
+            case maps:is_key(TimerId, Cancelled) of
+                true ->
+                    pop_live_callback(CB1, maps:remove(TimerId, Cancelled));
+                false ->
+                    {ok, Fun, CB1, Cancelled}
+            end;
+        {{value, Fun}, CB1} ->
+            {ok, Fun, CB1, Cancelled};
+        {empty, CB1} ->
+            {empty, CB1, Cancelled}
+    end.
 
 wrap_als(Fun) ->
     case tsbeam_rt:capture_als() of
