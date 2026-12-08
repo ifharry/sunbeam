@@ -590,14 +590,15 @@ install_errors(GlobalObj) ->
     end),
 
     ErrCtor = make_error_ctor(<<"Error">>, ErrProto),
+    def_prop(ErrCtor, <<"stackTraceLimit">>, 10),
     def_fn(ErrCtor, <<"captureStackTrace">>, 2, fun(_, Args) ->
         Target = arg(Args, 0),
         case tsbeam_js:is_object_like(Target) of
             true ->
-                case tsbeam_js:has_own_prop(Target, <<"stack">>) of
-                    true -> ok;
-                    false -> tsbeam_js:set_prop(Target, <<"stack">>, <<"Error">>)
-                end;
+                StackVal = build_error_stack(Target, ErrCtor),
+                tsbeam_js:define_property(Target, <<"stack">>, #{
+                    value => StackVal, writable => true, enumerable => false, configurable => true
+                });
             false -> ok
         end,
         undefined
@@ -651,11 +652,118 @@ make_error_ctor(TypeBin, Proto) ->
         end,
         Err = new_error(TypeBin, Msg),
         maybe_set_cause(Err, arg(Args, 1)),
+        case tsbeam_rt:get_state({ctor, error}, undefined) of
+            undefined -> ok;
+            ErrCtor ->
+                case tsbeam_js:get_prop(ErrCtor, <<"prepareStackTrace">>) of
+                    {ts_fn, _} ->
+                        StackVal = build_error_stack(Err, ErrCtor),
+                        tsbeam_js:define_property(Err, <<"stack">>, #{
+                            value => StackVal, writable => true, enumerable => false, configurable => true
+                        });
+                    _ -> ok
+                end
+        end,
         Err
     end, TypeBin, 1),
     def_const(Ctor, <<"prototype">>, Proto),
     def_prop(Proto, <<"constructor">>, Ctor),
     Ctor.
+
+build_error_stack(Target, ErrCtor) ->
+    Limit = case tsbeam_js:get_prop(ErrCtor, <<"stackTraceLimit">>) of
+        N when is_integer(N), N >= 0 -> N;
+        F when is_float(F), F >= 0.0 -> trunc(F);
+        {ts_num, inf} -> 100;
+        _ -> 10
+    end,
+    CallSites = capture_call_sites(Limit),
+    case tsbeam_js:get_prop(ErrCtor, <<"prepareStackTrace">>) of
+        {ts_fn, _} = PrepFn ->
+            tsbeam_rt:call(PrepFn, ErrCtor, [Target, tsbeam_js:new_array(CallSites)]);
+        _ ->
+            Name = case tsbeam_js:get_prop(Target, <<"name">>) of
+                B when is_binary(B), byte_size(B) > 0 -> B;
+                _ -> <<"Error">>
+            end,
+            Msg = case tsbeam_js:get_prop(Target, <<"message">>) of
+                M when is_binary(M), byte_size(M) > 0 -> <<": ", M/binary>>;
+                _ -> <<>>
+            end,
+            Lines = [<<"    at ", (tsbeam_rt:call_method(CS, <<"toString">>, []))/binary>> || CS <- CallSites],
+            iolist_to_binary(lists:join(<<"\n">>, [<<Name/binary, Msg/binary>> | Lines]))
+    end.
+
+capture_call_sites(Limit) ->
+    {current_stacktrace, RawFrames} = erlang:process_info(self(), current_stacktrace),
+    Filtered = lists:filter(
+        fun({Mod, _Fun, _Arity, _Info}) -> not is_internal_stack_mod(Mod) end,
+        RawFrames
+    ),
+    Frames0 = case Filtered of
+        [] -> [{anonymous, anonymous, 0, [{file, "<anonymous>"}, {line, 1}]}];
+        _ -> Filtered
+    end,
+    %% Ensure at least 3 frames exist (so depd's stack[1]/stack[2] after slice(1) never hits undefined)
+    Frames1 = pad_frames(Frames0, 3),
+    Truncated = lists:sublist(Frames1, Limit),
+    [make_call_site(Frame) || Frame <- Truncated].
+
+is_internal_stack_mod(tsbeam_builtins) -> true;
+is_internal_stack_mod(tsbeam_builtins_proto) -> true;
+is_internal_stack_mod(tsbeam_rt) -> true;
+is_internal_stack_mod(tsbeam_js) -> true;
+is_internal_stack_mod(tsbeam_otp) -> true;
+is_internal_stack_mod(tsbeam_event_loop) -> true;
+is_internal_stack_mod(erl_eval) -> true;
+is_internal_stack_mod(proc_lib) -> true;
+is_internal_stack_mod(_) -> false.
+
+pad_frames(Frames, MinLen) when length(Frames) >= MinLen -> Frames;
+pad_frames(Frames, MinLen) ->
+    Last = lists:last(Frames),
+    pad_frames(Frames ++ [Last], MinLen).
+
+make_call_site({Mod, Fun, _Arity, Info}) ->
+    FileBin = case proplists:get_value(file, Info) of
+        F when is_list(F), F =/= [] -> unicode:characters_to_binary(F);
+        F when is_binary(F), byte_size(F) > 0 -> F;
+        _ ->
+            case tsbeam_rt:cjs_filename(Mod) of
+                <<>> -> atom_to_binary(Mod, utf8);
+                Path -> Path
+            end
+    end,
+    Line = proplists:get_value(line, Info, 1),
+    FnName = case Fun of
+        '__tsbeam_init' -> null;
+        anonymous -> null;
+        _ -> atom_to_binary(Fun, utf8)
+    end,
+    LocStr = <<FileBin/binary, ":", (integer_to_binary(Line))/binary, ":1">>,
+    FullStr = case FnName of
+        null -> LocStr;
+        _ -> <<FnName/binary, " (", LocStr/binary, ")">>
+    end,
+    CS = tsbeam_js:new_object(),
+    def_fn(CS, <<"getThis">>, 0, fun(_, _) -> undefined end),
+    def_fn(CS, <<"getTypeName">>, 0, fun(_, _) -> null end),
+    def_fn(CS, <<"getFunction">>, 0, fun(_, _) -> undefined end),
+    def_fn(CS, <<"getFunctionName">>, 0, fun(_, _) -> FnName end),
+    def_fn(CS, <<"getMethodName">>, 0, fun(_, _) -> null end),
+    def_fn(CS, <<"getFileName">>, 0, fun(_, _) -> FileBin end),
+    def_fn(CS, <<"getLineNumber">>, 0, fun(_, _) -> Line end),
+    def_fn(CS, <<"getColumnNumber">>, 0, fun(_, _) -> 1 end),
+    def_fn(CS, <<"getEvalOrigin">>, 0, fun(_, _) -> undefined end),
+    def_fn(CS, <<"isToplevel">>, 0, fun(_, _) -> true end),
+    def_fn(CS, <<"isEval">>, 0, fun(_, _) -> false end),
+    def_fn(CS, <<"isNative">>, 0, fun(_, _) -> false end),
+    def_fn(CS, <<"isConstructor">>, 0, fun(_, _) -> false end),
+    def_fn(CS, <<"isAsync">>, 0, fun(_, _) -> false end),
+    def_fn(CS, <<"isPromiseAll">>, 0, fun(_, _) -> false end),
+    def_fn(CS, <<"getPromiseIndex">>, 0, fun(_, _) -> null end),
+    def_fn(CS, <<"toString">>, 0, fun(_, _) -> FullStr end),
+    CS.
 
 maybe_set_cause(Err, Opts) ->
     case tsbeam_js:is_object_like(Opts) of
