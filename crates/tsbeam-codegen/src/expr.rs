@@ -203,6 +203,290 @@ impl<'a> FuncCompiler<'a> {
         });
     }
 
+    /// Sign-extend an unsigned 32-bit integer (`0..=0xFFFF_FFFF`) in `x0` to signed int32 (`-2^31..=2^31-1`).
+    fn emit_sign_extend_u32_x0(&mut self) {
+        let done_lbl = self.new_label();
+        self.emit(Instruction::IsGe {
+            fail: done_lbl,
+            a: Operand::X(0),
+            b: Operand::Int(0x8000_0000),
+        });
+        self.emit(Instruction::GcBif2 {
+            fail: 0,
+            live: 1,
+            bif: "-".to_string(),
+            arg1: Operand::X(0),
+            arg2: Operand::Int(0x1_0000_0000),
+            dst: Reg::X(0),
+        });
+        self.emit_label(done_lbl);
+    }
+
+    /// Try to emit an inline BEAM JIT fast path for `Math.<method>(...)` when `object` is
+    /// `Global("Math")` and arguments are non-spread integers. Returns `Ok(true)` if handled.
+    fn try_emit_inline_math_call(
+        &mut self,
+        object: &IrExpr,
+        property: &IrExpr,
+        args: &[IrCallArg],
+    ) -> Result<bool, CodegenError> {
+        let IrExprKind::Global(gname) = &object.kind else {
+            return Ok(false);
+        };
+        if gname != "Math" {
+            return Ok(false);
+        }
+        let IrExprKind::String(method) = &property.kind else {
+            return Ok(false);
+        };
+
+        match (method.as_str(), args) {
+            // Math.imul(a, b): exact 32-bit signed integer multiplication
+            ("imul", [IrCallArg::Expr(a), IrCallArg::Expr(b)]) => {
+                self.emit_pair_into_x0_x1(a, b)?;
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 2,
+                    bif: "*".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::X(1),
+                    dst: Reg::X(0),
+                });
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 1,
+                    bif: "band".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::Int(0xFFFF_FFFF),
+                    dst: Reg::X(0),
+                });
+                self.emit_sign_extend_u32_x0();
+                self.emit_jump(done_lbl);
+
+                self.emit_label(slow_lbl);
+                let y_a = self.alloc_temp();
+                let y_b = self.alloc_temp();
+                self.emit_move(Operand::X(0), Reg::Y(y_a));
+                self.emit_move(Operand::X(1), Reg::Y(y_b));
+                self.emit_move(Operand::string("Math"), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "get_global", 1);
+                let y_math = self.alloc_temp();
+                self.emit_move(Operand::X(0), Reg::Y(y_math));
+                self.emit_list_from_operands_into(&[Operand::Y(y_a), Operand::Y(y_b)], Reg::X(2));
+                self.emit_move(Operand::Y(y_math), Reg::X(0));
+                self.emit_move(Operand::string("imul"), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "call_method", 3);
+                self.free_temp(y_math);
+                self.free_temp(y_b);
+                self.free_temp(y_a);
+
+                self.emit_label(done_lbl);
+                Ok(true)
+            }
+
+            // Math.abs(x): integer fast path via `erlang:abs/1`
+            ("abs", [IrCallArg::Expr(a)]) => {
+                self.emit_expr(a)?;
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::GcBif1 {
+                    fail: 0,
+                    live: 1,
+                    bif: "abs".to_string(),
+                    arg: Operand::X(0),
+                    dst: Reg::X(0),
+                });
+                self.emit_jump(done_lbl);
+
+                self.emit_label(slow_lbl);
+                let y_a = self.alloc_temp();
+                self.emit_move(Operand::X(0), Reg::Y(y_a));
+                self.emit_move(Operand::string("Math"), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "get_global", 1);
+                let y_math = self.alloc_temp();
+                self.emit_move(Operand::X(0), Reg::Y(y_math));
+                self.emit_list_from_operands_into(&[Operand::Y(y_a)], Reg::X(2));
+                self.emit_move(Operand::Y(y_math), Reg::X(0));
+                self.emit_move(Operand::string("abs"), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "call_method", 3);
+                self.free_temp(y_math);
+                self.free_temp(y_a);
+
+                self.emit_label(done_lbl);
+                Ok(true)
+            }
+
+            // Math.floor/ceil/trunc/round(x): identity no-op for integers!
+            ("floor" | "ceil" | "trunc" | "round", [IrCallArg::Expr(a)]) => {
+                self.emit_expr(a)?;
+                let slow_lbl = self.new_label();
+                let done_lbl = self.new_label();
+
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit_jump(done_lbl);
+
+                self.emit_label(slow_lbl);
+                let y_a = self.alloc_temp();
+                self.emit_move(Operand::X(0), Reg::Y(y_a));
+                self.emit_move(Operand::string("Math"), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "get_global", 1);
+                let y_math = self.alloc_temp();
+                self.emit_move(Operand::X(0), Reg::Y(y_math));
+                self.emit_list_from_operands_into(&[Operand::Y(y_a)], Reg::X(2));
+                self.emit_move(Operand::Y(y_math), Reg::X(0));
+                self.emit_move(Operand::string(method), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "call_method", 3);
+                self.free_temp(y_math);
+                self.free_temp(y_a);
+
+                self.emit_label(done_lbl);
+                Ok(true)
+            }
+
+            // Math.min(a, b) / Math.max(a, b): 2-arg integer fast path
+            ("min" | "max", [IrCallArg::Expr(a), IrCallArg::Expr(b)]) => {
+                let is_min = method == "min";
+                self.emit_pair_into_x0_x1(a, b)?;
+                let slow_lbl = self.new_label();
+                let take_x1_lbl = self.new_label();
+                let done_lbl = self.new_label();
+
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
+                if is_min {
+                    self.emit(Instruction::IsLt {
+                        fail: take_x1_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    });
+                } else {
+                    self.emit(Instruction::IsGe {
+                        fail: take_x1_lbl,
+                        a: Operand::X(0),
+                        b: Operand::X(1),
+                    });
+                }
+                self.emit_jump(done_lbl);
+
+                self.emit_label(take_x1_lbl);
+                self.emit_move(Operand::X(1), Reg::X(0));
+                self.emit_jump(done_lbl);
+
+                self.emit_label(slow_lbl);
+                let y_a = self.alloc_temp();
+                let y_b = self.alloc_temp();
+                self.emit_move(Operand::X(0), Reg::Y(y_a));
+                self.emit_move(Operand::X(1), Reg::Y(y_b));
+                self.emit_move(Operand::string("Math"), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "get_global", 1);
+                let y_math = self.alloc_temp();
+                self.emit_move(Operand::X(0), Reg::Y(y_math));
+                self.emit_list_from_operands_into(&[Operand::Y(y_a), Operand::Y(y_b)], Reg::X(2));
+                self.emit_move(Operand::Y(y_math), Reg::X(0));
+                self.emit_move(Operand::string(method), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "call_method", 3);
+                self.free_temp(y_math);
+                self.free_temp(y_b);
+                self.free_temp(y_a);
+
+                self.emit_label(done_lbl);
+                Ok(true)
+            }
+
+            _ => Ok(false),
+        }
+    }
+
+    /// Try to emit an inline BEAM JIT fast path for `Array.isArray(x)` (100% Proxy-safe!).
+    fn try_emit_inline_array_is_array(
+        &mut self,
+        object: &IrExpr,
+        property: &IrExpr,
+        args: &[IrCallArg],
+    ) -> Result<bool, CodegenError> {
+        let IrExprKind::Global(gname) = &object.kind else {
+            return Ok(false);
+        };
+        if gname != "Array" {
+            return Ok(false);
+        }
+        let IrExprKind::String(method) = &property.kind else {
+            return Ok(false);
+        };
+        if method != "isArray" {
+            return Ok(false);
+        }
+        let [IrCallArg::Expr(arg)] = args else {
+            return Ok(false);
+        };
+
+        self.emit_expr(arg)?;
+        let not_arr = self.new_label();
+        let ret_false = self.new_label();
+        let done = self.new_label();
+
+        self.emit(Instruction::IsTaggedTuple {
+            fail: not_arr,
+            src: Operand::X(0),
+            arity: 2,
+            tag: "ts_arr".to_string(),
+        });
+        self.emit_move(Operand::atom("true"), Reg::X(0));
+        self.emit_jump(done);
+
+        self.emit_label(not_arr);
+        // Only proxies can wrap arrays; everything else is definitely `false`!
+        self.emit(Instruction::IsTaggedTuple {
+            fail: ret_false,
+            src: Operand::X(0),
+            arity: 2,
+            tag: "ts_proxy".to_string(),
+        });
+        let y_a = self.alloc_temp();
+        self.emit_move(Operand::X(0), Reg::Y(y_a));
+        self.emit_move(Operand::string("Array"), Reg::X(0));
+        self.emit_call_ext("tsbeam_rt", "get_global", 1);
+        let y_arr_ctor = self.alloc_temp();
+        self.emit_move(Operand::X(0), Reg::Y(y_arr_ctor));
+        self.emit_list_from_operands_into(&[Operand::Y(y_a)], Reg::X(2));
+        self.emit_move(Operand::Y(y_arr_ctor), Reg::X(0));
+        self.emit_move(Operand::string("isArray"), Reg::X(1));
+        self.emit_call_ext("tsbeam_rt", "call_method", 3);
+        self.free_temp(y_arr_ctor);
+        self.free_temp(y_a);
+        self.emit_jump(done);
+
+        self.emit_label(ret_false);
+        self.emit_move(Operand::atom("false"), Reg::X(0));
+        self.emit_label(done);
+        Ok(true)
+    }
+
     /// Guard that `reg` is a BEAM integer in signed 32-bit range `[-2147483648, 2147483647]`.
     fn emit_guard_int32(&mut self, fail: u32, reg: Operand) {
         self.emit(Instruction::IsInteger {
@@ -863,6 +1147,11 @@ impl<'a> FuncCompiler<'a> {
                 property,
                 args,
             } => {
+                if self.try_emit_inline_math_call(object, property, args)?
+                    || self.try_emit_inline_array_is_array(object, property, args)?
+                {
+                    return Ok(());
+                }
                 if let (Some(obj_op), Some(prop_op), Some(const_args)) = (
                     self.try_simple_operand(object),
                     self.try_simple_operand(property),
@@ -1044,7 +1333,10 @@ impl<'a> FuncCompiler<'a> {
                     UnaryOp::BitNot => {
                         let slow_lbl = self.new_label();
                         let done_lbl = self.new_label();
-                        self.emit_guard_int32(slow_lbl, Operand::X(0));
+                        self.emit(Instruction::IsInteger {
+                            fail: slow_lbl,
+                            src: Operand::X(0),
+                        });
                         self.emit(Instruction::GcBif1 {
                             fail: 0,
                             live: 1,
@@ -1052,12 +1344,106 @@ impl<'a> FuncCompiler<'a> {
                             arg: Operand::X(0),
                             dst: Reg::X(0),
                         });
+                        self.emit(Instruction::GcBif2 {
+                            fail: 0,
+                            live: 1,
+                            bif: "band".to_string(),
+                            arg1: Operand::X(0),
+                            arg2: Operand::Int(0xFFFF_FFFF),
+                            dst: Reg::X(0),
+                        });
+                        self.emit_sign_extend_u32_x0();
                         self.emit_jump(done_lbl);
                         self.emit_label(slow_lbl);
                         self.emit_call_ext("tsbeam_js", "bit_not", 1);
                         self.emit_label(done_lbl);
                     }
-                    UnaryOp::Typeof => self.emit_call_ext("tsbeam_js", "typeof", 1),
+                    UnaryOp::Typeof => {
+                        let not_num = self.new_label();
+                        let not_bin = self.new_label();
+                        let not_undef = self.new_label();
+                        let not_bool = self.new_label();
+                        let not_null = self.new_label();
+                        let not_fn = self.new_label();
+                        let not_obj = self.new_label();
+                        let slow = self.new_label();
+                        let done = self.new_label();
+
+                        self.emit(Instruction::IsNumber {
+                            fail: not_num,
+                            src: Operand::X(0),
+                        });
+                        self.emit_move(Operand::string("number"), Reg::X(0));
+                        self.emit_jump(done);
+
+                        self.emit_label(not_num);
+                        self.emit(Instruction::IsBinary {
+                            fail: not_bin,
+                            src: Operand::X(0),
+                        });
+                        self.emit_move(Operand::string("string"), Reg::X(0));
+                        self.emit_jump(done);
+
+                        self.emit_label(not_bin);
+                        self.emit(Instruction::IsEqExact {
+                            fail: not_undef,
+                            a: Operand::X(0),
+                            b: Operand::atom("undefined"),
+                        });
+                        self.emit_move(Operand::string("undefined"), Reg::X(0));
+                        self.emit_jump(done);
+
+                        self.emit_label(not_undef);
+                        self.emit(Instruction::IsBoolean {
+                            fail: not_bool,
+                            src: Operand::X(0),
+                        });
+                        self.emit_move(Operand::string("boolean"), Reg::X(0));
+                        self.emit_jump(done);
+
+                        self.emit_label(not_bool);
+                        self.emit(Instruction::IsEqExact {
+                            fail: not_null,
+                            a: Operand::X(0),
+                            b: Operand::atom("null"),
+                        });
+                        self.emit_move(Operand::string("object"), Reg::X(0));
+                        self.emit_jump(done);
+
+                        self.emit_label(not_null);
+                        self.emit(Instruction::IsTaggedTuple {
+                            fail: not_fn,
+                            src: Operand::X(0),
+                            arity: 2,
+                            tag: "ts_fn".to_string(),
+                        });
+                        self.emit_move(Operand::string("function"), Reg::X(0));
+                        self.emit_jump(done);
+
+                        self.emit_label(not_fn);
+                        self.emit(Instruction::IsTaggedTuple {
+                            fail: not_obj,
+                            src: Operand::X(0),
+                            arity: 2,
+                            tag: "ts_obj".to_string(),
+                        });
+                        self.emit_move(Operand::string("object"), Reg::X(0));
+                        self.emit_jump(done);
+
+                        self.emit_label(not_obj);
+                        self.emit(Instruction::IsTaggedTuple {
+                            fail: slow,
+                            src: Operand::X(0),
+                            arity: 2,
+                            tag: "ts_arr".to_string(),
+                        });
+                        self.emit_move(Operand::string("object"), Reg::X(0));
+                        self.emit_jump(done);
+
+                        self.emit_label(slow);
+                        self.emit_call_ext("tsbeam_js", "typeof", 1);
+                        self.emit_label(done);
+                    }
                     UnaryOp::Void => self.emit_move(Operand::atom("undefined"), Reg::X(0)),
                 }
             }
@@ -2040,8 +2426,15 @@ impl<'a> FuncCompiler<'a> {
                 };
                 let slow_lbl = self.new_label();
                 let done_lbl = self.new_label();
-                self.emit_guard_int32(slow_lbl, Operand::X(0));
-                self.emit_guard_int32(slow_lbl, Operand::X(1));
+                // Handles ALL integers (including unsigned 32-bit `0..0xFFFFFFFF`!) via mod-2^32 sign-extend
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(1),
+                });
                 self.emit(Instruction::GcBif2 {
                     fail: 0,
                     live: 2,
@@ -2050,6 +2443,15 @@ impl<'a> FuncCompiler<'a> {
                     arg2: Operand::X(1),
                     dst: Reg::X(0),
                 });
+                self.emit(Instruction::GcBif2 {
+                    fail: 0,
+                    live: 1,
+                    bif: "band".to_string(),
+                    arg1: Operand::X(0),
+                    arg2: Operand::Int(0xFFFF_FFFF),
+                    dst: Reg::X(0),
+                });
+                self.emit_sign_extend_u32_x0();
                 self.emit_jump(done_lbl);
                 self.emit_label(slow_lbl);
                 self.emit_binary_op_fallback(op);
@@ -2075,9 +2477,11 @@ impl<'a> FuncCompiler<'a> {
             }
             BinaryOp::Shl => {
                 let slow_lbl = self.new_label();
-                let neg_lbl = self.new_label();
                 let done_lbl = self.new_label();
-                self.emit_guard_int32(slow_lbl, Operand::X(0));
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
                 self.emit_guard_shift32(slow_lbl, Operand::X(1));
                 self.emit(Instruction::GcBif2 {
                     fail: 0,
@@ -2095,21 +2499,7 @@ impl<'a> FuncCompiler<'a> {
                     arg2: Operand::Int(0xFFFF_FFFF),
                     dst: Reg::X(0),
                 });
-                self.emit(Instruction::IsLt {
-                    fail: neg_lbl,
-                    a: Operand::X(0),
-                    b: Operand::Int(0x8000_0000),
-                });
-                self.emit_jump(done_lbl);
-                self.emit_label(neg_lbl);
-                self.emit(Instruction::GcBif2 {
-                    fail: 0,
-                    live: 1,
-                    bif: "-".to_string(),
-                    arg1: Operand::X(0),
-                    arg2: Operand::Int(0x1_0000_0000),
-                    dst: Reg::X(0),
-                });
+                self.emit_sign_extend_u32_x0();
                 self.emit_jump(done_lbl);
                 self.emit_label(slow_lbl);
                 self.emit_binary_op_fallback(op);
@@ -2118,7 +2508,10 @@ impl<'a> FuncCompiler<'a> {
             BinaryOp::Ushr => {
                 let slow_lbl = self.new_label();
                 let done_lbl = self.new_label();
-                self.emit_guard_int32(slow_lbl, Operand::X(0));
+                self.emit(Instruction::IsInteger {
+                    fail: slow_lbl,
+                    src: Operand::X(0),
+                });
                 self.emit_guard_shift32(slow_lbl, Operand::X(1));
                 self.emit(Instruction::GcBif2 {
                     fail: 0,
