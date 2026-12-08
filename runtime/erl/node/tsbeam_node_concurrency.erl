@@ -389,7 +389,7 @@ schedule_port_drain(Port) ->
 drain_port_queue(Port) ->
     case ?H:obj_state_get(msg_port, Port) of
         #{closed := false, id := PortId, drain_flag := Flag} ->
-            atomics:put(Flag, 1, 0),
+            _ = atomics:exchange(Flag, 1, 0),
             case ?H:obj_state_get(ee_state, Port) of
                 #{listeners := #{<<"message">> := [{Fn, false}]}} ->
                     case get_own_onmessage(Port) of
@@ -547,20 +547,18 @@ make_worker_ctor(_PortCtor) ->
         end,
 
         %% Defer ParentPort creation & msg_port init to the spawned worker BEAM process
-        %% so 512 workers initialize across all 16 cores with minimal main-thread ETS ops!
+        %% so 512 workers initialize across all 16 cores with minimal main-thread ETS ops.
+        %% Insert msg_port & worker_state BEFORE spawn so a fast worker on another scheduler
+        %% can NEVER race ahead of ETS initialization!
         WorkerPortId = erlang:unique_integer([positive]),
         DrainFlag = atomics:new(1, [{signed, false}]),
+        ExitedFlag = atomics:new(1, [{signed, false}]),
         RefId = {worker, ThreadId},
         loop_add_ref(RefId),
 
-        SelfWorker = This,
-        Pid = spawn(fun() ->
-            run_worker_process(SelfWorker, WorkerPortId, DrainFlag, ThreadId, ThreadName, Script, IsEval, WorkerData)
-        end),
         ?H:obj_state_put(msg_port, This, #{
             id => WorkerPortId,
             peer => undefined,
-            peer_worker_pid => Pid,
             closed => false,
             started => true,
             drain_flag => DrainFlag,
@@ -570,11 +568,16 @@ make_worker_ctor(_PortCtor) ->
         ?H:obj_state_put(worker_state, This, #{
             thread_id => ThreadId,
             thread_name => ThreadName,
-            pid => Pid,
             ref_id => RefId,
-            exited => false,
+            exited_flag => ExitedFlag,
             terminate_resolvers => []
         }),
+
+        SelfWorker = This,
+        Pid = spawn(fun() ->
+            run_worker_process(SelfWorker, WorkerPortId, DrainFlag, RefId, ExitedFlag, ThreadId, ThreadName, Script, IsEval, WorkerData)
+        end),
+        ?H:obj_state_put(worker_pid, This, Pid),
         This
     end, EE),
     WProto = ?H:get(Cls, <<"prototype">>),
@@ -611,8 +614,8 @@ make_worker_ctor(_PortCtor) ->
                 WPid ! {tsbeam_worker_main_msg, Val},
                 undefined;
             _ ->
-                case ?H:obj_state_get(msg_port, This) of
-                    #{closed := false, peer_worker_pid := WPid} when is_pid(WPid) ->
+                case ?H:obj_state_get(worker_pid, This) of
+                    WPid when is_pid(WPid) ->
                         erlang:put({wt_peer_fast, This}, {worker_main_pid, WPid}),
                         WPid ! {tsbeam_worker_main_msg, Val},
                         undefined;
@@ -626,15 +629,19 @@ make_worker_ctor(_PortCtor) ->
     ?H:method(Cls, <<"terminate">>, fun(This, _Args) ->
         {Prom, Resolve, _Reject} = ?H:make_deferred(),
         case ?H:obj_state_get(worker_state, This) of
-            #{exited := true} ->
-                Resolve(0);
-            #{pid := Pid, terminate_resolvers := ResList} = WSt ->
-                ?H:obj_state_put(worker_state, This, WSt#{terminate_resolvers => [Resolve | ResList]}),
-                case is_pid(Pid) andalso is_process_alive(Pid) of
-                    true ->
-                        Pid ! tsbeam_worker_terminate;
-                    false ->
-                        finish_worker(This, 0, undefined)
+            #{exited_flag := ExitedFlag, terminate_resolvers := ResList} = WSt ->
+                case atomics:get(ExitedFlag, 1) of
+                    1 ->
+                        Resolve(0);
+                    _ ->
+                        ?H:obj_state_put(worker_state, This, WSt#{terminate_resolvers => [Resolve | ResList]}),
+                        Pid = ?H:obj_state_get(worker_pid, This),
+                        case is_pid(Pid) andalso is_process_alive(Pid) of
+                            true ->
+                                Pid ! tsbeam_worker_terminate;
+                            false ->
+                                finish_worker(This, 0, undefined)
+                        end
                 end;
             _ ->
                 Resolve(0)
@@ -644,7 +651,11 @@ make_worker_ctor(_PortCtor) ->
 
     ?H:method(Cls, <<"ref">>, fun(This, _Args) ->
         case ?H:obj_state_get(worker_state, This) of
-            #{exited := false, ref_id := RefId} -> loop_add_ref(RefId);
+            #{exited_flag := ExitedFlag, ref_id := RefId} ->
+                case atomics:get(ExitedFlag, 1) of
+                    0 -> loop_add_ref(RefId);
+                    _ -> ok
+                end;
             _ -> ok
         end,
         This
@@ -701,7 +712,7 @@ throw_data_clone_error() ->
 next_thread_id() ->
     erlang:unique_integer([positive]).
 
-run_worker_process(WorkerObj, WorkerPortId, WorkerDrainFlag, ThreadId, ThreadName, Script, IsEval, WorkerData) ->
+run_worker_process(WorkerObj, WorkerPortId, WorkerDrainFlag, RefId, ExitedFlag, ThreadId, ThreadName, Script, IsEval, WorkerData) ->
     ParentPort = ?H:new_obj_proto(message_port_proto(), []),
     ParentPortId = erlang:unique_integer([positive]),
     ?H:obj_state_put(msg_port, ParentPort, #{
@@ -751,12 +762,12 @@ run_worker_process(WorkerObj, WorkerPortId, WorkerDrainFlag, ThreadId, ThreadNam
 
     case ExecRes of
         {error, Err} ->
-            finish_worker(WorkerObj, 1, Err);
+            finish_worker_fast(WorkerObj, RefId, ExitedFlag, 1, Err);
         ok ->
             %% Fast exit for 1-shot workers that never registered a listener on parentPort
             case has_message_listeners(ParentPort) of
                 false ->
-                    finish_worker(WorkerObj, 0, undefined);
+                    finish_worker_fast(WorkerObj, RefId, ExitedFlag, 0, undefined);
                 true ->
                     drain_port_queue(ParentPort),
                     worker_idle_check_and_loop(WorkerObj, ParentPort)
@@ -835,11 +846,25 @@ worker_dispatch_port_val(WorkerObj, _ParentPort, TargetPort, Val) ->
 
 finish_worker(WorkerObj, ExitCode, ErrVal) ->
     case ?H:obj_state_get(worker_state, WorkerObj) of
-        #{exited := true} ->
-            ok;
-        #{ref_id := RefId, terminate_resolvers := Resolvers} = WSt ->
-            ?H:obj_state_put(worker_state, WorkerObj, WSt#{exited => true, terminate_resolvers => []}),
+        #{ref_id := RefId, exited_flag := ExitedFlag} ->
+            finish_worker_fast(WorkerObj, RefId, ExitedFlag, ExitCode, ErrVal);
+        _ ->
+            ok
+    end.
+
+finish_worker_fast(WorkerObj, RefId, ExitedFlag, ExitCode, ErrVal) ->
+    case atomics:compare_exchange(ExitedFlag, 1, 0, 1) of
+        ok ->
             loop_post_callback(fun() ->
+                %% Guarantee any messages posted before exit are delivered before 'exit'
+                drain_port_queue(WorkerObj),
+                Resolvers = case ?H:obj_state_get(worker_state, WorkerObj) of
+                    #{terminate_resolvers := Rs} = WSt when Rs =/= [] ->
+                        ?H:obj_state_put(worker_state, WorkerObj, WSt#{terminate_resolvers => []}),
+                        Rs;
+                    _ ->
+                        []
+                end,
                 ?H:set(WorkerObj, <<"threadName">>, null),
                 case ErrVal of
                     undefined -> ok;
