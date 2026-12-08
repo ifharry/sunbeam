@@ -126,43 +126,55 @@ clear_immediate_fn() ->
         undefined
     end, <<"clearImmediate">>, 1).
 
+timer_handle_proto() ->
+    case ?H:pt_get(proto_timer_handle) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Timeout">>, fun(This, _Args) -> This end, undefined),
+            ?H:method(Ctor, <<"ref">>, fun(Self, _) ->
+                Info = ?H:obj_state_get(timer_info, Self),
+                tsbeam_event_loop:ref_timer(maps:get(id, Info)),
+                ?H:obj_state_put(timer_info, Self, Info#{refed => true}),
+                Self
+            end),
+            ?H:method(Ctor, <<"unref">>, fun(Self, _) ->
+                Info = ?H:obj_state_get(timer_info, Self),
+                tsbeam_event_loop:unref_timer(maps:get(id, Info)),
+                ?H:obj_state_put(timer_info, Self, Info#{refed => false}),
+                Self
+            end),
+            ?H:method(Ctor, <<"hasRef">>, fun(Self, _) ->
+                Info = ?H:obj_state_get(timer_info, Self, #{}),
+                maps:get(refed, Info, false)
+            end),
+            ?H:method(Ctor, <<"refresh">>, fun(Self, _) ->
+                Info = ?H:obj_state_get(timer_info, Self),
+                tsbeam_event_loop:clear_timer(maps:get(id, Info)),
+                NewId = case maps:get(kind, Info) of
+                    timeout -> tsbeam_event_loop:set_timeout(maps:get(thunk, Info), maps:get(ms, Info));
+                    interval -> tsbeam_event_loop:set_interval(maps:get(thunk, Info), maps:get(ms, Info));
+                    immediate -> tsbeam_event_loop:set_immediate(maps:get(thunk, Info))
+                end,
+                ?H:obj_state_put(timer_info, Self, Info#{id => NewId}),
+                Self
+            end),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            ToPrimSym = tsbeam_builtins:well_known_symbol(to_primitive),
+            ?H:set(Proto, ToPrimSym, ?H:fn(fun(Self, _) -> ?H:get(Self, <<"_id">>, 0) end, <<"[Symbol.toPrimitive]">>)),
+            ?H:pt_put(proto_timer_handle, Proto),
+            Proto;
+        Cached ->
+            Cached
+    end.
+
 make_timer_handle(TimerId, Kind, Thunk, Ms) ->
     NumId = if is_integer(TimerId) -> TimerId; true -> erlang:unique_integer([positive]) end,
     Handle = ?H:new_obj([
         {<<"_id">>, NumId},
         {<<"_destroyed">>, false}
     ]),
+    tsbeam_js:set_proto(Handle, timer_handle_proto()),
     ?H:obj_state_put(timer_info, Handle, #{id => TimerId, kind => Kind, thunk => Thunk, ms => Ms, refed => true}),
     ?H:state_put({timer_by_num, NumId}, TimerId),
-    ?H:set(Handle, <<"ref">>, ?H:fn(fun(Self, _) ->
-        Info = ?H:obj_state_get(timer_info, Self),
-        tsbeam_event_loop:ref_timer(maps:get(id, Info)),
-        ?H:obj_state_put(timer_info, Self, Info#{refed => true}),
-        Self
-    end, <<"ref">>)),
-    ?H:set(Handle, <<"unref">>, ?H:fn(fun(Self, _) ->
-        Info = ?H:obj_state_get(timer_info, Self),
-        tsbeam_event_loop:unref_timer(maps:get(id, Info)),
-        ?H:obj_state_put(timer_info, Self, Info#{refed => false}),
-        Self
-    end, <<"unref">>)),
-    ?H:set(Handle, <<"hasRef">>, ?H:fn(fun(Self, _) ->
-        Info = ?H:obj_state_get(timer_info, Self, #{}),
-        maps:get(refed, Info, false)
-    end, <<"hasRef">>)),
-    ?H:set(Handle, <<"refresh">>, ?H:fn(fun(Self, _) ->
-        Info = ?H:obj_state_get(timer_info, Self),
-        tsbeam_event_loop:clear_timer(maps:get(id, Info)),
-        NewId = case maps:get(kind, Info) of
-            timeout -> tsbeam_event_loop:set_timeout(maps:get(thunk, Info), maps:get(ms, Info));
-            interval -> tsbeam_event_loop:set_interval(maps:get(thunk, Info), maps:get(ms, Info));
-            immediate -> tsbeam_event_loop:set_immediate(maps:get(thunk, Info))
-        end,
-        ?H:obj_state_put(timer_info, Self, Info#{id => NewId}),
-        Self
-    end, <<"refresh">>)),
-    ToPrimSym = tsbeam_builtins:well_known_symbol(to_primitive),
-    ?H:set(Handle, ToPrimSym, ?H:fn(fun(_, _) -> NumId end, <<"[Symbol.toPrimitive]">>)),
     Handle.
 
 clear_handle(undefined) -> ok;
@@ -242,15 +254,16 @@ promises_set_timeout(Args) ->
 promises_set_immediate(Args) ->
     Val = ?H:arg(Args, 0, undefined),
     Opts = ?H:arg(Args, 1),
-    {Prom, Resolve, Reject} = ?H:make_deferred(),
     Signal = case ?H:is_nullish(Opts) of true -> undefined; false -> ?H:get(Opts, <<"signal">>) end,
     case not ?H:is_nullish(Signal) andalso ?H:get(Signal, <<"aborted">>) =:= true of
         true ->
-            Reject(?H:get(Signal, <<"reason">>, ?H:make_error(<<"AbortError">>, <<"The operation was aborted">>))),
-            Prom;
+            ?H:rejected_promise(?H:get(Signal, <<"reason">>, ?H:make_error(<<"AbortError">>, <<"The operation was aborted">>)));
         false ->
+            Prom = tsbeam_builtins:promise_new(),
             tsbeam_event_loop:ensure_started(),
-            _TimerId = tsbeam_event_loop:set_immediate(fun() -> Resolve(Val) end),
+            _TimerId = tsbeam_event_loop:set_immediate(fun() ->
+                tsbeam_builtins:promise_resolve(Prom, Val)
+            end),
             Prom
     end.
 

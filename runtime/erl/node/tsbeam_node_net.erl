@@ -219,7 +219,7 @@ net_server_listen(This, Args) ->
     end,
     St = ?H:obj_state_get(net_server, This),
     HandleId = maps:get(handle_id, St),
-    BaseOpts = [binary, {packet, raw}, {active, false}, {reuseaddr, true}, {exit_on_close, false}, {backlog, Backlog}],
+    BaseOpts = [binary, {packet, raw}, {active, false}, {reuseaddr, true}, {nodelay, true}, {exit_on_close, false}, {backlog, Backlog}],
     ListenOpts = case parse_bind_ip(Host) of
         undefined -> BaseOpts;
         {ipv4, Ip} -> [{ip, Ip}, inet | BaseOpts];
@@ -541,7 +541,7 @@ net_socket_connect(This, Args) ->
     ?H:set(This, <<"connecting">>, true),
     HostStr = ?H:to_str(Host),
     spawn(fun() ->
-        case gen_tcp:connect(HostStr, Port, [binary, {packet, raw}, {active, false}, {exit_on_close, false}], 10000) of
+        case gen_tcp:connect(HostStr, Port, [binary, {packet, raw}, {active, false}, {nodelay, true}, {exit_on_close, false}], 10000) of
             {ok, Sock} ->
                 ReaderPid = self(),
                 ?H:post_callback(fun() ->
@@ -784,17 +784,15 @@ tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout) ->
         tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout)
     end.
 
-wait_half_open_stop(SockObj) ->
-    St = ?H:obj_state_get(net_socket, SockObj, #{}),
-    case maps:get(allow_half_open, St, false) of
-        true ->
-            receive
-                stop -> ok
-            after 60000 ->
-                ok
-            end;
-        false ->
-            ok
+wait_half_open_stop(_SockObj) ->
+    %% Always keep controlling process alive until the event loop finishes
+    %% running all queued 'data' and 'end' callbacks and explicitly sends 'stop'.
+    %% Otherwise exiting early closes the underlying gen_tcp port while queued
+    %% 'data' callbacks are still echoing socket.write()!
+    receive
+        stop -> ok
+    after 60000 ->
+        ok
     end.
 
 deliver_socket_data(SockObj, Data) ->
@@ -829,15 +827,8 @@ deliver_socket_end(SockObj, HadErr, Reason) ->
                         ?H:set(SockObj, <<"readyState">>, <<"writeOnly">>),
                         ?EV:emit(SockObj, <<"end">>, []);
                     false ->
-                        Transport = maps:get(transport, St, gen_tcp),
-                        case maps:get(sock, St, undefined) of
-                            undefined -> ok;
-                            S -> try Transport:close(S) catch _:_ -> ok end
-                        end,
-                        maybe_unref_socket(SockObj, St#{destroyed => true, sock => undefined}),
+                        ?H:obj_state_put(net_socket, SockObj, St#{peer_closed => true}),
                         ?H:set(SockObj, <<"readableEnded">>, true),
-                        ?H:set(SockObj, <<"readyState">>, <<"closed">>),
-                        ?H:set(SockObj, <<"destroyed">>, true),
                         case HadErr of
                             true ->
                                 Err = ?H:make_sys_error(?H:posix_code(Reason), <<"read">>, undefined, ?H:posix_message(Reason)),
@@ -845,7 +836,26 @@ deliver_socket_end(SockObj, HadErr, Reason) ->
                             false ->
                                 ?EV:emit(SockObj, <<"end">>, [])
                         end,
-                        ?EV:emit(SockObj, <<"close">>, [HadErr])
+                        %% Re-read state in case 'end'/'error' listener already called end()/destroy()
+                        St2 = ?H:obj_state_get(net_socket, SockObj, #{}),
+                        case maps:get(destroyed, St2, false) of
+                            true ->
+                                ok;
+                            false ->
+                                Transport = maps:get(transport, St2, gen_tcp),
+                                case maps:get(sock, St2, undefined) of
+                                    undefined -> ok;
+                                    S -> try Transport:close(S) catch _:_ -> ok end
+                                end,
+                                case maps:get(reader, St2, undefined) of
+                                    RPid when is_pid(RPid) -> RPid ! stop;
+                                    _ -> ok
+                                end,
+                                maybe_unref_socket(SockObj, St2#{destroyed => true, sock => undefined}),
+                                ?H:set(SockObj, <<"readyState">>, <<"closed">>),
+                                ?H:set(SockObj, <<"destroyed">>, true),
+                                ?EV:emit(SockObj, <<"close">>, [HadErr])
+                        end
                 end
         end
     end).

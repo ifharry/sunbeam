@@ -725,7 +725,7 @@ make_stats_from_nif({_Type, Size, Mode, Uid, Gid, AtimeMs, MtimeMs, CtimeMs, Bir
         {<<"ctimeMs">>, CtimeMs},
         {<<"birthtimeMs">>, BirthMs}
     ]),
-    StatsProto = ?H:get(stats_ctor(), <<"prototype">>),
+    StatsProto = stats_proto(),
     case ?H:is_nullish(StatsProto) of
         false -> tsbeam_js:set_proto(Obj, StatsProto);
         true -> ok
@@ -779,7 +779,7 @@ make_stats(#file_info{
         {<<"ctimeMs">>, CtimeMs},
         {<<"birthtimeMs">>, BirthMs}
     ]),
-    StatsProto = ?H:get(stats_ctor(), <<"prototype">>),
+    StatsProto = stats_proto(),
     case ?H:is_nullish(StatsProto) of
         false -> tsbeam_js:set_proto(Obj, StatsProto);
         true -> ok
@@ -1548,8 +1548,19 @@ write_stream_ctor() ->
             Cached
     end.
 
+stats_proto() ->
+    case ?H:pt_get(proto_fs_stats) of
+        undefined ->
+            Ctor = stats_ctor(),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            ?H:pt_put(proto_fs_stats, Proto),
+            Proto;
+        Cached ->
+            Cached
+    end.
+
 stats_ctor() ->
-    case ?H:state_get(ctor_fs_stats) of
+    case ?H:pt_get(ctor_fs_stats) of
         undefined ->
             Ctor = ?H:ctor(<<"Stats">>, fun(This, _Args) -> This end, undefined),
             ?H:method(Ctor, <<"isFile">>, fun(This, _) ->
@@ -1577,7 +1588,8 @@ stats_ctor() ->
             ?H:class_getter(Ctor, <<"mtime">>, fun(This, _) -> make_js_date(?H:get(This, <<"mtimeMs">>, 0)) end),
             ?H:class_getter(Ctor, <<"ctime">>, fun(This, _) -> make_js_date(?H:get(This, <<"ctimeMs">>, 0)) end),
             ?H:class_getter(Ctor, <<"birthtime">>, fun(This, _) -> make_js_date(?H:get(This, <<"birthtimeMs">>, 0)) end),
-            ?H:state_put(ctor_fs_stats, Ctor),
+            ?H:pt_put(proto_fs_stats, ?H:get(Ctor, <<"prototype">>)),
+            ?H:pt_put(ctor_fs_stats, Ctor),
             Ctor;
         Cached -> Cached
     end.

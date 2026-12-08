@@ -34,10 +34,10 @@ exports() ->
     ]).
 
 url_ctor() ->
-    case ?H:state_get(ctor_url) of
+    case ?H:pt_get(ctor_url) of
         undefined ->
             Ctor = build_url_ctor(url_search_params_ctor()),
-            ?H:state_put(ctor_url, Ctor),
+            ?H:pt_put(ctor_url, Ctor),
             Ctor;
         Cached ->
             Cached
@@ -96,9 +96,6 @@ build_url_ctor(SearchParamsCtor) ->
                             error -> throw_invalid_url(InputBin)
                         end
                 end,
-                SP = ?H:construct(SearchParamsCtor, [maps:get(search, Map)]),
-                ?H:obj_state_put(usp_owner_url, SP, This),
-                ?H:obj_state_put(url_sp, This, SP),
                 ?H:obj_state_put(url_state, This, Map),
                 This
         end
@@ -232,7 +229,16 @@ build_url_ctor(SearchParamsCtor) ->
     end),
 
     ?H:class_getter(Cls, <<"searchParams">>, fun(This, _) ->
-        ?H:obj_state_get(url_sp, This)
+        case ?H:obj_state_get(url_sp, This) of
+            undefined ->
+                Map = get_url_state(This),
+                SP = ?H:construct(SearchParamsCtor, [maps:get(search, Map)]),
+                ?H:obj_state_put(usp_owner_url, SP, This),
+                ?H:obj_state_put(url_sp, This, SP),
+                SP;
+            Existing ->
+                Existing
+        end
     end),
 
     ?H:class_getter(Cls, <<"hash">>, fun(This, _) ->
@@ -326,10 +332,10 @@ throw_invalid_url(InputBin) ->
 %%====================================================================
 
 url_search_params_ctor() ->
-    case ?H:state_get(ctor_url_search_params) of
+    case ?H:pt_get(ctor_url_search_params) of
         undefined ->
             Ctor = build_url_search_params_ctor(),
-            ?H:state_put(ctor_url_search_params, Ctor),
+            ?H:pt_put(ctor_url_search_params, Ctor),
             Ctor;
         Cached ->
             Cached
@@ -531,17 +537,22 @@ init_usp_entries(Other) ->
 parse_usp_string(<<>>) -> [];
 parse_usp_string(<<"?", Rest/binary>>) -> parse_usp_string(Rest);
 parse_usp_string(Str) ->
-    Parts = binary:split(Str, <<"&">>, [global]),
-    lists:filtermap(fun
-        (<<>>) -> false;
-        (Part) ->
-            {RawK, RawV} = case binary:split(Part, <<"=">>) of
-                [K, V] -> {K, V};
-                [K] -> {K, <<>>}
-            end,
-            {true, {tsbeam_node_querystring:unescape_bin(RawK),
-                    tsbeam_node_querystring:unescape_bin(RawV)}}
-    end, Parts).
+    case ?H:nif_loaded() of
+        true ->
+            tsbeam_nif:qs_parse(Str, <<"&">>, <<"=">>, 0);
+        false ->
+            Parts = binary:split(Str, <<"&">>, [global]),
+            lists:filtermap(fun
+                (<<>>) -> false;
+                (Part) ->
+                    {RawK, RawV} = case binary:split(Part, <<"=">>) of
+                        [K, V] -> {K, V};
+                        [K] -> {K, <<>>}
+                    end,
+                    {true, {tsbeam_node_querystring:unescape_bin(RawK),
+                            tsbeam_node_querystring:unescape_bin(RawV)}}
+            end, Parts)
+    end.
 
 serialize_usp(Entries) ->
     Parts = [<<(form_encode(K))/binary, "=", (form_encode(V))/binary>> || {K, V} <- Entries],

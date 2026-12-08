@@ -9,9 +9,13 @@
 -module(tsbeam_node_helpers).
 
 -export([
-    %% ETS internal state table & NIF fast check
+    %% ETS internal state table & NIF / persistent_term fast cache
     ensure_table/0,
     nif_loaded/0,
+    pt_get/1,
+    pt_get/2,
+    pt_put/2,
+    pt_clear_all/0,
     state_new/1,
     state_get/1,
     state_get/2,
@@ -107,22 +111,46 @@
 ensure_table() ->
     case ets:whereis(?NODE_STATE_TAB) of
         undefined ->
-            try
-                ets:new(?NODE_STATE_TAB, [
-                    named_table,
-                    public,
-                    set,
-                    {read_concurrency, true},
-                    {write_concurrency, auto},
-                    {decentralized_counters, true}
-                ]),
-                ok
-            catch
-                error:badarg -> ok
-            end;
+            Self = self(),
+            Tag = make_ref(),
+            spawn(fun() ->
+                try
+                    ets:new(?NODE_STATE_TAB, [
+                        named_table,
+                        public,
+                        set,
+                        {read_concurrency, true},
+                        {write_concurrency, auto},
+                        {decentralized_counters, true}
+                    ]),
+                    Self ! {Tag, ok},
+                    receive stop -> ok end
+                catch
+                    error:badarg ->
+                        Self ! {Tag, ok}
+                end
+            end),
+            receive {Tag, ok} -> ok end;
         _Tid ->
             ok
     end.
+
+pt_get(Key) ->
+    persistent_term:get({tsbeam_node_pt, Key}, undefined).
+
+pt_get(Key, Default) ->
+    persistent_term:get({tsbeam_node_pt, Key}, Default).
+
+pt_put(Key, Val) ->
+    persistent_term:put({tsbeam_node_pt, Key}, Val),
+    ok.
+
+pt_clear_all() ->
+    lists:foreach(fun
+        ({{tsbeam_node_pt, _} = K, _}) -> persistent_term:erase(K);
+        (_) -> ok
+    end, persistent_term:get()),
+    ok.
 
 nif_loaded() ->
     case persistent_term:get(tsbeam_nif_loaded_flag, undefined) of

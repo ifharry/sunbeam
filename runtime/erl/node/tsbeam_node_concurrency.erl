@@ -28,6 +28,7 @@
 %%====================================================================
 
 worker_threads_exports() ->
+    ensure_port_q(),
     PortCtor = message_port_ctor(),
     ChannelCtor = message_channel_ctor(PortCtor),
     WorkerCtor = make_worker_ctor(PortCtor),
@@ -46,56 +47,89 @@ worker_threads_exports() ->
         {<<"moveMessagePortToContext">>, ?H:fn(fun(_, Args) -> ?H:arg(Args, 0) end, <<"moveMessagePortToContext">>, 2)},
         {<<"resourceLimits">>, ?H:new_obj()}
     ]),
-    %% Dynamic getters reading current BEAM process dictionary!
+    %% Dynamic getters reading current BEAM process context (propagated via {tsbeam_als, tsbeam_worker_ctx}!)
     ?H:getter(Mod, <<"isMainThread">>, fun(_, _) ->
-        case erlang:get(tsbeam_worker_is_main) of
-            false -> false;
-            _ -> true
+        case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+            #{is_main := false} -> false;
+            _ ->
+                case erlang:get(tsbeam_worker_is_main) of
+                    false -> false;
+                    _ -> true
+                end
         end
     end),
     ?H:getter(Mod, <<"parentPort">>, fun(_, _) ->
-        case erlang:get(tsbeam_worker_parent_port) of
-            undefined -> null;
-            P -> P
+        case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+            #{parent_port := P} -> P;
+            _ ->
+                case erlang:get(tsbeam_worker_parent_port) of
+                    undefined -> null;
+                    P -> P
+                end
         end
     end),
     ?H:getter(Mod, <<"workerData">>, fun(_, _) ->
-        case erlang:get(tsbeam_worker_data) of
-            undefined -> null;
-            D -> D
+        case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+            #{data := D} -> D;
+            _ ->
+                case erlang:get(tsbeam_worker_data) of
+                    undefined -> null;
+                    D -> D
+                end
         end
     end),
     ?H:getter(Mod, <<"threadId">>, fun(_, _) ->
-        case erlang:get(tsbeam_worker_thread_id) of
-            undefined -> 0;
-            Id -> Id
+        case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+            #{thread_id := Id} -> Id;
+            _ ->
+                case erlang:get(tsbeam_worker_thread_id) of
+                    undefined -> 0;
+                    Id -> Id
+                end
         end
     end),
     ?H:getter(Mod, <<"threadName">>, fun(_, _) ->
-        case erlang:get(tsbeam_worker_thread_name) of
-            undefined -> <<>>;
-            N -> N
+        case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+            #{thread_name := N} -> N;
+            _ ->
+                case erlang:get(tsbeam_worker_thread_name) of
+                    undefined -> <<>>;
+                    N -> N
+                end
         end
     end),
     Mod.
+
+current_worker_pid() ->
+    case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+        #{worker_pid := Pid} when is_pid(Pid) -> Pid;
+        _ -> undefined
+    end.
 
 -define(PORT_Q_TAB, tsbeam_port_q).
 
 ensure_port_q() ->
     case ets:whereis(?PORT_Q_TAB) of
         undefined ->
-            try
-                ets:new(?PORT_Q_TAB, [
-                    named_table,
-                    public,
-                    ordered_set,
-                    {read_concurrency, true},
-                    {write_concurrency, auto}
-                ]),
-                ok
-            catch
-                error:badarg -> ok
-            end;
+            Self = self(),
+            Tag = make_ref(),
+            spawn(fun() ->
+                try
+                    ets:new(?PORT_Q_TAB, [
+                        named_table,
+                        public,
+                        ordered_set,
+                        {read_concurrency, true},
+                        {write_concurrency, auto}
+                    ]),
+                    Self ! {Tag, ok},
+                    receive stop -> ok end
+                catch
+                    error:badarg ->
+                        Self ! {Tag, ok}
+                end
+            end),
+            receive {Tag, ok} -> ok end;
         _ ->
             ok
     end.
@@ -143,7 +177,7 @@ port_q_clear(PortId) ->
     ok.
 
 message_port_ctor() ->
-    case ?H:state_get(ctor_message_port) of
+    case ?H:pt_get(ctor_message_port) of
         undefined ->
             EE = tsbeam_node_events:event_emitter_ctor(),
             EEProto = ?H:get(EE, <<"prototype">>),
@@ -158,7 +192,7 @@ message_port_ctor() ->
                     closed => false,
                     started => true,
                     drain_flag => atomics:new(1, [{signed, false}]),
-                    worker_pid => undefined,
+                    worker_pid => current_worker_pid(),
                     ref_handle => undefined
                 }),
                 This
@@ -230,7 +264,7 @@ message_port_ctor() ->
                 This
             end),
 
-            ?H:state_put(ctor_message_port, Cls),
+            ?H:pt_put(ctor_message_port, Cls),
             Cls;
         Cached ->
             Cached
@@ -240,7 +274,7 @@ message_channel_ctor() ->
     message_channel_ctor(message_port_ctor()).
 
 message_channel_ctor(PortCtor) ->
-    case ?H:state_get(ctor_message_channel) of
+    case ?H:pt_get(ctor_message_channel) of
         undefined ->
             Cls = ?H:ctor(<<"MessageChannel">>, fun(This, _Args) ->
                 P1 = ?H:construct(PortCtor, []),
@@ -250,7 +284,7 @@ message_channel_ctor(PortCtor) ->
                 ?H:set(This, <<"port2">>, P2),
                 This
             end, undefined),
-            ?H:state_put(ctor_message_channel, Cls),
+            ?H:pt_put(ctor_message_channel, Cls),
             Cls;
         Cached ->
             Cached
@@ -550,6 +584,15 @@ next_thread_id() ->
 
 run_worker_process(WorkerObj, ParentPort, ThreadId, ThreadName, Script, IsEval, WorkerData) ->
     receive tsbeam_worker_ready -> ok after 1000 -> ok end,
+    WorkerCtx = #{
+        is_main => false,
+        data => WorkerData,
+        parent_port => ParentPort,
+        thread_id => ThreadId,
+        thread_name => ThreadName,
+        worker_pid => self()
+    },
+    erlang:put({tsbeam_als, tsbeam_worker_ctx}, WorkerCtx),
     erlang:put(tsbeam_worker_is_main, false),
     erlang:put(tsbeam_worker_data, WorkerData),
     erlang:put(tsbeam_worker_parent_port, ParentPort),
@@ -587,19 +630,28 @@ worker_idle_loop(WorkerObj, ParentPort) ->
             finish_worker(WorkerObj, 0, undefined);
         false ->
             receive
-                {tsbeam_port_val, ParentPort, Val} ->
-                    try
-                        dispatch_port_message(ParentPort, Val)
-                    catch
-                        throw:{ts_throw, JsErr} ->
-                            finish_worker(WorkerObj, 1, JsErr);
-                        Class:Reason:Stack ->
-                            finish_worker(WorkerObj, 1, tsbeam_rt:catch_error(Class, Reason, Stack))
+                {tsbeam_port_val, TargetPort, Val} ->
+                    case ?H:obj_state_get(msg_port, TargetPort) of
+                        #{closed := false, id := TargetId} ->
+                            case has_message_listeners(TargetPort) of
+                                true ->
+                                    try
+                                        dispatch_port_message(TargetPort, Val)
+                                    catch
+                                        throw:{ts_throw, JsErr} ->
+                                            finish_worker(WorkerObj, 1, JsErr);
+                                        Class:Reason:Stack ->
+                                            finish_worker(WorkerObj, 1, tsbeam_rt:catch_error(Class, Reason, Stack))
+                                    end;
+                                false ->
+                                    port_q_push(TargetId, Val)
+                            end;
+                        _ -> ok
                     end,
                     worker_idle_loop(WorkerObj, ParentPort);
-                {tsbeam_port_msg, ParentPort} ->
+                {tsbeam_port_msg, TargetPort} ->
                     try
-                        drain_port_queue(ParentPort)
+                        drain_port_queue(TargetPort)
                     catch
                         throw:{ts_throw, JsErr} ->
                             finish_worker(WorkerObj, 1, JsErr);
@@ -609,6 +661,8 @@ worker_idle_loop(WorkerObj, ParentPort) ->
                     worker_idle_loop(WorkerObj, ParentPort);
                 {tsbeam_port_closed, ParentPort} ->
                     finish_worker(WorkerObj, 0, undefined);
+                {tsbeam_port_closed, _OtherPort} ->
+                    worker_idle_loop(WorkerObj, ParentPort);
                 tsbeam_worker_terminate ->
                     finish_worker(WorkerObj, 1, undefined)
             end
@@ -653,7 +707,7 @@ execute_worker_entry(CodeBin, true, ParentPort, WorkerData) when is_binary(CodeB
 execute_worker_entry(PathOrMod, false, ParentPort, WorkerData) ->
     RawPath = ?H:to_bin(PathOrMod),
     PathBin = normalize_worker_path(RawPath),
-    case tsbeam_rt:get_state({cjs_path_to_mod, PathBin}) of
+    case lookup_worker_module(PathBin) of
         {ok, ModAtom} ->
             case code:ensure_loaded(ModAtom) of
                 {module, ModAtom} ->
@@ -666,6 +720,26 @@ execute_worker_entry(PathOrMod, false, ParentPort, WorkerData) ->
             end;
         undefined ->
             execute_worker_file(PathBin, ParentPort, WorkerData)
+    end.
+
+lookup_worker_module(PathBin) ->
+    case tsbeam_rt:get_state({cjs_path_to_mod, PathBin}) of
+        {ok, ModAtom} ->
+            {ok, ModAtom};
+        undefined ->
+            case file:get_cwd() of
+                {ok, Cwd} ->
+                    CwdPrefix = <<(unicode:characters_to_binary(Cwd, utf8))/binary, "/">>,
+                    PrefixLen = byte_size(CwdPrefix),
+                    case PathBin of
+                        <<CwdPrefix:PrefixLen/binary, RelPath/binary>> ->
+                            tsbeam_rt:get_state({cjs_path_to_mod, RelPath});
+                        _ ->
+                            undefined
+                    end;
+                _ ->
+                    undefined
+            end
     end.
 
 normalize_worker_path(<<"file://", Rest/binary>>) ->

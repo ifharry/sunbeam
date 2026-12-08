@@ -202,6 +202,11 @@ emit(Obj, EventKey0, ArgsList) ->
                     %% Fast path: single persistent listener — zero ETS writes, zero allocations!
                     ?H:call(Fn, Obj, ArgsList),
                     true;
+                {ok, [{Fn1, false}, {Fn2, false}]} ->
+                    %% Fast path: two persistent listeners — zero ETS writes, zero scan!
+                    ?H:call(Fn1, Obj, ArgsList),
+                    ?H:call(Fn2, Obj, ArgsList),
+                    true;
                 {ok, [{Fn, true}]} ->
                     %% Fast path: single once listener
                     NewMap = maps:remove(Key, ListenersMap),
@@ -254,13 +259,13 @@ call_entries([{Fn, _} | T], Obj, Args) ->
 %%====================================================================
 
 event_emitter_ctor() ->
-    case ?H:state_get(ctor_event_emitter) of
+    case ?H:pt_get(ctor_event_emitter) of
         undefined ->
             Ctor = ?H:ctor(<<"EventEmitter">>, fun(This, _Args) ->
                 init_emitter(This)
             end, undefined),
             install_ee_methods_on_class(Ctor),
-            ?H:state_put(ctor_event_emitter, Ctor),
+            ?H:pt_put(ctor_event_emitter, Ctor),
             Ctor;
         Cached ->
             Cached

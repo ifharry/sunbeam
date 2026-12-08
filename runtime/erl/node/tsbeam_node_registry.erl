@@ -104,13 +104,13 @@ is_builtin(SpecBin) ->
 %%====================================================================
 
 import_node(SpecBin) ->
-    ?H:ensure_table(),
     Norm = strip_node_prefix(SpecBin),
     CacheKey = {node_mod_cache, Norm},
-    case ?H:state_get(CacheKey) of
+    case ?H:pt_get(CacheKey) of
         undefined ->
+            ?H:ensure_table(),
             Mod = load_module(Norm),
-            ?H:state_put(CacheKey, Mod),
+            ?H:pt_put(CacheKey, Mod),
             Mod;
         Cached ->
             Cached
@@ -196,6 +196,7 @@ install_globals(GlobalObj) ->
             ok;
         _ ->
             try ets:delete_all_objects(tsbeam_node_state) catch _:_ -> ok end,
+            ?H:pt_clear_all(),
             ?H:state_put(installed_global_obj, GlobalObj)
     end,
     %% Core Node globals (non-enumerable in Node v24)

@@ -72,13 +72,50 @@ webcrypto_object() ->
 create_hash(_This, Args) ->
     AlgVal = ?H:arg(Args, 0),
     AlgAtom = parse_hash_alg(AlgVal),
-    Ctx = crypto:hash_init(AlgAtom),
-    make_hash_obj(AlgAtom, Ctx).
+    make_hash_obj(AlgAtom, undefined, undefined).
+
+ensure_hash_ctx(#{ctx := undefined, alg := Alg, buf := Buf} = State) ->
+    Ctx0 = crypto:hash_init(Alg),
+    Ctx1 = case Buf of
+        undefined -> Ctx0;
+        Bin -> crypto:hash_update(Ctx0, Bin)
+    end,
+    {Ctx1, State#{ctx => Ctx1, buf => undefined}};
+ensure_hash_ctx(#{ctx := Ctx} = State) ->
+    {Ctx, State}.
+
+ensure_crypto_stream(Kind, Self) ->
+    State = ?H:obj_state_get(Kind, Self),
+    case maps:get(stream_init, State, false) of
+        true -> ok;
+        false ->
+            tsbeam_node_stream:init_readable_state(Self, undefined),
+            tsbeam_node_stream:init_writable_state(Self, undefined),
+            ?H:obj_state_put(Kind, Self, State#{stream_init => true}),
+            ok
+    end.
+
+install_lazy_stream_delegates(Kind, Ctor, TransformCtor) ->
+    TProto = ?H:get(TransformCtor, <<"prototype">>),
+    lists:foreach(fun(MName) ->
+        Orig = ?H:get(TProto, MName),
+        case ?H:is_callable(Orig) of
+            true ->
+                ?H:method(Ctor, MName, fun(Self, MArgs) ->
+                    ensure_crypto_stream(Kind, Self),
+                    ?H:call(Orig, Self, MArgs)
+                end);
+            false ->
+                ok
+        end
+    end, [<<"on">>, <<"addListener">>, <<"once">>, <<"write">>, <<"end">>, <<"pipe">>, <<"read">>, <<"resume">>, <<"pause">>]).
 
 hash_proto() ->
-    case ?H:state_get(proto_crypto_hash) of
+    case ?H:pt_get(proto_crypto_hash) of
         undefined ->
-            Ctor = ?H:ctor(<<"Hash">>, fun(This, _Args) -> This end, tsbeam_node_stream:transform_ctor()),
+            TransformCtor = tsbeam_node_stream:transform_ctor(),
+            Ctor = ?H:ctor(<<"Hash">>, fun(This, _Args) -> This end, TransformCtor),
+            install_lazy_stream_delegates(crypto_hash, Ctor, TransformCtor),
             ?H:method(Ctor, <<"_transform">>, fun(Self, TArgs) ->
                 Chunk = ?H:arg(TArgs, 0),
                 Enc = ?H:arg(TArgs, 1, <<"utf8">>),
@@ -90,8 +127,9 @@ hash_proto() ->
                             ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                         false ->
                             Bin = data_to_bytes(Chunk, Enc),
-                            NewCtx = crypto:hash_update(maps:get(ctx, State), Bin),
-                            ?H:obj_state_put(crypto_hash, Self, State#{ctx => NewCtx}),
+                            {Ctx, State1} = ensure_hash_ctx(State),
+                            NewCtx = crypto:hash_update(Ctx, Bin),
+                            ?H:obj_state_put(crypto_hash, Self, State1#{ctx => NewCtx}),
                             ?H:call(Cb, undefined, [])
                     end
                 catch
@@ -113,7 +151,7 @@ hash_proto() ->
                                 true ->
                                     ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                                 false ->
-                                    D = crypto:hash_final(maps:get(ctx, State)),
+                                    D = hash_compute_final(State),
                                     ?H:obj_state_put(crypto_hash, Self, State#{flushed_digest => D}),
                                     D
                             end
@@ -137,8 +175,14 @@ hash_proto() ->
                         ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                     false ->
                         Bin = data_to_bytes(Data, Enc),
-                        NewCtx = crypto:hash_update(maps:get(ctx, State), Bin),
-                        ?H:obj_state_put(crypto_hash, Self, State#{ctx => NewCtx}),
+                        case State of
+                            #{ctx := undefined, buf := undefined} ->
+                                ?H:obj_state_put(crypto_hash, Self, State#{buf => Bin});
+                            _ ->
+                                {Ctx, State1} = ensure_hash_ctx(State),
+                                NewCtx = crypto:hash_update(Ctx, Bin),
+                                ?H:obj_state_put(crypto_hash, Self, State1#{ctx => NewCtx})
+                        end,
                         Self
                 end
             end),
@@ -151,7 +195,7 @@ hash_proto() ->
                     false ->
                         DigestBin = case maps:get(flushed_digest, State) of
                             B when is_binary(B) -> B;
-                            undefined -> crypto:hash_final(maps:get(ctx, State))
+                            undefined -> hash_compute_final(State)
                         end,
                         ?H:obj_state_put(crypto_hash, Self, State#{finalized => true}),
                         format_output(DigestBin, Enc)
@@ -163,26 +207,33 @@ hash_proto() ->
                     true ->
                         ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                     false ->
-                        make_hash_obj(maps:get(alg, State), maps:get(ctx, State))
+                        make_hash_obj(maps:get(alg, State), maps:get(ctx, State), maps:get(buf, State))
                 end
             end),
             Proto = ?H:get(Ctor, <<"prototype">>),
-            ?H:state_put(proto_crypto_hash, Proto),
+            ?H:pt_put(proto_crypto_hash, Proto),
             Proto;
         Cached ->
             Cached
     end.
 
-make_hash_obj(AlgAtom, InitCtx) ->
+hash_compute_final(#{ctx := undefined, alg := Alg, buf := undefined}) ->
+    fast_hash_bin(Alg, <<>>);
+hash_compute_final(#{ctx := undefined, alg := Alg, buf := Bin}) ->
+    fast_hash_bin(Alg, Bin);
+hash_compute_final(#{ctx := Ctx}) ->
+    crypto:hash_final(Ctx).
+
+make_hash_obj(AlgAtom, InitCtx, InitBuf) ->
     Obj = ?H:new_obj([]),
     tsbeam_js:set_proto(Obj, hash_proto()),
-    tsbeam_node_stream:init_readable_state(Obj, undefined),
-    tsbeam_node_stream:init_writable_state(Obj, undefined),
     ?H:obj_state_put(crypto_hash, Obj, #{
         alg => AlgAtom,
         ctx => InitCtx,
+        buf => InitBuf,
         finalized => false,
-        flushed_digest => undefined
+        flushed_digest => undefined,
+        stream_init => false
     }),
     Obj.
 
@@ -215,10 +266,36 @@ fast_hash_bin(AlgAtom, Bin) ->
 %% HMAC
 %%====================================================================
 
+ensure_hmac_ctx(#{ctx := undefined, alg := Alg, key := Key, buf := Buf} = State) ->
+    Ctx0 = crypto:mac_init(hmac, Alg, Key),
+    Ctx1 = case Buf of
+        undefined -> Ctx0;
+        Bin -> crypto:mac_update(Ctx0, Bin)
+    end,
+    {Ctx1, State#{ctx => Ctx1, buf => undefined}};
+ensure_hmac_ctx(#{ctx := Ctx} = State) ->
+    {Ctx, State}.
+
+hmac_compute_final(#{ctx := undefined, alg := Alg, key := Key, buf := Buf}) ->
+    Data = case Buf of undefined -> <<>>; B -> B end,
+    case ?H:nif_loaded() of
+        true ->
+            case tsbeam_nif:crypto_hmac(Alg, Key, Data) of
+                {ok, Mac} -> Mac;
+                {error, _} -> crypto:mac(hmac, Alg, Key, Data)
+            end;
+        false ->
+            crypto:mac(hmac, Alg, Key, Data)
+    end;
+hmac_compute_final(#{ctx := Ctx}) ->
+    crypto:mac_final(Ctx).
+
 hmac_proto() ->
-    case ?H:state_get(proto_crypto_hmac) of
+    case ?H:pt_get(proto_crypto_hmac) of
         undefined ->
-            Ctor = ?H:ctor(<<"Hmac">>, fun(This, _Args) -> This end, tsbeam_node_stream:transform_ctor()),
+            TransformCtor = tsbeam_node_stream:transform_ctor(),
+            Ctor = ?H:ctor(<<"Hmac">>, fun(This, _Args) -> This end, TransformCtor),
+            install_lazy_stream_delegates(crypto_hmac, Ctor, TransformCtor),
             ?H:method(Ctor, <<"_transform">>, fun(Self, TArgs) ->
                 Chunk = ?H:arg(TArgs, 0),
                 Enc = ?H:arg(TArgs, 1, <<"utf8">>),
@@ -230,8 +307,9 @@ hmac_proto() ->
                             ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                         false ->
                             Bin = data_to_bytes(Chunk, Enc),
-                            NewCtx = crypto:mac_update(maps:get(ctx, State), Bin),
-                            ?H:obj_state_put(crypto_hmac, Self, State#{ctx => NewCtx}),
+                            {Ctx, State1} = ensure_hmac_ctx(State),
+                            NewCtx = crypto:mac_update(Ctx, Bin),
+                            ?H:obj_state_put(crypto_hmac, Self, State1#{ctx => NewCtx}),
                             ?H:call(Cb, undefined, [])
                     end
                 catch
@@ -253,7 +331,7 @@ hmac_proto() ->
                                 true ->
                                     ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                                 false ->
-                                    D = crypto:mac_final(maps:get(ctx, State)),
+                                    D = hmac_compute_final(State),
                                     ?H:obj_state_put(crypto_hmac, Self, State#{flushed_digest => D}),
                                     D
                             end
@@ -277,8 +355,14 @@ hmac_proto() ->
                         ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                     false ->
                         Bin = data_to_bytes(Data, Enc),
-                        NewCtx = crypto:mac_update(maps:get(ctx, State), Bin),
-                        ?H:obj_state_put(crypto_hmac, Self, State#{ctx => NewCtx}),
+                        case State of
+                            #{ctx := undefined, buf := undefined} ->
+                                ?H:obj_state_put(crypto_hmac, Self, State#{buf => Bin});
+                            _ ->
+                                {Ctx, State1} = ensure_hmac_ctx(State),
+                                NewCtx = crypto:mac_update(Ctx, Bin),
+                                ?H:obj_state_put(crypto_hmac, Self, State1#{ctx => NewCtx})
+                        end,
                         Self
                 end
             end),
@@ -291,14 +375,14 @@ hmac_proto() ->
                     false ->
                         MacBin = case maps:get(flushed_digest, State) of
                             B when is_binary(B) -> B;
-                            undefined -> crypto:mac_final(maps:get(ctx, State))
+                            undefined -> hmac_compute_final(State)
                         end,
                         ?H:obj_state_put(crypto_hmac, Self, State#{finalized => true}),
                         format_output(MacBin, Enc)
                 end
             end),
             Proto = ?H:get(Ctor, <<"prototype">>),
-            ?H:state_put(proto_crypto_hmac, Proto),
+            ?H:pt_put(proto_crypto_hmac, Proto),
             Proto;
         Cached ->
             Cached
@@ -309,12 +393,17 @@ create_hmac(_This, Args) ->
     KeyVal = ?H:arg(Args, 1),
     AlgAtom = parse_hash_alg(AlgVal),
     KeyBin = extract_secret_bytes(KeyVal),
-    Ctx = crypto:mac_init(hmac, AlgAtom, KeyBin),
     Obj = ?H:new_obj([]),
     tsbeam_js:set_proto(Obj, hmac_proto()),
-    tsbeam_node_stream:init_readable_state(Obj, undefined),
-    tsbeam_node_stream:init_writable_state(Obj, undefined),
-    ?H:obj_state_put(crypto_hmac, Obj, #{ctx => Ctx, finalized => false, flushed_digest => undefined}),
+    ?H:obj_state_put(crypto_hmac, Obj, #{
+        alg => AlgAtom,
+        key => KeyBin,
+        ctx => undefined,
+        buf => undefined,
+        finalized => false,
+        flushed_digest => undefined,
+        stream_init => false
+    }),
     Obj.
 
 %%====================================================================
@@ -521,7 +610,7 @@ create_decipheriv(_This, Args) ->
     make_cipher_obj(false, Args).
 
 cipher_proto() ->
-    case ?H:state_get(proto_crypto_cipher) of
+    case ?H:pt_get(proto_crypto_cipher) of
         undefined ->
             Ctor = ?H:ctor(<<"Cipheriv">>, fun(This, _Args) -> This end, undefined),
             ?H:method(Ctor, <<"update">>, fun(Self, UArgs) ->
@@ -588,7 +677,7 @@ cipher_proto() ->
                 Self
             end),
             Proto = ?H:get(Ctor, <<"prototype">>),
-            ?H:state_put(proto_crypto_cipher, Proto),
+            ?H:pt_put(proto_crypto_cipher, Proto),
             Proto;
         Cached ->
             Cached
@@ -648,7 +737,46 @@ cipher_do_update(State = #{is_aead := false, ctx := undefined, alg := Alg, key :
 cipher_do_update(State = #{is_aead := false, ctx := Ctx}, InBin) ->
     Out = crypto:crypto_update(Ctx, InBin),
     {Out, State};
-cipher_do_update(State = #{is_aead := true, alg := Alg, key := Key, iv := Iv, encrypt := Enc, ctr_ctx := CtrCtx0, aead_data := Acc}, InBin) ->
+cipher_do_update(State = #{is_aead := true, encrypt := true, alg := Alg, key := Key, iv := Iv, aad := Aad, tag_len := TagLen, aead_data := []}, InBin) when byte_size(Iv) =:= 12 ->
+    case ?H:nif_loaded() andalso is_aes_gcm(Alg) of
+        true ->
+            case tsbeam_nif:crypto_aes_gcm_enc(Key, Iv, InBin, Aad, TagLen) of
+                {ok, CtBin, TagBin} ->
+                    {CtBin, State#{aead_data => [InBin], tag => TagBin, gcm_single => true}};
+                {error, _} ->
+                    cipher_do_update_aead_stream(State, InBin)
+            end;
+        false ->
+            cipher_do_update_aead_stream(State, InBin)
+    end;
+cipher_do_update(State = #{is_aead := true, encrypt := false, alg := Alg, key := Key, iv := Iv, aad := Aad, tag := TagBin, aead_data := []}, InBin) when byte_size(Iv) =:= 12, is_binary(TagBin) ->
+    case ?H:nif_loaded() andalso is_aes_gcm(Alg) of
+        true ->
+            case tsbeam_nif:crypto_aes_gcm_dec(Key, Iv, InBin, Aad, TagBin, byte_size(TagBin)) of
+                {ok, PtBin} ->
+                    {PtBin, State#{aead_data => [InBin], gcm_auth_ok => true, gcm_single => true}};
+                {error, _} ->
+                    cipher_do_update_aead_stream(State, InBin)
+            end;
+        false ->
+            cipher_do_update_aead_stream(State, InBin)
+    end;
+cipher_do_update(State = #{is_aead := true, gcm_single := true, alg := Alg, key := Key, iv := Iv, encrypt := Enc, aead_data := [FirstBin]}, InBin) ->
+    %% Multi-chunk fallback after a fast single-chunk first update: advance CTR past FirstBin
+    NewAcc = [InBin, FirstBin],
+    case aead_stream_ctr_spec(Alg, Iv) of
+        {ok, CtrAlg, CtrIv} ->
+            CtrCtx = crypto:crypto_init(CtrAlg, Key, CtrIv, Enc),
+            _ = crypto:crypto_update(CtrCtx, FirstBin),
+            Out = crypto:crypto_update(CtrCtx, InBin),
+            {Out, State#{ctr_ctx => CtrCtx, aead_data => NewAcc, gcm_single => false, gcm_auth_ok => false, tag => case Enc of true -> undefined; false -> maps:get(tag, State) end}};
+        none ->
+            {<<>>, State#{aead_data => NewAcc, gcm_single => false, gcm_auth_ok => false}}
+    end;
+cipher_do_update(State = #{is_aead := true}, InBin) ->
+    cipher_do_update_aead_stream(State, InBin).
+
+cipher_do_update_aead_stream(State = #{alg := Alg, key := Key, iv := Iv, encrypt := Enc, ctr_ctx := CtrCtx0, aead_data := Acc}, InBin) ->
     NewAcc = [InBin | Acc],
     case aead_stream_ctr_spec(Alg, Iv) of
         {ok, CtrAlg, CtrIv} ->
@@ -684,6 +812,9 @@ cipher_do_final(State = #{is_aead := false, ctx := Ctx}) ->
           catch error:Reason -> ?H:throw_error(<<"Error">>, iolist_to_binary(io_lib:format("Cipher final error: ~p", [Reason])))
           end,
     {Out, State};
+cipher_do_final(State = #{is_aead := true, encrypt := true, gcm_single := true, tag := TagBin}) when is_binary(TagBin) ->
+    %% Single-pass AES-GCM encrypt already computed ciphertext + auth tag in update()!
+    {<<>>, State};
 cipher_do_final(State = #{is_aead := true, encrypt := true, alg := Alg, key := Key, iv := Iv, aad := Aad, tag_len := TagLen, aead_data := Acc, ctr_ctx := CtrCtx}) ->
     AllPlain = iolist_to_binary(lists:reverse(Acc)),
     {FullCt, Tag} = case ?H:nif_loaded() andalso is_aes_gcm(Alg) of
@@ -712,6 +843,9 @@ cipher_do_final(State = #{is_aead := true, encrypt := true, alg := Alg, key := K
             <<>>
     end,
     {Out, State#{tag => Tag}};
+cipher_do_final(State = #{is_aead := true, encrypt := false, gcm_single := true, gcm_auth_ok := true}) ->
+    %% Single-pass AES-GCM decrypt already authenticated + decrypted in update()!
+    {<<>>, State};
 cipher_do_final(State = #{is_aead := true, encrypt := false, alg := Alg, key := Key, iv := Iv, aad := Aad, tag := Tag, aead_data := Acc, ctr_ctx := CtrCtx}) ->
     case Tag of
         undefined ->

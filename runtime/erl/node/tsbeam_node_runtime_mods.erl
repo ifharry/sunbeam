@@ -2318,6 +2318,105 @@ sqlite_exports() ->
         ])}
     ]).
 
+sqlite_use_nif() ->
+    case ?H:pt_get(sqlite_nif_avail) of
+        true -> true;
+        false -> false;
+        undefined ->
+            Avail = case ?H:nif_loaded() of
+                true ->
+                    try tsbeam_nif:sqlite_available()
+                    catch _:_ -> false
+                    end;
+                false -> false
+            end,
+            ?H:pt_put(sqlite_nif_avail, Avail),
+            Avail
+    end.
+
+sqlite_stmt_proto() ->
+    case ?H:pt_get(proto_sqlite_stmt) of
+        undefined ->
+            Ctor = ?H:ctor(<<"StatementSync">>, fun(This, _Args) -> This end, undefined),
+            ?H:method(Ctor, <<"run">>, fun(Self, Args) ->
+                #{db := DbObj, stmt_ref := StmtRef} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                ensure_sqlite_open(DbObj),
+                Params = build_nif_sql_params(Args),
+                case tsbeam_nif:sqlite_run(StmtRef, Params) of
+                    {ok, Changes, LastId} ->
+                        ?H:new_obj([{<<"changes">>, Changes}, {<<"lastInsertRowid">>, LastId}]);
+                    {error, Msg} ->
+                        ?H:throw_error(<<"Error">>, Msg)
+                end
+            end),
+            ?H:method(Ctor, <<"get">>, fun(Self, Args) ->
+                #{db := DbObj, stmt_ref := StmtRef} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                ensure_sqlite_open(DbObj),
+                Params = build_nif_sql_params(Args),
+                case tsbeam_nif:sqlite_get(StmtRef, Params) of
+                    {ok, undefined} -> undefined;
+                    {ok, Pairs} -> row_to_js_obj(Pairs);
+                    {error, Msg} -> ?H:throw_error(<<"Error">>, Msg)
+                end
+            end),
+            ?H:method(Ctor, <<"all">>, fun(Self, Args) ->
+                #{db := DbObj, stmt_ref := StmtRef} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                ensure_sqlite_open(DbObj),
+                Params = build_nif_sql_params(Args),
+                case tsbeam_nif:sqlite_all(StmtRef, Params) of
+                    {ok, Rows} -> ?H:list_to_arr([row_to_js_obj(R) || R <- Rows]);
+                    {error, Msg} -> ?H:throw_error(<<"Error">>, Msg)
+                end
+            end),
+            ?H:method(Ctor, <<"iterate">>, fun(Self, Args) ->
+                #{db := DbObj, stmt_ref := StmtRef} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                ensure_sqlite_open(DbObj),
+                Params = build_nif_sql_params(Args),
+                case tsbeam_nif:sqlite_all(StmtRef, Params) of
+                    {ok, Rows} ->
+                        Items = [row_to_js_obj(R) || R <- Rows],
+                        StateRef = ?H:state_new(Items),
+                        Iter = ?H:new_obj(),
+                        ?H:set(Iter, <<"next">>, ?H:fn(fun(_, _) ->
+                            case ?H:state_get(StateRef, []) of
+                                [H | T] ->
+                                    ?H:state_put(StateRef, T),
+                                    ?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]);
+                                [] ->
+                                    ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}])
+                            end
+                        end, <<"next">>, 0)),
+                        ?H:set(Iter, ?SYM_ITERATOR, ?H:fn(fun(IterSelf, _) -> IterSelf end, <<"[Symbol.iterator]">>, 0)),
+                        Iter;
+                    {error, Msg} ->
+                        ?H:throw_error(<<"Error">>, Msg)
+                end
+            end),
+            ?H:class_getter(Ctor, <<"expandedSQL">>, fun(Self, _) ->
+                #{stmt_ref := StmtRef, sql := Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                case tsbeam_nif:sqlite_expanded_sql(StmtRef) of
+                    {ok, Exp} -> Exp;
+                    _ -> Sql
+                end
+            end),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            ?H:pt_put(proto_sqlite_stmt, Proto),
+            Proto;
+        Cached ->
+            Cached
+    end.
+
+build_nif_sql_params([]) ->
+    [];
+build_nif_sql_params([{ts_obj, _} = Obj]) ->
+    case ?H:is_buffer(Obj) of
+        true -> [js_val_to_sql(Obj)];
+        false ->
+            {named, [{K, js_val_to_sql(?H:get(Obj, K))} || K <- ?H:obj_keys(Obj)]}
+    end;
+build_nif_sql_params(Args) ->
+    [js_val_to_sql(A) || A <- Args].
+
 make_sqlite_db_ctor() ->
     Cls = ?H:ctor(<<"DatabaseSync">>, fun(This, Args) ->
         Loc = ?H:to_bin(?H:arg(Args, 0, <<":memory:">>)),
@@ -2326,9 +2425,15 @@ make_sqlite_db_ctor() ->
             false -> false;
             _ -> true
         end,
+        ReadOnly = case ?H:get(Opts, <<"readOnly">>) of
+            true -> true;
+            _ -> false
+        end,
         DbState = #{
             location => Loc,
+            read_only => ReadOnly,
             is_open => false,
+            nif_db => undefined,
             tables => #{},
             tx_backup => undefined
         },
@@ -2359,28 +2464,59 @@ make_sqlite_db_ctor() ->
 
     ?H:method(Cls, <<"close">>, fun(This, _) ->
         St = ?H:obj_state_get(sqlite_db, This),
-        sqlite_persist(St),
-        ?H:obj_state_put(sqlite_db, This, St#{is_open => false}),
+        case maps:get(nif_db, St, undefined) of
+            undefined ->
+                sqlite_persist(St),
+                ?H:obj_state_put(sqlite_db, This, St#{is_open => false});
+            DbRef ->
+                _ = tsbeam_nif:sqlite_close(DbRef),
+                ?H:obj_state_put(sqlite_db, This, St#{is_open => false, nif_db => undefined})
+        end,
         undefined
     end),
 
     ?H:method(Cls, <<"exec">>, fun(This, Args) ->
-        ensure_sqlite_open(This),
+        St = ensure_sqlite_open(This),
         Sql = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-        Stmts = split_sql_statements(Sql),
-        lists:foreach(fun(S) ->
-            case string:trim(S) of
-                <<>> -> ok;
-                Trimmed -> _ = sqlite_exec_one(This, Trimmed, [])
-            end
-        end, Stmts),
+        case maps:get(nif_db, St, undefined) of
+            undefined ->
+                Stmts = split_sql_statements(Sql),
+                lists:foreach(fun(S) ->
+                    case string:trim(S) of
+                        <<>> -> ok;
+                        Trimmed -> _ = sqlite_exec_one(This, Trimmed, [])
+                    end
+                end, Stmts);
+            DbRef ->
+                case tsbeam_nif:sqlite_exec(DbRef, Sql) of
+                    ok -> ok;
+                    {error, Msg} -> ?H:throw_error(<<"Error">>, Msg)
+                end
+        end,
         undefined
     end),
 
     ?H:method(Cls, <<"prepare">>, fun(This, Args) ->
-        ensure_sqlite_open(This),
+        St = ensure_sqlite_open(This),
         Sql = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-        make_sqlite_stmt(This, Sql)
+        case maps:get(nif_db, St, undefined) of
+            undefined ->
+                make_sqlite_stmt(This, Sql);
+            DbRef ->
+                case tsbeam_nif:sqlite_prepare(DbRef, Sql) of
+                    {ok, StmtRef} ->
+                        StmtObj = ?H:new_obj([{<<"sourceSQL">>, Sql}]),
+                        tsbeam_js:set_proto(StmtObj, sqlite_stmt_proto()),
+                        ?H:obj_state_put(sqlite_nif_stmt, StmtObj, #{
+                            db => This,
+                            stmt_ref => StmtRef,
+                            sql => Sql
+                        }),
+                        StmtObj;
+                    {error, Msg} ->
+                        ?H:throw_error(<<"Error">>, Msg)
+                end
+        end
     end),
 
     Cls.
@@ -2388,20 +2524,31 @@ make_sqlite_db_ctor() ->
 sqlite_open(DbObj) ->
     St = ?H:obj_state_get(sqlite_db, DbObj),
     Loc = maps:get(location, St),
-    Tables = case Loc of
-        <<":memory:">> -> maps:get(tables, St, #{});
-        _ ->
-            case file:read_file(Loc) of
-                {ok, Bin} ->
-                    try binary_to_term(Bin) of
-                        {tsbeam_sqlite_v1, T} when is_map(T) -> T;
-                        _ -> #{}
-                    catch _:_ -> #{}
-                    end;
-                {error, _} -> #{}
-            end
-    end,
-    ?H:obj_state_put(sqlite_db, DbObj, St#{is_open => true, tables => Tables}).
+    ReadOnly = maps:get(read_only, St, false),
+    case sqlite_use_nif() of
+        true ->
+            case tsbeam_nif:sqlite_open(Loc, ReadOnly) of
+                {ok, DbRef} ->
+                    ?H:obj_state_put(sqlite_db, DbObj, St#{is_open => true, nif_db => DbRef});
+                {error, Msg} ->
+                    ?H:throw_error(<<"Error">>, Msg)
+            end;
+        false ->
+            Tables = case Loc of
+                <<":memory:">> -> maps:get(tables, St, #{});
+                _ ->
+                    case file:read_file(Loc) of
+                        {ok, Bin} ->
+                            try binary_to_term(Bin) of
+                                {tsbeam_sqlite_v1, T} when is_map(T) -> T;
+                                _ -> #{}
+                            catch _:_ -> #{}
+                            end;
+                        {error, _} -> #{}
+                    end
+            end,
+            ?H:obj_state_put(sqlite_db, DbObj, St#{is_open => true, tables => Tables})
+    end.
 
 sqlite_persist(#{location := <<":memory:">>}) -> ok;
 sqlite_persist(#{location := Loc, tables := Tables}) ->
@@ -2410,7 +2557,7 @@ sqlite_persist(#{location := Loc, tables := Tables}) ->
 
 ensure_sqlite_open(DbObj) ->
     case ?H:obj_state_get(sqlite_db, DbObj) of
-        #{is_open := true} -> ok;
+        #{is_open := true} = St -> St;
         _ -> ?H:throw_error(<<"Error">>, <<"database is not open">>)
     end.
 

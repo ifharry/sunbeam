@@ -75,30 +75,29 @@ exports() ->
 %%====================================================================
 
 from_binary(Bin) when is_binary(Bin) ->
-    BufCtor = buffer_ctor(),
-    Buf = tsbeam_builtins:buf_new(Bin, node_buffer),
-    Proto = ?H:get(BufCtor, <<"prototype">>),
-    case ?H:is_nullish(Proto) of
-        false -> tsbeam_js:set_proto(Buf, Proto);
-        true -> ok
-    end,
-    ?H:obj_state_put(is_node_buffer, Buf, true),
-    Buf;
+    _ = buffer_proto(),
+    tsbeam_builtins:buf_new(Bin, node_buffer);
 from_binary(IoList) ->
     from_binary(iolist_to_binary(IoList)).
+
+buffer_proto() ->
+    case ?H:pt_get(proto_buffer) of
+        undefined ->
+            Ctor = buffer_ctor(),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            tsbeam_rt:put_state({proto, node_buffer}, Proto),
+            ?H:pt_put(proto_buffer, Proto),
+            Proto;
+        Cached ->
+            Cached
+    end.
 
 get_bytes(Bin) when is_binary(Bin) ->
     Bin;
 get_bytes({ts_otp_bin, Bin}) when is_binary(Bin) ->
     Bin;
 get_bytes({ts_buf, _} = Buf) ->
-    case ?H:obj_state_get(buf_slice_parent, Buf) of
-        {Parent, Off, Len} ->
-            PBin = get_bytes(Parent),
-            slice_bin(PBin, Off, Off + Len);
-        undefined ->
-            tsbeam_builtins:buf_bytes(Buf)
-    end;
+    tsbeam_builtins:buf_bytes(Buf);
 get_bytes({ts_typed_arr, _} = TA) ->
     tsbeam_builtins:buf_bytes(TA);
 get_bytes({ts_arr, _} = Arr) ->
@@ -138,15 +137,14 @@ set_bytes({ts_obj, _} = Obj, NewBin) when is_binary(NewBin) ->
 set_bytes(_, _) ->
     ok.
 
-is_buffer({ts_buf, _} = Buf) ->
-    case ?H:obj_state_get(is_node_buffer, Buf, undefined) of
-        true -> true;
-        false -> false;
-        undefined ->
-            %% Also recognize buffers created directly by tsbeam_builtins:buf_new(Bin, node_buffer)
-            BufCtor = buffer_ctor(),
-            Proto = ?H:get(BufCtor, <<"prototype">>),
-            tsbeam_js:get_proto(Buf) =:= Proto orelse ?H:get(Buf, <<"__isBuffer">>) =:= true
+is_buffer({ts_buf, Ref} = Buf) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{kind := node_buffer} -> true;
+        _ ->
+            case ?H:obj_state_get(is_node_buffer, Buf, false) of
+                true -> true;
+                false -> tsbeam_js:get_proto(Buf) =:= buffer_proto()
+            end
     end;
 is_buffer({ts_typed_arr, _} = TA) ->
     ?H:obj_state_get(is_node_buffer, TA, false) =:= true;
@@ -158,7 +156,7 @@ is_buffer(_) ->
 %%====================================================================
 
 buffer_ctor() ->
-    case ?H:state_get(ctor_buffer) of
+    case ?H:pt_get(ctor_buffer) of
         undefined ->
             Ctor = ?H:ctor(<<"Buffer">>, fun(_This, Args) ->
                 %% Legacy `new Buffer(...)` compatibility
@@ -173,7 +171,10 @@ buffer_ctor() ->
                         do_buffer_from(Args)
                 end
             end, undefined),
-            ?H:state_put(ctor_buffer, Ctor),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            tsbeam_rt:put_state({proto, node_buffer}, Proto),
+            ?H:pt_put(proto_buffer, Proto),
+            ?H:pt_put(ctor_buffer, Ctor),
             install_buffer_statics(Ctor),
             install_buffer_methods(Ctor),
             Ctor;
@@ -529,7 +530,7 @@ make_shared_slice_view(This, Start, SubLen) ->
 
 make_buf_view_on_ref(BRef, ByteOffset, Len) ->
     Ref = tsbeam_js:alloc_ref(),
-    Proto = ?H:get(buffer_ctor(), <<"prototype">>),
+    Proto = buffer_proto(),
     Entry = #{
         type => typed_arr,
         kind => uint8,
