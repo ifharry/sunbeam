@@ -8,7 +8,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 
 use crate::build::build_project;
-use crate::erl::{compile_runtime, escape_erlang_atom, find_otp_tool};
+use crate::erl::{
+    DEFAULT_ERL_VM_FLAGS, compile_runtime, escape_erlang_atom, find_otp_tool,
+};
 
 const TEST_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 const IGNORED_DIRS: &[&str] = &[
@@ -197,6 +199,7 @@ pub fn run_tests(
         let entry_atom = escape_erlang_atom(&built.project.entry_module);
         let output = Command::new(&erl)
             .arg("-noshell")
+            .args(DEFAULT_ERL_VM_FLAGS)
             .arg("-pa")
             .arg(&built.out_dir)
             .arg("-pa")

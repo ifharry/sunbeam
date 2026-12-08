@@ -218,7 +218,101 @@ pub fn compile_erl_files(
     Ok(outputs)
 }
 
-/// Compile the `tsbeam` Erlang runtime (`runtime/erl/core` and `runtime/erl/node`) into `out_rt_dir`.
+/// Standard high-throughput 16-core OTP 29 BEAM VM flags.
+pub const DEFAULT_ERL_VM_FLAGS: &[&str] = &["+P", "1048576", "+SDio", "32"];
+
+/// Return the newest modification time of any file matching `exts` (or exact filenames) in `dir`.
+fn newest_file_mtime(dir: &Path, exts: &[&str], exact_names: &[&str]) -> Option<SystemTime> {
+    let mut newest: Option<SystemTime> = None;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if exact_names.contains(&name) || exts.contains(&ext) {
+            if let Ok(mtime) = path.metadata().and_then(|m| m.modified()) {
+                newest = Some(match newest {
+                    Some(cur) if cur >= mtime => cur,
+                    _ => mtime,
+                });
+            }
+        }
+    }
+    newest
+}
+
+/// Incrementally build `runtime/nif/tsbeam_nif.so` (if `runtime/nif/` exists) and copy it into `out_rt_dir`.
+fn ensure_nif_built(rt_erl_dir: &Path, out_rt_dir: &Path) -> Result<Option<PathBuf>> {
+    let Some(nif_dir) = rt_erl_dir.parent().map(|p| p.join("nif")) else {
+        return Ok(None);
+    };
+    if !nif_dir.is_dir() {
+        return Ok(None);
+    }
+
+    std::fs::create_dir_all(out_rt_dir)?;
+    let out_so = out_rt_dir.join("tsbeam_nif.so");
+    let src_so = nif_dir.join("tsbeam_nif.so");
+    let build_script = nif_dir.join("build_nif.sh");
+    let newest_src = newest_file_mtime(&nif_dir, &["c", "h", "rs"], &["build_nif.sh", "Cargo.toml"]);
+
+    let src_so_stale = match (
+        newest_src,
+        std::fs::metadata(&src_so).and_then(|m| m.modified()).ok(),
+    ) {
+        (Some(st), Some(bt)) => st > bt,
+        (_, None) => true,
+        (None, Some(_)) => false,
+    };
+
+    if src_so_stale && build_script.is_file() {
+        let output = Command::new("bash")
+            .arg(&build_script)
+            .current_dir(&nif_dir)
+            .output()
+            .with_context(|| format!("failed to run {}", build_script.display()))?;
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "NIF build failed ({}):\n{}{}",
+                output.status,
+                stdout,
+                stderr
+            );
+        }
+    }
+
+    if src_so.is_file() {
+        let needs_copy = match (
+            std::fs::metadata(&src_so).and_then(|m| m.modified()).ok(),
+            std::fs::metadata(&out_so).and_then(|m| m.modified()).ok(),
+        ) {
+            (Some(st), Some(ot)) => st > ot,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if needs_copy {
+            std::fs::copy(&src_so, &out_so).with_context(|| {
+                format!(
+                    "failed to copy NIF {} -> {}",
+                    src_so.display(),
+                    out_so.display()
+                )
+            })?;
+        }
+    }
+
+    Ok(Some(nif_dir))
+}
+
+/// Compile the `tsbeam` Erlang runtime (`runtime/erl/core`, `runtime/erl/node`, and optional `runtime/nif`)
+/// into `out_rt_dir`.
 ///
 /// Acquires an exclusive advisory file lock on `<out_rt_dir>.lock` so concurrent `tsbeam run`
 /// invocations (e.g., two distributed Erlang nodes booting simultaneously) never race on `erlc`.
@@ -245,9 +339,19 @@ pub fn compile_runtime(out_rt_dir: &Path) -> Result<Vec<PathBuf>> {
 
     let mut sources = collect_erl_sources(&core_dir, false)?;
     sources.extend(collect_erl_sources(&node_dir, false)?);
+    let mut include_dirs = vec![rt_dir.clone(), core_dir, node_dir];
 
-    let include_dirs = vec![rt_dir.clone(), core_dir, node_dir];
-    let result = compile_erl_files(&sources, out_rt_dir, &include_dirs);
+    // Auto-build native NIF (`runtime/nif/tsbeam_nif.so` + `tsbeam_nif.erl`) if present
+    let nif_res = ensure_nif_built(&rt_dir, out_rt_dir);
+    let result = match nif_res {
+        Ok(Some(nif_dir)) => {
+            sources.extend(collect_erl_sources(&nif_dir, false)?);
+            include_dirs.push(nif_dir);
+            compile_erl_files(&sources, out_rt_dir, &include_dirs)
+        }
+        Ok(None) => compile_erl_files(&sources, out_rt_dir, &include_dirs),
+        Err(e) => Err(e),
+    };
     let _ = lock_file.unlock();
     result
 }
@@ -292,6 +396,7 @@ pub fn run_beam_entry(
     let erl = find_otp_tool("erl")?;
     let mut cmd = Command::new(&erl);
     cmd.arg("-noshell");
+    cmd.args(DEFAULT_ERL_VM_FLAGS);
 
     if let Some(sname) = &erl_opts.sname {
         cmd.arg("-sname").arg(sname);

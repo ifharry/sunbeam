@@ -228,7 +228,7 @@ pub fn build_project(
             .unwrap_or_default();
         let entry_atom = escape_erlang_atom(&project.entry_module);
         let launcher = format!(
-            "#!/usr/bin/env bash\nset -euo pipefail\nDIR=\"$(cd \"$(dirname \"${{BASH_SOURCE[0]}}\")\" && pwd)\"\nexec erl -noshell -pa \"$DIR\" {rt_pa}-eval \"tsbeam_rt:run_entry({entry_atom})\" -extra \"{}\" \"$@\"\n",
+            "#!/usr/bin/env bash\nset -euo pipefail\nDIR=\"$(cd \"$(dirname \"${{BASH_SOURCE[0]}}\")\" && pwd)\"\nexec erl -noshell +P 1048576 +SDio 32 -pa \"$DIR\" {rt_pa}-eval \"tsbeam_rt:run_entry({entry_atom})\" -extra \"{}\" \"$@\"\n",
             entry_file.display()
         );
         let launcher_path = out_dir.join("run.sh");
