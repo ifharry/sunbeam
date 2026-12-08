@@ -2234,20 +2234,38 @@ is_array_index(<<C, _/binary>> = Bin) when C >= $1, C =< $9, byte_size(Bin) =< 1
 is_array_index(_) ->
     false.
 
-%% UTF-16 length (matches JS String.prototype.length!)
+%% UTF-16 length (matches JS String.prototype.length, including WTF-8 lone surrogates!)
 string_utf16_len(Bin) ->
-    Utf16 = unicode:characters_to_binary(Bin, utf8, utf16),
-    byte_size(Utf16) div 2.
+    byte_size(wtf8_to_utf16(Bin)) div 2.
 
 string_char_at(Bin, Idx) ->
-    Utf16 = unicode:characters_to_binary(Bin, utf8, utf16),
+    Utf16 = wtf8_to_utf16(Bin),
     Len = byte_size(Utf16) div 2,
     if
         Idx < 0 orelse Idx >= Len -> undefined;
         true ->
             <<_:Idx/unit:16, CodeUnit:16/big-unsigned-integer, _/binary>> = Utf16,
-            case unicode:characters_to_binary(<<CodeUnit:16/big>>, utf16, utf8) of
-                Res when is_binary(Res) -> Res;
-                _ -> <<>>
-            end
+            utf16_unit_to_wtf8(CodeUnit)
     end.
+
+wtf8_to_utf16(Bin) ->
+    case unicode:characters_to_binary(Bin, utf8, utf16) of
+        Res when is_binary(Res) -> Res;
+        _ -> wtf8_to_utf16_slow(Bin, [])
+    end.
+
+wtf8_to_utf16_slow(<<>>, Acc) ->
+    iolist_to_binary(lists:reverse(Acc));
+wtf8_to_utf16_slow(<<16#ED, B2, B3, Rest/binary>>, Acc) when B2 >= 16#A0, B2 =< 16#BF, B3 >= 16#80, B3 =< 16#BF ->
+    U = 16#D800 + ((B2 - 16#A0) bsl 6) + (B3 - 16#80),
+    wtf8_to_utf16_slow(Rest, [<<U:16/big>> | Acc]);
+wtf8_to_utf16_slow(<<CP/utf8, Rest/binary>>, Acc) ->
+    Encoded = unicode:characters_to_binary([CP], utf8, utf16),
+    wtf8_to_utf16_slow(Rest, [Encoded | Acc]);
+wtf8_to_utf16_slow(<<B, Rest/binary>>, Acc) ->
+    wtf8_to_utf16_slow(Rest, [<<B:16/big>> | Acc]).
+
+utf16_unit_to_wtf8(U) when U >= 16#D800, U =< 16#DFFF ->
+    <<16#ED, (16#A0 + ((U - 16#D800) bsr 6)), (16#80 + (U band 16#3F))>>;
+utf16_unit_to_wtf8(U) ->
+    <<U/utf8>>.

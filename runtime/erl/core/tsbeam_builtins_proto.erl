@@ -328,6 +328,19 @@ object_to_string(Obj) ->
                 {ts_obj, Ref} ->
                     case tsbeam_js:get_heap(Ref) of
                         #{is_arguments := true} -> <<"Arguments">>;
+                        #{primitive_value := PV} ->
+                            if
+                                is_boolean(PV) -> <<"Boolean">>;
+                                is_number(PV) -> <<"Number">>;
+                                is_binary(PV) -> <<"String">>;
+                                true ->
+                                    case PV of
+                                        {ts_num, _} -> <<"Number">>;
+                                        {ts_sym, _, _} -> <<"Symbol">>;
+                                        {ts_bigint, _} -> <<"BigInt">>;
+                                        _ -> <<"Object">>
+                                    end
+                            end;
                         _ -> <<"Object">>
                     end;
                 _ -> <<"Object">>
@@ -350,7 +363,101 @@ require_obj_coercible(null) ->
     tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot convert undefined or null to object">>));
 require_obj_coercible(V) -> V.
 
-box_primitive(V) -> tsbeam_js:new_object([{<<"value">>, V}]).
+box_primitive(B) when is_boolean(B) ->
+    {ts_obj, Ref} = Obj = tsbeam_js:new_object_with_proto(tsbeam_rt:get_state({proto, boolean}, null)),
+    Entry = tsbeam_js:get_heap(Ref),
+    tsbeam_js:put_heap(Ref, Entry#{primitive_value => B}),
+    Obj;
+box_primitive(N) when is_integer(N); is_float(N) ->
+    {ts_obj, Ref} = Obj = tsbeam_js:new_object_with_proto(tsbeam_rt:get_state({proto, number}, null)),
+    Entry = tsbeam_js:get_heap(Ref),
+    tsbeam_js:put_heap(Ref, Entry#{primitive_value => N}),
+    Obj;
+box_primitive({ts_num, _} = N) ->
+    {ts_obj, Ref} = Obj = tsbeam_js:new_object_with_proto(tsbeam_rt:get_state({proto, number}, null)),
+    Entry = tsbeam_js:get_heap(Ref),
+    tsbeam_js:put_heap(Ref, Entry#{primitive_value => N}),
+    Obj;
+box_primitive(S) when is_binary(S) ->
+    Obj = tsbeam_js:new_object_with_proto(tsbeam_rt:get_state({proto, string}, null)),
+    init_boxed_string(Obj, S);
+box_primitive({ts_sym, _, _} = Sym) ->
+    {ts_obj, Ref} = Obj = tsbeam_js:new_object_with_proto(tsbeam_rt:get_state({proto, symbol}, null)),
+    Entry = tsbeam_js:get_heap(Ref),
+    tsbeam_js:put_heap(Ref, Entry#{primitive_value => Sym}),
+    Obj;
+box_primitive({ts_bigint, _} = BI) ->
+    {ts_obj, Ref} = Obj = tsbeam_js:new_object_with_proto(tsbeam_rt:get_state({proto, bigint}, null)),
+    Entry = tsbeam_js:get_heap(Ref),
+    tsbeam_js:put_heap(Ref, Entry#{primitive_value => BI}),
+    Obj;
+box_primitive(V) ->
+    tsbeam_js:new_object([{<<"value">>, V}]).
+
+init_boxed_string({ts_obj, Ref} = Obj, S) ->
+    Entry = tsbeam_js:get_heap(Ref),
+    tsbeam_js:put_heap(Ref, Entry#{primitive_value => S}),
+    Len = utf16_len(S),
+    lists:foreach(
+        fun(I) ->
+            Ch = utf16_slice(S, I, I + 1),
+            tsbeam_js:define_property(Obj, integer_to_binary(I), #{
+                value => Ch, writable => false, enumerable => true, configurable => false
+            })
+        end,
+        lists:seq(0, Len - 1)
+    ),
+    tsbeam_js:define_property(Obj, <<"length">>, #{
+        value => Len, writable => false, enumerable => false, configurable => false
+    }),
+    Obj.
+
+unbox_string(S) when is_binary(S) -> S;
+unbox_string({ts_obj, Ref}) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{primitive_value := S} when is_binary(S) -> S;
+        _ -> tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"String.prototype method called on incompatible receiver">>))
+    end;
+unbox_string(_) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"String.prototype method called on incompatible receiver">>)).
+
+unbox_number(N) when is_integer(N); is_float(N) -> N;
+unbox_number({ts_num, _} = N) -> N;
+unbox_number({ts_obj, Ref}) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{primitive_value := N} when is_integer(N); is_float(N) -> N;
+        #{primitive_value := {ts_num, _} = N} -> N;
+        _ -> tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Number.prototype method called on incompatible receiver">>))
+    end;
+unbox_number(_) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Number.prototype method called on incompatible receiver">>)).
+
+unbox_boolean(B) when is_boolean(B) -> B;
+unbox_boolean({ts_obj, Ref}) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{primitive_value := B} when is_boolean(B) -> B;
+        _ -> tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Boolean.prototype method called on incompatible receiver">>))
+    end;
+unbox_boolean(_) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Boolean.prototype method called on incompatible receiver">>)).
+
+unbox_symbol({ts_sym, _, _} = S) -> S;
+unbox_symbol({ts_obj, Ref}) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{primitive_value := {ts_sym, _, _} = S} -> S;
+        _ -> tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Symbol.prototype method called on incompatible receiver">>))
+    end;
+unbox_symbol(_) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Symbol.prototype method called on incompatible receiver">>)).
+
+unbox_bigint({ts_bigint, _} = BI) -> BI;
+unbox_bigint({ts_obj, Ref}) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{primitive_value := {ts_bigint, _} = BI} -> BI;
+        _ -> tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"BigInt.prototype method called on incompatible receiver">>))
+    end;
+unbox_bigint(_) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"BigInt.prototype method called on incompatible receiver">>)).
 
 %%====================================================================
 %% Function
@@ -999,12 +1106,24 @@ drop_n(N, [_ | T]) -> drop_n(N - 1, T).
 %%====================================================================
 
 install_string(GlobalObj, StrProto) ->
-    StrCtor = tsbeam_rt:make_native_ctor(fun(_This, Args) ->
-        case Args of
+    StrCtor = tsbeam_rt:make_native_ctor(fun(This, Args) ->
+        Str = case Args of
             [] -> <<>>;
-            [{ts_sym, _, undefined}] -> <<"Symbol()">>;
-            [{ts_sym, _, Desc}] -> <<"Symbol(", Desc/binary, ")">>;
+            [{ts_sym, _, undefined}] ->
+                case tsbeam_rt:new_target() of
+                    undefined -> <<"Symbol()">>;
+                    _ -> tsbeam_js:to_string(arg(Args, 0))
+                end;
+            [{ts_sym, _, Desc}] ->
+                case tsbeam_rt:new_target() of
+                    undefined -> <<"Symbol(", Desc/binary, ")">>;
+                    _ -> tsbeam_js:to_string(arg(Args, 0))
+                end;
             [V | _] -> tsbeam_js:to_string(V)
+        end,
+        case tsbeam_rt:new_target() of
+            undefined -> Str;
+            _ -> init_boxed_string(This, Str)
         end
     end, <<"String">>, 1),
     def_const(StrCtor, <<"prototype">>, StrProto),
@@ -1013,11 +1132,8 @@ install_string(GlobalObj, StrProto) ->
 
     %% Static methods
     def_fn(StrCtor, <<"fromCharCode">>, 1, fun(_, Args) ->
-        Units = << <<(tsbeam_js:to_uint32(A) band 16#FFFF):16/big>> || A <- Args >>,
-        case unicode:characters_to_binary(Units, utf16, utf8) of
-            B when is_binary(B) -> B;
-            _ -> <<>>
-        end
+        Units = [tsbeam_js:to_uint32(A) band 16#FFFF || A <- Args],
+        encode_utf16_units_wtf8(Units, [])
     end),
     def_fn(StrCtor, <<"fromCodePoint">>, 1, fun(_, Args) ->
         CPs = lists:map(
@@ -1042,8 +1158,8 @@ install_string(GlobalObj, StrProto) ->
     end),
 
     %% Prototype methods
-    def_fn(StrProto, <<"toString">>, 0, fun(This, _) -> tsbeam_js:to_string(This) end),
-    def_fn(StrProto, <<"valueOf">>, 0, fun(This, _) -> tsbeam_js:to_string(This) end),
+    def_fn(StrProto, <<"toString">>, 0, fun(This, _) -> unbox_string(This) end),
+    def_fn(StrProto, <<"valueOf">>, 0, fun(This, _) -> unbox_string(This) end),
     def_fn(StrProto, <<"charAt">>, 1, fun(This, Args) ->
         S = tsbeam_js:to_string(This),
         Idx = trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
@@ -1052,7 +1168,7 @@ install_string(GlobalObj, StrProto) ->
     def_fn(StrProto, <<"charCodeAt">>, 1, fun(This, Args) ->
         S = tsbeam_js:to_string(This),
         Idx = trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
-        U16 = unicode:characters_to_binary(S, utf8, utf16),
+        U16 = wtf8_to_utf16(S),
         Len = byte_size(U16) div 2,
         if Idx < 0 orelse Idx >= Len -> {ts_num, nan};
            true ->
@@ -1063,14 +1179,19 @@ install_string(GlobalObj, StrProto) ->
     def_fn(StrProto, <<"codePointAt">>, 1, fun(This, Args) ->
         S = tsbeam_js:to_string(This),
         Idx = trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
-        U16 = unicode:characters_to_binary(S, utf8, utf16),
+        U16 = wtf8_to_utf16(S),
         Len = byte_size(U16) div 2,
         if Idx < 0 orelse Idx >= Len -> undefined;
            true ->
-               <<_:Idx/unit:16, Rest/binary>> = U16,
-               case unicode:characters_to_list(Rest, utf16) of
-                   [CP | _] -> CP;
-                   _ -> undefined
+               <<_:Idx/unit:16, CU:16/big-unsigned-integer, Rest/binary>> = U16,
+               case CU >= 16#D800 andalso CU =< 16#DBFF of
+                   true ->
+                       case Rest of
+                           <<Lo:16/big-unsigned-integer, _/binary>> when Lo >= 16#DC00, Lo =< 16#DFFF ->
+                               16#10000 + ((CU - 16#D800) bsl 10) + (Lo - 16#DC00);
+                           _ -> CU
+                       end;
+                   false -> CU
                end
         end
     end),
@@ -1257,20 +1378,47 @@ string_raw_join([R | Rs], [], Acc) -> string_raw_join(Rs, [], [tsbeam_js:to_stri
 string_raw_join([R | Rs], [Sub | Subs], Acc) ->
     string_raw_join(Rs, Subs, [tsbeam_js:to_string(Sub), tsbeam_js:to_string(R) | Acc]).
 
+encode_utf16_units_wtf8([], Acc) ->
+    iolist_to_binary(lists:reverse(Acc));
+encode_utf16_units_wtf8([Hi, Lo | Rest], Acc) when Hi >= 16#D800, Hi =< 16#DBFF, Lo >= 16#DC00, Lo =< 16#DFFF ->
+    CP = 16#10000 + ((Hi - 16#D800) bsl 10) + (Lo - 16#DC00),
+    encode_utf16_units_wtf8(Rest, [<<CP/utf8>> | Acc]);
+encode_utf16_units_wtf8([U | Rest], Acc) when U >= 16#D800, U =< 16#DFFF ->
+    B2 = 16#A0 + ((U - 16#D800) bsr 6),
+    B3 = 16#80 + (U band 16#3F),
+    encode_utf16_units_wtf8(Rest, [<<16#ED, B2, B3>> | Acc]);
+encode_utf16_units_wtf8([U | Rest], Acc) ->
+    encode_utf16_units_wtf8(Rest, [<<U/utf8>> | Acc]).
+
+wtf8_to_utf16(Bin) ->
+    case unicode:characters_to_binary(Bin, utf8, utf16) of
+        Res when is_binary(Res) -> Res;
+        _ -> wtf8_to_utf16_slow(Bin, [])
+    end.
+
+wtf8_to_utf16_slow(<<>>, Acc) ->
+    iolist_to_binary(lists:reverse(Acc));
+wtf8_to_utf16_slow(<<16#ED, B2, B3, Rest/binary>>, Acc) when B2 >= 16#A0, B2 =< 16#BF, B3 >= 16#80, B3 =< 16#BF ->
+    U = 16#D800 + ((B2 - 16#A0) bsl 6) + (B3 - 16#80),
+    wtf8_to_utf16_slow(Rest, [<<U:16/big>> | Acc]);
+wtf8_to_utf16_slow(<<CP/utf8, Rest/binary>>, Acc) ->
+    Encoded = unicode:characters_to_binary([CP], utf8, utf16),
+    wtf8_to_utf16_slow(Rest, [Encoded | Acc]);
+wtf8_to_utf16_slow(<<B, Rest/binary>>, Acc) ->
+    wtf8_to_utf16_slow(Rest, [<<B:16/big>> | Acc]).
+
 utf16_len(Bin) ->
-    byte_size(unicode:characters_to_binary(Bin, utf8, utf16)) div 2.
+    byte_size(wtf8_to_utf16(Bin)) div 2.
 
 utf16_slice(Bin, Start, End) ->
-    U16 = unicode:characters_to_binary(Bin, utf8, utf16),
+    U16 = wtf8_to_utf16(Bin),
     Len = byte_size(U16) div 2,
     S = max(0, min(Len, Start)),
     E = max(S, min(Len, End)),
     Count = E - S,
     Slice16 = binary:part(U16, S * 2, Count * 2),
-    case unicode:characters_to_binary(Slice16, utf16, utf8) of
-        Res when is_binary(Res) -> Res;
-        _ -> <<>>
-    end.
+    Units = [U || <<U:16/big-unsigned-integer>> <= Slice16],
+    encode_utf16_units_wtf8(Units, []).
 
 str_pad(S, TargetLenArg, PadArg, Side) ->
     TargetLen = trunc(tsbeam_js:to_number_raw(TargetLenArg)),
@@ -1297,8 +1445,8 @@ str_pad(S, TargetLenArg, PadArg, Side) ->
 str_index_of(S, <<>>, From) ->
     min(From, utf16_len(S));
 str_index_of(S, Needle, From) ->
-    U16S = unicode:characters_to_binary(S, utf8, utf16),
-    U16N = unicode:characters_to_binary(Needle, utf8, utf16),
+    U16S = wtf8_to_utf16(S),
+    U16N = wtf8_to_utf16(Needle),
     Len = byte_size(U16S) div 2,
     if From > Len -> -1;
        true ->
@@ -1320,8 +1468,8 @@ find_u16_aligned(U16S, U16N, ByteOff) ->
 str_last_index_of(S, <<>>, From) ->
     min(From, utf16_len(S));
 str_last_index_of(S, Needle, From) ->
-    U16S = unicode:characters_to_binary(S, utf8, utf16),
-    U16N = unicode:characters_to_binary(Needle, utf8, utf16),
+    U16S = wtf8_to_utf16(S),
+    U16N = wtf8_to_utf16(Needle),
     Matches = [Pos div 2 || {Pos, _} <- binary:matches(U16S, U16N), (Pos rem 2) =:= 0, (Pos div 2) =< From],
     case Matches of
         [] -> -1;
@@ -1353,11 +1501,19 @@ str_split(S, SepVal, Limit) ->
 %%====================================================================
 
 install_number(GlobalObj, NumProto) ->
-    NumCtor = tsbeam_rt:make_native_ctor(fun(_This, Args) ->
-        case Args of
+    NumCtor = tsbeam_rt:make_native_ctor(fun(This, Args) ->
+        Num = case Args of
             [] -> 0;
             [{ts_bigint, I} | _] -> I;
             [V | _] -> tsbeam_js:to_number(V)
+        end,
+        case tsbeam_rt:new_target() of
+            undefined -> Num;
+            _ ->
+                {ts_obj, Ref} = This,
+                Entry = tsbeam_js:get_heap(Ref),
+                tsbeam_js:put_heap(Ref, Entry#{primitive_value => Num}),
+                This
         end
     end, <<"Number">>, 1),
     def_const(NumCtor, <<"prototype">>, NumProto),
@@ -1402,8 +1558,9 @@ install_number(GlobalObj, NumProto) ->
     end),
 
     %% Prototype methods
-    def_fn(NumProto, <<"valueOf">>, 0, fun(This, _) -> This end),
+    def_fn(NumProto, <<"valueOf">>, 0, fun(This, _) -> unbox_number(This) end),
     def_fn(NumProto, <<"toString">>, 1, fun(This, Args) ->
+        N = unbox_number(This),
         Radix = case arg(Args, 0) of
             undefined -> 10;
             R -> trunc(tsbeam_js:to_number_raw(R))
@@ -1411,40 +1568,43 @@ install_number(GlobalObj, NumProto) ->
         if Radix < 2 orelse Radix > 36 ->
             tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"toString() radix argument must be between 2 and 36">>));
            true ->
-               num_to_radix(This, Radix)
+               num_to_radix(N, Radix)
         end
     end),
-    def_fn(NumProto, <<"toLocaleString">>, 0, fun(This, _) -> tsbeam_js:format_number(This) end),
+    def_fn(NumProto, <<"toLocaleString">>, 0, fun(This, _) -> tsbeam_js:format_number(unbox_number(This)) end),
     def_fn(NumProto, <<"toFixed">>, 1, fun(This, Args) ->
+        Num = unbox_number(This),
         Digits = trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
         if Digits < 0 orelse Digits > 100 ->
             tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"toFixed() digits argument must be between 0 and 100">>));
            true ->
-               case This of
-                   {ts_num, _} -> tsbeam_js:format_number(This);
+               case Num of
+                   {ts_num, _} -> tsbeam_js:format_number(Num);
                    N when is_number(N) ->
                        float_to_binary(float(N), [{decimals, Digits}])
                end
         end
     end),
     def_fn(NumProto, <<"toPrecision">>, 1, fun(This, Args) ->
+        Num = unbox_number(This),
         case arg(Args, 0) of
-            undefined -> tsbeam_js:format_number(This);
+            undefined -> tsbeam_js:format_number(Num);
             PArg ->
                 P = trunc(tsbeam_js:to_number_raw(PArg)),
                 if P < 1 orelse P > 100 ->
                     tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"toPrecision() argument must be between 1 and 100">>));
                    true ->
-                       case This of
-                           {ts_num, _} -> tsbeam_js:format_number(This);
+                       case Num of
+                           {ts_num, _} -> tsbeam_js:format_number(Num);
                            N -> iolist_to_binary(io_lib:format("~.*g", [P, float(N)]))
                        end
                 end
         end
     end),
     def_fn(NumProto, <<"toExponential">>, 1, fun(This, Args) ->
-        case This of
-            {ts_num, _} -> tsbeam_js:format_number(This);
+        Num = unbox_number(This),
+        case Num of
+            {ts_num, _} -> tsbeam_js:format_number(Num);
             N ->
                 case arg(Args, 0) of
                     undefined -> iolist_to_binary(io_lib:format("~e", [float(N)]));
@@ -1488,15 +1648,23 @@ frac_to_radix(F, Radix, N, Acc) ->
 %%====================================================================
 
 install_boolean(GlobalObj, BoolProto) ->
-    BoolCtor = tsbeam_rt:make_native_ctor(fun(_This, Args) ->
-        tsbeam_js:to_bool(arg(Args, 0))
+    BoolCtor = tsbeam_rt:make_native_ctor(fun(This, Args) ->
+        B = tsbeam_js:to_bool(arg(Args, 0)),
+        case tsbeam_rt:new_target() of
+            undefined -> B;
+            _ ->
+                {ts_obj, Ref} = This,
+                Entry = tsbeam_js:get_heap(Ref),
+                tsbeam_js:put_heap(Ref, Entry#{primitive_value => B}),
+                This
+        end
     end, <<"Boolean">>, 1),
     def_const(BoolCtor, <<"prototype">>, BoolProto),
     def_prop(BoolProto, <<"constructor">>, BoolCtor),
     tsbeam_rt:put_state({ctor, boolean}, BoolCtor),
 
-    def_fn(BoolProto, <<"toString">>, 0, fun(This, _) -> tsbeam_js:to_string(This) end),
-    def_fn(BoolProto, <<"valueOf">>, 0, fun(This, _) -> This end),
+    def_fn(BoolProto, <<"toString">>, 0, fun(This, _) -> tsbeam_js:to_string(unbox_boolean(This)) end),
+    def_fn(BoolProto, <<"valueOf">>, 0, fun(This, _) -> unbox_boolean(This) end),
 
     def_prop(GlobalObj, <<"Boolean">>, BoolCtor),
     ok.
@@ -1553,12 +1721,13 @@ install_symbol(GlobalObj, SymProto) ->
         end
     end),
 
-    def_fn(SymProto, <<"toString">>, 0, fun
-        ({ts_sym, _, undefined}, _) -> <<"Symbol()">>;
-        ({ts_sym, _, Desc}, _) -> <<"Symbol(", Desc/binary, ")">>;
-        (_, _) -> tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Symbol.prototype.toString requires a Symbol">>))
+    def_fn(SymProto, <<"toString">>, 0, fun(This, _) ->
+        case unbox_symbol(This) of
+            {ts_sym, _, undefined} -> <<"Symbol()">>;
+            {ts_sym, _, Desc} -> <<"Symbol(", Desc/binary, ")">>
+        end
     end),
-    def_fn(SymProto, <<"valueOf">>, 0, fun(This, _) -> This end),
+    def_fn(SymProto, <<"valueOf">>, 0, fun(This, _) -> unbox_symbol(This) end),
 
     def_prop(GlobalObj, <<"Symbol">>, SymCtor),
     ok.
@@ -1595,15 +1764,19 @@ install_bigint(GlobalObj, BigIntProto) ->
         {ts_bigint, Val band Mask}
     end),
 
-    def_fn(BigIntProto, <<"toString">>, 1, fun({ts_bigint, I}, Args) ->
+    def_fn(BigIntProto, <<"toString">>, 1, fun(This, Args) ->
+        {ts_bigint, I} = unbox_bigint(This),
         Radix = case arg(Args, 0) of
             undefined -> 10;
             R -> trunc(tsbeam_js:to_number_raw(R))
         end,
         string:lowercase(integer_to_binary(I, Radix))
     end),
-    def_fn(BigIntProto, <<"valueOf">>, 0, fun(This, _) -> This end),
-    def_fn(BigIntProto, <<"toLocaleString">>, 0, fun({ts_bigint, I}, _) -> integer_to_binary(I) end),
+    def_fn(BigIntProto, <<"valueOf">>, 0, fun(This, _) -> unbox_bigint(This) end),
+    def_fn(BigIntProto, <<"toLocaleString">>, 0, fun(This, _) ->
+        {ts_bigint, I} = unbox_bigint(This),
+        integer_to_binary(I)
+    end),
 
     def_prop(GlobalObj, <<"BigInt">>, BigIntCtor),
     ok.

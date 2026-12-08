@@ -684,7 +684,34 @@ express_js_semantics_test() ->
     ?assertEqual(false, tsbeam_rt:call_method(ReEmpty, <<"test">>, [<<"a">>])),
     ReNamed = tsbeam_js:new_regexp(<<"^/items/(?<id>\\d+)$">>, <<>>),
     M = tsbeam_rt:call_method(ReNamed, <<"exec">>, [<<"/items/42">>]),
-    ?assertEqual(<<"42">>, tsbeam_js:get_prop(tsbeam_js:get_prop(M, <<"groups">>), <<"id">>)).
+    ?assertEqual(<<"42">>, tsbeam_js:get_prop(tsbeam_js:get_prop(M, <<"groups">>), <<"id">>)),
+
+    %% WTF-8 lone surrogates in String.fromCharCode + charCodeAt + length
+    StrCtor = tsbeam_rt:get_global(<<"String">>),
+    LoneSurr = tsbeam_rt:call_method(StrCtor, <<"fromCharCode">>, [16#D801]),
+    ?assertEqual(<<16#ED, 16#A0, 16#81>>, LoneSurr),
+    ?assertEqual(1, tsbeam_js:get_prop(LoneSurr, <<"length">>)),
+    ?assertEqual(16#D801, tsbeam_rt:call_method(LoneSurr, <<"charCodeAt">>, [0])),
+
+    %% Boxed primitives preserve internal primitive_value & prototypes
+    BoolCtor = tsbeam_rt:get_global(<<"Boolean">>),
+    NumCtor = tsbeam_rt:get_global(<<"Number">>),
+    ObjCtor = tsbeam_rt:get_global(<<"Object">>),
+    BB = tsbeam_rt:construct(BoolCtor, [true]),
+    BN = tsbeam_rt:construct(NumCtor, [42]),
+    BS = tsbeam_rt:construct(StrCtor, [<<"hi">>]),
+    BSym = tsbeam_rt:call(ObjCtor, undefined, [{ts_sym, 1, <<"s">>}]),
+    ?assertEqual(true, tsbeam_rt:call_method(BB, <<"valueOf">>, [])),
+    ?assertEqual(42, tsbeam_rt:call_method(BN, <<"valueOf">>, [])),
+    ?assertEqual(<<"hi">>, tsbeam_rt:call_method(BS, <<"valueOf">>, [])),
+    ?assertEqual(<<"h">>, tsbeam_js:get_prop(BS, 0)),
+    ?assertEqual(2, tsbeam_js:get_prop(BS, <<"length">>)),
+    ?assertEqual(<<"[object Boolean]">>, tsbeam_rt:call(ToStr, BB, [])),
+    ?assertEqual(<<"[object Symbol]">>, tsbeam_rt:call(ToStr, BSym, [])),
+    %% Even after Object.setPrototypeOf(BB, String.prototype), primitive_value stays Boolean!
+    tsbeam_js:set_proto(BB, tsbeam_js:get_prop(StrCtor, <<"prototype">>)),
+    ?assertEqual(<<"[object Boolean]">>, tsbeam_rt:call(ToStr, BB, [])),
+    #{primitive_value := true} = tsbeam_js:get_heap(element(2, BB)).
 
 %%====================================================================
 %% 13. CJS Module Lifecycle & json_parse/1
