@@ -273,7 +273,13 @@ exports() ->
                     run_cb_void(fun() -> do_close(?H:arg(Args, 0)) end, Cb)
                 end, <<"close">>, 2)},
 
-                %% Streams & Watchers
+                %% Streams, Classes & Watchers
+                {<<"ReadStream">>, read_stream_ctor()},
+                {<<"FileReadStream">>, read_stream_ctor()},
+                {<<"WriteStream">>, write_stream_ctor()},
+                {<<"FileWriteStream">>, write_stream_ctor()},
+                {<<"Stats">>, stats_ctor()},
+                {<<"Dirent">>, dirent_ctor()},
                 {<<"createReadStream">>, ?H:fn(fun(_, A) ->
                     do_create_read_stream(?H:arg(A, 0), ?H:arg(A, 1))
                 end, <<"createReadStream">>, 2)},
@@ -1417,6 +1423,66 @@ flag_to_file_modes(FlagVal, Default) ->
 %% Streams: createReadStream / createWriteStream
 %%====================================================================
 
+read_stream_ctor() ->
+    case ?H:state_get(ctor_fs_read_stream) of
+        undefined ->
+            Ctor = ?H:ctor(<<"ReadStream">>, fun(_This, Args) ->
+                do_create_read_stream(?H:arg(Args, 0), ?H:arg(Args, 1))
+            end, ?ST:readable_ctor()),
+            ?H:method(Ctor, <<"close">>, fun(This, Args) ->
+                Cb = ?H:arg(Args, 0),
+                ?H:call_method(This, <<"destroy">>, []),
+                case ?H:is_callable(Cb) of
+                    true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                    false -> ok
+                end,
+                undefined
+            end),
+            ?H:state_put(ctor_fs_read_stream, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+write_stream_ctor() ->
+    case ?H:state_get(ctor_fs_write_stream) of
+        undefined ->
+            Ctor = ?H:ctor(<<"WriteStream">>, fun(_This, Args) ->
+                do_create_write_stream(?H:arg(Args, 0), ?H:arg(Args, 1))
+            end, ?ST:writable_ctor()),
+            ?H:method(Ctor, <<"close">>, fun(This, Args) ->
+                Cb = ?H:arg(Args, 0),
+                ?H:call_method(This, <<"destroy">>, []),
+                case ?H:is_callable(Cb) of
+                    true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                    false -> ok
+                end,
+                undefined
+            end),
+            ?H:state_put(ctor_fs_write_stream, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+stats_ctor() ->
+    case ?H:state_get(ctor_fs_stats) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Stats">>, fun(This, _Args) -> This end, undefined),
+            ?H:state_put(ctor_fs_stats, Ctor),
+            Ctor;
+        Cached -> Cached
+    end.
+
+dirent_ctor() ->
+    case ?H:state_get(ctor_fs_dirent) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Dirent">>, fun(This, _Args) -> This end, undefined),
+            ?H:state_put(ctor_fs_dirent, Ctor),
+            Ctor;
+        Cached -> Cached
+    end.
+
 do_create_read_stream(PathVal, Opts) ->
     PathBin = to_path_bin(PathVal),
     PathStr = to_path_str(PathBin),
@@ -1451,6 +1517,11 @@ do_create_read_stream(PathVal, Opts) ->
             read_stream_pump(Self, PathBin, PathStr, StateRef)
         end
     }),
+    RSProto = ?H:get(read_stream_ctor(), <<"prototype">>),
+    case ?H:is_nullish(RSProto) of
+        false -> tsbeam_js:set_proto(Stream, RSProto);
+        true -> ok
+    end,
     ?H:set(Stream, <<"path">>, PathBin),
     ?H:set(Stream, <<"bytesRead">>, 0),
     case Enc of
@@ -1573,6 +1644,11 @@ do_create_write_stream(PathVal, Opts) ->
     }),
     St0 = ?H:state_get(StateRef),
     ?H:state_put(StateRef, St0#{stream => Stream}),
+    WSProto = ?H:get(write_stream_ctor(), <<"prototype">>),
+    case ?H:is_nullish(WSProto) of
+        false -> tsbeam_js:set_proto(Stream, WSProto);
+        true -> ok
+    end,
     ?H:set(Stream, <<"path">>, PathBin),
     ?H:set(Stream, <<"bytesWritten">>, 0),
     Stream.
