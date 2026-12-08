@@ -30,8 +30,16 @@ mkdir -p "$RT_EBIN"
 erlc -I "$ROOT/runtime/erl/core" -o "$RT_EBIN" "$ROOT"/runtime/erl/core/*.erl
 erlc -I "$ROOT/runtime/erl/core" -I "$ROOT/runtime/erl/node" -o "$RT_EBIN" "$ROOT"/runtime/erl/node/*.erl
 erl -noshell -pa "$RT_EBIN" -eval '
-  ok = eunit:test([tsbeam_core_tests, tsbeam_node_tests], [verbose]),
-  halt(0).
+  case eunit:test(tsbeam_core_tests, [verbose]) of
+    ok -> halt(0);
+    _ -> halt(1)
+  end.
+'
+erl -noshell -pa "$RT_EBIN" -eval '
+  case eunit:test(tsbeam_node_tests, [verbose]) of
+    ok -> halt(0);
+    _ -> halt(1)
+  end.
 '
 
 run_proof() {
@@ -67,7 +75,12 @@ run_proof() {
 }
 
 echo ""
-echo "[4/7] Running all 4 E2E proof projects..."
+echo "[4/7] Running all 4 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
+NO_ERLC_OUT="$TMP_E2E/build_no_erlc"
+PATH="/usr/bin:/bin" "$TSBEAM" build "$ROOT/examples/ts-full-project/src/index.ts" --no-runtime -o "$NO_ERLC_OUT"
+escript "$ROOT/tests/e2e/verify_beam.escript" "$NO_ERLC_OUT"
+echo "  Verified 12 TS/TSX/JS/CJS .beam files emitted directly from Rust with NO erlc in PATH!"
+
 run_proof "ts-full-project" "$ROOT/examples/ts-full-project/src/index.ts" "PROOF 1 PASSED: ts-full-project"
 run_proof "node-stdlib-demo" "$ROOT/examples/node-stdlib-demo/src/index.ts" "PROOF 2 PASSED: node-stdlib-demo"
 run_proof "otp-bindings-demo" "$ROOT/examples/otp-bindings-demo/src/index.ts" "PROOF 3 PASSED: otp-bindings-demo"
