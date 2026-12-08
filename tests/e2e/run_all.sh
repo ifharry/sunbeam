@@ -75,7 +75,7 @@ run_proof() {
 }
 
 echo ""
-echo "[4/7] Running all 4 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
+echo "[4/7] Running all 6 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
 NO_ERLC_OUT="$TMP_E2E/build_no_erlc"
 PATH="/usr/bin:/bin" "$TSBEAM" build "$ROOT/examples/ts-full-project/src/index.ts" --no-runtime -o "$NO_ERLC_OUT"
 escript "$ROOT/tests/e2e/verify_beam.escript" "$NO_ERLC_OUT"
@@ -85,6 +85,91 @@ run_proof "ts-full-project" "$ROOT/examples/ts-full-project/src/index.ts" "PROOF
 run_proof "node-stdlib-demo" "$ROOT/examples/node-stdlib-demo/src/index.ts" "PROOF 2 PASSED: node-stdlib-demo"
 run_proof "otp-bindings-demo" "$ROOT/examples/otp-bindings-demo/src/index.ts" "PROOF 3 PASSED: otp-bindings-demo"
 run_proof "erl-extern-demo" "$ROOT/examples/erl-extern-demo/src/index.ts" "PROOF 4 PASSED: erl-extern-demo"
+
+# Proof 5: Real npm Express REST API
+if [ ! -d "$ROOT/examples/express-api/node_modules/express" ]; then
+  echo "  [npm] Installing express in examples/express-api..."
+  (cd "$ROOT/examples/express-api" && npm ci --silent || npm install --silent)
+fi
+run_proof "express-api" "$ROOT/examples/express-api/src/index.ts" "PROOF 5 PASSED: express-api"
+
+# Proof 6: TypeScript OTP gen_server + Two-Node Distributed Erlang (disterl)
+echo ""
+echo "--- Proof: gen-server-disterl ---"
+GS_SRV_ENTRY="$ROOT/examples/gen-server-disterl/src/server.ts"
+GS_CLI_ENTRY="$ROOT/examples/gen-server-disterl/src/client.ts"
+GS_SRV_OUT="$TMP_E2E/build_gs_server"
+GS_CLI_OUT="$TMP_E2E/build_gs_client"
+
+"$TSBEAM" check "$GS_SRV_ENTRY"
+"$TSBEAM" check "$GS_CLI_ENTRY"
+"$TSBEAM" build "$GS_SRV_ENTRY" -o "$GS_SRV_OUT"
+"$TSBEAM" build "$GS_CLI_ENTRY" -o "$GS_CLI_OUT"
+escript "$ROOT/tests/e2e/verify_beam.escript" "$GS_SRV_OUT"
+escript "$ROOT/tests/e2e/verify_beam.escript" "$GS_CLI_OUT"
+
+epmd -daemon 2>/dev/null || true
+SRV_SNAME="ts_server_$$"
+CLI_SNAME="ts_client_$$"
+CLUSTER_COOKIE="tsbeam_cluster_$$"
+SRV_LOG="$TMP_E2E/disterl_server.log"
+
+"$TSBEAM" run --sname "$SRV_SNAME" --cookie "$CLUSTER_COOKIE" "$GS_SRV_ENTRY" >"$SRV_LOG" 2>&1 &
+SRV_PID=$!
+cleanup_disterl() {
+  if kill -0 "$SRV_PID" 2>/dev/null; then
+    kill "$SRV_PID" 2>/dev/null || true
+  fi
+}
+
+SERVER_NODE=""
+for _ in $(seq 1 100); do
+  if [ -f "$SRV_LOG" ] && grep -q '^READY ' "$SRV_LOG"; then
+    SERVER_NODE="$(grep '^READY ' "$SRV_LOG" | head -n 1 | awk '{print $2}')"
+    break
+  fi
+  if ! kill -0 "$SRV_PID" 2>/dev/null; then
+    echo "ERROR: Node A server exited prematurely! Log:" >&2
+    cat "$SRV_LOG" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+
+if [ -z "$SERVER_NODE" ]; then
+  echo "ERROR: Timed out waiting for Node A READY line! Log:" >&2
+  cat "$SRV_LOG" >&2
+  cleanup_disterl
+  exit 1
+fi
+echo "  Node A ready: $SERVER_NODE"
+
+CLI_OUT="$("$TSBEAM" run --sname "$CLI_SNAME" --cookie "$CLUSTER_COOKIE" "$GS_CLI_ENTRY" -- "$SERVER_NODE")" || {
+  echo "ERROR: Node B client failed! Server log:" >&2
+  cat "$SRV_LOG" >&2
+  cleanup_disterl
+  exit 1
+}
+echo "$CLI_OUT"
+if ! grep -Fq "PROOF 6 PASSED: gen-server-disterl" <<<"$CLI_OUT"; then
+  echo "ERROR: Expected PROOF 6 PASSED marker not found!" >&2
+  cleanup_disterl
+  exit 1
+fi
+
+# Wait cleanly for Node A to exit after receiving shutdown
+for _ in $(seq 1 50); do
+  if ! kill -0 "$SRV_PID" 2>/dev/null; then
+    break
+  fi
+  sleep 0.1
+done
+if kill -0 "$SRV_PID" 2>/dev/null; then
+  echo "ERROR: Node A did not exit after shutdown!" >&2
+  cleanup_disterl
+  exit 1
+fi
+wait "$SRV_PID"
 
 echo ""
 echo "[5/7] Verifying tsbeam gen-otp-types covers ALL installed OTP 29 libraries..."
