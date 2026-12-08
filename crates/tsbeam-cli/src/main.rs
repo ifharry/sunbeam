@@ -1,22 +1,82 @@
-//! `tsbeam` CLI — TypeScript-to-BEAM compiler, runner, checker, disassembler, and OTP type generator.
+//! `tsbeam` CLI — TypeScript-on-BEAM runtime, compiler, bundler, hot reloader, and tooling.
 
 mod build;
+mod bundle;
+mod dev;
 mod disasm;
 mod erl;
+mod init;
 mod otp_types;
+mod pkg;
+mod reload;
 mod test_runner;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+const KNOWN_SUBCOMMANDS: &[&str] = &[
+    "run",
+    "dev",
+    "test",
+    "init",
+    "add",
+    "remove",
+    "rm",
+    "install",
+    "i",
+    "build",
+    "bundle",
+    "reload",
+    "check",
+    "disasm",
+    "gen-otp-types",
+    "help",
+];
+
+const RUNNABLE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
+
+const GROUPED_HELP: &str = "\
+Quick Start:
+  tsbeam <file.ts> [args...]             Run a TypeScript/JavaScript file directly on BEAM
+  tsbeam init my-app                     Scaffold a new TypeScript-on-BEAM project
+
+Run & Develop:
+  run <file-or-script> [-- args...]      Run a file (with --sname/--name/--cookie) or package.json script
+  dev <file.ts> [-- args...]             Watch project files and restart automatically on save
+  test [paths...]                        Discover and run tests (node --test compatible)
+
+Project & Packages:
+  init [dir]                             Scaffold package.json, tsconfig.json, tsbeam.d.ts, src/index.ts
+  add <pkgs...> [-D]                     Install npm packages (npm install)
+  remove <pkgs...>                       Remove npm packages (npm uninstall)
+  install (alias: i)                     Install dependencies from package.json
+
+Build, Release & Hot Reload:
+  build <entry> [-o dir]                 Compile project to genuine OTP 29 .beam bytecode files
+  bundle <entry> [-o dir] [--name app]   Build a self-contained production BEAM release bundle
+  reload --node <n> [--cookie c] <src>   Zero-downtime hot code upgrade on a live BEAM node
+
+Inspect & Tooling:
+  check <entry>                          Parse and validate project with OXC
+  disasm <file.beam>                     Disassemble a .beam file via OTP beam_disasm
+  gen-otp-types [-o dir]                 Generate .d.ts declarations for all installed OTP libraries
+
+Examples:
+  tsbeam src/index.ts --port 3000
+  tsbeam run --sname app --cookie secret src/index.ts
+  tsbeam bundle src/index.ts -o dist --name my-app
+  tsbeam reload --node app@localhost --cookie secret src/index.ts";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "tsbeam",
     version,
-    about = "Compile and run TypeScript/JavaScript projects directly on Erlang/OTP 29 BEAM"
+    about = "TypeScript on the BEAM — compile, run, bundle, and hot-reload TS/JS on Erlang/OTP 29",
+    override_usage = "tsbeam <file.ts> [args...]\n       tsbeam <COMMAND> [OPTIONS]",
+    after_help = GROUPED_HELP
 )]
 struct Cli {
     #[command(subcommand)]
@@ -25,28 +85,10 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Compile a TypeScript/JavaScript project to genuine `.beam` bytecode files.
-    Build {
-        /// Entry file (`.ts`, `.tsx`, `.js`, ...) or project directory.
-        entry: PathBuf,
-        /// Output directory for compiled `.beam` files (default: `./dist-beam`).
-        #[arg(short = 'o', long = "out-dir", default_value = "dist-beam")]
-        out_dir: PathBuf,
-        /// Explicit path to `tsconfig.json`.
-        #[arg(long = "tsconfig")]
-        tsconfig: Option<PathBuf>,
-        /// Additional directory containing `.erl` extern modules to compile with `erlc`.
-        #[arg(long = "extern-dir")]
-        extern_dir: Vec<PathBuf>,
-        /// Skip compiling/copying the Erlang runtime `.beam` files into `<out-dir>/rt`.
-        #[arg(long = "no-runtime")]
-        no_runtime: bool,
-    },
-
-    /// Compile and run a TypeScript/JavaScript entrypoint directly on Erlang/OTP 29.
+    /// Run a TypeScript/JavaScript file on OTP 29 BEAM or a `package.json` script.
     Run {
-        /// Entry file (`.ts`, `.tsx`, `.js`, ...) or project directory.
-        entry: PathBuf,
+        /// Entry file/directory or `package.json` script name.
+        target: String,
         /// Explicit path to `tsconfig.json`.
         #[arg(long = "tsconfig")]
         tsconfig: Option<PathBuf>,
@@ -68,18 +110,36 @@ enum Commands {
         /// Repeatable extra argument passed directly to `erl`.
         #[arg(long = "erl-arg")]
         erl_arg: Vec<String>,
-        /// Arguments passed to the TypeScript program (`process.argv`).
+        /// Arguments passed to the TypeScript program (`process.argv`) or package script.
         #[arg(last = true)]
         script_args: Vec<String>,
     },
 
-    /// Parse and validate a TypeScript/JavaScript project with OXC without emitting `.beam` files.
-    Check {
-        /// Entry file or project directory.
+    /// Watch project files and restart automatically on save.
+    Dev {
+        /// Entry file (`.ts`, `.tsx`, `.js`, ...) or project directory.
         entry: PathBuf,
         /// Explicit path to `tsconfig.json`.
         #[arg(long = "tsconfig")]
         tsconfig: Option<PathBuf>,
+        /// Additional directory containing `.erl` extern modules to compile with `erlc`.
+        #[arg(long = "extern-dir")]
+        extern_dir: Vec<PathBuf>,
+        /// Distributed Erlang short node name (`erl -sname <SNAME>`).
+        #[arg(long = "sname", conflicts_with = "name")]
+        sname: Option<String>,
+        /// Distributed Erlang long node name (`erl -name <NAME>`).
+        #[arg(long = "name", conflicts_with = "sname")]
+        name: Option<String>,
+        /// Distributed Erlang magic cookie (`erl -setcookie <COOKIE>`).
+        #[arg(long = "cookie")]
+        cookie: Option<String>,
+        /// Repeatable extra argument passed directly to `erl`.
+        #[arg(long = "erl-arg")]
+        erl_arg: Vec<String>,
+        /// Arguments passed to the TypeScript program (`process.argv`).
+        #[arg(last = true)]
+        script_args: Vec<String>,
     },
 
     /// Discover and run TypeScript/JavaScript tests on Erlang/OTP 29 BEAM (`node --test` compatible).
@@ -100,6 +160,107 @@ enum Commands {
         bail: bool,
     },
 
+    /// Scaffold a new TypeScript-on-BEAM project (`package.json`, `tsconfig.json`, `tsbeam.d.ts`, `src/index.ts`).
+    Init {
+        /// Target directory (defaults to current directory).
+        dir: Option<PathBuf>,
+        /// Overwrite existing files if present.
+        #[arg(short = 'f', long = "force")]
+        force: bool,
+    },
+
+    /// Install npm packages (`npm install [--save-dev]`).
+    Add {
+        /// Package names to install.
+        #[arg(required = true)]
+        packages: Vec<String>,
+        /// Save as devDependency (`--save-dev`).
+        #[arg(short = 'D', long = "dev")]
+        dev: bool,
+    },
+
+    /// Remove npm packages (`npm uninstall`).
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Package names to remove.
+        #[arg(required = true)]
+        packages: Vec<String>,
+    },
+
+    /// Install project dependencies (`npm install`).
+    #[command(visible_alias = "i")]
+    Install {
+        /// Optional extra arguments forwarded to `npm install`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
+    /// Compile a TypeScript/JavaScript project to genuine `.beam` bytecode files.
+    Build {
+        /// Entry file (`.ts`, `.tsx`, `.js`, ...) or project directory.
+        entry: PathBuf,
+        /// Output directory for compiled `.beam` files (default: `./dist-beam`).
+        #[arg(short = 'o', long = "out-dir", default_value = "dist-beam")]
+        out_dir: PathBuf,
+        /// Explicit path to `tsconfig.json`.
+        #[arg(long = "tsconfig")]
+        tsconfig: Option<PathBuf>,
+        /// Additional directory containing `.erl` extern modules to compile with `erlc`.
+        #[arg(long = "extern-dir")]
+        extern_dir: Vec<PathBuf>,
+        /// Skip compiling/copying the Erlang runtime `.beam` files into `<out-dir>/rt`.
+        #[arg(long = "no-runtime")]
+        no_runtime: bool,
+    },
+
+    /// Build a self-contained production BEAM release bundle with executable launcher.
+    Bundle {
+        /// Entry file (`.ts`, `.tsx`, `.js`, ...) or project directory.
+        entry: PathBuf,
+        /// Output directory for the release bundle (default: `./dist`).
+        #[arg(short = 'o', long = "out-dir", default_value = "dist")]
+        out_dir: PathBuf,
+        /// Application / launcher executable name (defaults to package.json name or entry stem).
+        #[arg(long = "name")]
+        name: Option<String>,
+        /// Release version string recorded in `manifest.json` (defaults to package.json version or `0.1.0`).
+        #[arg(long = "version")]
+        version: Option<String>,
+        /// Explicit path to `tsconfig.json`.
+        #[arg(long = "tsconfig")]
+        tsconfig: Option<PathBuf>,
+        /// Additional directory containing `.erl` extern modules to compile with `erlc`.
+        #[arg(long = "extern-dir")]
+        extern_dir: Vec<PathBuf>,
+    },
+
+    /// Perform a zero-downtime hot code upgrade on a live running BEAM node.
+    Reload {
+        /// Target distributed Erlang node name (e.g. `app@localhost` or `app@127.0.0.1`).
+        #[arg(long = "node")]
+        node: String,
+        /// Distributed Erlang magic cookie matching the target node.
+        #[arg(long = "cookie")]
+        cookie: Option<String>,
+        /// Explicit path to `tsconfig.json`.
+        #[arg(long = "tsconfig")]
+        tsconfig: Option<PathBuf>,
+        /// Additional directory containing `.erl` extern modules to compile with `erlc`.
+        #[arg(long = "extern-dir")]
+        extern_dir: Vec<PathBuf>,
+        /// Updated TS/JS entry file, project directory, or pre-built bundle directory.
+        entry_or_bundle: PathBuf,
+    },
+
+    /// Parse and validate a TypeScript/JavaScript project with OXC without emitting `.beam` files.
+    Check {
+        /// Entry file or project directory.
+        entry: PathBuf,
+        /// Explicit path to `tsconfig.json`.
+        #[arg(long = "tsconfig")]
+        tsconfig: Option<PathBuf>,
+    },
+
     /// Disassemble a `.beam` file using OTP `beam_disasm:file/1`.
     Disasm {
         /// Path to the `.beam` file.
@@ -114,7 +275,37 @@ enum Commands {
     },
 }
 
+/// Return `true` when `arg` looks like a direct-execution target (`tsbeam <file.ts> [args...]`).
+fn is_direct_run_shorthand(arg: &str) -> bool {
+    if arg.starts_with('-') || KNOWN_SUBCOMMANDS.contains(&arg) {
+        return false;
+    }
+    let path = Path::new(arg);
+    if path.exists() {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| RUNNABLE_EXTENSIONS.contains(&ext))
+}
+
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().collect();
+
+    // Bun-like direct execution shorthand: `tsbeam <file.ts> [args...]`
+    if raw_args.len() >= 2 && is_direct_run_shorthand(&raw_args[1]) {
+        let entry = PathBuf::from(&raw_args[1]);
+        let script_args = &raw_args[2..];
+        let erl_opts = erl::ErlRunOptions::default();
+        return match build::run_project(&entry, None, &[], None, &erl_opts, script_args) {
+            Ok(code) => ExitCode::from(code as u8),
+            Err(err) => {
+                eprintln!("error: {err:#}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
     let cli = Cli::parse();
     match run_cli(cli) {
         Ok(code) => ExitCode::from(code as u8),
@@ -127,6 +318,64 @@ fn main() -> ExitCode {
 
 fn run_cli(cli: Cli) -> Result<i32> {
     match cli.command {
+        Commands::Run {
+            target,
+            tsconfig,
+            extern_dir,
+            out_dir,
+            sname,
+            name,
+            cookie,
+            erl_arg,
+            script_args,
+        } => {
+            let erl_opts = erl::ErlRunOptions {
+                sname,
+                name,
+                cookie,
+                erl_args: erl_arg,
+            };
+            build::run_file_or_script(
+                &target,
+                tsconfig,
+                &extern_dir,
+                out_dir,
+                &erl_opts,
+                &script_args,
+            )
+        }
+        Commands::Dev {
+            entry,
+            tsconfig,
+            extern_dir,
+            sname,
+            name,
+            cookie,
+            erl_arg,
+            script_args,
+        } => {
+            let erl_opts = erl::ErlRunOptions {
+                sname,
+                name,
+                cookie,
+                erl_args: erl_arg,
+            };
+            dev::run_dev(&entry, tsconfig, &extern_dir, &erl_opts, &script_args)
+        }
+        Commands::Test {
+            paths,
+            tsconfig,
+            extern_dir,
+            filter,
+            bail,
+        } => test_runner::run_tests(&paths, tsconfig, &extern_dir, filter.as_deref(), bail),
+        Commands::Init { dir, force } => {
+            init::init_project(dir.as_deref(), force)?;
+            Ok(0)
+        }
+        Commands::Add { packages, dev } => pkg::run_add(&packages, dev),
+        Commands::Remove { packages } => pkg::run_remove(&packages),
+        Commands::Install { args } => pkg::run_install(&args),
         Commands::Build {
             entry,
             out_dir,
@@ -163,24 +412,39 @@ fn run_cli(cli: Cli) -> Result<i32> {
             );
             Ok(0)
         }
-        Commands::Run {
+        Commands::Bundle {
             entry,
+            out_dir,
+            name,
+            version,
             tsconfig,
             extern_dir,
-            out_dir,
-            sname,
-            name,
-            cookie,
-            erl_arg,
-            script_args,
         } => {
-            let erl_opts = erl::ErlRunOptions {
-                sname,
-                name,
-                cookie,
-                erl_args: erl_arg,
-            };
-            build::run_project(&entry, tsconfig, &extern_dir, out_dir, &erl_opts, &script_args)
+            bundle::bundle_project(
+                &entry,
+                &out_dir,
+                name.as_deref(),
+                version.as_deref(),
+                tsconfig,
+                &extern_dir,
+            )?;
+            Ok(0)
+        }
+        Commands::Reload {
+            node,
+            cookie,
+            tsconfig,
+            extern_dir,
+            entry_or_bundle,
+        } => {
+            reload::reload_node(
+                &node,
+                cookie.as_deref(),
+                &entry_or_bundle,
+                tsconfig,
+                &extern_dir,
+            )?;
+            Ok(0)
         }
         Commands::Check { entry, tsconfig } => {
             let project = build::check_project(&entry, tsconfig)?;
@@ -192,13 +456,6 @@ fn run_cli(cli: Cli) -> Result<i32> {
             );
             Ok(0)
         }
-        Commands::Test {
-            paths,
-            tsconfig,
-            extern_dir,
-            filter,
-            bail,
-        } => test_runner::run_tests(&paths, tsconfig, &extern_dir, filter.as_deref(), bail),
         Commands::Disasm { file } => {
             let output = disasm::run_disasm(&file)?;
             print!("{output}");

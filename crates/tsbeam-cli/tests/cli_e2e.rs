@@ -240,3 +240,177 @@ console.log(`NODE=${nodeName} COOKIE=${cookie}`);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_cli_shorthand_init_pkg_script_and_bundle() {
+    let dir = temp_dir("phase4_dx");
+
+    // 1. Direct shorthand execution: `tsbeam <file.ts> [args...]`
+    let hello = dir.join("hello.ts");
+    std::fs::write(
+        &hello,
+        "console.log('SHORTHAND:' + process.argv.slice(2).join(','));\n",
+    )
+    .unwrap();
+    let short_run = Command::new(tsbeam_bin())
+        .arg(&hello)
+        .arg("one")
+        .arg("--two")
+        .arg("three")
+        .output()
+        .expect("run tsbeam <file.ts> shorthand");
+    let short_out = String::from_utf8_lossy(&short_run.stdout);
+    let short_err = String::from_utf8_lossy(&short_run.stderr);
+    assert!(
+        short_run.status.success(),
+        "shorthand run failed!\nstdout: {short_out}\nstderr: {short_err}"
+    );
+    assert!(
+        short_out.contains("SHORTHAND:one,--two,three"),
+        "unexpected shorthand output: {short_out}"
+    );
+
+    // 2. `tsbeam init <dir>`
+    let init_dir = dir.join("my-cool-app");
+    let init_out = Command::new(tsbeam_bin())
+        .arg("init")
+        .arg(&init_dir)
+        .output()
+        .expect("run tsbeam init");
+    assert!(
+        init_out.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+    assert!(init_dir.join("package.json").is_file());
+    assert!(init_dir.join("tsconfig.json").is_file());
+    assert!(init_dir.join("tsbeam.d.ts").is_file());
+    assert!(init_dir.join("src/index.ts").is_file());
+
+    let starter_src = std::fs::read_to_string(init_dir.join("src/index.ts")).unwrap();
+    assert!(starter_src.contains("from \"tsbeam\""));
+    assert!(!starter_src.contains("otp:interop"));
+    assert!(!starter_src.contains("tsbeam_gen_server"));
+
+    // Verify `tsbeam check` succeeds on the scaffolded project
+    let check_init = Command::new(tsbeam_bin())
+        .arg("check")
+        .arg(&init_dir)
+        .output()
+        .expect("check scaffolded project");
+    assert!(
+        check_init.status.success(),
+        "check on init project failed: {}",
+        String::from_utf8_lossy(&check_init.stderr)
+    );
+
+    // 3. `tsbeam run <package.json script>`
+    let pkg_dir = dir.join("pkg-scripts");
+    std::fs::create_dir_all(&pkg_dir).unwrap();
+    std::fs::write(
+        pkg_dir.join("package.json"),
+        r#"{"name":"script-demo","scripts":{"greet":"echo HELLO_FROM_SCRIPT"}}"#,
+    )
+    .unwrap();
+    let script_run = Command::new(tsbeam_bin())
+        .current_dir(&pkg_dir)
+        .arg("run")
+        .arg("greet")
+        .arg("--")
+        .arg("world")
+        .output()
+        .expect("run package.json script");
+    let script_out = String::from_utf8_lossy(&script_run.stdout);
+    let script_err = String::from_utf8_lossy(&script_run.stderr);
+    assert!(
+        script_run.status.success(),
+        "package script run failed!\nstdout: {script_out}\nstderr: {script_err}"
+    );
+    assert!(
+        script_out.contains("HELLO_FROM_SCRIPT world"),
+        "unexpected script output: {script_out}"
+    );
+
+    // 4. `tsbeam bundle <entry> -o <bundle_dir> --name myapp --version 1.2.3`
+    let bundle_src = dir.join("bundled_app.ts");
+    std::fs::write(
+        &bundle_src,
+        r#"
+import * as erl from "otp:erlang";
+const nodeName = String(erl.node());
+const args = process.argv.slice(2);
+console.log(`BUNDLE_OK node=${nodeName} args=${args.join(",")}`);
+"#,
+    )
+    .unwrap();
+    let bundle_dir = dir.join("release-bundle");
+    let bundle_cmd = Command::new(tsbeam_bin())
+        .arg("bundle")
+        .arg(&bundle_src)
+        .arg("-o")
+        .arg(&bundle_dir)
+        .arg("--name")
+        .arg("myapp")
+        .arg("--version")
+        .arg("1.2.3")
+        .output()
+        .expect("run tsbeam bundle");
+    let bundle_err = String::from_utf8_lossy(&bundle_cmd.stderr);
+    assert!(
+        bundle_cmd.status.success(),
+        "bundle failed!\nstderr: {bundle_err}"
+    );
+    assert!(bundle_dir.join("ebin").is_dir());
+    assert!(bundle_dir.join("rt").is_dir());
+    assert!(bundle_dir.join("manifest.json").is_file());
+    let launcher = bundle_dir.join("myapp");
+    assert!(launcher.is_file());
+
+    let manifest_raw = std::fs::read_to_string(bundle_dir.join("manifest.json")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest_raw).unwrap();
+    assert_eq!(manifest["name"], "myapp");
+    assert_eq!(manifest["version"], "1.2.3");
+
+    // Execute the self-contained release launcher with --sname, --cookie, and app args!
+    let sname = format!("tsb_bnd_{}", std::process::id());
+    let launch = Command::new(&launcher)
+        .arg("--sname")
+        .arg(&sname)
+        .arg("--cookie")
+        .arg("bundle_cookie")
+        .arg("--")
+        .arg("argA")
+        .arg("argB")
+        .output()
+        .expect("run bundle launcher");
+    let launch_out = String::from_utf8_lossy(&launch.stdout);
+    let launch_err = String::from_utf8_lossy(&launch.stderr);
+    assert!(
+        launch.status.success(),
+        "bundle launcher failed!\nstdout: {launch_out}\nstderr: {launch_err}"
+    );
+    assert!(
+        launch_out.contains(&format!("BUNDLE_OK node={sname}@"))
+            && launch_out.contains("args=argA,argB"),
+        "unexpected launcher output!\nstdout: {launch_out}\nstderr: {launch_err}"
+    );
+
+    // 5. `tsbeam reload` cleanly reports unreachable node
+    let bad_reload = Command::new(tsbeam_bin())
+        .arg("reload")
+        .arg("--node")
+        .arg("nonexistent_tsbeam_node_99999@localhost")
+        .arg("--cookie")
+        .arg("nope")
+        .arg(&bundle_dir)
+        .output()
+        .expect("run tsbeam reload on unreachable node");
+    assert!(!bad_reload.status.success());
+    let reload_err = String::from_utf8_lossy(&bad_reload.stderr);
+    assert!(
+        reload_err.contains("unreachable node") || reload_err.contains("hot reload failed"),
+        "unexpected reload error: {reload_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -254,7 +254,7 @@ pub fn build_project(
 }
 
 /// Deterministic cache directory for `tsbeam run` based on canonical entry path.
-fn default_run_cache_dirs(entry_file: &Path) -> (PathBuf, PathBuf) {
+pub(crate) fn default_run_cache_dirs(entry_file: &Path) -> (PathBuf, PathBuf) {
     let base = std::env::temp_dir().join("tsbeam-run-cache");
     let rt_dir = base.join("rt");
 
@@ -307,6 +307,123 @@ pub fn run_project(
     full_args.extend(script_args.iter().cloned());
 
     run_beam_entry(&built.project.entry_module, &code_dirs, &full_args, erl_opts)
+}
+
+/// Locate the nearest `package.json` walking upward from `start_dir` that defines `scripts[name]`.
+fn find_package_script(start_dir: &Path, name: &str) -> Option<(PathBuf, String)> {
+    let mut cur = Some(start_dir);
+    while let Some(dir) = cur {
+        let pkg_path = dir.join("package.json");
+        if pkg_path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&pkg_path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(script) = val
+                        .get("scripts")
+                        .and_then(|s| s.get(name))
+                        .and_then(|v| v.as_str())
+                    {
+                        return Some((dir.to_path_buf(), script.to_string()));
+                    }
+                }
+            }
+            // Stop at the nearest package.json (matching npm/bun behavior)
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+/// Shell-quote a single argument for safe forwarding to `sh -c`.
+fn shell_quote(arg: &str) -> String {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    if arg
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ':' | '=' | '@'))
+    {
+        return arg.to_string();
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Run a script from the nearest `package.json`'s `"scripts"` map, returning `Ok(Some(code))`
+/// if found or `Ok(None)` if no matching script exists.
+pub fn try_run_package_script(script_name: &str, extra_args: &[String]) -> Result<Option<i32>> {
+    let cwd = std::env::current_dir().context("failed to determine current directory")?;
+    let Some((pkg_dir, script_cmd)) = find_package_script(&cwd, script_name) else {
+        return Ok(None);
+    };
+
+    let full_cmd = if extra_args.is_empty() {
+        script_cmd.clone()
+    } else {
+        let quoted: Vec<String> = extra_args.iter().map(|a| shell_quote(a)).collect();
+        format!("{script_cmd} {}", quoted.join(" "))
+    };
+
+    println!("$ {full_cmd}");
+
+    // Prepend current `tsbeam` binary dir and `<pkg_dir>/node_modules/.bin` to PATH
+    let mut path_entries: Vec<PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            path_entries.push(exe_dir.to_path_buf());
+        }
+    }
+    let local_bin = pkg_dir.join("node_modules/.bin");
+    if local_bin.is_dir() {
+        path_entries.push(local_bin);
+    }
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let joined_path = std::env::join_paths(path_entries).unwrap_or_default();
+
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&full_cmd)
+        .current_dir(&pkg_dir)
+        .env("PATH", joined_path)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .with_context(|| format!("failed to execute package.json script `{script_name}`"))?;
+
+    Ok(Some(status.code().unwrap_or(1)))
+}
+
+/// Execute `tsbeam run <target>`: if `<target>` exists on disk, compile & run it on BEAM;
+/// otherwise look up `package.json` `"scripts"` and run that script.
+pub fn run_file_or_script(
+    target: &str,
+    tsconfig: Option<PathBuf>,
+    extern_dirs: &[PathBuf],
+    out_dir_override: Option<PathBuf>,
+    erl_opts: &ErlRunOptions,
+    script_args: &[String],
+) -> Result<i32> {
+    let target_path = Path::new(target);
+    if target_path.exists() {
+        return run_project(
+            target_path,
+            tsconfig,
+            extern_dirs,
+            out_dir_override,
+            erl_opts,
+            script_args,
+        );
+    }
+
+    if let Some(code) = try_run_package_script(target, script_args)? {
+        return Ok(code);
+    }
+
+    bail!(
+        "target `{target}` is neither an existing file/directory nor a script in package.json"
+    )
 }
 
 #[cfg(test)]

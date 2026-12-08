@@ -311,8 +311,8 @@ fn ensure_nif_built(rt_erl_dir: &Path, out_rt_dir: &Path) -> Result<Option<PathB
     Ok(Some(nif_dir))
 }
 
-/// Compile the `tsbeam` Erlang runtime (`runtime/erl/core`, `runtime/erl/node`, and optional `runtime/nif`)
-/// into `out_rt_dir`.
+/// Compile the `tsbeam` Erlang runtime (`runtime/erl/core`, `runtime/erl/node`,
+/// `runtime/erl/beam`, and optional `runtime/nif`) into `out_rt_dir`.
 ///
 /// Acquires an exclusive advisory file lock on `<out_rt_dir>.lock` so concurrent `tsbeam run`
 /// invocations (e.g., two distributed Erlang nodes booting simultaneously) never race on `erlc`.
@@ -336,10 +336,16 @@ pub fn compile_runtime(out_rt_dir: &Path) -> Result<Vec<PathBuf>> {
     let rt_dir = find_runtime_dir()?;
     let core_dir = rt_dir.join("core");
     let node_dir = rt_dir.join("node");
+    let beam_dir = rt_dir.join("beam");
 
     let mut sources = collect_erl_sources(&core_dir, false)?;
     sources.extend(collect_erl_sources(&node_dir, false)?);
     let mut include_dirs = vec![rt_dir.clone(), core_dir, node_dir];
+
+    if beam_dir.is_dir() {
+        sources.extend(collect_erl_sources(&beam_dir, false)?);
+        include_dirs.push(beam_dir);
+    }
 
     // Auto-build native NIF (`runtime/nif/tsbeam_nif.so` + `tsbeam_nif.erl`) if present
     let nif_res = ensure_nif_built(&rt_dir, out_rt_dir);
@@ -352,8 +358,49 @@ pub fn compile_runtime(out_rt_dir: &Path) -> Result<Vec<PathBuf>> {
         Ok(None) => compile_erl_files(&sources, out_rt_dir, &include_dirs),
         Err(e) => Err(e),
     };
+
+    // Prune any stale `.beam` files left over from removed/renamed runtime modules
+    if let Ok(ref expected_beams) = result {
+        let expected_names: std::collections::HashSet<_> = expected_beams
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_os_string()))
+            .collect();
+        if let Ok(entries) = std::fs::read_dir(out_rt_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("beam") {
+                    if let Some(name) = p.file_name() {
+                        if !expected_names.contains(name) {
+                            let _ = std::fs::remove_file(&p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let _ = lock_file.unlock();
     result
+}
+
+/// Ensure `epmd` (Erlang Port Mapper Daemon) is running in the background when distributed
+/// Erlang (`-sname` / `-name`) is used. Silently ignores failures if `epmd` is already running.
+pub fn ensure_epmd_running() {
+    if let Ok(epmd) = find_otp_tool("epmd") {
+        let _ = Command::new(epmd)
+            .arg("-daemon")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// Return `true` if `target_node` uses Erlang long-name syntax (host part after `@` contains `.`).
+pub fn is_long_node_name(target_node: &str) -> bool {
+    target_node
+        .split_once('@')
+        .is_some_and(|(_, host)| host.contains('.'))
 }
 
 /// Escape an Erlang atom for single-quoted literal syntax `'...'`.
@@ -384,15 +431,16 @@ pub struct ErlRunOptions {
     pub erl_args: Vec<String>,
 }
 
-/// Execute a compiled `tsbeam` entrypoint module on Erlang/OTP 29 `erl`.
-///
-/// Inherits stdin/stdout/stderr and returns the exact process exit code.
-pub fn run_beam_entry(
+/// Build the `erl` `Command` to execute a compiled `tsbeam` entrypoint module on Erlang/OTP 29.
+pub fn build_beam_entry_command(
     entry_module: &str,
     code_dirs: &[PathBuf],
     script_args: &[String],
     erl_opts: &ErlRunOptions,
-) -> Result<i32> {
+) -> Result<(PathBuf, Command)> {
+    if erl_opts.sname.is_some() || erl_opts.name.is_some() {
+        ensure_epmd_running();
+    }
     let erl = find_otp_tool("erl")?;
     let mut cmd = Command::new(&erl);
     cmd.arg("-noshell");
@@ -428,6 +476,32 @@ pub fn run_beam_entry(
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
+
+    Ok((erl, cmd))
+}
+
+/// Spawn a compiled `tsbeam` entrypoint module on Erlang/OTP 29 `erl` as a child process.
+pub fn spawn_beam_entry(
+    entry_module: &str,
+    code_dirs: &[PathBuf],
+    script_args: &[String],
+    erl_opts: &ErlRunOptions,
+) -> Result<std::process::Child> {
+    let (erl, mut cmd) = build_beam_entry_command(entry_module, code_dirs, script_args, erl_opts)?;
+    cmd.spawn()
+        .with_context(|| format!("failed to spawn {}", erl.display()))
+}
+
+/// Execute a compiled `tsbeam` entrypoint module on Erlang/OTP 29 `erl`.
+///
+/// Inherits stdin/stdout/stderr and returns the exact process exit code.
+pub fn run_beam_entry(
+    entry_module: &str,
+    code_dirs: &[PathBuf],
+    script_args: &[String],
+    erl_opts: &ErlRunOptions,
+) -> Result<i32> {
+    let (erl, mut cmd) = build_beam_entry_command(entry_module, code_dirs, script_args, erl_opts)?;
 
     let status = cmd
         .status()
