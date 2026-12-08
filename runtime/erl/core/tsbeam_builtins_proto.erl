@@ -1121,9 +1121,9 @@ install_string(GlobalObj, StrProto) ->
                 end;
             [V | _] -> tsbeam_js:to_string(V)
         end,
-        case tsbeam_rt:new_target() of
-            undefined -> Str;
-            _ -> init_boxed_string(This, Str)
+        case {tsbeam_rt:new_target(), This} of
+            {NT, {ts_obj, _}} when NT =/= undefined -> init_boxed_string(This, Str);
+            _ -> Str
         end
     end, <<"String">>, 1),
     def_const(StrCtor, <<"prototype">>, StrProto),
@@ -1511,13 +1511,12 @@ install_number(GlobalObj, NumProto) ->
             [{ts_bigint, I} | _] -> I;
             [V | _] -> tsbeam_js:to_number(V)
         end,
-        case tsbeam_rt:new_target() of
-            undefined -> Num;
-            _ ->
-                {ts_obj, Ref} = This,
+        case {tsbeam_rt:new_target(), This} of
+            {NT, {ts_obj, Ref}} when NT =/= undefined ->
                 Entry = tsbeam_js:get_heap(Ref),
                 tsbeam_js:put_heap(Ref, Entry#{primitive_value => Num}),
-                This
+                This;
+            _ -> Num
         end
     end, <<"Number">>, 1),
     def_const(NumCtor, <<"prototype">>, NumProto),
@@ -1654,13 +1653,12 @@ frac_to_radix(F, Radix, N, Acc) ->
 install_boolean(GlobalObj, BoolProto) ->
     BoolCtor = tsbeam_rt:make_native_ctor(fun(This, Args) ->
         B = tsbeam_js:to_bool(arg(Args, 0)),
-        case tsbeam_rt:new_target() of
-            undefined -> B;
-            _ ->
-                {ts_obj, Ref} = This,
+        case {tsbeam_rt:new_target(), This} of
+            {NT, {ts_obj, Ref}} when NT =/= undefined ->
                 Entry = tsbeam_js:get_heap(Ref),
                 tsbeam_js:put_heap(Ref, Entry#{primitive_value => B}),
-                This
+                This;
+            _ -> B
         end
     end, <<"Boolean">>, 1),
     def_const(BoolCtor, <<"prototype">>, BoolProto),

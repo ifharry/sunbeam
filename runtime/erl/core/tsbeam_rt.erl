@@ -857,7 +857,18 @@ invoke_entry(#{kind := generator} = Entry, ThisVal, ArgsList, _IsCtor) ->
     gen_create(fun() -> invoke_sync(Entry, ThisVal, ArgsList) end);
 invoke_entry(#{kind := async_generator} = Entry, ThisVal, ArgsList, _IsCtor) ->
     async_gen_create(fun() -> invoke_sync(Entry, ThisVal, ArgsList) end);
-invoke_entry(Entry, ThisVal, ArgsList, _IsCtor) ->
+invoke_entry(#{kind := arrow} = Entry, ThisVal, ArgsList, false) ->
+    %% Arrow functions inherit lexical new.target
+    invoke_sync(Entry, ThisVal, ArgsList);
+invoke_entry(Entry, ThisVal, ArgsList, false) ->
+    %% Per ECMAScript [[Call]], non-construct calls have new.target === undefined
+    PrevNT = erase(tsbeam_new_target),
+    try
+        invoke_sync(Entry, ThisVal, ArgsList)
+    after
+        restore_new_target(PrevNT)
+    end;
+invoke_entry(Entry, ThisVal, ArgsList, true) ->
     invoke_sync(Entry, ThisVal, ArgsList).
 
 invoke_sync(#{call := {fun2, BeamFun2}}, ThisVal, ArgsList) ->

@@ -721,7 +721,19 @@ express_js_semantics_test() ->
     %% Even after Object.setPrototypeOf(BB, String.prototype), primitive_value stays Boolean!
     tsbeam_js:set_proto(BB, tsbeam_js:get_prop(StrCtor, <<"prototype">>)),
     ?assertEqual(<<"[object Boolean]">>, tsbeam_rt:call(ToStr, BB, [])),
-    #{primitive_value := true} = tsbeam_js:get_heap(element(2, BB)).
+    #{primitive_value := true} = tsbeam_js:get_heap(element(2, BB)),
+
+    %% Calling Boolean/Number/String without `new` inside another `new` constructor resets new.target!
+    OuterCtor = tsbeam_rt:make_fn(fun(This, _) ->
+        tsbeam_js:set_prop(This, <<"b">>, tsbeam_rt:call(BoolCtor, undefined, [1])),
+        tsbeam_js:set_prop(This, <<"n">>, tsbeam_rt:call(NumCtor, undefined, [<<"7">>])),
+        tsbeam_js:set_prop(This, <<"s">>, tsbeam_rt:call(StrCtor, undefined, [99])),
+        This
+    end, <<"Outer">>, 0, regular),
+    OuterInst = tsbeam_rt:construct(OuterCtor, []),
+    ?assertEqual(true, tsbeam_js:get_prop(OuterInst, <<"b">>)),
+    ?assertEqual(7, tsbeam_js:get_prop(OuterInst, <<"n">>)),
+    ?assertEqual(<<"99">>, tsbeam_js:get_prop(OuterInst, <<"s">>)).
 
 %%====================================================================
 %% 13. CJS Module Lifecycle & json_parse/1
