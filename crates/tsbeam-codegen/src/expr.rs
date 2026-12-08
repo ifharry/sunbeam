@@ -1,0 +1,1400 @@
+//! Expression, operator, closure, class, call, and assignment lowering (`IrExpr` -> BEAM bytecode).
+
+use tsbeam_beam::{AllocItem, EtfTerm, Instruction, Operand, Reg};
+use tsbeam_ir::{
+    BinaryOp, CaptureSource, ClassMemberKind, FuncId, ImportSource, IrArrayElem, IrAssignTarget,
+    IrCallArg, IrClassMember, IrExpr, IrExprKind, IrObjProp, IrOptionalOp, LogicalOp, UnaryOp,
+    UpdateOp,
+};
+
+use crate::CodegenError;
+use crate::func::{FuncCompiler, js_float_operand};
+
+/// Evaluated left-hand side address for compound/logical assignments and updates so
+/// object/property subexpressions are evaluated strictly ONCE (JS spec requirement).
+enum EvaluatedTarget {
+    Local(u32),
+    CellLocal(u32),
+    Capture(u32),
+    CellCapture(u32),
+    Global(String),
+    Member {
+        y_obj: u32,
+        y_prop: u32,
+    },
+    PrivateMember {
+        y_obj: u32,
+        brand: String,
+        field: String,
+    },
+    SuperMember {
+        y_super: u32,
+        y_prop: u32,
+    },
+    Discard,
+}
+
+impl<'a> FuncCompiler<'a> {
+    /// Evaluate `expr` leaving its resulting `JsVal` in `x0`.
+    pub(crate) fn emit_expr(&mut self, expr: &IrExpr) -> Result<(), CodegenError> {
+        if self.terminated {
+            return Ok(());
+        }
+        self.emit_line(expr.span);
+
+        match &expr.kind {
+            // --- Literals ---
+            IrExprKind::Undefined => {
+                self.emit_move(Operand::atom("undefined"), Reg::X(0));
+            }
+            IrExprKind::Null => {
+                self.emit_move(Operand::atom("null"), Reg::X(0));
+            }
+            IrExprKind::Bool(b) => {
+                self.emit_move(Operand::atom(if *b { "true" } else { "false" }), Reg::X(0));
+            }
+            IrExprKind::Int(n) => {
+                self.emit_move(Operand::Int(*n), Reg::X(0));
+            }
+            IrExprKind::Float(f) => {
+                self.emit_move(js_float_operand(*f), Reg::X(0));
+            }
+            IrExprKind::String(s) => {
+                self.emit_move(Operand::string(s), Reg::X(0));
+            }
+            IrExprKind::BigInt(digits) => {
+                if let Ok(etf_int) = EtfTerm::bigint_from_str(digits) {
+                    self.emit_move(
+                        Operand::Literal(EtfTerm::Tuple(vec![
+                            EtfTerm::Atom("ts_bigint".into()),
+                            etf_int,
+                        ])),
+                        Reg::X(0),
+                    );
+                } else {
+                    self.emit_move(Operand::string(digits), Reg::X(0));
+                    self.emit_call_ext("tsbeam_js", "new_bigint", 1);
+                }
+            }
+            IrExprKind::RegExp { pattern, flags } => {
+                self.emit_move(Operand::string(pattern), Reg::X(0));
+                self.emit_move(Operand::string(flags), Reg::X(1));
+                self.emit_call_ext("tsbeam_js", "new_regexp", 2);
+            }
+
+            // --- Scope & special bindings ---
+            IrExprKind::This => {
+                self.emit_move(Operand::Y(self.y_this), Reg::X(0));
+            }
+            IrExprKind::NewTarget => {
+                self.emit_call_ext("tsbeam_rt", "new_target", 0);
+            }
+            IrExprKind::Arguments => {
+                if let Some(ya) = self.y_arguments {
+                    self.emit_move(Operand::Y(ya), Reg::X(0));
+                } else {
+                    self.emit_move(Operand::Y(self.y_args), Reg::X(0));
+                    self.emit_call_ext("tsbeam_rt", "make_arguments", 1);
+                }
+            }
+            IrExprKind::ImportMetaUrl => {
+                let path = self.module.source_path.clone();
+                self.emit_move(Operand::string(path), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "meta_url", 1);
+            }
+            IrExprKind::ModuleObject => {
+                self.emit_load_module_into_x0();
+            }
+            IrExprKind::ExportsObject => {
+                self.emit_load_exports_into_x0();
+            }
+            IrExprKind::Local(id) => {
+                let y = self.local_y(*id)?;
+                self.emit_move(Operand::Y(y), Reg::X(0));
+            }
+            IrExprKind::CellLocal(id) => {
+                let y = self.local_y(*id)?;
+                self.emit_move(Operand::Y(y), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "cell_get", 1);
+            }
+            IrExprKind::Capture(id) => {
+                let y = self.capture_y(*id)?;
+                self.emit_move(Operand::Y(y), Reg::X(0));
+            }
+            IrExprKind::CellCapture(id) => {
+                let y = self.capture_y(*id)?;
+                self.emit_move(Operand::Y(y), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "cell_get", 1);
+            }
+            IrExprKind::Global(name) => {
+                self.emit_move(Operand::string(name), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "get_global", 1);
+            }
+            IrExprKind::TypeofGlobal(name) => {
+                self.emit_move(Operand::string(name), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "typeof_global", 1);
+            }
+
+            // --- Module imports ---
+            IrExprKind::Import(source) => {
+                self.emit_import_source(source);
+            }
+            IrExprKind::DynamicImport(spec_expr) => {
+                self.emit_expr(spec_expr)?;
+                let mod_atom = self.module.module_atom.clone();
+                self.emit_move(Operand::atom(mod_atom), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "dynamic_import", 2);
+            }
+            IrExprKind::Require(spec_expr) => {
+                self.emit_expr(spec_expr)?;
+                let mod_atom = self.module.module_atom.clone();
+                self.emit_move(Operand::atom(mod_atom), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "require", 2);
+            }
+
+            // --- Closures & classes ---
+            IrExprKind::MakeClosure { func_id, captures } => {
+                self.emit_make_closure(*func_id, captures)?;
+            }
+            IrExprKind::Class {
+                name,
+                super_class,
+                ctor,
+                ctor_captures,
+                members,
+                static_init,
+                static_init_captures,
+            } => {
+                self.emit_class(
+                    name,
+                    super_class.as_deref(),
+                    *ctor,
+                    ctor_captures,
+                    members,
+                    *static_init,
+                    static_init_captures,
+                )?;
+            }
+
+            // --- Compound literals ---
+            IrExprKind::Array(elems) => {
+                self.emit_array_literal(elems)?;
+            }
+            IrExprKind::Object(props) => {
+                self.emit_object_literal(props)?;
+            }
+            IrExprKind::TemplateLiteral { quasis, exprs } => {
+                self.emit_template_literal(quasis, exprs)?;
+            }
+            IrExprKind::TaggedTemplate {
+                tag,
+                this_expr,
+                cooked,
+                raw,
+                exprs,
+            } => {
+                self.emit_tagged_template(tag, this_expr.as_deref(), cooked, raw, exprs)?;
+            }
+
+            // --- Property access ---
+            IrExprKind::Member { object, property } => {
+                let y_obj = self.alloc_temp();
+                self.emit_expr(object)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_obj));
+                self.emit_expr(property)?;
+                self.emit_move(Operand::X(0), Reg::X(1));
+                self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                self.emit_call_ext("tsbeam_js", "get_prop", 2);
+                self.free_temp(y_obj);
+            }
+            IrExprKind::PrivateMember {
+                object,
+                class_brand,
+                field,
+            } => {
+                self.emit_expr(object)?;
+                self.emit_move(Operand::string(class_brand), Reg::X(1));
+                self.emit_move(Operand::string(field), Reg::X(2));
+                self.emit_call_ext("tsbeam_js", "get_private", 3);
+            }
+            IrExprKind::InitPrivate {
+                object,
+                class_brand,
+                field,
+                value,
+            } => {
+                let y_obj = self.alloc_temp();
+                self.emit_expr(object)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_obj));
+                self.emit_expr(value)?;
+                self.emit_move(Operand::X(0), Reg::X(3));
+                self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                self.emit_move(Operand::string(class_brand), Reg::X(1));
+                self.emit_move(Operand::string(field), Reg::X(2));
+                self.emit_call_ext("tsbeam_js", "init_private", 4);
+                self.free_temp(y_obj);
+            }
+            IrExprKind::SuperMember {
+                super_class,
+                property,
+            } => {
+                let y_sup = self.alloc_temp();
+                self.emit_expr(super_class)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_sup));
+                self.emit_expr(property)?;
+                self.emit_move(Operand::X(0), Reg::X(2));
+                self.emit_move(Operand::Y(y_sup), Reg::X(0));
+                self.emit_move(Operand::Y(self.y_this), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "get_super_prop", 3);
+                self.free_temp(y_sup);
+            }
+
+            // --- Calls & construction ---
+            IrExprKind::Call { callee, args } => {
+                let y_callee = self.alloc_temp();
+                self.emit_expr(callee)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_callee));
+                self.emit_call_args_into_x0(args)?;
+                self.emit_move(Operand::X(0), Reg::X(2));
+                self.emit_move(Operand::Y(y_callee), Reg::X(0));
+                self.emit_move(Operand::atom("undefined"), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "call", 3);
+                self.free_temp(y_callee);
+            }
+            IrExprKind::MethodCall {
+                object,
+                property,
+                args,
+            } => {
+                let y_obj = self.alloc_temp();
+                let y_prop = self.alloc_temp();
+                self.emit_expr(object)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_obj));
+                self.emit_expr(property)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_prop));
+                self.emit_call_args_into_x0(args)?;
+                self.emit_move(Operand::X(0), Reg::X(2));
+                self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                self.emit_move(Operand::Y(y_prop), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "call_method", 3);
+                self.free_temp(y_prop);
+                self.free_temp(y_obj);
+            }
+            IrExprKind::SuperCall { super_class, args } => {
+                let y_sup = self.alloc_temp();
+                self.emit_expr(super_class)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_sup));
+                self.emit_call_args_into_x0(args)?;
+                self.emit_move(Operand::X(0), Reg::X(2));
+                self.emit_move(Operand::Y(y_sup), Reg::X(0));
+                self.emit_move(Operand::Y(self.y_this), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "construct_super", 3);
+                self.free_temp(y_sup);
+            }
+            IrExprKind::SuperMethodCall {
+                super_class,
+                property,
+                args,
+            } => {
+                let y_sup = self.alloc_temp();
+                let y_prop = self.alloc_temp();
+                self.emit_expr(super_class)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_sup));
+                self.emit_expr(property)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_prop));
+                self.emit_call_args_into_x0(args)?;
+                self.emit_move(Operand::X(0), Reg::X(3));
+                self.emit_move(Operand::Y(y_sup), Reg::X(0));
+                self.emit_move(Operand::Y(self.y_this), Reg::X(1));
+                self.emit_move(Operand::Y(y_prop), Reg::X(2));
+                self.emit_call_ext("tsbeam_rt", "call_super_method", 4);
+                self.free_temp(y_prop);
+                self.free_temp(y_sup);
+            }
+            IrExprKind::New { callee, args } => {
+                let y_ctor = self.alloc_temp();
+                self.emit_expr(callee)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_ctor));
+                self.emit_call_args_into_x0(args)?;
+                self.emit_move(Operand::X(0), Reg::X(1));
+                self.emit_move(Operand::Y(y_ctor), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "construct", 2);
+                self.free_temp(y_ctor);
+            }
+
+            // --- Optional chaining ---
+            IrExprKind::OptionalChain { base, chain } => {
+                self.emit_optional_chain(base, chain)?;
+            }
+
+            // --- Operators ---
+            IrExprKind::Unary { op, operand } => {
+                self.emit_expr(operand)?;
+                match op {
+                    UnaryOp::Neg => self.emit_call_ext("tsbeam_js", "neg", 1),
+                    UnaryOp::Pos => self.emit_call_ext("tsbeam_js", "pos", 1),
+                    UnaryOp::LogNot => self.emit_call_ext("tsbeam_js", "log_not", 1),
+                    UnaryOp::BitNot => self.emit_call_ext("tsbeam_js", "bit_not", 1),
+                    UnaryOp::Typeof => self.emit_call_ext("tsbeam_js", "typeof", 1),
+                    UnaryOp::Void => self.emit_move(Operand::atom("undefined"), Reg::X(0)),
+                }
+            }
+            IrExprKind::Delete { object, property } => {
+                let y_obj = self.alloc_temp();
+                self.emit_expr(object)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_obj));
+                self.emit_expr(property)?;
+                self.emit_move(Operand::X(0), Reg::X(1));
+                self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                self.emit_call_ext("tsbeam_js", "del_prop", 2);
+                self.free_temp(y_obj);
+            }
+            IrExprKind::Binary { op, left, right } => {
+                let y_left = self.alloc_temp();
+                self.emit_expr(left)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_left));
+                self.emit_expr(right)?;
+                self.emit_move(Operand::X(0), Reg::X(1));
+                self.emit_move(Operand::Y(y_left), Reg::X(0));
+                self.emit_binary_op_call(*op);
+                self.free_temp(y_left);
+            }
+            IrExprKind::Logical { op, left, right } => {
+                self.emit_logical(*op, left, right)?;
+            }
+            IrExprKind::Conditional {
+                cond,
+                consequent,
+                alternate,
+            } => {
+                let alt_lbl = self.new_label();
+                let end_lbl = self.new_label();
+                let y_res = self.alloc_temp();
+
+                self.emit_expr_truthy(cond)?;
+                self.emit(Instruction::IsEqExact {
+                    fail: alt_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+                self.emit_expr(consequent)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_res));
+                if !self.terminated {
+                    self.emit_jump(end_lbl);
+                }
+
+                self.emit_label(alt_lbl);
+                self.emit_expr(alternate)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_res));
+                if !self.terminated {
+                    self.emit_jump(end_lbl);
+                }
+
+                self.emit_label(end_lbl);
+                self.emit_move(Operand::Y(y_res), Reg::X(0));
+                self.free_temp(y_res);
+            }
+            IrExprKind::Assign { target, value } => {
+                self.emit_assign(target, value)?;
+            }
+            IrExprKind::CompoundAssign { op, target, value } => {
+                self.emit_compound_assign(*op, target, value)?;
+            }
+            IrExprKind::LogicalAssign { op, target, value } => {
+                self.emit_logical_assign(*op, target, value)?;
+            }
+            IrExprKind::Update { op, prefix, target } => {
+                self.emit_update(*op, *prefix, target)?;
+            }
+            IrExprKind::Sequence(exprs) => {
+                if exprs.is_empty() {
+                    self.emit_move(Operand::atom("undefined"), Reg::X(0));
+                } else {
+                    for e in exprs {
+                        self.emit_expr(e)?;
+                    }
+                }
+            }
+
+            // --- Async & generators ---
+            IrExprKind::Await(inner) => {
+                self.emit_expr(inner)?;
+                self.emit_call_ext("tsbeam_rt", "await", 1);
+            }
+            IrExprKind::Yield { value, delegate } => {
+                if let Some(v) = value {
+                    self.emit_expr(v)?;
+                } else {
+                    self.emit_move(Operand::atom("undefined"), Reg::X(0));
+                }
+                if *delegate {
+                    self.emit_call_ext("tsbeam_rt", "gen_yield_star", 1);
+                } else {
+                    self.emit_call_ext("tsbeam_rt", "gen_yield", 1);
+                }
+            }
+
+            // --- Destructuring rest helpers ---
+            IrExprKind::ObjectRest {
+                source,
+                excluded_keys,
+            } => {
+                let y_src = self.alloc_temp();
+                self.emit_expr(source)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_src));
+
+                let mut key_ys = Vec::with_capacity(excluded_keys.len());
+                for k in excluded_keys {
+                    let yk = self.alloc_temp();
+                    self.emit_expr(k)?;
+                    self.emit_move(Operand::X(0), Reg::Y(yk));
+                    key_ys.push(yk);
+                }
+                self.emit_list_from_y_slots(&key_ys);
+                self.emit_move(Operand::X(0), Reg::X(1));
+                self.emit_move(Operand::Y(y_src), Reg::X(0));
+                self.emit_call_ext("tsbeam_js", "object_rest", 2);
+
+                for yk in key_ys.into_iter().rev() {
+                    self.free_temp(yk);
+                }
+                self.free_temp(y_src);
+            }
+            IrExprKind::ArrayRest {
+                iterable,
+                start_index,
+            } => {
+                self.emit_expr(iterable)?;
+                self.emit_move(Operand::Int(*start_index as i64), Reg::X(1));
+                self.emit_call_ext("tsbeam_js", "array_rest", 2);
+            }
+
+            // --- Inline statement block producing a value ---
+            IrExprKind::BlockExpr { stmts, result } => {
+                self.emit_stmts(stmts)?;
+                self.emit_expr(result)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn emit_import_source(&mut self, source: &ImportSource) {
+        match source {
+            ImportSource::Relative { module_atom, .. } => {
+                self.emit_move(Operand::atom(module_atom), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "import_mod", 1);
+            }
+            ImportSource::NodeBuiltin { specifier } => {
+                self.emit_move(Operand::string(specifier), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "import_node", 1);
+            }
+            ImportSource::OtpModule { module_atom } => {
+                self.emit_move(Operand::atom(module_atom), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "import_otp", 1);
+            }
+            ImportSource::ErlExtern { module_atom, .. } => {
+                self.emit_move(Operand::atom(module_atom), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "import_extern", 1);
+            }
+        }
+    }
+
+    fn emit_make_closure(
+        &mut self,
+        func_id: FuncId,
+        captures: &[CaptureSource],
+    ) -> Result<(), CodegenError> {
+        let target_fn = self
+            .module
+            .functions
+            .get(func_id.0 as usize)
+            .ok_or(CodegenError::InvalidFuncId(func_id))?;
+        let target_decl = self
+            .func_decls
+            .get(&func_id)
+            .ok_or(CodegenError::InvalidFuncId(func_id))?;
+
+        let entry_label = target_decl.entry_label;
+        let js_name = target_fn.js_name.clone();
+        let arity = target_fn.arity as i64;
+        let kind_atom = target_fn.kind.abi_atom();
+
+        // Build EnvTuple in x0
+        if captures.is_empty() {
+            self.emit_move(Operand::Literal(EtfTerm::Tuple(Vec::new())), Reg::X(0));
+        } else {
+            let mut ops = Vec::with_capacity(captures.len());
+            for cap in captures {
+                match cap {
+                    CaptureSource::ParentLocal(lid) => {
+                        ops.push(Operand::Y(self.local_y(*lid)?));
+                    }
+                    CaptureSource::ParentCapture(cid) => {
+                        ops.push(Operand::Y(self.capture_y(*cid)?));
+                    }
+                    CaptureSource::ParentThis => {
+                        ops.push(Operand::Y(self.y_this));
+                    }
+                }
+            }
+            self.emit_test_heap(captures.len() as u32 + 1, 0);
+            self.emit(Instruction::PutTuple2 {
+                dst: Reg::X(0),
+                elements: ops,
+            });
+        }
+
+        // Create native 2-arity BEAM closure via `make_fun3` capturing EnvTuple (`num_free = 1`)
+        self.emit_test_heap_alloc(
+            vec![
+                AllocItem::Words(1),
+                AllocItem::Floats(0),
+                AllocItem::Funs(1),
+            ],
+            1,
+        );
+        self.emit(Instruction::MakeFun3 {
+            entry_label,
+            dst: Reg::X(0),
+            env: vec![Operand::X(0)],
+        });
+
+        // Wrap into JS function `{ts_fn, Ref}` via `tsbeam_rt:make_fn/4`
+        self.emit_move(Operand::string(js_name), Reg::X(1));
+        self.emit_move(Operand::Int(arity), Reg::X(2));
+        self.emit_move(Operand::atom(kind_atom), Reg::X(3));
+        self.emit_call_ext("tsbeam_rt", "make_fn", 4);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_class(
+        &mut self,
+        name: &str,
+        super_class: Option<&IrExpr>,
+        ctor: FuncId,
+        ctor_captures: &[CaptureSource],
+        members: &[IrClassMember],
+        static_init: Option<FuncId>,
+        static_init_captures: &[CaptureSource],
+    ) -> Result<(), CodegenError> {
+        let y_super = self.alloc_temp();
+        let y_ctor = self.alloc_temp();
+        let y_cls = self.alloc_temp();
+
+        if let Some(sc) = super_class {
+            self.emit_expr(sc)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_super));
+        } else {
+            self.emit_move(Operand::atom("undefined"), Reg::Y(y_super));
+        }
+
+        self.emit_make_closure(ctor, ctor_captures)?;
+        self.emit_move(Operand::X(0), Reg::Y(y_ctor));
+
+        self.emit_move(Operand::string(name), Reg::X(0));
+        self.emit_move(Operand::Y(y_ctor), Reg::X(1));
+        self.emit_move(Operand::Y(y_super), Reg::X(2));
+        self.emit_call_ext("tsbeam_js", "create_class", 3);
+        self.emit_move(Operand::X(0), Reg::Y(y_cls));
+
+        for member in members {
+            let y_key = self.alloc_temp();
+            let y_fn = self.alloc_temp();
+            self.emit_expr(&member.key)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_key));
+            self.emit_expr(&member.func)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_fn));
+
+            let is_static_atom = Operand::atom(if member.is_static { "true" } else { "false" });
+            match member.kind {
+                ClassMemberKind::Method => {
+                    self.emit_move(Operand::Y(y_cls), Reg::X(0));
+                    self.emit_move(Operand::Y(y_key), Reg::X(1));
+                    self.emit_move(Operand::Y(y_fn), Reg::X(2));
+                    self.emit_move(is_static_atom, Reg::X(3));
+                    self.emit_call_ext("tsbeam_js", "define_method", 4);
+                }
+                ClassMemberKind::Getter | ClassMemberKind::Setter => {
+                    let kind_atom = match member.kind {
+                        ClassMemberKind::Getter => "get",
+                        ClassMemberKind::Setter => "set",
+                        ClassMemberKind::Method => unreachable!(),
+                    };
+                    self.emit_move(Operand::Y(y_cls), Reg::X(0));
+                    self.emit_move(Operand::Y(y_key), Reg::X(1));
+                    self.emit_move(Operand::atom(kind_atom), Reg::X(2));
+                    self.emit_move(Operand::Y(y_fn), Reg::X(3));
+                    self.emit_move(is_static_atom, Reg::X(4));
+                    self.emit_call_ext("tsbeam_js", "define_accessor", 5);
+                }
+            }
+            self.free_temp(y_fn);
+            self.free_temp(y_key);
+        }
+
+        if let Some(sinit) = static_init {
+            self.emit_make_closure(sinit, static_init_captures)?;
+            self.emit_move(Operand::Y(y_cls), Reg::X(1));
+            self.emit_move(Operand::Nil, Reg::X(2));
+            self.emit_call_ext("tsbeam_rt", "call", 3);
+        }
+
+        self.emit_move(Operand::Y(y_cls), Reg::X(0));
+        self.free_temp(y_cls);
+        self.free_temp(y_ctor);
+        self.free_temp(y_super);
+        Ok(())
+    }
+
+    fn emit_array_literal(&mut self, elems: &[IrArrayElem]) -> Result<(), CodegenError> {
+        if elems.is_empty() {
+            self.emit_call_ext("tsbeam_js", "new_array", 0);
+            return Ok(());
+        }
+
+        let has_special = elems
+            .iter()
+            .any(|e| !matches!(e, IrArrayElem::Expr(_)));
+
+        if !has_special {
+            let mut ys = Vec::with_capacity(elems.len());
+            for elem in elems {
+                if let IrArrayElem::Expr(e) = elem {
+                    let y = self.alloc_temp();
+                    self.emit_expr(e)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y));
+                    ys.push(y);
+                }
+            }
+            self.emit_list_from_y_slots(&ys);
+            self.emit_call_ext("tsbeam_js", "new_array", 1);
+            for y in ys.into_iter().rev() {
+                self.free_temp(y);
+            }
+        } else {
+            let y_arr = self.alloc_temp();
+            self.emit_call_ext("tsbeam_js", "new_array", 0);
+            self.emit_move(Operand::X(0), Reg::Y(y_arr));
+
+            for elem in elems {
+                match elem {
+                    IrArrayElem::Expr(e) => {
+                        self.emit_expr(e)?;
+                        self.emit_move(Operand::X(0), Reg::X(1));
+                        self.emit_move(Operand::Y(y_arr), Reg::X(0));
+                        self.emit_call_ext("tsbeam_js", "array_push", 2);
+                    }
+                    IrArrayElem::Spread(e) => {
+                        self.emit_expr(e)?;
+                        self.emit_move(Operand::X(0), Reg::X(1));
+                        self.emit_move(Operand::Y(y_arr), Reg::X(0));
+                        self.emit_call_ext("tsbeam_js", "array_push_spread", 2);
+                    }
+                    IrArrayElem::Hole => {
+                        self.emit_move(Operand::Y(y_arr), Reg::X(0));
+                        self.emit_call_ext("tsbeam_js", "array_push_hole", 1);
+                    }
+                }
+            }
+
+            self.emit_move(Operand::Y(y_arr), Reg::X(0));
+            self.free_temp(y_arr);
+        }
+        Ok(())
+    }
+
+    fn emit_object_literal(&mut self, props: &[IrObjProp]) -> Result<(), CodegenError> {
+        let y_obj = self.alloc_temp();
+        self.emit_call_ext("tsbeam_js", "new_object", 0);
+        self.emit_move(Operand::X(0), Reg::Y(y_obj));
+
+        for prop in props {
+            match prop {
+                IrObjProp::KeyValue { key, value } => {
+                    let y_k = self.alloc_temp();
+                    self.emit_expr(key)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y_k));
+                    self.emit_expr(value)?;
+                    self.emit_move(Operand::X(0), Reg::X(2));
+                    self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                    self.emit_move(Operand::Y(y_k), Reg::X(1));
+                    self.emit_call_ext("tsbeam_js", "set_prop", 3);
+                    self.free_temp(y_k);
+                }
+                IrObjProp::Getter { key, func } => {
+                    let y_k = self.alloc_temp();
+                    self.emit_expr(key)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y_k));
+                    self.emit_expr(func)?;
+                    self.emit_move(Operand::X(0), Reg::X(2));
+                    self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                    self.emit_move(Operand::Y(y_k), Reg::X(1));
+                    self.emit_call_ext("tsbeam_js", "define_getter", 3);
+                    self.free_temp(y_k);
+                }
+                IrObjProp::Setter { key, func } => {
+                    let y_k = self.alloc_temp();
+                    self.emit_expr(key)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y_k));
+                    self.emit_expr(func)?;
+                    self.emit_move(Operand::X(0), Reg::X(2));
+                    self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                    self.emit_move(Operand::Y(y_k), Reg::X(1));
+                    self.emit_call_ext("tsbeam_js", "define_setter", 3);
+                    self.free_temp(y_k);
+                }
+                IrObjProp::Spread(src) => {
+                    self.emit_expr(src)?;
+                    self.emit_move(Operand::X(0), Reg::X(1));
+                    self.emit_move(Operand::Y(y_obj), Reg::X(0));
+                    self.emit_call_ext("tsbeam_js", "object_assign_spread", 2);
+                }
+            }
+        }
+
+        self.emit_move(Operand::Y(y_obj), Reg::X(0));
+        self.free_temp(y_obj);
+        Ok(())
+    }
+
+    fn emit_template_literal(
+        &mut self,
+        quasis: &[String],
+        exprs: &[IrExpr],
+    ) -> Result<(), CodegenError> {
+        if exprs.is_empty() {
+            let s = quasis.first().map(String::as_str).unwrap_or("");
+            self.emit_move(Operand::string(s), Reg::X(0));
+            return Ok(());
+        }
+
+        let mut expr_ys = Vec::with_capacity(exprs.len());
+        for e in exprs {
+            let y = self.alloc_temp();
+            self.emit_expr(e)?;
+            self.emit_move(Operand::X(0), Reg::Y(y));
+            expr_ys.push(y);
+        }
+
+        // Interleave quasis and evaluated expressions into a single Erlang list
+        let mut parts: Vec<Operand> = Vec::with_capacity(quasis.len() + expr_ys.len());
+        for i in 0..quasis.len().max(expr_ys.len()) {
+            if let Some(q) = quasis.get(i) {
+                if !q.is_empty() {
+                    parts.push(Operand::string(q));
+                }
+            }
+            if let Some(&y) = expr_ys.get(i) {
+                parts.push(Operand::Y(y));
+            }
+        }
+
+        if parts.is_empty() {
+            self.emit_move(Operand::string(""), Reg::X(0));
+        } else {
+            self.emit_test_heap((parts.len() as u32) * 2, 0);
+            self.emit_move(Operand::Nil, Reg::X(0));
+            for op in parts.into_iter().rev() {
+                self.emit(Instruction::PutList {
+                    head: op,
+                    tail: Operand::X(0),
+                    dst: Reg::X(0),
+                });
+            }
+            self.emit_call_ext("tsbeam_js", "concat_template", 1);
+        }
+
+        for y in expr_ys.into_iter().rev() {
+            self.free_temp(y);
+        }
+        Ok(())
+    }
+
+    fn emit_tagged_template(
+        &mut self,
+        tag: &IrExpr,
+        this_expr: Option<&IrExpr>,
+        cooked: &[Option<String>],
+        raw: &[String],
+        exprs: &[IrExpr],
+    ) -> Result<(), CodegenError> {
+        let y_tag = self.alloc_temp();
+        let y_this = self.alloc_temp();
+
+        if let Some(te) = this_expr {
+            self.emit_expr(te)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_this));
+        } else {
+            self.emit_move(Operand::atom("undefined"), Reg::Y(y_this));
+        }
+        self.emit_expr(tag)?;
+        self.emit_move(Operand::X(0), Reg::Y(y_tag));
+
+        let mut expr_ys = Vec::with_capacity(exprs.len());
+        for e in exprs {
+            let y = self.alloc_temp();
+            self.emit_expr(e)?;
+            self.emit_move(Operand::X(0), Reg::Y(y));
+            expr_ys.push(y);
+        }
+
+        self.emit_list_from_y_slots(&expr_ys);
+        self.emit_move(Operand::X(0), Reg::X(4));
+
+        let cooked_etf = EtfTerm::List(
+            cooked
+                .iter()
+                .map(|c| match c {
+                    Some(s) => EtfTerm::utf8_binary(s),
+                    None => EtfTerm::Atom("undefined".into()),
+                })
+                .collect(),
+        );
+        let raw_etf = EtfTerm::List(raw.iter().map(EtfTerm::utf8_binary).collect());
+
+        self.emit_move(Operand::Y(y_tag), Reg::X(0));
+        self.emit_move(Operand::Y(y_this), Reg::X(1));
+        self.emit_move(Operand::Literal(cooked_etf), Reg::X(2));
+        self.emit_move(Operand::Literal(raw_etf), Reg::X(3));
+        self.emit_call_ext("tsbeam_js", "tagged_template", 5);
+
+        for y in expr_ys.into_iter().rev() {
+            self.free_temp(y);
+        }
+        self.free_temp(y_this);
+        self.free_temp(y_tag);
+        Ok(())
+    }
+
+    /// Evaluate call arguments into an Erlang list in `x0` (handling `Spread` via `tsbeam_js:spread_args/1`).
+    fn emit_call_args_into_x0(&mut self, args: &[IrCallArg]) -> Result<(), CodegenError> {
+        if args.is_empty() {
+            self.emit_move(Operand::Nil, Reg::X(0));
+            return Ok(());
+        }
+
+        let has_spread = args.iter().any(|a| matches!(a, IrCallArg::Spread(_)));
+        if !has_spread {
+            let mut ys = Vec::with_capacity(args.len());
+            for arg in args {
+                if let IrCallArg::Expr(e) = arg {
+                    let y = self.alloc_temp();
+                    self.emit_expr(e)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y));
+                    ys.push(y);
+                }
+            }
+            self.emit_list_from_y_slots(&ys);
+            for y in ys.into_iter().rev() {
+                self.free_temp(y);
+            }
+        } else {
+            let mut parts: Vec<(bool, u32)> = Vec::with_capacity(args.len());
+            for arg in args {
+                let y = self.alloc_temp();
+                let is_spread = match arg {
+                    IrCallArg::Expr(e) => {
+                        self.emit_expr(e)?;
+                        false
+                    }
+                    IrCallArg::Spread(e) => {
+                        self.emit_expr(e)?;
+                        true
+                    }
+                };
+                self.emit_move(Operand::X(0), Reg::Y(y));
+                parts.push((is_spread, y));
+            }
+
+            // Build `[{val, V} | {spread, Iter}, ...]` in one `test_heap` allocation
+            // (3 words per 2-tuple + 2 words per cons cell = 5 words per item)
+            self.emit_test_heap((parts.len() as u32) * 5, 0);
+            self.emit_move(Operand::Nil, Reg::X(0));
+            for &(is_spread, y) in parts.iter().rev() {
+                let tag = if is_spread { "spread" } else { "val" };
+                self.emit(Instruction::PutTuple2 {
+                    dst: Reg::X(1),
+                    elements: vec![Operand::atom(tag), Operand::Y(y)],
+                });
+                self.emit(Instruction::PutList {
+                    head: Operand::X(1),
+                    tail: Operand::X(0),
+                    dst: Reg::X(0),
+                });
+            }
+            self.emit_call_ext("tsbeam_js", "spread_args", 1);
+
+            for (_, y) in parts.into_iter().rev() {
+                self.free_temp(y);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_optional_chain(
+        &mut self,
+        base: &IrExpr,
+        chain: &[IrOptionalOp],
+    ) -> Result<(), CodegenError> {
+        let y_val = self.alloc_temp();
+        let y_this = self.alloc_temp();
+        let undef_lbl = self.new_label();
+        let done_lbl = self.new_label();
+
+        // Preserve receiver `this` for `obj.method?.(args)` where `base` is `Member` and first op is `Call`.
+        if let (
+            IrExprKind::Member { object, property },
+            Some(IrOptionalOp::Call { .. }),
+        ) = (&base.kind, chain.first())
+        {
+            self.emit_expr(object)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_this));
+            self.emit_expr(property)?;
+            self.emit_move(Operand::X(0), Reg::X(1));
+            self.emit_move(Operand::Y(y_this), Reg::X(0));
+            self.emit_call_ext("tsbeam_js", "get_prop", 2);
+            self.emit_move(Operand::X(0), Reg::Y(y_val));
+        } else {
+            self.emit_expr(base)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_val));
+            self.emit_move(Operand::atom("undefined"), Reg::Y(y_this));
+        }
+
+        for op in chain {
+            match op {
+                IrOptionalOp::Member { property, optional } => {
+                    if *optional {
+                        self.emit_move(Operand::Y(y_val), Reg::X(0));
+                        self.emit_call_ext("tsbeam_js", "is_nullish", 1);
+                        // Jump to `undef_lbl` if `x0 =:= true`
+                        self.emit(Instruction::IsNeExact {
+                            fail: undef_lbl,
+                            a: Operand::X(0),
+                            b: Operand::atom("true"),
+                        });
+                    }
+                    self.emit_move(Operand::Y(y_val), Reg::Y(y_this));
+                    self.emit_expr(property)?;
+                    self.emit_move(Operand::X(0), Reg::X(1));
+                    self.emit_move(Operand::Y(y_val), Reg::X(0));
+                    self.emit_call_ext("tsbeam_js", "get_prop", 2);
+                    self.emit_move(Operand::X(0), Reg::Y(y_val));
+                }
+                IrOptionalOp::Call { args, optional } => {
+                    if *optional {
+                        self.emit_move(Operand::Y(y_val), Reg::X(0));
+                        self.emit_call_ext("tsbeam_js", "is_nullish", 1);
+                        self.emit(Instruction::IsNeExact {
+                            fail: undef_lbl,
+                            a: Operand::X(0),
+                            b: Operand::atom("true"),
+                        });
+                    }
+                    self.emit_call_args_into_x0(args)?;
+                    self.emit_move(Operand::X(0), Reg::X(2));
+                    self.emit_move(Operand::Y(y_val), Reg::X(0));
+                    self.emit_move(Operand::Y(y_this), Reg::X(1));
+                    self.emit_call_ext("tsbeam_rt", "call", 3);
+                    self.emit_move(Operand::X(0), Reg::Y(y_val));
+                    self.emit_move(Operand::atom("undefined"), Reg::Y(y_this));
+                }
+            }
+        }
+
+        self.emit_jump(done_lbl);
+
+        self.emit_label(undef_lbl);
+        self.emit_move(Operand::atom("undefined"), Reg::Y(y_val));
+        self.emit_jump(done_lbl);
+
+        self.emit_label(done_lbl);
+        self.emit_move(Operand::Y(y_val), Reg::X(0));
+        self.free_temp(y_this);
+        self.free_temp(y_val);
+        Ok(())
+    }
+
+    fn emit_binary_op_call(&mut self, op: BinaryOp) {
+        let fun = match op {
+            BinaryOp::Add => "add",
+            BinaryOp::Sub => "sub",
+            BinaryOp::Mul => "mul",
+            BinaryOp::Div => "div_op",
+            BinaryOp::Rem => "rem_op",
+            BinaryOp::Pow => "pow",
+            BinaryOp::BitAnd => "bit_and",
+            BinaryOp::BitOr => "bit_or",
+            BinaryOp::BitXor => "bit_xor",
+            BinaryOp::Shl => "shl",
+            BinaryOp::Shr => "shr",
+            BinaryOp::Ushr => "ushr",
+            BinaryOp::Eq => "eq",
+            BinaryOp::Neq => "neq",
+            BinaryOp::StrictEq => "strict_eq",
+            BinaryOp::StrictNeq => "strict_neq",
+            BinaryOp::Lt => "lt",
+            BinaryOp::Lte => "lte",
+            BinaryOp::Gt => "gt",
+            BinaryOp::Gte => "gte",
+            BinaryOp::In => "has_prop",
+            BinaryOp::Instanceof => "instanceof",
+        };
+        self.emit_call_ext("tsbeam_js", fun, 2);
+    }
+
+    fn emit_logical(
+        &mut self,
+        op: LogicalOp,
+        left: &IrExpr,
+        right: &IrExpr,
+    ) -> Result<(), CodegenError> {
+        let y_left = self.alloc_temp();
+        let done_lbl = self.new_label();
+
+        self.emit_expr(left)?;
+        self.emit_move(Operand::X(0), Reg::Y(y_left));
+
+        match op {
+            LogicalOp::And => {
+                // Short-circuit to `y_left` when `to_bool(left) == false`
+                self.emit_call_ext("tsbeam_js", "to_bool", 1);
+                self.emit(Instruction::IsEqExact {
+                    fail: done_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+            }
+            LogicalOp::Or => {
+                // Short-circuit to `y_left` when `to_bool(left) == true`
+                self.emit_call_ext("tsbeam_js", "to_bool", 1);
+                self.emit(Instruction::IsNeExact {
+                    fail: done_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+            }
+            LogicalOp::NullishCoalesce => {
+                // Short-circuit to `y_left` when `is_nullish(left) == false`
+                self.emit_call_ext("tsbeam_js", "is_nullish", 1);
+                self.emit(Instruction::IsEqExact {
+                    fail: done_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+            }
+        }
+
+        self.emit_expr(right)?;
+        self.emit_move(Operand::X(0), Reg::Y(y_left));
+        if !self.terminated {
+            self.emit_jump(done_lbl);
+        }
+
+        self.emit_label(done_lbl);
+        self.emit_move(Operand::Y(y_left), Reg::X(0));
+        self.free_temp(y_left);
+        Ok(())
+    }
+
+    // --- Assignment helpers ---
+
+    fn eval_target(&mut self, target: &IrAssignTarget) -> Result<EvaluatedTarget, CodegenError> {
+        match target {
+            IrAssignTarget::Local(id) => Ok(EvaluatedTarget::Local(self.local_y(*id)?)),
+            IrAssignTarget::CellLocal(id) => Ok(EvaluatedTarget::CellLocal(self.local_y(*id)?)),
+            IrAssignTarget::Capture(id) => Ok(EvaluatedTarget::Capture(self.capture_y(*id)?)),
+            IrAssignTarget::CellCapture(id) => {
+                Ok(EvaluatedTarget::CellCapture(self.capture_y(*id)?))
+            }
+            IrAssignTarget::Global(name) => Ok(EvaluatedTarget::Global(name.clone())),
+            IrAssignTarget::Member { object, property } => {
+                let y_obj = self.alloc_temp();
+                let y_prop = self.alloc_temp();
+                self.emit_expr(object)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_obj));
+                self.emit_expr(property)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_prop));
+                Ok(EvaluatedTarget::Member { y_obj, y_prop })
+            }
+            IrAssignTarget::PrivateMember {
+                object,
+                class_brand,
+                field,
+            } => {
+                let y_obj = self.alloc_temp();
+                self.emit_expr(object)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_obj));
+                Ok(EvaluatedTarget::PrivateMember {
+                    y_obj,
+                    brand: class_brand.clone(),
+                    field: field.clone(),
+                })
+            }
+            IrAssignTarget::SuperMember {
+                super_class,
+                property,
+            } => {
+                let y_super = self.alloc_temp();
+                let y_prop = self.alloc_temp();
+                self.emit_expr(super_class)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_super));
+                self.emit_expr(property)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_prop));
+                Ok(EvaluatedTarget::SuperMember { y_super, y_prop })
+            }
+            IrAssignTarget::Discard => Ok(EvaluatedTarget::Discard),
+        }
+    }
+
+    fn read_evaluated_target(&mut self, target: &EvaluatedTarget) {
+        match target {
+            EvaluatedTarget::Local(y) | EvaluatedTarget::Capture(y) => {
+                self.emit_move(Operand::Y(*y), Reg::X(0));
+            }
+            EvaluatedTarget::CellLocal(y) | EvaluatedTarget::CellCapture(y) => {
+                self.emit_move(Operand::Y(*y), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "cell_get", 1);
+            }
+            EvaluatedTarget::Global(name) => {
+                self.emit_move(Operand::string(name), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "get_global", 1);
+            }
+            EvaluatedTarget::Member { y_obj, y_prop } => {
+                self.emit_move(Operand::Y(*y_obj), Reg::X(0));
+                self.emit_move(Operand::Y(*y_prop), Reg::X(1));
+                self.emit_call_ext("tsbeam_js", "get_prop", 2);
+            }
+            EvaluatedTarget::PrivateMember {
+                y_obj,
+                brand,
+                field,
+            } => {
+                self.emit_move(Operand::Y(*y_obj), Reg::X(0));
+                self.emit_move(Operand::string(brand), Reg::X(1));
+                self.emit_move(Operand::string(field), Reg::X(2));
+                self.emit_call_ext("tsbeam_js", "get_private", 3);
+            }
+            EvaluatedTarget::SuperMember { y_super, y_prop } => {
+                self.emit_move(Operand::Y(*y_super), Reg::X(0));
+                self.emit_move(Operand::Y(self.y_this), Reg::X(1));
+                self.emit_move(Operand::Y(*y_prop), Reg::X(2));
+                self.emit_call_ext("tsbeam_rt", "get_super_prop", 3);
+            }
+            EvaluatedTarget::Discard => {
+                self.emit_move(Operand::atom("undefined"), Reg::X(0));
+            }
+        }
+    }
+
+    /// Store `y_val` into `target` and leave the stored value in `x0`.
+    fn write_evaluated_target(&mut self, target: &EvaluatedTarget, y_val: u32) {
+        match target {
+            EvaluatedTarget::Local(y) | EvaluatedTarget::Capture(y) => {
+                self.emit_move(Operand::Y(y_val), Reg::Y(*y));
+                self.emit_move(Operand::Y(y_val), Reg::X(0));
+            }
+            EvaluatedTarget::CellLocal(y) | EvaluatedTarget::CellCapture(y) => {
+                self.emit_move(Operand::Y(*y), Reg::X(0));
+                self.emit_move(Operand::Y(y_val), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "cell_set", 2);
+            }
+            EvaluatedTarget::Global(name) => {
+                self.emit_move(Operand::string(name), Reg::X(0));
+                self.emit_move(Operand::Y(y_val), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", "set_global", 2);
+            }
+            EvaluatedTarget::Member { y_obj, y_prop } => {
+                self.emit_move(Operand::Y(*y_obj), Reg::X(0));
+                self.emit_move(Operand::Y(*y_prop), Reg::X(1));
+                self.emit_move(Operand::Y(y_val), Reg::X(2));
+                self.emit_call_ext("tsbeam_js", "set_prop", 3);
+            }
+            EvaluatedTarget::PrivateMember {
+                y_obj,
+                brand,
+                field,
+            } => {
+                self.emit_move(Operand::Y(*y_obj), Reg::X(0));
+                self.emit_move(Operand::string(brand), Reg::X(1));
+                self.emit_move(Operand::string(field), Reg::X(2));
+                self.emit_move(Operand::Y(y_val), Reg::X(3));
+                self.emit_call_ext("tsbeam_js", "set_private", 4);
+            }
+            EvaluatedTarget::SuperMember { y_super, y_prop } => {
+                self.emit_move(Operand::Y(*y_super), Reg::X(0));
+                self.emit_move(Operand::Y(self.y_this), Reg::X(1));
+                self.emit_move(Operand::Y(*y_prop), Reg::X(2));
+                self.emit_move(Operand::Y(y_val), Reg::X(3));
+                self.emit_call_ext("tsbeam_rt", "set_super_prop", 4);
+            }
+            EvaluatedTarget::Discard => {
+                self.emit_move(Operand::Y(y_val), Reg::X(0));
+            }
+        }
+    }
+
+    fn free_evaluated_target(&mut self, target: EvaluatedTarget) {
+        match target {
+            EvaluatedTarget::Member { y_obj, y_prop } => {
+                self.free_temp(y_prop);
+                self.free_temp(y_obj);
+            }
+            EvaluatedTarget::PrivateMember { y_obj, .. } => {
+                self.free_temp(y_obj);
+            }
+            EvaluatedTarget::SuperMember { y_super, y_prop } => {
+                self.free_temp(y_prop);
+                self.free_temp(y_super);
+            }
+            _ => {}
+        }
+    }
+
+    /// Assign an already-evaluated value in `y_val` to `target` (used by `for-in` / `for-of`).
+    pub(crate) fn emit_assign_y_to_target(
+        &mut self,
+        target: &IrAssignTarget,
+        y_val: u32,
+    ) -> Result<(), CodegenError> {
+        let eval_t = self.eval_target(target)?;
+        self.write_evaluated_target(&eval_t, y_val);
+        self.free_evaluated_target(eval_t);
+        Ok(())
+    }
+
+    fn emit_assign(
+        &mut self,
+        target: &IrAssignTarget,
+        value: &IrExpr,
+    ) -> Result<(), CodegenError> {
+        let eval_t = self.eval_target(target)?;
+        let y_val = self.alloc_temp();
+        self.emit_expr(value)?;
+        self.emit_move(Operand::X(0), Reg::Y(y_val));
+        self.write_evaluated_target(&eval_t, y_val);
+        self.free_temp(y_val);
+        self.free_evaluated_target(eval_t);
+        Ok(())
+    }
+
+    fn emit_compound_assign(
+        &mut self,
+        op: BinaryOp,
+        target: &IrAssignTarget,
+        value: &IrExpr,
+    ) -> Result<(), CodegenError> {
+        let eval_t = self.eval_target(target)?;
+        let y_old = self.alloc_temp();
+        let y_new = self.alloc_temp();
+
+        self.read_evaluated_target(&eval_t);
+        self.emit_move(Operand::X(0), Reg::Y(y_old));
+
+        self.emit_expr(value)?;
+        self.emit_move(Operand::X(0), Reg::X(1));
+        self.emit_move(Operand::Y(y_old), Reg::X(0));
+        self.emit_binary_op_call(op);
+        self.emit_move(Operand::X(0), Reg::Y(y_new));
+
+        self.write_evaluated_target(&eval_t, y_new);
+
+        self.free_temp(y_new);
+        self.free_temp(y_old);
+        self.free_evaluated_target(eval_t);
+        Ok(())
+    }
+
+    fn emit_logical_assign(
+        &mut self,
+        op: LogicalOp,
+        target: &IrAssignTarget,
+        value: &IrExpr,
+    ) -> Result<(), CodegenError> {
+        let eval_t = self.eval_target(target)?;
+        let y_res = self.alloc_temp();
+        let done_lbl = self.new_label();
+
+        self.read_evaluated_target(&eval_t);
+        self.emit_move(Operand::X(0), Reg::Y(y_res));
+
+        match op {
+            LogicalOp::And => {
+                self.emit_call_ext("tsbeam_js", "to_bool", 1);
+                self.emit(Instruction::IsEqExact {
+                    fail: done_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+            }
+            LogicalOp::Or => {
+                self.emit_call_ext("tsbeam_js", "to_bool", 1);
+                self.emit(Instruction::IsNeExact {
+                    fail: done_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+            }
+            LogicalOp::NullishCoalesce => {
+                self.emit_call_ext("tsbeam_js", "is_nullish", 1);
+                self.emit(Instruction::IsEqExact {
+                    fail: done_lbl,
+                    a: Operand::X(0),
+                    b: Operand::atom("true"),
+                });
+            }
+        }
+
+        self.emit_expr(value)?;
+        self.emit_move(Operand::X(0), Reg::Y(y_res));
+        self.write_evaluated_target(&eval_t, y_res);
+        self.emit_move(Operand::X(0), Reg::Y(y_res));
+        if !self.terminated {
+            self.emit_jump(done_lbl);
+        }
+
+        self.emit_label(done_lbl);
+        self.emit_move(Operand::Y(y_res), Reg::X(0));
+        self.free_temp(y_res);
+        self.free_evaluated_target(eval_t);
+        Ok(())
+    }
+
+    fn emit_update(
+        &mut self,
+        op: UpdateOp,
+        prefix: bool,
+        target: &IrAssignTarget,
+    ) -> Result<(), CodegenError> {
+        let eval_t = self.eval_target(target)?;
+        let y_old = self.alloc_temp();
+        let y_new = self.alloc_temp();
+
+        self.read_evaluated_target(&eval_t);
+        // Convert to numeric value first so `"5"++` produces `6` (and postfix returns `5`).
+        self.emit_call_ext("tsbeam_js", "to_number", 1);
+        self.emit_move(Operand::X(0), Reg::Y(y_old));
+
+        self.emit_move(Operand::Y(y_old), Reg::X(0));
+        self.emit_move(Operand::Int(1), Reg::X(1));
+        match op {
+            UpdateOp::Increment => self.emit_call_ext("tsbeam_js", "add", 2),
+            UpdateOp::Decrement => self.emit_call_ext("tsbeam_js", "sub", 2),
+        }
+        self.emit_move(Operand::X(0), Reg::Y(y_new));
+
+        self.write_evaluated_target(&eval_t, y_new);
+
+        if prefix {
+            self.emit_move(Operand::Y(y_new), Reg::X(0));
+        } else {
+            self.emit_move(Operand::Y(y_old), Reg::X(0));
+        }
+
+        self.free_temp(y_new);
+        self.free_temp(y_old);
+        self.free_evaluated_target(eval_t);
+        Ok(())
+    }
+}

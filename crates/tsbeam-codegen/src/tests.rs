@@ -1,0 +1,832 @@
+//! Comprehensive unit & OTP 29 `beam_validator` / execution tests for `tsbeam-codegen`.
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tsbeam_ir::*;
+
+use crate::compile_module;
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "tsbeam_codegen_test_{prefix}_{}_{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn find_erl() -> PathBuf {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for d in std::env::split_paths(&path_var) {
+            let c = d.join("erl");
+            if c.is_file() {
+                return c;
+            }
+        }
+    }
+    PathBuf::from("/home/harry/.local/bin/erl")
+}
+
+fn find_erlc() -> PathBuf {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for d in std::env::split_paths(&path_var) {
+            let c = d.join("erlc");
+            if c.is_file() {
+                return c;
+            }
+        }
+    }
+    PathBuf::from("/home/harry/.local/bin/erlc")
+}
+
+/// Assert `bytes` is a genuine OTP 29 `.beam` file that passes BOTH `beam_disasm:file/1`
+/// and `code:load_binary/3` (OTP 29 `beam_validator`!).
+fn assert_valid_otp29_beam(mod_atom: &str, bytes: &[u8]) {
+    assert!(bytes.len() > 16, "beam binary too small");
+    assert_eq!(&bytes[0..4], b"FOR1", "missing FOR1 magic");
+    assert_eq!(&bytes[8..12], b"BEAM", "missing BEAM magic");
+
+    let dir = temp_dir("validate");
+    let beam_path = dir.join(format!("{mod_atom}.beam"));
+    std::fs::write(&beam_path, bytes).unwrap();
+
+    let eval_code = r#"
+[ModStr, BeamPath] = init:get_plain_arguments(),
+Mod = list_to_atom(ModStr),
+{beam_file, Mod, Exports, _, _, _} = beam_disasm:file(BeamPath),
+ExpPairs = [{F, A} || {F, A, _} <- Exports],
+true = lists:member({'__tsbeam_init', 0}, ExpPairs),
+true = lists:member({'__tsbeam_exports', 0}, ExpPairs),
+true = lists:member({'__tsbeam_main', 0}, ExpPairs),
+true = lists:member({module_info, 0}, ExpPairs),
+true = lists:member({module_info, 1}, ExpPairs),
+{ok, Bin} = file:read_file(BeamPath),
+case code:load_binary(Mod, BeamPath, Bin) of
+    {module, Mod} ->
+        io:format("VALID_OK~n"),
+        halt(0);
+    Err ->
+        io:format(standard_error, "LOAD_FAILED: ~p~n", [Err]),
+        halt(1)
+end.
+"#;
+
+    let out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(eval_code)
+        .arg("-extra")
+        .arg(mod_atom)
+        .arg(&beam_path)
+        .output()
+        .expect("run erl");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        out.status.success() && stdout.contains("VALID_OK"),
+        "OTP 29 beam validation failed for `{mod_atom}`!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+fn empty_fn(id: u32, beam_name: &str, kind: FunctionKind) -> IrFunction {
+    IrFunction {
+        id: FuncId(id),
+        beam_name: beam_name.to_string(),
+        js_name: beam_name.to_string(),
+        arity: 0,
+        kind,
+        is_strict: true,
+        params: vec![],
+        locals: vec![],
+        captures: vec![],
+        uses_arguments: false,
+        uses_this: false,
+        body: vec![],
+        span: SpanInfo::new(1, 1),
+    }
+}
+
+fn e(kind: IrExprKind) -> IrExpr {
+    IrExpr::new(kind, SpanInfo::new(1, 1))
+}
+
+fn s(kind: IrStmtKind) -> IrStmt {
+    IrStmt::new(kind, SpanInfo::new(1, 1))
+}
+
+#[test]
+fn test_literals_and_exports_validate_otp29() {
+    let mod_atom = module_atom_name("test/literals.ts");
+    let mut init = empty_fn(0, "__fn_0_init", FunctionKind::ModuleInit);
+    init.locals = vec![
+        IrLocal {
+            id: LocalId(0),
+            name: "a".into(),
+            is_cell: false,
+        },
+        IrLocal {
+            id: LocalId(1),
+            name: "b".into(),
+            is_cell: true,
+        },
+    ];
+    init.body = vec![
+        s(IrStmtKind::VarDecl {
+            local: LocalId(0),
+            init: Some(e(IrExprKind::Int(42))),
+            is_cell: false,
+        }),
+        s(IrStmtKind::VarDecl {
+            local: LocalId(1),
+            init: Some(e(IrExprKind::String("hello beam".into()))),
+            is_cell: true,
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "num".into(),
+            value: e(IrExprKind::Float(3.14)),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "nan".into(),
+            value: e(IrExprKind::Float(f64::NAN)),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "inf".into(),
+            value: e(IrExprKind::Float(f64::INFINITY)),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "ninf".into(),
+            value: e(IrExprKind::Float(f64::NEG_INFINITY)),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "big".into(),
+            value: e(IrExprKind::BigInt("123456789012345678901234567890".into())),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "re".into(),
+            value: e(IrExprKind::RegExp {
+                pattern: "^[a-z]+$".into(),
+                flags: "gi".into(),
+            }),
+        }),
+        s(IrStmtKind::ExportDefault {
+            value: e(IrExprKind::CellLocal(LocalId(1))),
+        }),
+    ];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "test/literals.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init],
+    };
+
+    let bytes = compile_module(&module).expect("compile_module");
+    assert_valid_otp29_beam(&mod_atom, &bytes);
+}
+
+#[test]
+fn test_closures_and_mutable_cells_validate_otp29() {
+    let mod_atom = module_atom_name("test/closures.ts");
+
+    // fn 0: init -> allocates mutable cell `count = 0`, builds closure fn 1 capturing it
+    let mut init = empty_fn(0, "__fn_0_init", FunctionKind::ModuleInit);
+    init.locals = vec![
+        IrLocal {
+            id: LocalId(0),
+            name: "count".into(),
+            is_cell: true,
+        },
+        IrLocal {
+            id: LocalId(1),
+            name: "inc".into(),
+            is_cell: false,
+        },
+    ];
+    init.body = vec![
+        s(IrStmtKind::VarDecl {
+            local: LocalId(0),
+            init: Some(e(IrExprKind::Int(0))),
+            is_cell: true,
+        }),
+        s(IrStmtKind::VarDecl {
+            local: LocalId(1),
+            init: Some(e(IrExprKind::MakeClosure {
+                func_id: FuncId(1),
+                captures: vec![CaptureSource::ParentLocal(LocalId(0)), CaptureSource::ParentThis],
+            })),
+            is_cell: false,
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "inc".into(),
+            value: e(IrExprKind::Local(LocalId(1))),
+        }),
+    ];
+
+    // fn 1: arrow closure capturing `count` (cell) and `this`, taking `(step = 1, ...rest)`
+    let mut inc = empty_fn(1, "__fn_1_inc", FunctionKind::Arrow);
+    inc.js_name = "inc".into();
+    inc.arity = 1;
+    inc.captures = vec![
+        IrCapture {
+            id: CaptureId(0),
+            name: "count".into(),
+            source: CaptureSource::ParentLocal(LocalId(0)),
+            is_cell: true,
+        },
+        IrCapture {
+            id: CaptureId(1),
+            name: "this".into(),
+            source: CaptureSource::ParentThis,
+            is_cell: false,
+        },
+    ];
+    inc.locals = vec![
+        IrLocal {
+            id: LocalId(0),
+            name: "step".into(),
+            is_cell: false,
+        },
+        IrLocal {
+            id: LocalId(1),
+            name: "rest".into(),
+            is_cell: false,
+        },
+    ];
+    inc.params = vec![
+        IrParam {
+            local: LocalId(0),
+            name: "step".into(),
+            is_cell: false,
+            is_rest: false,
+            default: Some(e(IrExprKind::Int(1))),
+        },
+        IrParam {
+            local: LocalId(1),
+            name: "rest".into(),
+            is_cell: false,
+            is_rest: true,
+            default: None,
+        },
+    ];
+    inc.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::CompoundAssign {
+        op: BinaryOp::Add,
+        target: IrAssignTarget::CellCapture(CaptureId(0)),
+        value: Box::new(e(IrExprKind::Local(LocalId(0)))),
+    }))))];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "test/closures.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init, inc],
+    };
+
+    let bytes = compile_module(&module).expect("compile closures");
+    assert_valid_otp29_beam(&mod_atom, &bytes);
+}
+
+#[test]
+fn test_all_control_flow_and_try_catch_finally_validate_otp29() {
+    let mod_atom = module_atom_name("test/control_flow.ts");
+
+    let mut init = empty_fn(0, "__fn_0_init", FunctionKind::ModuleInit);
+    init.locals = vec![
+        IrLocal { id: LocalId(0), name: "i".into(), is_cell: false },
+        IrLocal { id: LocalId(1), name: "sum".into(), is_cell: false },
+        IrLocal { id: LocalId(2), name: "err".into(), is_cell: false },
+        IrLocal { id: LocalId(3), name: "k".into(), is_cell: false },
+    ];
+    init.body = vec![
+        // Labeled outer while + inner for with labeled break & continue
+        s(IrStmtKind::Labeled {
+            label: "outer".into(),
+            body: Box::new(s(IrStmtKind::While {
+                label: None,
+                cond: e(IrExprKind::Binary {
+                    op: BinaryOp::Lt,
+                    left: Box::new(e(IrExprKind::Local(LocalId(0)))),
+                    right: Box::new(e(IrExprKind::Int(5))),
+                }),
+                body: vec![
+                    s(IrStmtKind::For {
+                        label: None,
+                        init: vec![],
+                        cond: Some(e(IrExprKind::Bool(true))),
+                        update: Some(e(IrExprKind::Update {
+                            op: UpdateOp::Increment,
+                            prefix: false,
+                            target: IrAssignTarget::Local(LocalId(0)),
+                        })),
+                        body: vec![
+                            s(IrStmtKind::If {
+                                cond: e(IrExprKind::Binary {
+                                    op: BinaryOp::StrictEq,
+                                    left: Box::new(e(IrExprKind::Local(LocalId(0)))),
+                                    right: Box::new(e(IrExprKind::Int(3))),
+                                }),
+                                then_branch: vec![s(IrStmtKind::Break(Some("outer".into())))],
+                                else_branch: vec![s(IrStmtKind::Continue(Some("outer".into())))],
+                            }),
+                        ],
+                    }),
+                ],
+            })),
+        }),
+        // Do-While
+        s(IrStmtKind::DoWhile {
+            label: None,
+            body: vec![s(IrStmtKind::Expr(e(IrExprKind::Update {
+                op: UpdateOp::Increment,
+                prefix: true,
+                target: IrAssignTarget::Local(LocalId(1)),
+            })))],
+            cond: e(IrExprKind::Bool(false)),
+        }),
+        // Switch with fallthrough & default
+        s(IrStmtKind::Switch {
+            label: None,
+            discriminant: e(IrExprKind::Local(LocalId(1))),
+            cases: vec![
+                IrSwitchCase {
+                    test: Some(e(IrExprKind::Int(1))),
+                    consequent: vec![], // fallthrough!
+                },
+                IrSwitchCase {
+                    test: Some(e(IrExprKind::Int(2))),
+                    consequent: vec![s(IrStmtKind::Break(None))],
+                },
+                IrSwitchCase {
+                    test: None,
+                    consequent: vec![s(IrStmtKind::Expr(e(IrExprKind::Int(99))))],
+                },
+            ],
+        }),
+        // For-In & For-Of (including early break closing iterator)
+        s(IrStmtKind::ForIn {
+            label: None,
+            target: IrAssignTarget::Local(LocalId(3)),
+            object: e(IrExprKind::Object(vec![IrObjProp::KeyValue {
+                key: e(IrExprKind::String("a".into())),
+                value: e(IrExprKind::Int(1)),
+            }])),
+            body: vec![s(IrStmtKind::Empty)],
+        }),
+        s(IrStmtKind::ForOf {
+            label: None,
+            is_await: false,
+            target: IrAssignTarget::Local(LocalId(3)),
+            iterable: e(IrExprKind::Array(vec![
+                IrArrayElem::Expr(e(IrExprKind::Int(1))),
+                IrArrayElem::Spread(e(IrExprKind::Array(vec![]))),
+                IrArrayElem::Hole,
+            ])),
+            body: vec![s(IrStmtKind::Break(None))],
+        }),
+        // Nested Try / Catch / Finally with throw, return, and break inside try!
+        s(IrStmtKind::While {
+            label: Some("loop_try".into()),
+            cond: e(IrExprKind::Bool(true)),
+            body: vec![s(IrStmtKind::Try {
+                body: vec![
+                    s(IrStmtKind::If {
+                        cond: e(IrExprKind::Bool(true)),
+                        then_branch: vec![s(IrStmtKind::Break(Some("loop_try".into())))],
+                        else_branch: vec![s(IrStmtKind::Throw(e(IrExprKind::String("boom".into()))))],
+                    }),
+                    s(IrStmtKind::Return(Some(e(IrExprKind::Int(7))))),
+                ],
+                catch: Some(IrCatchClause {
+                    binding: Some(LocalId(2)),
+                    is_cell: false,
+                    body: vec![s(IrStmtKind::Expr(e(IrExprKind::Local(LocalId(2)))))],
+                }),
+                finally: Some(vec![s(IrStmtKind::Expr(e(IrExprKind::String("cleanup".into()))))]),
+            })],
+        }),
+    ];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "test/control_flow.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init],
+    };
+
+    let bytes = compile_module(&module).expect("compile control flow");
+    assert_valid_otp29_beam(&mod_atom, &bytes);
+}
+
+#[test]
+fn test_classes_optional_chaining_imports_async_gen_validate_otp29() {
+    let mod_atom = module_atom_name("test/advanced.ts");
+
+    let mut init = empty_fn(0, "__fn_0_init", FunctionKind::ModuleInit);
+    init.locals = vec![IrLocal {
+        id: LocalId(0),
+        name: "cls".into(),
+        is_cell: false,
+    }];
+    init.body = vec![
+        // Imports of all 4 categories
+        s(IrStmtKind::Expr(e(IrExprKind::Import(
+            ImportSource::NodeBuiltin {
+                specifier: "fs".into(),
+            },
+        )))),
+        s(IrStmtKind::Expr(e(IrExprKind::Import(
+            ImportSource::OtpModule {
+                module_atom: "lists".into(),
+            },
+        )))),
+        s(IrStmtKind::Expr(e(IrExprKind::Import(
+            ImportSource::ErlExtern {
+                module_atom: "my_extern".into(),
+                source_path: None,
+            },
+        )))),
+        s(IrStmtKind::ExportAll {
+            source: ImportSource::Relative {
+                module_atom: module_atom_name("test/other.ts"),
+                resolved_path: "test/other.ts".into(),
+            },
+        }),
+        // Class with super, method, getter, setter, static_init
+        s(IrStmtKind::VarDecl {
+            local: LocalId(0),
+            init: Some(e(IrExprKind::Class {
+                name: "Dog".into(),
+                super_class: Some(Box::new(e(IrExprKind::Global("Animal".into())))),
+                ctor: FuncId(1),
+                ctor_captures: vec![],
+                members: vec![
+                    IrClassMember {
+                        key: e(IrExprKind::String("speak".into())),
+                        kind: ClassMemberKind::Method,
+                        is_static: false,
+                        func: e(IrExprKind::MakeClosure {
+                            func_id: FuncId(2),
+                            captures: vec![],
+                        }),
+                    },
+                    IrClassMember {
+                        key: e(IrExprKind::String("kind".into())),
+                        kind: ClassMemberKind::Getter,
+                        is_static: true,
+                        func: e(IrExprKind::MakeClosure {
+                            func_id: FuncId(3),
+                            captures: vec![],
+                        }),
+                    },
+                ],
+                static_init: Some(FuncId(3)),
+                static_init_captures: vec![],
+            })),
+            is_cell: false,
+        }),
+        // Optional chaining + logical ops + ternary + tagged template + spread args
+        s(IrStmtKind::Expr(e(IrExprKind::OptionalChain {
+            base: Box::new(e(IrExprKind::Member {
+                object: Box::new(e(IrExprKind::Local(LocalId(0)))),
+                property: Box::new(e(IrExprKind::String("foo".into()))),
+            })),
+            chain: vec![
+                IrOptionalOp::Call {
+                    args: vec![
+                        IrCallArg::Expr(e(IrExprKind::Int(1))),
+                        IrCallArg::Spread(e(IrExprKind::Array(vec![]))),
+                    ],
+                    optional: true,
+                },
+                IrOptionalOp::Member {
+                    property: e(IrExprKind::String("bar".into())),
+                    optional: true,
+                },
+            ],
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::TaggedTemplate {
+            tag: Box::new(e(IrExprKind::Global("tag".into()))),
+            this_expr: None,
+            cooked: vec![Some("hi ".into()), Some("!".into())],
+            raw: vec!["hi ".into(), "!".into()],
+            exprs: vec![e(IrExprKind::Int(42))],
+        }))),
+    ];
+
+    let mut ctor = empty_fn(1, "__fn_1_ctor", FunctionKind::ClassConstructor);
+    ctor.body = vec![
+        s(IrStmtKind::Expr(e(IrExprKind::SuperCall {
+            super_class: Box::new(e(IrExprKind::Global("Animal".into()))),
+            args: vec![],
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::InitPrivate {
+            object: Box::new(e(IrExprKind::This)),
+            class_brand: "Dog#0".into(),
+            field: "#age".into(),
+            value: Box::new(e(IrExprKind::Int(3))),
+        }))),
+    ];
+
+    let mut async_method = empty_fn(2, "__fn_2_speak", FunctionKind::Async);
+    async_method.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Await(Box::new(
+        e(IrExprKind::PrivateMember {
+            object: Box::new(e(IrExprKind::This)),
+            class_brand: "Dog#0".into(),
+            field: "#age".into(),
+        }),
+    ))))))];
+
+    let mut gen_fn = empty_fn(3, "__fn_3_gen", FunctionKind::Generator);
+    gen_fn.body = vec![
+        s(IrStmtKind::Expr(e(IrExprKind::Yield {
+            value: Some(Box::new(e(IrExprKind::Int(10)))),
+            delegate: false,
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::Yield {
+            value: Some(Box::new(e(IrExprKind::Array(vec![])))),
+            delegate: true,
+        }))),
+    ];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "test/advanced.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init, ctor, async_method, gen_fn],
+    };
+
+    let bytes = compile_module(&module).expect("compile advanced");
+    assert_valid_otp29_beam(&mod_atom, &bytes);
+}
+
+#[test]
+fn test_execute_compiled_closure_and_try_finally_on_otp29() {
+    let dir = temp_dir("exec");
+
+    // Minimal mock tsbeam_rt + tsbeam_js to execute our compiled `.beam` end-to-end on OTP 29!
+    let mock_rt = r#"-module(tsbeam_rt).
+-export([module_exports/1, module_object/1, finish_module/1, cell_new/1, cell_get/1, cell_set/2,
+         make_fn/4, call/3, arg_at/2, rest_args/2, throw_js/1, catch_error/3, rethrow/3]).
+
+ensure_ets() ->
+    case ets:info(mock_heap) of
+        undefined -> ets:new(mock_heap, [named_table, public]);
+        _ -> ok
+    end.
+
+module_exports(Mod) -> ensure_ets(), {exports, Mod}.
+module_object(Mod) -> ensure_ets(), {module_obj, Mod}.
+finish_module(Mod) ->
+    ensure_ets(),
+    maps:from_list([{K, V} || {{exp, M, K}, V} <- ets:tab2list(mock_heap), M =:= Mod]).
+
+cell_new(V) ->
+    ensure_ets(),
+    Id = erlang:unique_integer([positive]),
+    ets:insert(mock_heap, {{cell, Id}, V}),
+    {ts_cell, Id}.
+
+cell_get({ts_cell, Id}) ->
+    [{_, V}] = ets:lookup(mock_heap, {cell, Id}),
+    V.
+
+cell_set({ts_cell, Id}, V) ->
+    ets:insert(mock_heap, {{cell, Id}, V}),
+    V.
+
+make_fn(Fun2, _Name, _Arity, _Kind) -> {ts_fn, Fun2}.
+call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args).
+
+arg_at(Args, Idx) when Idx < length(Args) -> lists:nth(Idx + 1, Args);
+arg_at(_, _) -> undefined.
+rest_args(Args, Idx) when Idx < length(Args) -> lists:nthtail(Idx, Args);
+rest_args(_, _) -> [].
+
+throw_js(Val) -> erlang:throw({ts_throw, Val}).
+catch_error(throw, {ts_throw, Val}, _Stack) -> Val;
+catch_error(C, R, _Stack) -> {C, R}.
+rethrow(C, R, S) -> erlang:raise(C, R, S).
+"#;
+
+    let mock_js = r#"-module(tsbeam_js).
+-export([set_prop/3, add/2, sub/2, lt/2, to_bool/1, to_number/1]).
+
+set_prop({exports, Mod}, Key, Val) ->
+    ets:insert(mock_heap, {{exp, Mod, Key}, Val}),
+    Val.
+
+add(A, B) -> A + B.
+sub(A, B) -> A - B.
+lt(A, B) -> A < B.
+to_bool(false) -> false;
+to_bool(0) -> false;
+to_bool(undefined) -> false;
+to_bool(null) -> false;
+to_bool(_) -> true.
+to_number(N) when is_number(N) -> N.
+"#;
+
+    let rt_erl = dir.join("tsbeam_rt.erl");
+    let js_erl = dir.join("tsbeam_js.erl");
+    std::fs::write(&rt_erl, mock_rt).unwrap();
+    std::fs::write(&js_erl, mock_js).unwrap();
+
+    let erlc_status = Command::new(find_erlc())
+        .arg("-o")
+        .arg(&dir)
+        .arg(&rt_erl)
+        .arg(&js_erl)
+        .status()
+        .expect("erlc mock runtime");
+    assert!(erlc_status.success());
+
+    // Build a real IR module exporting:
+    //   1. `makeCounter(start)`: returns closure `() => { count += 1; return count; }`
+    //   2. `tryTest(shouldThrow)`: tests try/catch/finally updating a mutable cell `log`
+    let mod_atom = module_atom_name("exec/counter_and_try.ts");
+
+    // fn 0: init
+    let mut init = empty_fn(0, "__fn_0_init", FunctionKind::ModuleInit);
+    init.body = vec![
+        s(IrStmtKind::ExportNamed {
+            name: "makeCounter".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(1),
+                captures: vec![],
+            }),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "tryFinallyRet".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(3),
+                captures: vec![],
+            }),
+        }),
+    ];
+
+    // fn 1: makeCounter(start)
+    let mut make_counter = empty_fn(1, "__fn_1_makeCounter", FunctionKind::Regular);
+    make_counter.arity = 1;
+    make_counter.locals = vec![IrLocal {
+        id: LocalId(0),
+        name: "count".into(),
+        is_cell: true,
+    }];
+    make_counter.params = vec![IrParam {
+        local: LocalId(0),
+        name: "count".into(),
+        is_cell: true,
+        is_rest: false,
+        default: Some(e(IrExprKind::Int(0))),
+    }];
+    make_counter.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::MakeClosure {
+        func_id: FuncId(2),
+        captures: vec![CaptureSource::ParentLocal(LocalId(0))],
+    }))))];
+
+    // fn 2: () => ++count
+    let mut inc = empty_fn(2, "__fn_2_inc", FunctionKind::Arrow);
+    inc.captures = vec![IrCapture {
+        id: CaptureId(0),
+        name: "count".into(),
+        source: CaptureSource::ParentLocal(LocalId(0)),
+        is_cell: true,
+    }];
+    inc.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Update {
+        op: UpdateOp::Increment,
+        prefix: true,
+        target: IrAssignTarget::CellCapture(CaptureId(0)),
+    }))))];
+
+    // fn 3: tryFinallyRet(flag) {
+    //   let x = 0;
+    //   try {
+    //     if (flag) { throw 100; }
+    //     return 50;
+    //   } catch (e) {
+    //     x = e;
+    //   } finally {
+    //     x += 7;
+    //   }
+    //   return x;
+    // }
+    // When flag=true -> catches 100, finally adds 7 -> returns 107!
+    // When flag=false -> returns 50 (finally runs x+=7, pending return 50 wins!) -> returns 50!
+    let mut try_fn = empty_fn(3, "__fn_3_tryFinallyRet", FunctionKind::Regular);
+    try_fn.arity = 1;
+    try_fn.locals = vec![
+        IrLocal { id: LocalId(0), name: "flag".into(), is_cell: false },
+        IrLocal { id: LocalId(1), name: "x".into(), is_cell: false },
+        IrLocal { id: LocalId(2), name: "e".into(), is_cell: false },
+    ];
+    try_fn.params = vec![IrParam {
+        local: LocalId(0),
+        name: "flag".into(),
+        is_cell: false,
+        is_rest: false,
+        default: None,
+    }];
+    try_fn.body = vec![
+        s(IrStmtKind::VarDecl {
+            local: LocalId(1),
+            init: Some(e(IrExprKind::Int(0))),
+            is_cell: false,
+        }),
+        s(IrStmtKind::Try {
+            body: vec![
+                s(IrStmtKind::If {
+                    cond: e(IrExprKind::Local(LocalId(0))),
+                    then_branch: vec![s(IrStmtKind::Throw(e(IrExprKind::Int(100))))],
+                    else_branch: vec![],
+                }),
+                s(IrStmtKind::Return(Some(e(IrExprKind::Int(50))))),
+            ],
+            catch: Some(IrCatchClause {
+                binding: Some(LocalId(2)),
+                is_cell: false,
+                body: vec![s(IrStmtKind::Expr(e(IrExprKind::Assign {
+                    target: IrAssignTarget::Local(LocalId(1)),
+                    value: Box::new(e(IrExprKind::Local(LocalId(2)))),
+                })))],
+            }),
+            finally: Some(vec![s(IrStmtKind::Expr(e(IrExprKind::CompoundAssign {
+                op: BinaryOp::Add,
+                target: IrAssignTarget::Local(LocalId(1)),
+                value: Box::new(e(IrExprKind::Int(7))),
+            })))]),
+        }),
+        s(IrStmtKind::Return(Some(e(IrExprKind::Local(LocalId(1)))))),
+    ];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "exec/counter_and_try.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init, make_counter, inc, try_fn],
+    };
+
+    let beam_bytes = compile_module(&module).expect("compile exec module");
+    std::fs::write(dir.join(format!("{mod_atom}.beam")), &beam_bytes).unwrap();
+
+    let eval_code = format!(
+        r#"
+Exps = '{mod_atom}':'__tsbeam_init'(),
+Mk = maps:get(<<"makeCounter">>, Exps),
+C = tsbeam_rt:call(Mk, undefined, [10]),
+11 = tsbeam_rt:call(C, undefined, []),
+12 = tsbeam_rt:call(C, undefined, []),
+13 = tsbeam_rt:call(C, undefined, []),
+io:format("COUNTER_OK~n"),
+TryFn = maps:get(<<"tryFinallyRet">>, Exps),
+R1 = tsbeam_rt:call(TryFn, undefined, [true]),
+io:format("TRY_TRUE=~p~n", [R1]),
+107 = R1,
+R2 = tsbeam_rt:call(TryFn, undefined, [false]),
+io:format("TRY_FALSE=~p~n", [R2]),
+50 = R2,
+io:format("EXEC_OK~n"),
+halt(0).
+"#
+    );
+
+    let out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-pa")
+        .arg(&dir)
+        .arg("-eval")
+        .arg(&eval_code)
+        .output()
+        .expect("run erl");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        out.status.success() && stdout.contains("EXEC_OK"),
+        "OTP 29 execution failed!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
