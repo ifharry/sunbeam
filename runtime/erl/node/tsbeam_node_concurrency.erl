@@ -1,0 +1,1384 @@
+%%%-------------------------------------------------------------------
+%%% @doc Node.js concurrency & instrumentation modules for tsbeam:
+%%%   - worker_threads (backed by real BEAM processes!)
+%%%   - async_hooks (AsyncLocalStorage, AsyncResource)
+%%%   - perf_hooks (performance, PerformanceObserver)
+%%%   - diagnostics_channel (Channel, TracingChannel)
+%%%   - cluster
+%%% @end
+%%%-------------------------------------------------------------------
+-module(tsbeam_node_concurrency).
+
+-export([
+    worker_threads_exports/0,
+    cluster_exports/0,
+    async_hooks_exports/0,
+    perf_hooks_exports/0,
+    diagnostics_channel_exports/0,
+    performance_object/0,
+    message_channel_ctor/0,
+    message_port_ctor/0
+]).
+
+-define(H, tsbeam_node_helpers).
+-define(SHARE_ENV_SYM, {ts_sym, {global, <<"nodejs.worker_threads.SHARE_ENV">>}, <<"nodejs.worker_threads.SHARE_ENV">>}).
+
+%%====================================================================
+%% 1. worker_threads (Real BEAM Processes)
+%%====================================================================
+
+worker_threads_exports() ->
+    PortCtor = message_port_ctor(),
+    ChannelCtor = message_channel_ctor(PortCtor),
+    WorkerCtor = make_worker_ctor(PortCtor),
+    BroadcastCtor = make_broadcast_channel_ctor(),
+    Mod = ?H:make_module([
+        {<<"MessagePort">>, PortCtor},
+        {<<"MessageChannel">>, ChannelCtor},
+        {<<"Worker">>, WorkerCtor},
+        {<<"BroadcastChannel">>, BroadcastCtor},
+        {<<"SHARE_ENV">>, ?SHARE_ENV_SYM},
+        {<<"receiveMessageOnPort">>, ?H:fn(fun wt_receive_message_on_port/2, <<"receiveMessageOnPort">>, 1)},
+        {<<"setEnvironmentData">>, ?H:fn(fun wt_set_env_data/2, <<"setEnvironmentData">>, 2)},
+        {<<"getEnvironmentData">>, ?H:fn(fun wt_get_env_data/2, <<"getEnvironmentData">>, 1)},
+        {<<"markAsUntransferable">>, ?H:fn(fun(_, _) -> undefined end, <<"markAsUntransferable">>, 1)},
+        {<<"isMarkedAsUntransferable">>, ?H:fn(fun(_, _) -> false end, <<"isMarkedAsUntransferable">>, 1)},
+        {<<"moveMessagePortToContext">>, ?H:fn(fun(_, Args) -> ?H:arg(Args, 0) end, <<"moveMessagePortToContext">>, 2)},
+        {<<"resourceLimits">>, ?H:new_obj()}
+    ]),
+    %% Dynamic getters reading current BEAM process dictionary!
+    ?H:getter(Mod, <<"isMainThread">>, fun(_, _) ->
+        case erlang:get(tsbeam_worker_is_main) of
+            false -> false;
+            _ -> true
+        end
+    end),
+    ?H:getter(Mod, <<"parentPort">>, fun(_, _) ->
+        case erlang:get(tsbeam_worker_parent_port) of
+            undefined -> null;
+            P -> P
+        end
+    end),
+    ?H:getter(Mod, <<"workerData">>, fun(_, _) ->
+        case erlang:get(tsbeam_worker_data) of
+            undefined -> null;
+            D -> D
+        end
+    end),
+    ?H:getter(Mod, <<"threadId">>, fun(_, _) ->
+        case erlang:get(tsbeam_worker_thread_id) of
+            undefined -> 0;
+            Id -> Id
+        end
+    end),
+    Mod.
+
+message_port_ctor() ->
+    Cls = ?H:ctor(<<"MessagePort">>, fun(This, _Args) ->
+        tsbeam_node_events:attach_emitter_methods(This),
+        ?H:obj_state_put(msg_port, This, #{
+            peer => undefined,
+            closed => false,
+            started => true,
+            queue => [],
+            worker_pid => undefined,
+            ref_handle => undefined
+        }),
+        wrap_port_on_listener(This),
+        This
+    end, undefined),
+
+    ?H:method(Cls, <<"postMessage">>, fun(This, Args) ->
+        Val = ?H:arg(Args, 0),
+        port_post_message(This, Val),
+        undefined
+    end),
+
+    ?H:method(Cls, <<"close">>, fun(This, Args) ->
+        Cb = ?H:arg(Args, 0),
+        msg_port_close(This),
+        case ?H:is_callable(Cb) of
+            true -> ?H:call(Cb, This, []);
+            false -> ok
+        end,
+        undefined
+    end),
+
+    ?H:method(Cls, <<"start">>, fun(This, _Args) ->
+        case ?H:obj_state_get(msg_port, This) of
+            St when is_map(St) ->
+                ?H:obj_state_put(msg_port, This, St#{started => true}),
+                schedule_port_drain(This);
+            _ -> ok
+        end,
+        undefined
+    end),
+
+    ?H:method(Cls, <<"ref">>, fun(This, _Args) ->
+        case ?H:obj_state_get(msg_port, This) of
+            #{ref_handle := undefined, closed := false} = St ->
+                RefId = {msg_port, erlang:unique_integer([positive])},
+                loop_add_ref(RefId),
+                ?H:obj_state_put(msg_port, This, St#{ref_handle => RefId});
+            _ -> ok
+        end,
+        This
+    end),
+
+    ?H:method(Cls, <<"unref">>, fun(This, _Args) ->
+        case ?H:obj_state_get(msg_port, This) of
+            #{ref_handle := RefId} = St when RefId =/= undefined ->
+                loop_remove_ref(RefId),
+                ?H:obj_state_put(msg_port, This, St#{ref_handle => undefined});
+            _ -> ok
+        end,
+        This
+    end),
+
+    Cls.
+
+wrap_port_on_listener(Port) ->
+    OrigOn = ?H:get(Port, <<"on">>),
+    OrigOnce = ?H:get(Port, <<"once">>),
+    case ?H:is_callable(OrigOn) of
+        true ->
+            WrappedOn = ?H:fn(fun(Self, Args) ->
+                Res = ?H:call(OrigOn, Self, Args),
+                case ?H:arg(Args, 0) of
+                    <<"message">> -> schedule_port_drain(Self);
+                    _ -> ok
+                end,
+                Res
+            end, <<"on">>, 2),
+            ?H:set(Port, <<"on">>, WrappedOn),
+            ?H:set(Port, <<"addListener">>, WrappedOn);
+        false -> ok
+    end,
+    case ?H:is_callable(OrigOnce) of
+        true ->
+            WrappedOnce = ?H:fn(fun(Self, Args) ->
+                Res = ?H:call(OrigOnce, Self, Args),
+                case ?H:arg(Args, 0) of
+                    <<"message">> -> schedule_port_drain(Self);
+                    _ -> ok
+                end,
+                Res
+            end, <<"once">>, 2),
+            ?H:set(Port, <<"once">>, WrappedOnce);
+        false -> ok
+    end.
+
+message_channel_ctor() ->
+    message_channel_ctor(message_port_ctor()).
+
+message_channel_ctor(PortCtor) ->
+    ?H:ctor(<<"MessageChannel">>, fun(This, _Args) ->
+        P1 = ?H:construct(PortCtor, []),
+        P2 = ?H:construct(PortCtor, []),
+        link_ports(P1, P2),
+        ?H:set(This, <<"port1">>, P1),
+        ?H:set(This, <<"port2">>, P2),
+        This
+    end, undefined).
+
+link_ports(P1, P2) ->
+    St1 = ?H:obj_state_get(msg_port, P1, #{}),
+    St2 = ?H:obj_state_get(msg_port, P2, #{}),
+    ?H:obj_state_put(msg_port, P1, St1#{peer => P2}),
+    ?H:obj_state_put(msg_port, P2, St2#{peer => P1}),
+    ok.
+
+port_post_message(Port, Val) ->
+    case ?H:obj_state_get(msg_port, Port) of
+        #{closed := false, peer := Peer} when Peer =/= undefined ->
+            case ?H:obj_state_get(msg_port, Peer) of
+                #{closed := false} = PeerSt ->
+                    Queue = maps:get(queue, PeerSt, []) ++ [Val],
+                    ?H:obj_state_put(msg_port, Peer, PeerSt#{queue => Queue}),
+                    schedule_port_drain(Peer);
+                _ -> ok
+            end;
+        _ -> ok
+    end.
+
+msg_port_close(Port) ->
+    case ?H:obj_state_get(msg_port, Port) of
+        #{closed := false} = St ->
+            case maps:get(ref_handle, St, undefined) of
+                undefined -> ok;
+                RefId -> loop_remove_ref(RefId)
+            end,
+            ?H:obj_state_put(msg_port, Port, St#{closed => true, ref_handle => undefined}),
+            case maps:get(worker_pid, St, undefined) of
+                Pid when is_pid(Pid) -> Pid ! {tsbeam_port_closed, Port};
+                _ -> ok
+            end,
+            tsbeam_node_events:emit(Port, <<"close">>, []);
+        _ -> ok
+    end.
+
+schedule_port_drain(Port) ->
+    case ?H:obj_state_get(msg_port, Port) of
+        #{closed := false, worker_pid := WPid} when is_pid(WPid) ->
+            WPid ! {tsbeam_port_msg, Port},
+            ok;
+        #{closed := false, started := true} ->
+            loop_post_callback(fun() -> drain_port_queue(Port) end);
+        _ -> ok
+    end.
+
+drain_port_queue(Port) ->
+    case ?H:obj_state_get(msg_port, Port) of
+        #{closed := false, queue := [Msg | Rest]} = St ->
+            HasListeners = has_message_listeners(Port),
+            case HasListeners of
+                true ->
+                    ?H:obj_state_put(msg_port, Port, St#{queue => Rest}),
+                    dispatch_port_message(Port, Msg),
+                    drain_port_queue(Port);
+                false ->
+                    ok
+            end;
+        _ -> ok
+    end.
+
+has_message_listeners(Port) ->
+    OnMsg = ?H:get(Port, <<"onmessage">>),
+    case ?H:is_callable(OnMsg) of
+        true -> true;
+        false ->
+            CountFn = ?H:get(Port, <<"listenerCount">>),
+            case ?H:is_callable(CountFn) of
+                true -> ?H:to_int(?H:call(CountFn, Port, [<<"message">>]), 0) > 0;
+                false -> false
+            end
+    end.
+
+dispatch_port_message(Port, Msg) ->
+    case ?H:get(Port, <<"onmessage">>) of
+        Fn when element(1, Fn) =:= ts_fn ->
+            Evt = ?H:new_obj([{<<"data">>, Msg}]),
+            ?H:call(Fn, Port, [Evt]);
+        _ -> ok
+    end,
+    tsbeam_node_events:emit(Port, <<"message">>, [Msg]),
+    ok.
+
+wt_receive_message_on_port(_This, Args) ->
+    Port = ?H:arg(Args, 0),
+    case ?H:obj_state_get(msg_port, Port) of
+        #{queue := [Msg | Rest]} = St ->
+            ?H:obj_state_put(msg_port, Port, St#{queue => Rest}),
+            ?H:new_obj([{<<"message">>, Msg}]);
+        _ ->
+            undefined
+    end.
+
+wt_set_env_data(_This, Args) ->
+    Key = ?H:arg(Args, 0),
+    Val = ?H:arg(Args, 1),
+    EnvMap = ?H:state_get(wt_env_data, #{}),
+    NewMap = case Val of
+        undefined -> maps:remove(Key, EnvMap);
+        _ -> EnvMap#{Key => Val}
+    end,
+    ?H:state_put(wt_env_data, NewMap),
+    undefined.
+
+wt_get_env_data(_This, Args) ->
+    Key = ?H:arg(Args, 0),
+    EnvMap = ?H:state_get(wt_env_data, #{}),
+    maps:get(Key, EnvMap, undefined).
+
+%%====================================================================
+%% Worker Class (Real BEAM Process per Worker)
+%%====================================================================
+
+make_worker_ctor(PortCtor) ->
+    Cls = ?H:ctor(<<"Worker">>, fun(This, Args) ->
+        tsbeam_node_events:attach_emitter_methods(This),
+        Script = ?H:arg(Args, 0),
+        Opts = ?H:arg(Args, 1, ?H:new_obj()),
+        IsEval = ?H:to_bool(?H:get(Opts, <<"eval">>, false)),
+        WorkerData = ?H:get(Opts, <<"workerData">>),
+        ThreadId = next_thread_id(),
+        ?H:set(This, <<"threadId">>, ThreadId),
+        ?H:set(This, <<"stdin">>, null),
+        ?H:set(This, <<"stdout">>, null),
+        ?H:set(This, <<"stderr">>, null),
+
+        %% Create linked ports: Worker itself acts as main-side receiver; ParentPort is worker-side
+        ParentPort = ?H:construct(PortCtor, []),
+        ?H:obj_state_put(msg_port, This, #{
+            peer => ParentPort,
+            closed => false,
+            started => true,
+            queue => [],
+            worker_pid => undefined,
+            ref_handle => undefined
+        }),
+        wrap_port_on_listener(This),
+        ParentSt0 = ?H:obj_state_get(msg_port, ParentPort, #{}),
+        ?H:obj_state_put(msg_port, ParentPort, ParentSt0#{peer => This}),
+
+        RefId = {worker, ThreadId},
+        loop_add_ref(RefId),
+        ?H:obj_state_put(worker_state, This, #{
+            thread_id => ThreadId,
+            parent_port => ParentPort,
+            pid => undefined,
+            ref_id => RefId,
+            exited => false,
+            terminate_resolvers => []
+        }),
+
+        SelfWorker = This,
+        Pid = spawn(fun() ->
+            run_worker_process(SelfWorker, ParentPort, ThreadId, Script, IsEval, WorkerData)
+        end),
+        %% Update worker_pid on both worker_state and ParentPort
+        WSt = ?H:obj_state_get(worker_state, This),
+        ?H:obj_state_put(worker_state, This, WSt#{pid => Pid}),
+        PSt = ?H:obj_state_get(msg_port, ParentPort),
+        ?H:obj_state_put(msg_port, ParentPort, PSt#{worker_pid => Pid}),
+        Pid ! tsbeam_worker_ready,
+        This
+    end, undefined),
+
+    ?H:method(Cls, <<"postMessage">>, fun(This, Args) ->
+        Val = ?H:arg(Args, 0),
+        port_post_message(This, Val),
+        undefined
+    end),
+
+    ?H:method(Cls, <<"terminate">>, fun(This, _Args) ->
+        {Prom, Resolve, _Reject} = ?H:make_deferred(),
+        case ?H:obj_state_get(worker_state, This) of
+            #{exited := true} ->
+                Resolve(0);
+            #{pid := Pid, terminate_resolvers := ResList} = WSt ->
+                ?H:obj_state_put(worker_state, This, WSt#{terminate_resolvers => [Resolve | ResList]}),
+                case is_pid(Pid) andalso is_process_alive(Pid) of
+                    true ->
+                        Pid ! tsbeam_worker_terminate;
+                    false ->
+                        finish_worker(This, 0, undefined)
+                end;
+            _ ->
+                Resolve(0)
+        end,
+        Prom
+    end),
+
+    ?H:method(Cls, <<"ref">>, fun(This, _Args) ->
+        case ?H:obj_state_get(worker_state, This) of
+            #{exited := false, ref_id := RefId} -> loop_add_ref(RefId);
+            _ -> ok
+        end,
+        This
+    end),
+
+    ?H:method(Cls, <<"unref">>, fun(This, _Args) ->
+        case ?H:obj_state_get(worker_state, This) of
+            #{ref_id := RefId} -> loop_remove_ref(RefId);
+            _ -> ok
+        end,
+        This
+    end),
+
+    Cls.
+
+next_thread_id() ->
+    Cur = ?H:state_get(wt_next_tid, 0),
+    Next = Cur + 1,
+    ?H:state_put(wt_next_tid, Next),
+    Next.
+
+run_worker_process(WorkerObj, ParentPort, ThreadId, Script, IsEval, WorkerData) ->
+    receive tsbeam_worker_ready -> ok after 1000 -> ok end,
+    erlang:put(tsbeam_worker_is_main, false),
+    erlang:put(tsbeam_worker_data, WorkerData),
+    erlang:put(tsbeam_worker_parent_port, ParentPort),
+    erlang:put(tsbeam_worker_thread_id, ThreadId),
+
+    loop_post_callback(fun() ->
+        tsbeam_node_events:emit(WorkerObj, <<"online">>, [])
+    end),
+
+    ExecRes = try
+        execute_worker_entry(Script, IsEval, ParentPort, WorkerData),
+        ok
+    catch
+        throw:{ts_throw, JsErr} ->
+            {error, JsErr};
+        Class:Reason:Stack ->
+            {error, tsbeam_rt:catch_error(Class, Reason, Stack)}
+    end,
+
+    case ExecRes of
+        {error, Err} ->
+            finish_worker(WorkerObj, 1, Err);
+        ok ->
+            %% Drain any queued messages if worker registered a listener on parentPort
+            drain_port_queue(ParentPort),
+            worker_idle_loop(WorkerObj, ParentPort)
+    end.
+
+worker_idle_loop(WorkerObj, ParentPort) ->
+    ParentSt = ?H:obj_state_get(msg_port, ParentPort, #{closed => true}),
+    Closed = maps:get(closed, ParentSt, true),
+    case Closed orelse (not has_message_listeners(ParentPort)) of
+        true ->
+            finish_worker(WorkerObj, 0, undefined);
+        false ->
+            receive
+                {tsbeam_port_msg, ParentPort} ->
+                    try
+                        drain_port_queue(ParentPort)
+                    catch
+                        throw:{ts_throw, JsErr} ->
+                            finish_worker(WorkerObj, 1, JsErr);
+                        Class:Reason:Stack ->
+                            finish_worker(WorkerObj, 1, tsbeam_rt:catch_error(Class, Reason, Stack))
+                    end,
+                    worker_idle_loop(WorkerObj, ParentPort);
+                {tsbeam_port_closed, ParentPort} ->
+                    finish_worker(WorkerObj, 0, undefined);
+                tsbeam_worker_terminate ->
+                    finish_worker(WorkerObj, 1, undefined)
+            end
+    end.
+
+finish_worker(WorkerObj, ExitCode, ErrVal) ->
+    case ?H:obj_state_get(worker_state, WorkerObj) of
+        #{exited := true} ->
+            ok;
+        #{ref_id := RefId, terminate_resolvers := Resolvers} = WSt ->
+            ?H:obj_state_put(worker_state, WorkerObj, WSt#{exited => true, terminate_resolvers => []}),
+            loop_post_callback(fun() ->
+                case ErrVal of
+                    undefined -> ok;
+                    _ -> tsbeam_node_events:emit(WorkerObj, <<"error">>, [ErrVal])
+                end,
+                tsbeam_node_events:emit(WorkerObj, <<"exit">>, [ExitCode]),
+                lists:foreach(fun(R) -> R(ExitCode) end, Resolvers),
+                loop_remove_ref(RefId)
+            end);
+        _ ->
+            ok
+    end.
+
+execute_worker_entry({ts_fn, _} = Fn, _IsEval, _ParentPort, WorkerData) ->
+    ?H:call(Fn, undefined, [WorkerData]);
+execute_worker_entry(CodeBin, true, ParentPort, WorkerData) when is_binary(CodeBin) ->
+    Sandbox = ?H:new_obj([
+        {<<"parentPort">>, ParentPort},
+        {<<"workerData">>, WorkerData},
+        {<<"isMainThread">>, false},
+        {<<"threadId">>, erlang:get(tsbeam_worker_thread_id)},
+        {<<"console">>, tsbeam_node_console:console_object()},
+        {<<"require">>, ?H:fn(fun(_, Args) ->
+            Spec = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+            tsbeam_rt:import_node(Spec)
+        end, <<"require">>, 1)}
+    ]),
+    tsbeam_node_runtime_mods:eval_js(CodeBin, Sandbox);
+execute_worker_entry(PathOrMod, false, ParentPort, WorkerData) ->
+    PathBin = ?H:to_bin(PathOrMod),
+    case file:read_file(PathBin) of
+        {ok, CodeBin} ->
+            execute_worker_entry(CodeBin, true, ParentPort, WorkerData);
+        {error, _} ->
+            %% Try loading as compiled BEAM module
+            try
+                ModAtom = binary_to_existing_atom(PathBin, utf8),
+                tsbeam_rt:import_mod(ModAtom)
+            catch
+                _:_ ->
+                    ?H:throw_error(<<"Error">>, <<"Cannot load worker script: ", PathBin/binary>>)
+            end
+    end.
+
+%%====================================================================
+%% BroadcastChannel
+%%====================================================================
+
+make_broadcast_channel_ctor() ->
+    Cls = ?H:ctor(<<"BroadcastChannel">>, fun(This, Args) ->
+        Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+        tsbeam_node_events:attach_emitter_methods(This),
+        ?H:set(This, <<"name">>, Name),
+        ?H:obj_state_put(bc_closed, This, false),
+        Members = ?H:state_get({bc_members, Name}, []),
+        ?H:state_put({bc_members, Name}, [This | Members]),
+        This
+    end, undefined),
+
+    ?H:method(Cls, <<"postMessage">>, fun(This, Args) ->
+        case ?H:obj_state_get(bc_closed, This, false) of
+            true -> ?H:throw_error(<<"Error">>, <<"BroadcastChannel is closed">>);
+            false ->
+                Msg = ?H:arg(Args, 0),
+                Name = ?H:get(This, <<"name">>),
+                Members = ?H:state_get({bc_members, Name}, []),
+                Targets = [M || M <- Members, M =/= This, ?H:obj_state_get(bc_closed, M, false) =:= false],
+                lists:foreach(fun(T) ->
+                    loop_post_callback(fun() ->
+                        Evt = ?H:new_obj([{<<"data">>, Msg}]),
+                        case ?H:get(T, <<"onmessage">>) of
+                            Fn when element(1, Fn) =:= ts_fn -> ?H:call(Fn, T, [Evt]);
+                            _ -> ok
+                        end,
+                        tsbeam_node_events:emit(T, <<"message">>, [Evt])
+                    end)
+                end, Targets),
+                undefined
+        end
+    end),
+
+    ?H:method(Cls, <<"close">>, fun(This, _Args) ->
+        ?H:obj_state_put(bc_closed, This, true),
+        Name = ?H:get(This, <<"name">>),
+        Members = ?H:state_get({bc_members, Name}, []),
+        ?H:state_put({bc_members, Name}, [M || M <- Members, M =/= This]),
+        undefined
+    end),
+
+    ?H:method(Cls, <<"ref">>, fun(This, _) -> This end),
+    ?H:method(Cls, <<"unref">>, fun(This, _) -> This end),
+    Cls.
+
+%%====================================================================
+%% 2. async_hooks (AsyncLocalStorage, AsyncResource)
+%%====================================================================
+
+async_hooks_exports() ->
+    AlsCtor = make_als_ctor(),
+    ArCtor = make_async_resource_ctor(),
+    ?H:make_module([
+        {<<"AsyncLocalStorage">>, AlsCtor},
+        {<<"AsyncResource">>, ArCtor},
+        {<<"executionAsyncId">>, ?H:fn(fun(_, _) -> get_exec_async_id() end, <<"executionAsyncId">>, 0)},
+        {<<"triggerAsyncId">>, ?H:fn(fun(_, _) -> get_trigger_async_id() end, <<"triggerAsyncId">>, 0)},
+        {<<"executionAsyncResource">>, ?H:fn(fun(_, _) -> get_exec_async_resource() end, <<"executionAsyncResource">>, 0)},
+        {<<"createHook">>, ?H:fn(fun ah_create_hook/2, <<"createHook">>, 1)}
+    ]).
+
+make_als_ctor() ->
+    Cls = ?H:ctor(<<"AsyncLocalStorage">>, fun(This, _Args) ->
+        AlsId = erlang:unique_integer([positive]),
+        ?H:obj_state_put(als_id, This, AlsId),
+        ?H:obj_state_put(als_enabled, This, true),
+        This
+    end, undefined),
+
+    ?H:method(Cls, <<"getStore">>, fun(This, _Args) ->
+        case ?H:obj_state_get(als_enabled, This, true) of
+            false -> undefined;
+            true ->
+                AlsId = ?H:obj_state_get(als_id, This),
+                erlang:get({tsbeam_als, AlsId})
+        end
+    end),
+
+    ?H:method(Cls, <<"enterWith">>, fun(This, Args) ->
+        Store = ?H:arg(Args, 0),
+        AlsId = ?H:obj_state_get(als_id, This),
+        ?H:obj_state_put(als_enabled, This, true),
+        erlang:put({tsbeam_als, AlsId}, Store),
+        undefined
+    end),
+
+    ?H:method(Cls, <<"run">>, fun(This, Args) ->
+        Store = ?H:arg(Args, 0),
+        Fn = ?H:arg(Args, 1),
+        RestArgs = case length(Args) > 2 of
+            true -> lists:nthtail(2, Args);
+            false -> []
+        end,
+        AlsId = ?H:obj_state_get(als_id, This),
+        ?H:obj_state_put(als_enabled, This, true),
+        Key = {tsbeam_als, AlsId},
+        Prev = erlang:get(Key),
+        erlang:put(Key, Store),
+        try
+            ?H:call(Fn, undefined, RestArgs)
+        after
+            restore_pdict(Key, Prev)
+        end
+    end),
+
+    ?H:method(Cls, <<"exit">>, fun(This, Args) ->
+        Fn = ?H:arg(Args, 0),
+        RestArgs = case Args of
+            [_ | T] -> T;
+            [] -> []
+        end,
+        AlsId = ?H:obj_state_get(als_id, This),
+        Key = {tsbeam_als, AlsId},
+        Prev = erlang:erase(Key),
+        try
+            ?H:call(Fn, undefined, RestArgs)
+        after
+            restore_pdict(Key, Prev)
+        end
+    end),
+
+    ?H:method(Cls, <<"disable">>, fun(This, _Args) ->
+        AlsId = ?H:obj_state_get(als_id, This),
+        ?H:obj_state_put(als_enabled, This, false),
+        erlang:erase({tsbeam_als, AlsId}),
+        undefined
+    end),
+
+    ?H:static_method(Cls, <<"snapshot">>, fun(_This, _Args) ->
+        Snap = capture_als_snapshot(),
+        ?H:fn(fun(_, CallArgs) ->
+            Fn = ?H:arg(CallArgs, 0),
+            FnArgs = case CallArgs of
+                [_ | T] -> T;
+                [] -> []
+            end,
+            with_als_snapshot(Snap, fun() -> ?H:call(Fn, undefined, FnArgs) end)
+        end, <<"snapshot">>, 1)
+    end),
+
+    ?H:static_method(Cls, <<"bind">>, fun(_This, Args) ->
+        Fn = ?H:arg(Args, 0),
+        Snap = capture_als_snapshot(),
+        ?H:fn(fun(CallThis, CallArgs) ->
+            with_als_snapshot(Snap, fun() -> ?H:call(Fn, CallThis, CallArgs) end)
+        end, <<"bound">>, 0)
+    end),
+
+    Cls.
+
+make_async_resource_ctor() ->
+    Cls = ?H:ctor(<<"AsyncResource">>, fun(This, Args) ->
+        Type = ?H:to_bin(?H:arg(Args, 0, <<"AsyncResource">>)),
+        TrigArg = ?H:arg(Args, 1),
+        TrigId = case TrigArg of
+            I when is_integer(I) -> I;
+            {ts_obj, _} -> ?H:to_int(?H:get(TrigArg, <<"triggerAsyncId">>, get_exec_async_id()), get_exec_async_id());
+            _ -> get_exec_async_id()
+        end,
+        AsyncId = erlang:unique_integer([positive]),
+        Snap = capture_als_snapshot(),
+        ?H:obj_state_put(ar_state, This, #{
+            type => Type,
+            async_id => AsyncId,
+            trigger_id => TrigId,
+            snapshot => Snap,
+            destroyed => false
+        }),
+        This
+    end, undefined),
+
+    ?H:method(Cls, <<"runInAsyncScope">>, fun(This, Args) ->
+        Fn = ?H:arg(Args, 0),
+        ThisArg = ?H:arg(Args, 1),
+        RestArgs = case length(Args) > 2 of
+            true -> lists:nthtail(2, Args);
+            false -> []
+        end,
+        #{async_id := AId, trigger_id := TId, snapshot := Snap} = ?H:obj_state_get(ar_state, This),
+        PrevExec = erlang:put(tsbeam_exec_async_id, AId),
+        PrevTrig = erlang:put(tsbeam_trigger_async_id, TId),
+        PrevRes = erlang:put(tsbeam_exec_async_res, This),
+        try
+            with_als_snapshot(Snap, fun() -> ?H:call(Fn, ThisArg, RestArgs) end)
+        after
+            restore_pdict(tsbeam_exec_async_id, PrevExec),
+            restore_pdict(tsbeam_trigger_async_id, PrevTrig),
+            restore_pdict(tsbeam_exec_async_res, PrevRes)
+        end
+    end),
+
+    ?H:method(Cls, <<"bind">>, fun(This, Args) ->
+        Fn = ?H:arg(Args, 0),
+        ThisArg = ?H:arg(Args, 1, This),
+        RunFn = ?H:get(This, <<"runInAsyncScope">>),
+        ?H:fn(fun(_, CallArgs) ->
+            ?H:call(RunFn, This, [Fn, ThisArg | CallArgs])
+        end, <<"bound">>, 0)
+    end),
+
+    ?H:static_method(Cls, <<"bind">>, fun(SelfCls, Args) ->
+        Fn = ?H:arg(Args, 0),
+        Type = ?H:arg(Args, 1, <<"bound-anonymous-fn">>),
+        ThisArg = ?H:arg(Args, 2),
+        Res = ?H:construct(SelfCls, [Type]),
+        ?H:call_method(Res, <<"bind">>, [Fn, ThisArg])
+    end),
+
+    ?H:method(Cls, <<"asyncId">>, fun(This, _) ->
+        maps:get(async_id, ?H:obj_state_get(ar_state, This))
+    end),
+
+    ?H:method(Cls, <<"triggerAsyncId">>, fun(This, _) ->
+        maps:get(trigger_id, ?H:obj_state_get(ar_state, This))
+    end),
+
+    ?H:method(Cls, <<"emitDestroy">>, fun(This, _) ->
+        St = ?H:obj_state_get(ar_state, This),
+        ?H:obj_state_put(ar_state, This, St#{destroyed => true}),
+        This
+    end),
+
+    Cls.
+
+ah_create_hook(_This, _Args) ->
+    Hook = ?H:new_obj(),
+    ?H:set(Hook, <<"enable">>, ?H:fn(fun(Self, _) -> Self end, <<"enable">>, 0)),
+    ?H:set(Hook, <<"disable">>, ?H:fn(fun(Self, _) -> Self end, <<"disable">>, 0)),
+    Hook.
+
+get_exec_async_id() ->
+    case erlang:get(tsbeam_exec_async_id) of
+        undefined -> 1;
+        Id -> Id
+    end.
+
+get_trigger_async_id() ->
+    case erlang:get(tsbeam_trigger_async_id) of
+        undefined -> 0;
+        Id -> Id
+    end.
+
+get_exec_async_resource() ->
+    case erlang:get(tsbeam_exec_async_res) of
+        undefined -> ?H:new_obj();
+        R -> R
+    end.
+
+capture_als_snapshot() ->
+    lists:foldl(fun
+        ({{tsbeam_als, _} = K, V}, Acc) -> Acc#{K => V};
+        (_, Acc) -> Acc
+    end, #{}, erlang:get()).
+
+with_als_snapshot(Snap, Thunk) ->
+    PrevSnap = capture_als_snapshot(),
+    %% Clear current ALS keys
+    lists:foreach(fun(K) -> erlang:erase(K) end, maps:keys(PrevSnap)),
+    %% Install snapshot keys
+    maps:foreach(fun(K, V) -> erlang:put(K, V) end, Snap),
+    try
+        Thunk()
+    after
+        lists:foreach(fun(K) -> erlang:erase(K) end, maps:keys(Snap)),
+        maps:foreach(fun(K, V) -> erlang:put(K, V) end, PrevSnap)
+    end.
+
+restore_pdict(Key, undefined) -> erlang:erase(Key);
+restore_pdict(Key, Val) -> erlang:put(Key, Val).
+
+%%====================================================================
+%% 3. perf_hooks (performance & PerformanceObserver)
+%%====================================================================
+
+perf_hooks_exports() ->
+    Perf = performance_object(),
+    ObserverCtor = make_perf_observer_ctor(),
+    EntryCtor = ?H:ctor(<<"PerformanceEntry">>, fun(This, _) -> This end, undefined),
+    MarkCtor = ?H:ctor(<<"PerformanceMark">>, fun(This, _) -> This end, EntryCtor),
+    MeasureCtor = ?H:ctor(<<"PerformanceMeasure">>, fun(This, _) -> This end, EntryCtor),
+    Consts = ?H:new_obj([
+        {<<"NODE_PERFORMANCE_GC_MAJOR">>, 4},
+        {<<"NODE_PERFORMANCE_GC_MINOR">>, 1},
+        {<<"NODE_PERFORMANCE_GC_INCREMENTAL">>, 8},
+        {<<"NODE_PERFORMANCE_GC_WEAKCB">>, 16}
+    ]),
+    ?H:make_module([
+        {<<"performance">>, Perf},
+        {<<"PerformanceObserver">>, ObserverCtor},
+        {<<"PerformanceEntry">>, EntryCtor},
+        {<<"PerformanceMark">>, MarkCtor},
+        {<<"PerformanceMeasure">>, MeasureCtor},
+        {<<"monitorEventLoopDelay">>, ?H:fn(fun perf_monitor_eld/2, <<"monitorEventLoopDelay">>, 1)},
+        {<<"constants">>, Consts}
+    ]).
+
+ensure_perf_origin() ->
+    case ?H:state_get(perf_origin) of
+        undefined ->
+            MonoNs = erlang:monotonic_time(nanosecond),
+            WallMs = float(erlang:system_time(millisecond)),
+            Origin = {MonoNs, WallMs},
+            ?H:state_put(perf_origin, Origin),
+            Origin;
+        Origin ->
+            Origin
+    end.
+
+perf_now_ms() ->
+    {StartMonoNs, _WallMs} = ensure_perf_origin(),
+    (erlang:monotonic_time(nanosecond) - StartMonoNs) / 1.0e6.
+
+performance_object() ->
+    {_StartMonoNs, WallMs} = ensure_perf_origin(),
+    Obj = ?H:new_obj([
+        {<<"timeOrigin">>, WallMs},
+        {<<"now">>, ?H:fn(fun(_, _) -> perf_now_ms() end, <<"now">>, 0)},
+        {<<"mark">>, ?H:fn(fun perf_mark/2, <<"mark">>, 2)},
+        {<<"measure">>, ?H:fn(fun perf_measure/2, <<"measure">>, 3)},
+        {<<"getEntries">>, ?H:fn(fun perf_get_entries/2, <<"getEntries">>, 0)},
+        {<<"getEntriesByName">>, ?H:fn(fun perf_get_entries_by_name/2, <<"getEntriesByName">>, 2)},
+        {<<"getEntriesByType">>, ?H:fn(fun perf_get_entries_by_type/2, <<"getEntriesByType">>, 1)},
+        {<<"clearMarks">>, ?H:fn(fun perf_clear_marks/2, <<"clearMarks">>, 1)},
+        {<<"clearMeasures">>, ?H:fn(fun perf_clear_measures/2, <<"clearMeasures">>, 1)},
+        {<<"timerify">>, ?H:fn(fun perf_timerify/2, <<"timerify">>, 1)},
+        {<<"toJSON">>, ?H:fn(fun(_, _) -> ?H:new_obj([{<<"timeOrigin">>, WallMs}]) end, <<"toJSON">>, 0)}
+    ]),
+    Obj.
+
+perf_mark(_This, Args) ->
+    Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    Opts = ?H:arg(Args, 1),
+    StartTime = case ?H:is_nullish(Opts) of
+        true -> perf_now_ms();
+        false ->
+            case ?H:get(Opts, <<"startTime">>) of
+                N when is_integer(N); is_float(N) -> float(N);
+                _ -> perf_now_ms()
+            end
+    end,
+    Detail = case ?H:is_nullish(Opts) of
+        true -> null;
+        false -> ?H:get(Opts, <<"detail">>, null)
+    end,
+    Entry = ?H:new_obj([
+        {<<"name">>, Name},
+        {<<"entryType">>, <<"mark">>},
+        {<<"startTime">>, StartTime},
+        {<<"duration">>, 0},
+        {<<"detail">>, Detail}
+    ]),
+    record_perf_entry(Entry, <<"mark">>),
+    Entry.
+
+perf_measure(_This, Args) ->
+    Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    Arg1 = ?H:arg(Args, 1),
+    Arg2 = ?H:arg(Args, 2),
+    Now = perf_now_ms(),
+    {StartTime, Duration, Detail} = case Arg1 of
+        {ts_obj, _} ->
+            Det = ?H:get(Arg1, <<"detail">>, null),
+            SVal = ?H:get(Arg1, <<"start">>),
+            EVal = ?H:get(Arg1, <<"end">>),
+            DVal = ?H:get(Arg1, <<"duration">>),
+            S = resolve_mark_time(SVal, 0.0),
+            case {EVal, DVal} of
+                {undefined, D} when is_integer(D); is_float(D) ->
+                    {S, float(D), Det};
+                {undefined, _} ->
+                    {S, Now - S, Det};
+                _ ->
+                    E = resolve_mark_time(EVal, Now),
+                    {S, E - S, Det}
+            end;
+        _ ->
+            S = resolve_mark_time(Arg1, 0.0),
+            E = resolve_mark_time(Arg2, Now),
+            {S, E - S, null}
+    end,
+    Entry = ?H:new_obj([
+        {<<"name">>, Name},
+        {<<"entryType">>, <<"measure">>},
+        {<<"startTime">>, StartTime},
+        {<<"duration">>, Duration},
+        {<<"detail">>, Detail}
+    ]),
+    record_perf_entry(Entry, <<"measure">>),
+    Entry.
+
+resolve_mark_time(undefined, Default) -> Default;
+resolve_mark_time(null, Default) -> Default;
+resolve_mark_time(N, _Default) when is_integer(N); is_float(N) -> float(N);
+resolve_mark_time(MarkName, _Default) ->
+    NameBin = ?H:to_bin(MarkName),
+    Entries = ?H:state_get(perf_entries, []),
+    Marks = [E || E <- Entries, ?H:get(E, <<"entryType">>) =:= <<"mark">>, ?H:get(E, <<"name">>) =:= NameBin],
+    case lists:reverse(Marks) of
+        [Latest | _] -> float(?H:get(Latest, <<"startTime">>, 0.0));
+        [] -> ?H:throw_error(<<"Error">>, <<"The '", NameBin/binary, "' performance mark has not been set">>)
+    end.
+
+record_perf_entry(Entry, TypeBin) ->
+    Entries = ?H:state_get(perf_entries, []),
+    ?H:state_put(perf_entries, Entries ++ [Entry]),
+    Observers = ?H:state_get(perf_observers, #{}),
+    maps:foreach(fun(_Id, #{obs := ObsObj, cb := Cb, types := Types}) ->
+        case lists:member(TypeBin, Types) of
+            true ->
+                EntryList = make_perf_entry_list([Entry]),
+                loop_post_callback(fun() ->
+                    try ?H:call(Cb, ObsObj, [EntryList, ObsObj]) catch _:_ -> ok end
+                end);
+            false -> ok
+        end
+    end, Observers),
+    ok.
+
+make_perf_entry_list(Entries) ->
+    ?H:new_obj([
+        {<<"getEntries">>, ?H:fn(fun(_, _) -> ?H:list_to_arr(Entries) end, <<"getEntries">>, 0)},
+        {<<"getEntriesByName">>, ?H:fn(fun(_, Args) ->
+            Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+            Type = ?H:arg(Args, 1),
+            Filtered = [E || E <- Entries,
+                ?H:get(E, <<"name">>) =:= Name,
+                ?H:is_nullish(Type) orelse ?H:get(E, <<"entryType">>) =:= ?H:to_bin(Type)],
+            ?H:list_to_arr(Filtered)
+        end, <<"getEntriesByName">>, 2)},
+        {<<"getEntriesByType">>, ?H:fn(fun(_, Args) ->
+            Type = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+            ?H:list_to_arr([E || E <- Entries, ?H:get(E, <<"entryType">>) =:= Type])
+        end, <<"getEntriesByType">>, 1)}
+    ]).
+
+perf_get_entries(_This, _Args) ->
+    ?H:list_to_arr(?H:state_get(perf_entries, [])).
+
+perf_get_entries_by_name(_This, Args) ->
+    Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    Type = ?H:arg(Args, 1),
+    Entries = ?H:state_get(perf_entries, []),
+    Filtered = [E || E <- Entries,
+        ?H:get(E, <<"name">>) =:= Name,
+        ?H:is_nullish(Type) orelse ?H:get(E, <<"entryType">>) =:= ?H:to_bin(Type)],
+    ?H:list_to_arr(Filtered).
+
+perf_get_entries_by_type(_This, Args) ->
+    Type = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    Entries = ?H:state_get(perf_entries, []),
+    ?H:list_to_arr([E || E <- Entries, ?H:get(E, <<"entryType">>) =:= Type]).
+
+perf_clear_marks(_This, Args) ->
+    Name = ?H:arg(Args, 0),
+    Entries = ?H:state_get(perf_entries, []),
+    Filtered = case ?H:is_nullish(Name) of
+        true -> [E || E <- Entries, ?H:get(E, <<"entryType">>) =/= <<"mark">>];
+        false ->
+            NB = ?H:to_bin(Name),
+            [E || E <- Entries, not (?H:get(E, <<"entryType">>) =:= <<"mark">> andalso ?H:get(E, <<"name">>) =:= NB)]
+    end,
+    ?H:state_put(perf_entries, Filtered),
+    undefined.
+
+perf_clear_measures(_This, Args) ->
+    Name = ?H:arg(Args, 0),
+    Entries = ?H:state_get(perf_entries, []),
+    Filtered = case ?H:is_nullish(Name) of
+        true -> [E || E <- Entries, ?H:get(E, <<"entryType">>) =/= <<"measure">>];
+        false ->
+            NB = ?H:to_bin(Name),
+            [E || E <- Entries, not (?H:get(E, <<"entryType">>) =:= <<"measure">> andalso ?H:get(E, <<"name">>) =:= NB)]
+    end,
+    ?H:state_put(perf_entries, Filtered),
+    undefined.
+
+perf_timerify(_This, Args) ->
+    Fn = ?H:arg(Args, 0),
+    case ?H:is_callable(Fn) of
+        false -> ?H:throw_type_error(<<"The \"fn\" argument must be of type function">>);
+        true ->
+            Name = ?H:to_bin(?H:get(Fn, <<"name">>, <<"anonymous">>)),
+            ?H:fn(fun(CallThis, CallArgs) ->
+                T0 = perf_now_ms(),
+                try
+                    ?H:call(Fn, CallThis, CallArgs)
+                after
+                    T1 = perf_now_ms(),
+                    Entry = ?H:new_obj([
+                        {<<"name">>, Name},
+                        {<<"entryType">>, <<"function">>},
+                        {<<"startTime">>, T0},
+                        {<<"duration">>, T1 - T0}
+                    ]),
+                    record_perf_entry(Entry, <<"function">>)
+                end
+            end, <<"timerified ", Name/binary>>, 0)
+    end.
+
+make_perf_observer_ctor() ->
+    Cls = ?H:ctor(<<"PerformanceObserver">>, fun(This, Args) ->
+        Cb = ?H:arg(Args, 0),
+        case ?H:is_callable(Cb) of
+            false -> ?H:throw_type_error(<<"The \"callback\" argument must be of type function">>);
+            true ->
+                Id = erlang:unique_integer([positive]),
+                ?H:obj_state_put(po_state, This, #{id => Id, cb => Cb}),
+                This
+        end
+    end, undefined),
+
+    ?H:method(Cls, <<"observe">>, fun(This, Args) ->
+        Opts = ?H:arg(Args, 0, ?H:new_obj()),
+        #{id := Id, cb := Cb} = ?H:obj_state_get(po_state, This),
+        Types = case ?H:get(Opts, <<"entryTypes">>) of
+            {ts_arr, _} = Arr -> [?H:to_bin(T) || T <- ?H:arr_to_list(Arr)];
+            _ ->
+                case ?H:get(Opts, <<"type">>) of
+                    undefined -> [];
+                    T -> [?H:to_bin(T)]
+                end
+        end,
+        Observers = ?H:state_get(perf_observers, #{}),
+        ?H:state_put(perf_observers, Observers#{Id => #{obs => This, cb => Cb, types => Types}}),
+        case ?H:to_bool(?H:get(Opts, <<"buffered">>, false)) of
+            true ->
+                Entries = [E || E <- ?H:state_get(perf_entries, []),
+                                lists:member(?H:get(E, <<"entryType">>), Types)],
+                case Entries of
+                    [] -> ok;
+                    _ ->
+                        EntryList = make_perf_entry_list(Entries),
+                        loop_post_callback(fun() ->
+                            try ?H:call(Cb, This, [EntryList, This]) catch _:_ -> ok end
+                        end)
+                end;
+            false -> ok
+        end,
+        undefined
+    end),
+
+    ?H:method(Cls, <<"disconnect">>, fun(This, _Args) ->
+        case ?H:obj_state_get(po_state, This) of
+            #{id := Id} ->
+                Observers = ?H:state_get(perf_observers, #{}),
+                ?H:state_put(perf_observers, maps:remove(Id, Observers));
+            _ -> ok
+        end,
+        undefined
+    end),
+
+    ?H:method(Cls, <<"takeRecords">>, fun(_, _) -> ?H:list_to_arr([]) end),
+    ?H:set(Cls, <<"supportedEntryTypes">>, ?H:list_to_arr([<<"mark">>, <<"measure">>, <<"function">>, <<"gc">>, <<"resource">>])),
+    Cls.
+
+perf_monitor_eld(_This, _Args) ->
+    ?H:new_obj([
+        {<<"enable">>, ?H:fn(fun(_, _) -> true end, <<"enable">>, 0)},
+        {<<"disable">>, ?H:fn(fun(_, _) -> true end, <<"disable">>, 0)},
+        {<<"reset">>, ?H:fn(fun(_, _) -> undefined end, <<"reset">>, 0)},
+        {<<"min">>, 0},
+        {<<"max">>, 0},
+        {<<"mean">>, 0},
+        {<<"stddev">>, 0},
+        {<<"exceeds">>, 0},
+        {<<"percentile">>, ?H:fn(fun(_, _) -> 0 end, <<"percentile">>, 1)}
+    ]).
+
+%%====================================================================
+%% 4. diagnostics_channel
+%%====================================================================
+
+diagnostics_channel_exports() ->
+    ChanCtor = make_diag_channel_ctor(),
+    ?H:make_module([
+        {<<"Channel">>, ChanCtor},
+        {<<"channel">>, ?H:fn(fun(_, Args) -> get_or_create_channel(?H:arg(Args, 0), ChanCtor) end, <<"channel">>, 1)},
+        {<<"hasSubscribers">>, ?H:fn(fun(_, Args) ->
+            Name = ?H:arg(Args, 0),
+            case ?H:state_get({diag_channel, Name}) of
+                undefined -> false;
+                Ch -> ?H:to_bool(?H:get(Ch, <<"hasSubscribers">>, false))
+            end
+        end, <<"hasSubscribers">>, 1)},
+        {<<"subscribe">>, ?H:fn(fun(_, Args) ->
+            Ch = get_or_create_channel(?H:arg(Args, 0), ChanCtor),
+            ?H:call_method(Ch, <<"subscribe">>, [?H:arg(Args, 1)]),
+            undefined
+        end, <<"subscribe">>, 2)},
+        {<<"unsubscribe">>, ?H:fn(fun(_, Args) ->
+            Name = ?H:arg(Args, 0),
+            case ?H:state_get({diag_channel, Name}) of
+                undefined -> false;
+                Ch -> ?H:call_method(Ch, <<"unsubscribe">>, [?H:arg(Args, 1)])
+            end
+        end, <<"unsubscribe">>, 2)},
+        {<<"tracingChannel">>, ?H:fn(fun(_, Args) -> make_tracing_channel(?H:arg(Args, 0), ChanCtor) end, <<"tracingChannel">>, 1)}
+    ]).
+
+get_or_create_channel(Name, ChanCtor) ->
+    case ?H:state_get({diag_channel, Name}) of
+        undefined ->
+            Ch = ?H:construct(ChanCtor, [Name]),
+            ?H:state_put({diag_channel, Name}, Ch),
+            Ch;
+        Ch ->
+            Ch
+    end.
+
+make_diag_channel_ctor() ->
+    Cls = ?H:ctor(<<"Channel">>, fun(This, Args) ->
+        Name = ?H:arg(Args, 0),
+        ?H:set(This, <<"name">>, Name),
+        ?H:obj_state_put(dc_subs, This, []),
+        ?H:obj_state_put(dc_stores, This, []),
+        This
+    end, undefined),
+
+    ?H:class_getter(Cls, <<"hasSubscribers">>, fun(This, _) ->
+        length(?H:obj_state_get(dc_subs, This, [])) > 0
+    end),
+
+    ?H:method(Cls, <<"subscribe">>, fun(This, Args) ->
+        Fn = ?H:arg(Args, 0),
+        case ?H:is_callable(Fn) of
+            false -> ?H:throw_type_error(<<"The \"subscription\" argument must be of type function">>);
+            true ->
+                Subs = ?H:obj_state_get(dc_subs, This, []),
+                ?H:obj_state_put(dc_subs, This, Subs ++ [Fn]),
+                undefined
+        end
+    end),
+
+    ?H:method(Cls, <<"unsubscribe">>, fun(This, Args) ->
+        Fn = ?H:arg(Args, 0),
+        Subs = ?H:obj_state_get(dc_subs, This, []),
+        case remove_first(Fn, Subs, []) of
+            {ok, Rest} ->
+                ?H:obj_state_put(dc_subs, This, Rest),
+                true;
+            not_found ->
+                false
+        end
+    end),
+
+    ?H:method(Cls, <<"publish">>, fun(This, Args) ->
+        Msg = ?H:arg(Args, 0),
+        Name = ?H:get(This, <<"name">>),
+        Subs = ?H:obj_state_get(dc_subs, This, []),
+        lists:foreach(fun(Sub) ->
+            ?H:call(Sub, undefined, [Msg, Name])
+        end, Subs),
+        undefined
+    end),
+
+    ?H:method(Cls, <<"bindStore">>, fun(This, Args) ->
+        Store = ?H:arg(Args, 0),
+        Transform = ?H:arg(Args, 1),
+        Stores = ?H:obj_state_get(dc_stores, This, []),
+        ?H:obj_state_put(dc_stores, This, Stores ++ [{Store, Transform}]),
+        undefined
+    end),
+
+    ?H:method(Cls, <<"unbindStore">>, fun(This, Args) ->
+        Store = ?H:arg(Args, 0),
+        Stores = ?H:obj_state_get(dc_stores, This, []),
+        NewStores = [S || {St, _} = S <- Stores, St =/= Store],
+        ?H:obj_state_put(dc_stores, This, NewStores),
+        length(NewStores) < length(Stores)
+    end),
+
+    ?H:method(Cls, <<"runStores">>, fun(This, Args) ->
+        Ctx = ?H:arg(Args, 0),
+        Fn = ?H:arg(Args, 1),
+        ThisArg = ?H:arg(Args, 2),
+        RestArgs = case length(Args) > 3 of
+            true -> lists:nthtail(3, Args);
+            false -> []
+        end,
+        Stores = ?H:obj_state_get(dc_stores, This, []),
+        run_dc_stores(Stores, Ctx, fun() -> ?H:call(Fn, ThisArg, RestArgs) end)
+    end),
+
+    Cls.
+
+run_dc_stores([], _Ctx, Thunk) ->
+    Thunk();
+run_dc_stores([{Als, Transform} | Rest], Ctx, Thunk) ->
+    Val = case ?H:is_callable(Transform) of
+        true -> ?H:call(Transform, undefined, [Ctx]);
+        false -> Ctx
+    end,
+    NextFn = ?H:fn(fun(_, _) -> run_dc_stores(Rest, Ctx, Thunk) end, <<"runStoreStep">>, 0),
+    ?H:call_method(Als, <<"run">>, [Val, NextFn]).
+
+make_tracing_channel(NameOrObj, ChanCtor) ->
+    {Start, End, AsyncStart, AsyncEnd, Err} = case NameOrObj of
+        {ts_obj, _} ->
+            {?H:get(NameOrObj, <<"start">>),
+             ?H:get(NameOrObj, <<"end">>),
+             ?H:get(NameOrObj, <<"asyncStart">>),
+             ?H:get(NameOrObj, <<"asyncEnd">>),
+             ?H:get(NameOrObj, <<"error">>)};
+        _ ->
+            Prefix = ?H:to_bin(NameOrObj),
+            {get_or_create_channel(<<"tracing:", Prefix/binary, ":start">>, ChanCtor),
+             get_or_create_channel(<<"tracing:", Prefix/binary, ":end">>, ChanCtor),
+             get_or_create_channel(<<"tracing:", Prefix/binary, ":asyncStart">>, ChanCtor),
+             get_or_create_channel(<<"tracing:", Prefix/binary, ":asyncEnd">>, ChanCtor),
+             get_or_create_channel(<<"tracing:", Prefix/binary, ":error">>, ChanCtor)}
+    end,
+    TC = ?H:new_obj([
+        {<<"start">>, Start},
+        {<<"end">>, End},
+        {<<"asyncStart">>, AsyncStart},
+        {<<"asyncEnd">>, AsyncEnd},
+        {<<"error">>, Err}
+    ]),
+    ?H:getter(TC, <<"hasSubscribers">>, fun(_, _) ->
+        ?H:to_bool(?H:get(Start, <<"hasSubscribers">>)) orelse
+        ?H:to_bool(?H:get(End, <<"hasSubscribers">>)) orelse
+        ?H:to_bool(?H:get(AsyncStart, <<"hasSubscribers">>)) orelse
+        ?H:to_bool(?H:get(AsyncEnd, <<"hasSubscribers">>)) orelse
+        ?H:to_bool(?H:get(Err, <<"hasSubscribers">>))
+    end),
+    ?H:set(TC, <<"subscribe">>, ?H:fn(fun(_, Args) ->
+        Subs = ?H:arg(Args, 0, ?H:new_obj()),
+        maybe_sub(Start, ?H:get(Subs, <<"start">>)),
+        maybe_sub(End, ?H:get(Subs, <<"end">>)),
+        maybe_sub(AsyncStart, ?H:get(Subs, <<"asyncStart">>)),
+        maybe_sub(AsyncEnd, ?H:get(Subs, <<"asyncEnd">>)),
+        maybe_sub(Err, ?H:get(Subs, <<"error">>)),
+        undefined
+    end, <<"subscribe">>, 1)),
+    ?H:set(TC, <<"unsubscribe">>, ?H:fn(fun(_, Args) ->
+        Subs = ?H:arg(Args, 0, ?H:new_obj()),
+        R1 = maybe_unsub(Start, ?H:get(Subs, <<"start">>)),
+        R2 = maybe_unsub(End, ?H:get(Subs, <<"end">>)),
+        R3 = maybe_unsub(AsyncStart, ?H:get(Subs, <<"asyncStart">>)),
+        R4 = maybe_unsub(AsyncEnd, ?H:get(Subs, <<"asyncEnd">>)),
+        R5 = maybe_unsub(Err, ?H:get(Subs, <<"error">>)),
+        R1 andalso R2 andalso R3 andalso R4 andalso R5
+    end, <<"unsubscribe">>, 1)),
+    ?H:set(TC, <<"traceSync">>, ?H:fn(fun(_, Args) ->
+        Fn = ?H:arg(Args, 0),
+        Ctx = ?H:arg(Args, 1, ?H:new_obj()),
+        ThisArg = ?H:arg(Args, 2),
+        RestArgs = case length(Args) > 3 of
+            true -> lists:nthtail(3, Args);
+            false -> []
+        end,
+        ?H:call_method(Start, <<"publish">>, [Ctx]),
+        try
+            Res = ?H:call(Fn, ThisArg, RestArgs),
+            ?H:set(Ctx, <<"result">>, Res),
+            ?H:call_method(End, <<"publish">>, [Ctx]),
+            Res
+        catch
+            throw:{ts_throw, E} ->
+                ?H:set(Ctx, <<"error">>, E),
+                ?H:call_method(Err, <<"publish">>, [Ctx]),
+                ?H:call_method(End, <<"publish">>, [Ctx]),
+                tsbeam_rt:throw_js(E);
+            Class:Reason:Stack ->
+                E = tsbeam_rt:catch_error(Class, Reason, Stack),
+                ?H:set(Ctx, <<"error">>, E),
+                ?H:call_method(Err, <<"publish">>, [Ctx]),
+                ?H:call_method(End, <<"publish">>, [Ctx]),
+                tsbeam_rt:throw_js(E)
+        end
+    end, <<"traceSync">>, 3)),
+    TC.
+
+maybe_sub(Ch, Fn) ->
+    case ?H:is_callable(Fn) of
+        true -> ?H:call_method(Ch, <<"subscribe">>, [Fn]);
+        false -> ok
+    end.
+
+maybe_unsub(Ch, Fn) ->
+    case ?H:is_callable(Fn) of
+        true -> ?H:to_bool(?H:call_method(Ch, <<"unsubscribe">>, [Fn]));
+        false -> true
+    end.
+
+remove_first(_Item, [], _Acc) -> not_found;
+remove_first(Item, [Item | T], Acc) -> {ok, lists:reverse(Acc, T)};
+remove_first(Item, [H | T], Acc) -> remove_first(Item, T, [H | Acc]).
+
+%%====================================================================
+%% 5. cluster
+%%====================================================================
+
+cluster_exports() ->
+    Settings = ?H:new_obj(),
+    Workers = ?H:new_obj(),
+    Mod = ?H:new_obj([
+        {<<"isPrimary">>, true},
+        {<<"isMaster">>, true},
+        {<<"isWorker">>, false},
+        {<<"workers">>, Workers},
+        {<<"settings">>, Settings},
+        {<<"schedulingPolicy">>, 2},
+        {<<"SCHED_NONE">>, 1},
+        {<<"SCHED_RR">>, 2}
+    ]),
+    tsbeam_node_events:attach_emitter_methods(Mod),
+    SetupFn = ?H:fn(fun(_, Args) ->
+        Opts = ?H:arg(Args, 0, ?H:new_obj()),
+        lists:foreach(fun(K) -> ?H:set(Settings, K, ?H:get(Opts, K)) end, ?H:obj_keys(Opts)),
+        tsbeam_node_events:emit(Mod, <<"setup">>, [Settings]),
+        undefined
+    end, <<"setupPrimary">>, 1),
+    ?H:set(Mod, <<"setupPrimary">>, SetupFn),
+    ?H:set(Mod, <<"setupMaster">>, SetupFn),
+    ?H:set(Mod, <<"fork">>, ?H:fn(fun(_, _Args) ->
+        WId = next_thread_id(),
+        Worker = ?H:new_obj([{<<"id">>, WId}]),
+        tsbeam_node_events:attach_emitter_methods(Worker),
+        ?H:set(Worker, <<"isDead">>, ?H:fn(fun(_, _) -> false end, <<"isDead">>, 0)),
+        ?H:set(Worker, <<"isConnected">>, ?H:fn(fun(_, _) -> true end, <<"isConnected">>, 0)),
+        ?H:set(Worker, <<"send">>, ?H:fn(fun(_, _) -> true end, <<"send">>, 1)),
+        ?H:set(Worker, <<"kill">>, ?H:fn(fun(_, _) ->
+            tsbeam_node_events:emit(Worker, <<"exit">>, [0, <<"SIGTERM">>]),
+            undefined
+        end, <<"kill">>, 1)),
+        ?H:set(Worker, <<"disconnect">>, ?H:fn(fun(_, _) ->
+            tsbeam_node_events:emit(Worker, <<"disconnect">>, []),
+            Worker
+        end, <<"disconnect">>, 0)),
+        ?H:set(Workers, integer_to_binary(WId), Worker),
+        tsbeam_node_events:emit(Mod, <<"fork">>, [Worker]),
+        Worker
+    end, <<"fork">>, 1)),
+    ?H:set(Mod, <<"disconnect">>, ?H:fn(fun(_, Args) ->
+        Cb = ?H:arg(Args, 0),
+        case ?H:is_callable(Cb) of
+            true -> ?H:call(Cb, undefined, []);
+            false -> ok
+        end,
+        undefined
+    end, <<"disconnect">>, 1)),
+    ?H:set(Mod, <<"default">>, Mod),
+    Mod.
+
+%%====================================================================
+%% Event Loop Integration Helpers
+%%====================================================================
+
+loop_post_callback(Fun) ->
+    case code:ensure_loaded(tsbeam_event_loop) of
+        {module, tsbeam_event_loop} ->
+            case erlang:function_exported(tsbeam_event_loop, post_callback, 1) of
+                true -> tsbeam_event_loop:post_callback(Fun);
+                false -> ?H:next_tick(Fun)
+            end;
+        _ ->
+            ?H:next_tick(Fun)
+    end.
+
+loop_add_ref(HandleId) ->
+    case code:ensure_loaded(tsbeam_event_loop) of
+        {module, tsbeam_event_loop} ->
+            case erlang:function_exported(tsbeam_event_loop, add_ref, 1) of
+                true -> tsbeam_event_loop:add_ref(HandleId);
+                false -> ok
+            end;
+        _ -> ok
+    end.
+
+loop_remove_ref(HandleId) ->
+    case code:ensure_loaded(tsbeam_event_loop) of
+        {module, tsbeam_event_loop} ->
+            case erlang:function_exported(tsbeam_event_loop, remove_ref, 1) of
+                true -> tsbeam_event_loop:remove_ref(HandleId);
+                false -> ok
+            end;
+        _ -> ok
+    end.
