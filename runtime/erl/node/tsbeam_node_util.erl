@@ -175,6 +175,12 @@ format_string(<<"%i", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
     S = case Arg of
         {ts_bigint, I} -> <<(integer_to_binary(I))/binary, "n">>;
         {ts_sym, _, _} -> <<"NaN">>;
+        B when is_binary(B) ->
+            ParseIntFn = tsbeam_rt:get_global(<<"parseInt">>),
+            case ?H:is_callable(ParseIntFn) of
+                true -> format_num(?H:call(ParseIntFn, undefined, [B, 10]));
+                false -> format_num(?H:to_num(B))
+            end;
         _ ->
             case ?H:to_num(Arg) of
                 I when is_integer(I) -> integer_to_binary(I);
@@ -957,8 +963,20 @@ deep_eq_obj_props(O1, O2, Seen, SkipProto) ->
         end, S1)
     end.
 
+own_enumerable_symbols({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
+    case tsbeam_js:get_heap(Ref) of
+        #{props := Props} ->
+            [K || {K, V} <- maps:to_list(Props),
+                  is_tuple(K), element(1, K) =:= ts_sym,
+                  is_prop_entry_enum(V)];
+        _ -> []
+    end;
 own_enumerable_symbols(Obj) ->
     [S || S <- tsbeam_js:own_symbol_keys(Obj), is_own_sym_enumerable(Obj, S)].
+
+is_prop_entry_enum({v, _}) -> true;
+is_prop_entry_enum({desc, M}) -> maps:get(enumerable, M, false);
+is_prop_entry_enum(_) -> false.
 
 is_own_sym_enumerable(Obj, Sym) ->
     case tsbeam_js:get_own_property_descriptor(Obj, Sym) of
@@ -1012,7 +1030,7 @@ text_encoder_ctor() ->
                     undefined -> <<>>;
                     V -> ?H:to_bin(V)
                 end,
-                ?H:from_bytes(Str)
+                tsbeam_builtins:typed_array_new(uint8, Str)
             end),
             ?H:method(Cls, <<"encodeInto">>, fun(_This, Args) ->
                 Src = case ?H:arg(Args, 0) of
@@ -1563,15 +1581,25 @@ type_is_array_buffer_view(V) ->
 type_is_native_error({ts_err, _}) -> true;
 type_is_native_error(_) -> false.
 
-type_is_async_fn({ts_fn, _} = F) ->
-    ?H:get(F, ?TO_STRING_TAG) =:= <<"AsyncFunction">> orelse
+type_is_async_fn({ts_fn, Ref} = F) ->
+    Kind = case tsbeam_js:get_heap(Ref) of
+        #{kind := K} -> K;
+        _ -> undefined
+    end,
+    Kind =:= async orelse Kind =:= async_generator orelse
+        ?H:get(F, ?TO_STRING_TAG) =:= <<"AsyncFunction">> orelse
         get_ctor_name(F) =:= <<"AsyncFunction">>;
 type_is_async_fn(_) -> false.
 
-type_is_generator_fn({ts_fn, _} = F) ->
+type_is_generator_fn({ts_fn, Ref} = F) ->
+    Kind = case tsbeam_js:get_heap(Ref) of
+        #{kind := K} -> K;
+        _ -> undefined
+    end,
     Tag = ?H:get(F, ?TO_STRING_TAG),
     Name = get_ctor_name(F),
-    Tag =:= <<"GeneratorFunction">> orelse Tag =:= <<"AsyncGeneratorFunction">> orelse
+    Kind =:= generator orelse Kind =:= async_generator orelse
+        Tag =:= <<"GeneratorFunction">> orelse Tag =:= <<"AsyncGeneratorFunction">> orelse
         Name =:= <<"GeneratorFunction">> orelse Name =:= <<"AsyncGeneratorFunction">>;
 type_is_generator_fn(_) -> false.
 

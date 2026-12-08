@@ -122,15 +122,16 @@ get_bytes(_) ->
     <<>>.
 
 set_bytes({ts_buf, _} = Buf, NewBin) when is_binary(NewBin) ->
-    tsbeam_builtins:buf_set_bytes(Buf, NewBin),
-    case ?H:obj_state_get(buf_slice_parent, Buf) of
-        {Parent, Off, Len} ->
-            PBin = get_bytes(Parent),
+    tsbeam_builtins:buf_set_bytes(Buf, NewBin);
+set_bytes({ts_typed_arr, Ref}, NewBin) when is_binary(NewBin) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{buf_ref := BRef, byte_offset := Off, length := Len} ->
+            #{bin := FullBin} = BEntry = tsbeam_js:get_heap(BRef),
             PatchLen = min(Len, byte_size(NewBin)),
             Chunk = binary:part(NewBin, 0, PatchLen),
-            set_bytes(Parent, patch_bin(PBin, Off, Chunk));
-        undefined ->
-            ok
+            tsbeam_js:put_heap(BRef, BEntry#{bin => patch_bin(FullBin, Off, Chunk)}),
+            ok;
+        _ -> ok
     end;
 set_bytes({ts_obj, _} = Obj, NewBin) when is_binary(NewBin) ->
     ?H:obj_state_put(buf_bytes, Obj, NewBin);
@@ -147,6 +148,8 @@ is_buffer({ts_buf, _} = Buf) ->
             Proto = ?H:get(BufCtor, <<"prototype">>),
             tsbeam_js:get_proto(Buf) =:= Proto orelse ?H:get(Buf, <<"__isBuffer">>) =:= true
     end;
+is_buffer({ts_typed_arr, _} = TA) ->
+    ?H:obj_state_get(is_node_buffer, TA, false) =:= true;
 is_buffer(_) ->
     false.
 
@@ -181,6 +184,9 @@ buffer_ctor() ->
 install_buffer_statics(Ctor) ->
     ?H:static_method(Ctor, <<"from">>, fun(_This, Args) ->
         do_buffer_from(Args)
+    end),
+    ?H:static_method(Ctor, <<"of">>, fun(_This, Args) ->
+        from_binary(<<<<(?H:to_int(E, 0) band 16#ff):8>> || E <- Args>>)
     end),
     ?H:static_method(Ctor, <<"alloc">>, fun(_This, Args) ->
         Size = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
@@ -317,16 +323,14 @@ install_buffer_methods(Ctor) ->
         Sub = slice_bin(Bin, Start, End),
         ?H:decode_bytes(Sub, Enc)
     end),
-    %% slice / subarray (shared backing view for in-place mutations like swap16/32/64)
+    %% slice / subarray (true zero-copy shared backing view via ts_typed_arr -> buf_ref)
     SliceFn = fun(This, Args) ->
         Bin = get_bytes(This),
         Len = byte_size(Bin),
         Start = normalize_slice_idx(?H:arg(Args, 0), 0, Len),
         End = normalize_slice_idx(?H:arg(Args, 1), Len, Len),
-        Sub = slice_bin(Bin, Start, End),
-        View = from_binary(Sub),
-        ?H:obj_state_put(buf_slice_parent, View, {This, Start, byte_size(Sub)}),
-        View
+        SubLen = max(0, End - Start),
+        make_shared_slice_view(This, Start, SubLen)
     end,
     ?H:method(Ctor, <<"slice">>, SliceFn),
     ?H:method(Ctor, <<"subarray">>, SliceFn),
@@ -477,7 +481,58 @@ install_buffer_methods(Ctor) ->
         {Pairs, _} = lists:mapfoldl(fun(B, I) -> {?H:list_to_arr([I, B]), I + 1} end, 0, Bytes),
         ?H:list_to_arr(Pairs)
     end),
+    IterSym = tsbeam_builtins:well_known_symbol(iterator),
+    ?H:method(Ctor, IterSym, fun(This, _Args) ->
+        make_byte_iterator(binary_to_list(get_bytes(This)))
+    end),
     ok.
+
+make_byte_iterator(Bytes) ->
+    Ref = ?H:state_new(Bytes),
+    Iter = ?H:new_obj([]),
+    ?H:set(Iter, <<"next">>, ?H:fn(fun(_, _) ->
+        case ?H:state_get(Ref, []) of
+            [H | T] ->
+                ?H:state_put(Ref, T),
+                ?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]);
+            [] ->
+                ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}])
+        end
+    end, <<"next">>, 0)),
+    IterSym = tsbeam_builtins:well_known_symbol(iterator),
+    ?H:set(Iter, IterSym, ?H:fn(fun(Self, _) -> Self end, <<"[Symbol.iterator]">>, 0)),
+    Iter.
+
+make_shared_slice_view({ts_buf, BRef}, Start, SubLen) ->
+    make_buf_view_on_ref(BRef, Start, SubLen);
+make_shared_slice_view({ts_typed_arr, TRef}, Start, SubLen) ->
+    case tsbeam_js:get_heap(TRef) of
+        #{buf_ref := BRef, byte_offset := BaseOff} ->
+            make_buf_view_on_ref(BRef, BaseOff + Start, SubLen);
+        _ ->
+            from_binary(<<>>)
+    end;
+make_shared_slice_view(This, Start, SubLen) ->
+    from_binary(slice_bin(get_bytes(This), Start, Start + SubLen)).
+
+make_buf_view_on_ref(BRef, ByteOffset, Len) ->
+    Ref = tsbeam_js:alloc_ref(),
+    Proto = ?H:get(buffer_ctor(), <<"prototype">>),
+    Entry = #{
+        type => typed_arr,
+        kind => uint8,
+        buf_ref => BRef,
+        byte_offset => ByteOffset,
+        length => Len,
+        props => #{},
+        order => [],
+        proto => Proto,
+        extensible => true
+    },
+    tsbeam_js:put_heap(Ref, Entry),
+    View = {ts_typed_arr, Ref},
+    ?H:obj_state_put(is_node_buffer, View, true),
+    View.
 
 install_numeric_readers(Ctor) ->
     ReadU8 = fun(This, Args) ->

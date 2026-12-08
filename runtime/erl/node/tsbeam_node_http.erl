@@ -860,11 +860,26 @@ encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead) ->
         true -> [];
         false -> [<<"Connection: close\r\n">>]
     end,
+    IsChunked = case maps:find(<<"transfer-encoding">>, HdrsMap) of
+        {ok, {_, TEVal}} ->
+            binary:match(string:lowercase(?H:to_bin(TEVal)), <<"chunked">>) =/= nomatch;
+        error -> false
+    end,
     WireBody = case NoBodyStatus orelse IsHead of
         true -> <<>>;
-        false -> BodyBin
+        false ->
+            case IsChunked of
+                true -> encode_chunked_body(BodyBin);
+                false -> BodyBin
+            end
     end,
     iolist_to_binary([StatusLine, HdrLines0, CLHeader, ConnHeader, <<"\r\n">>, WireBody]).
+
+encode_chunked_body(<<>>) ->
+    <<"0\r\n\r\n">>;
+encode_chunked_body(Bin) ->
+    HexLen = string:lowercase(integer_to_binary(byte_size(Bin), 16)),
+    <<HexLen/binary, "\r\n", Bin/binary, "\r\n0\r\n\r\n">>.
 
 format_header_lines(Name, {ts_arr, _} = Arr) ->
     [[Name, <<": ">>, ?H:to_bin(V), <<"\r\n">>] || V <- ?H:arr_to_list(Arr)];

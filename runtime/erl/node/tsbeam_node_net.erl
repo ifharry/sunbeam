@@ -157,13 +157,18 @@ net_server_ctor() ->
                         ?EV:init_emitter(This),
                         A0 = ?H:arg(Args, 0),
                         A1 = ?H:arg(Args, 1),
-                        ConnListener = case ?H:is_callable(A0) of
-                            true -> A0;
+                        {OptsArg, ConnListener} = case ?H:is_callable(A0) of
+                            true -> {undefined, A0};
                             false ->
-                                case ?H:is_callable(A1) of
+                                L = case ?H:is_callable(A1) of
                                     true -> A1;
                                     false -> undefined
-                                end
+                                end,
+                                {A0, L}
+                        end,
+                        AllowHalfOpen = case ?H:is_nullish(OptsArg) of
+                            true -> false;
+                            false -> ?H:to_bool(?H:get(OptsArg, <<"allowHalfOpen">>, false))
                         end,
                         HandleId = {net_server, erlang:unique_integer([positive])},
                         ?H:obj_state_put(net_server, This, #{
@@ -173,6 +178,7 @@ net_server_ctor() ->
                             listening => false,
                             refed => false,
                             wants_ref => true,
+                            allow_half_open => AllowHalfOpen,
                             address => null,
                             connections => 0
                         }),
@@ -495,11 +501,17 @@ wrap_accepted_socket(CSock, Transport, ReaderPid, ServerObj) ->
     St = ?H:obj_state_get(net_socket, SockObj),
     HandleId = maps:get(handle_id, St),
     ?H:event_loop_ref(HandleId),
+    AllowHalf = case ServerObj of
+        undefined -> false;
+        _ -> maps:get(allow_half_open, ?H:obj_state_get(net_server, ServerObj, #{}), false)
+    end,
     ?H:obj_state_put(net_socket, SockObj, St#{
         transport => Transport,
         sock => CSock,
         reader => ReaderPid,
         refed => true,
+        allow_half_open => AllowHalf,
+        peer_closed => false,
         server => ServerObj
     }),
     update_socket_addresses(SockObj, Transport, CSock),
@@ -611,13 +623,34 @@ net_socket_end(This, Args) ->
         Sock ->
             Transport = maps:get(transport, St, gen_tcp),
             try Transport:shutdown(Sock, write) catch _:_ -> ok end,
-            ?H:post_callback(fun() ->
-                ?EV:emit(This, <<"finish">>, []),
-                case ?H:is_callable(Cb) of
-                    true -> ?H:call(Cb, This, []);
-                    false -> ok
-                end
-            end)
+            PeerClosed = maps:get(peer_closed, St, false),
+            case PeerClosed of
+                true ->
+                    try Transport:close(Sock) catch _:_ -> ok end,
+                    case maps:get(reader, St, undefined) of
+                        RPid when is_pid(RPid) -> RPid ! stop;
+                        _ -> ok
+                    end,
+                    maybe_unref_socket(This, St#{destroyed => true, sock => undefined}),
+                    ?H:set(This, <<"readyState">>, <<"closed">>),
+                    ?H:set(This, <<"destroyed">>, true),
+                    ?H:post_callback(fun() ->
+                        ?EV:emit(This, <<"finish">>, []),
+                        case ?H:is_callable(Cb) of
+                            true -> ?H:call(Cb, This, []);
+                            false -> ok
+                        end,
+                        ?EV:emit(This, <<"close">>, [false])
+                    end);
+                false ->
+                    ?H:post_callback(fun() ->
+                        ?EV:emit(This, <<"finish">>, []),
+                        case ?H:is_callable(Cb) of
+                            true -> ?H:call(Cb, This, []);
+                            false -> ok
+                        end
+                    end)
+            end
     end,
     This.
 
@@ -725,9 +758,11 @@ tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout) ->
             end,
             tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout);
         {tcp_closed, Sock} ->
-            deliver_socket_end(SockObj, false, undefined);
+            deliver_socket_end(SockObj, false, undefined),
+            wait_half_open_stop(SockObj);
         {ssl_closed, Sock} ->
-            deliver_socket_end(SockObj, false, undefined);
+            deliver_socket_end(SockObj, false, undefined),
+            wait_half_open_stop(SockObj);
         {tcp_error, Sock, Reason} ->
             deliver_socket_end(SockObj, true, Reason);
         {ssl_error, Sock, Reason} ->
@@ -747,6 +782,19 @@ tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout) ->
             ?EV:emit(SockObj, <<"timeout">>, [])
         end),
         tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout)
+    end.
+
+wait_half_open_stop(SockObj) ->
+    St = ?H:obj_state_get(net_socket, SockObj, #{}),
+    case maps:get(allow_half_open, St, false) of
+        true ->
+            receive
+                stop -> ok
+            after 60000 ->
+                ok
+            end;
+        false ->
+            ok
     end.
 
 deliver_socket_data(SockObj, Data) ->
@@ -772,23 +820,33 @@ deliver_socket_end(SockObj, HadErr, Reason) ->
         case maps:get(destroyed, St, false) of
             true -> ok;
             false ->
-                Transport = maps:get(transport, St, gen_tcp),
-                case maps:get(sock, St, undefined) of
-                    undefined -> ok;
-                    S -> try Transport:close(S) catch _:_ -> ok end
-                end,
-                maybe_unref_socket(SockObj, St#{destroyed => true, sock => undefined}),
-                ?H:set(SockObj, <<"readableEnded">>, true),
-                ?H:set(SockObj, <<"readyState">>, <<"closed">>),
-                ?H:set(SockObj, <<"destroyed">>, true),
-                case HadErr of
+                AllowHalf = maps:get(allow_half_open, St, false),
+                WritableEnded = ?H:get(SockObj, <<"writableEnded">>) =:= true,
+                case (not HadErr) andalso AllowHalf andalso (not WritableEnded) of
                     true ->
-                        Err = ?H:make_sys_error(?H:posix_code(Reason), <<"read">>, undefined, ?H:posix_message(Reason)),
-                        ?EV:emit(SockObj, <<"error">>, [Err]);
+                        ?H:obj_state_put(net_socket, SockObj, St#{peer_closed => true}),
+                        ?H:set(SockObj, <<"readableEnded">>, true),
+                        ?H:set(SockObj, <<"readyState">>, <<"writeOnly">>),
+                        ?EV:emit(SockObj, <<"end">>, []);
                     false ->
-                        ?EV:emit(SockObj, <<"end">>, [])
-                end,
-                ?EV:emit(SockObj, <<"close">>, [HadErr])
+                        Transport = maps:get(transport, St, gen_tcp),
+                        case maps:get(sock, St, undefined) of
+                            undefined -> ok;
+                            S -> try Transport:close(S) catch _:_ -> ok end
+                        end,
+                        maybe_unref_socket(SockObj, St#{destroyed => true, sock => undefined}),
+                        ?H:set(SockObj, <<"readableEnded">>, true),
+                        ?H:set(SockObj, <<"readyState">>, <<"closed">>),
+                        ?H:set(SockObj, <<"destroyed">>, true),
+                        case HadErr of
+                            true ->
+                                Err = ?H:make_sys_error(?H:posix_code(Reason), <<"read">>, undefined, ?H:posix_message(Reason)),
+                                ?EV:emit(SockObj, <<"error">>, [Err]);
+                            false ->
+                                ?EV:emit(SockObj, <<"end">>, [])
+                        end,
+                        ?EV:emit(SockObj, <<"close">>, [HadErr])
+                end
         end
     end).
 
