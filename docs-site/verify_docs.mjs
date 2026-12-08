@@ -132,7 +132,7 @@ if (!fs.existsSync(searchPath)) {
   }
 }
 
-// 4. Verify ZERO references to removed tsbeam_gen_server anywhere in docs-site/
+// 4. Verify ZERO references to the removed legacy GenServer wrapper anywhere in docs-site/
 function walkFiles(dir) {
   const out = [];
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
