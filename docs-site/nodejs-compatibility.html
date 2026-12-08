@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Node.js Compatibility &amp; Benchmarks — tsbeam Docs</title>
+  <meta name="description" content="Full Node.js v24.22.3 standard library parity (122/122 official nodejs/node upstream tests, 20/20 differential compat) and honest 15-benchmark results vs Bun 1.4.4 and Node.js v24.22.3.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      var t = localStorage.getItem("tsbeam-docs-theme");
+      if (t !== "dark" && t !== "light") {
+        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="brand" href="index.html">
+        <span class="brand-mark">ts</span>
+        <span class="brand-name">tsbeam</span>
+      </a>
+    </div>
+    <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="brand" href="index.html">
+          <span class="brand-mark">ts</span>
+          <span class="brand-meta">
+            <span class="brand-name">tsbeam</span>
+            <span class="brand-version">v0.1.0 · OTP 29</span>
+          </span>
+        </a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+      </div>
+
+      <div class="sidebar-search">
+        <div class="search-input-wrap">
+          <span class="search-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          </span>
+          <input id="search-input" class="search-input" type="search" placeholder="Search docs..." autocomplete="off" aria-label="Search documentation">
+          <span class="search-kbd">/</span>
+        </div>
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group">
+      <div class="nav-group-title">Getting Started</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html"><span class="nav-num">01</span><span>Introduction</span></a></li>
+<li><a class="nav-link" href="basic-types.html"><span class="nav-num">02</span><span>TypeScript on the BEAM</span></a></li>
+<li><a class="nav-link" href="packages-and-express.html"><span class="nav-num">03</span><span>npm Packages &amp; Express</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">BEAM &amp; OTP Concurrency</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="processes.html"><span class="nav-num">04</span><span>Processes, Agents &amp; Tasks</span></a></li>
+<li><a class="nav-link" href="gen-server.html"><span class="nav-num">05</span><span>GenServer</span></a></li>
+<li><a class="nav-link" href="supervisors.html"><span class="nav-num">06</span><span>Supervisors &amp; Fault Tolerance</span></a></li>
+<li><a class="nav-link" href="ets-and-registry.html"><span class="nav-num">07</span><span>ETS &amp; Process Registry</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">Distributed &amp; Production</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="clustering.html"><span class="nav-num">08</span><span>Distributed Erlang &amp; Cluster</span></a></li>
+<li><a class="nav-link" href="hot-code-reloading.html"><span class="nav-num">09</span><span>Bundling &amp; Hot Upgrades</span></a></li>
+<li><a class="nav-link" href="ffi-and-otp.html"><span class="nav-num">10</span><span>Erlang FFI, .erl &amp; otp:*</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">Reference</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="cli-reference.html"><span class="nav-num">11</span><span>CLI Reference</span></a></li>
+<li><a class="nav-link active" href="nodejs-compatibility.html"><span class="nav-num">12</span><span>Node.js Compat &amp; Benchmarks</span></a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.01c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          ifharry/tsbeam
+        </a>
+        <span>OTP 29</span>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <div class="main-container">
+        <main class="content">
+          <div class="page-topbar">
+            <div class="breadcrumb">
+              <a href="index.html">tsbeam</a>
+              <span class="breadcrumb-sep">/</span>
+              <span>Reference</span>
+              <span class="breadcrumb-sep">/</span>
+              <span>Node.js Compatibility &amp; Benchmarks</span>
+            </div>
+            <a class="edit-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/nodejs-compatibility.mjs" target="_blank" rel="noopener noreferrer">Edit on GitHub ↗</a>
+          </div>
+          <h1>Node.js Compatibility &amp; Benchmarks</h1>
+          <p class="page-lead"><code>tsbeam</code> implements the Node.js v24.22.3 standard library directly on Erlang/OTP 29 and native C/AVX2 NIFs — verified against <strong>122 unmodified official <code>nodejs/node</code> upstream tests</strong> and benchmarked transparently against Bun 1.4.4 and Node.js v24.22.3.</p>
+
+          
+<h2 id="node-js-v24-22-3-compatibility-suite">Node.js v24.22.3 Compatibility Suite<a class="heading-anchor" href="#node-js-v24-22-3-compatibility-suite" aria-label="Link to Node.js v24.22.3 Compatibility Suite">#</a></h2>
+<p>
+  <code>runtime/erl/node/</code> implements 21 Erlang/OTP 29 runtime modules covering <strong>61 built-in specifiers</strong>
+  (both <code>node:*</code> and bare imports) plus standard Web/Node globals (<code>fetch</code>, <code>URL</code>,
+  <code>TextEncoder</code>, <code>Buffer</code>, <code>AbortController</code>, <code>structuredClone</code>,
+  <code>WebCrypto</code>, timers, and streams):
+</p>
+<ul>
+  <li><strong>Core &amp; I/O</strong>: <code>fs</code>, <code>fs/promises</code>, <code>path</code>, <code>os</code>, <code>process</code>, <code>buffer</code>, <code>string_decoder</code>, <code>stream</code>, <code>events</code>, <code>zlib</code></li>
+  <li><strong>Networking</strong>: <code>http</code>, <code>https</code>, <code>net</code>, <code>dgram</code>, <code>dns</code>, <code>tls</code>, <code>url</code>, <code>querystring</code>, global <code>fetch</code></li>
+  <li><strong>Concurrency &amp; System</strong>: <code>worker_threads</code> (backed by lightweight BEAM processes!), <code>child_process</code>, <code>timers</code>, <code>timers/promises</code>, <code>async_hooks</code> (<code>AsyncLocalStorage</code>), <code>perf_hooks</code></li>
+  <li><strong>Crypto, Data &amp; Testing</strong>: <code>crypto</code>, <code>sqlite</code> (<code>DatabaseSync</code>), <code>assert</code>, <code>assert/strict</code>, <code>util</code>, <code>vm</code>, <code>module</code>, <code>v8</code>, <code>diagnostics_channel</code>, <code>test</code></li>
+</ul>
+
+<h3 id="verified-test-results">Verified Test Results<a class="heading-anchor" href="#verified-test-results" aria-label="Link to Verified Test Results">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Suite</th><th>Result</th><th>Notes</th></tr></thead><tbody><tr><td><strong>Official <code>nodejs/node</code> v24.22.3 Upstream Tests</strong></td><td><span class="badge badge-win">122 / 122 PASS</span></td><td>Unmodified official tests from <code>nodejs/node</code> passing on both <code>node</code> and <code>tsbeam</code> in ~5.5s.</td></tr>
+<tr><td><strong>Differential Node.js Compat Suite</strong></td><td><span class="badge badge-win">20 / 20 PASS</span></td><td>Byte-for-byte identical output verified against real Node.js v24.22.3.</td></tr>
+<tr><td><strong>Real <code>npm install express@4.21.2</code> E2E</strong></td><td><span class="badge badge-win">147 / 147 .beam</span></td><td>Full Express REST API (middleware, routing, static files, form parsing, 4-arg error handler) live on BEAM.</td></tr>
+<tr><td><strong>OTP 29 <code>beam_validator</code></strong></td><td><span class="badge badge-win">100% VALID</span></td><td>Pure-Rust emitted <code>.beam</code> files verified with <code>erlc</code> absent from <code>PATH</code>.</td></tr></tbody></table></div>
+
+<h2 id="honest-15-benchmark-suite-vs-bun-1-4-4-node-js-v24-22-3">Honest 15-Benchmark Suite vs Bun 1.4.4 &amp; Node.js v24.22.3<a class="heading-anchor" href="#honest-15-benchmark-suite-vs-bun-1-4-4-node-js-v24-22-3" aria-label="Link to Honest 15-Benchmark Suite vs Bun 1.4.4 &amp; Node.js v24.22.3">#</a></h2>
+<p>
+  All 15 scripts in <code>benchmarks/01-*.mjs</code>..<code>15-*.mjs</code> use
+  <strong>100% unmodified standard Node.js (<code>node:*</code>) APIs</strong> (zero <code>otp:*</code> or
+  <code>tsbeam</code> shortcuts), run identically on <strong>Bun 1.4.4</strong>, <strong>Node.js v24.22.3</strong>,
+  and <strong><code>tsbeam</code></strong> (Erlang/OTP 29 JIT, 16 cores, <code>+P 1048576 +SDio 32</code>,
+  <code>tsbeam_nif:is_loaded()=true</code>), and assert <strong>byte-for-byte identical output checksums</strong>.
+</p>
+<p>
+  Official median-of-3 timings (<code>BENCH_RUNS=3 bash benchmarks/run_bench.sh</code>):
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Benchmark</th><th class="num">Bun 1.4.4 (ms)</th><th class="num">Node 24.22 (ms)</th><th class="num">tsbeam Base (ms)</th><th class="num">tsbeam Final (ms)</th><th>vs Bun 1.4.4</th><th>vs Node 24.22</th><th>Checksum</th></tr></thead><tbody><tr><td><code>01-worker-spawn</code> (64 Workers)</td><td class="num">119.89</td><td class="num">204.77</td><td class="num">84.68</td><td class="num"><strong>4.66</strong></td><td><span class="badge badge-win">25.73x FASTER</span></td><td><span class="badge badge-win">43.9x FASTER</span></td><td><code>69a8b9af</code></td></tr>
+<tr><td><code>14-worker-fanout-512</code> (512 Workers)</td><td class="num">1012.81</td><td class="num">1355.81</td><td class="num">—</td><td class="num"><strong>33.57</strong></td><td><span class="badge badge-win">30.17x FASTER</span></td><td><span class="badge badge-win">40.4x FASTER</span></td><td><code>5b0511fb</code></td></tr>
+<tr><td><code>15-worker-fanout-1024</code> (1024 Workers)</td><td class="num">1986.81</td><td class="num">3080.70</td><td class="num">—</td><td class="num"><strong>73.33</strong></td><td><span class="badge badge-win">27.09x FASTER</span></td><td><span class="badge badge-win">42.0x FASTER</span></td><td><code>47dfbb47</code></td></tr>
+<tr><td><code>04-zlib-parallel</code> (64×64KB + 32 sync)</td><td class="num">19.51</td><td class="num">22.34</td><td class="num">21.84</td><td class="num"><strong>15.98</strong></td><td><span class="badge badge-win">1.22x FASTER</span></td><td><span class="badge badge-win">1.40x FASTER</span></td><td><code>8a793d7c</code></td></tr>
+<tr><td><code>06-http-concurrent</code> (640 live JSON req)</td><td class="num">54.43</td><td class="num">93.55</td><td class="num">335.91</td><td class="num"><strong>49.36</strong></td><td><span class="badge badge-win">1.10x FASTER</span></td><td><span class="badge badge-win">1.90x FASTER</span></td><td><code>472fc040</code></td></tr>
+<tr><td><code>07-net-tcp-concurrent</code> (32×64KB echo)</td><td class="num">13.83</td><td class="num">13.81</td><td class="num">24.73</td><td class="num"><strong>23.90</strong></td><td>0.58x</td><td>0.58x</td><td><code>526902d0</code></td></tr>
+<tr><td><code>13-sqlite</code> (4,400 SQL ops)</td><td class="num">13.87</td><td class="num">15.06</td><td class="num">7347.00</td><td class="num"><strong>26.77</strong></td><td>0.52x</td><td>0.56x</td><td><code>92d64f47</code></td></tr>
+<tr><td><code>02-worker-messaging</code> (50k msgs)</td><td class="num">44.01</td><td class="num">88.49</td><td class="num">138.25</td><td class="num"><strong>95.37</strong></td><td>0.46x</td><td>0.93x</td><td><code>ff33a020</code></td></tr>
+<tr><td><code>10-path-url-qs</code> (20k ops)</td><td class="num">9.19</td><td class="num">13.62</td><td class="num">174.83</td><td class="num"><strong>68.79</strong></td><td>0.13x</td><td>0.20x</td><td><code>5d4851c4</code></td></tr>
+<tr><td><code>12-json-util</code> (30k ops)</td><td class="num">13.45</td><td class="num">15.99</td><td class="num">525.08</td><td class="num"><strong>133.12</strong></td><td>0.10x</td><td>0.12x</td><td><code>48c8f64b</code></td></tr>
+<tr><td><code>09-buffer-ops</code> (50k ops)</td><td class="num">5.66</td><td class="num">9.59</td><td class="num">279.68</td><td class="num"><strong>60.71</strong></td><td>0.09x</td><td>0.16x</td><td><code>234e833c</code></td></tr>
+<tr><td><code>03-crypto-parallel</code> (64 PBKDF2 + 6k)</td><td class="num">12.68</td><td class="num">43.54</td><td class="num">434.61</td><td class="num"><strong>146.75</strong></td><td>0.09x</td><td>0.30x</td><td><code>c015cd15cb85efa1</code></td></tr>
+<tr><td><code>05-fs-concurrent</code> (2,304 ops)</td><td class="num">3.49</td><td class="num">38.06</td><td class="num">172.34</td><td class="num"><strong>53.85</strong></td><td>0.06x</td><td>0.71x</td><td><code>c78ebbbc</code></td></tr>
+<tr><td><code>11-events-streams</code> (100k + 16MB)</td><td class="num">8.31</td><td class="num">9.39</td><td class="num">289.54</td><td class="num"><strong>190.58</strong></td><td>0.04x</td><td>0.05x</td><td><code>28cd82e0</code></td></tr>
+<tr><td><code>08-timers-async-fanout</code> (4k ALS)</td><td class="num">3.57</td><td class="num">10.97</td><td class="num">1136.41</td><td class="num"><strong>79.39</strong></td><td>0.04x</td><td>0.14x</td><td><code>071067c0</code></td></tr></tbody></table></div>
+
+<h3 id="key-takeaways">Key Takeaways<a class="heading-anchor" href="#key-takeaways" aria-label="Link to Key Takeaways">#</a></h3>
+<ul>
+  <li><strong>Where BEAM dominates</strong>: Massive concurrency (<strong>25.7x–30.2x faster than Bun</strong> and <strong>40x–44x faster than Node</strong> on <code>worker_threads</code> fan-out — even wall-to-wall including full BEAM VM boot, 1024 workers complete in <strong>232ms vs Bun's 2,068ms</strong>!), multi-core parallel <code>zlib</code> (<strong>1.22x faster than Bun</strong>), and live concurrent Keep-Alive <code>http</code> (<strong>1.10x faster than Bun</strong>, <strong>1.90x faster than Node</strong>).</li>
+  <li><strong>Honest trade-offs</strong>: Tight single-threaded JS object micro-loops (like 100k EventEmitter dispatches or 20k small URL parses) are still faster on V8/JavaScriptCore's specialized inline-caching JS JITs, because <code>tsbeam</code> stores mutable JS objects in concurrent ETS tables rather than single-threaded V8 hidden classes.</li>
+  <li><strong>Overall progress</strong>: <strong>17.3x geometric-mean speedup</strong> over our initial baseline (from <code>0.03x</code> to <code>0.52x</code> geomean across all 15 benchmarks, including a <strong>274x speedup</strong> on SQLite).</li>
+</ul>
+
+<h2 id="reproducing-tests-benchmarks-locally">Reproducing Tests &amp; Benchmarks Locally<a class="heading-anchor" href="#reproducing-tests-benchmarks-locally" aria-label="Link to Reproducing Tests &amp; Benchmarks Locally">#</a></h2>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-comment"># 1. Rust workspace tests</span>
+<span class="tok-kw">cargo</span> test <span class="tok-atom">--workspace</span>
+
+<span class="tok-comment"># 2. Complete E2E proof suite (pure-Rust .beam validation + all proofs)</span>
+<span class="tok-kw">bash</span> tests/e2e/run_all.sh
+
+<span class="tok-comment"># 3. Differential Node.js v24.22.3 compatibility (20/20)</span>
+<span class="tok-kw">bash</span> tests/node-compat/run_compat.sh
+
+<span class="tok-comment"># 4. Official unmodified nodejs/node v24.22.3 upstream suite (122/122)</span>
+<span class="tok-kw">bash</span> tests/node-upstream/run_upstream.sh <span class="tok-atom">--jobs</span> 8 <span class="tok-atom">--timeout</span> 20
+
+<span class="tok-comment"># 5. Full 15-benchmark suite vs Bun &amp; Node (median of 3 runs)</span>
+BENCH_RUNS=3 bash benchmarks/run_bench.sh</code></pre>
+</div>
+
+<div class="callout tip">
+  <div class="callout-title">Ready to Build?</div>
+  <p>Head back to <a href="introduction.html">Chapter 1: Introduction</a> or explore the real-world proof projects inside <code>examples/</code> in the <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a> repository.</p>
+</div>
+
+
+          <nav class="pager" aria-label="Chapter navigation">
+      <a class="pager-link prev" href="cli-reference.html"><span class="pager-dir">← Previous</span><span class="pager-title">CLI Reference</span></a>
+      <div></div>
+    </nav>
+
+          <footer class="site-footer">
+            <span>tsbeam — TypeScript &amp; Node.js compiled to Erlang/OTP 29 BEAM bytecode</span>
+            <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+          </footer>
+        </main>
+
+        <aside class="toc" aria-label="On this page">
+      <div class="toc-title">On This Page</div>
+      <ul class="toc-list">
+        <li class="toc-item toc-h2"><a class="toc-link" href="#node-js-v24-22-3-compatibility-suite">Node.js v24.22.3 Compatibility Suite</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#verified-test-results">Verified Test Results</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#honest-15-benchmark-suite-vs-bun-1-4-4-node-js-v24-22-3">Honest 15-Benchmark Suite vs Bun 1.4.4 &amp; Node.js v24.22.3</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#key-takeaways">Key Takeaways</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#reproducing-tests-benchmarks-locally">Reproducing Tests &amp; Benchmarks Locally</a></li>
+      </ul>
+    </aside>
+      </div>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

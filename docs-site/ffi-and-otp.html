@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Erlang FFI, .erl &amp; otp:* — tsbeam Docs</title>
+  <meta name="description" content="Import custom .erl files directly from TypeScript, pass TypeScript callbacks into Erlang, call any of the 1,321+ installed OTP 29 modules via otp:*, generate types with tsbeam gen-otp-types, and leverage native C/AVX2 NIFs.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      var t = localStorage.getItem("tsbeam-docs-theme");
+      if (t !== "dark" && t !== "light") {
+        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="brand" href="index.html">
+        <span class="brand-mark">ts</span>
+        <span class="brand-name">tsbeam</span>
+      </a>
+    </div>
+    <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="brand" href="index.html">
+          <span class="brand-mark">ts</span>
+          <span class="brand-meta">
+            <span class="brand-name">tsbeam</span>
+            <span class="brand-version">v0.1.0 · OTP 29</span>
+          </span>
+        </a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+      </div>
+
+      <div class="sidebar-search">
+        <div class="search-input-wrap">
+          <span class="search-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          </span>
+          <input id="search-input" class="search-input" type="search" placeholder="Search docs..." autocomplete="off" aria-label="Search documentation">
+          <span class="search-kbd">/</span>
+        </div>
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group">
+      <div class="nav-group-title">Getting Started</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html"><span class="nav-num">01</span><span>Introduction</span></a></li>
+<li><a class="nav-link" href="basic-types.html"><span class="nav-num">02</span><span>TypeScript on the BEAM</span></a></li>
+<li><a class="nav-link" href="packages-and-express.html"><span class="nav-num">03</span><span>npm Packages &amp; Express</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">BEAM &amp; OTP Concurrency</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="processes.html"><span class="nav-num">04</span><span>Processes, Agents &amp; Tasks</span></a></li>
+<li><a class="nav-link" href="gen-server.html"><span class="nav-num">05</span><span>GenServer</span></a></li>
+<li><a class="nav-link" href="supervisors.html"><span class="nav-num">06</span><span>Supervisors &amp; Fault Tolerance</span></a></li>
+<li><a class="nav-link" href="ets-and-registry.html"><span class="nav-num">07</span><span>ETS &amp; Process Registry</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">Distributed &amp; Production</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="clustering.html"><span class="nav-num">08</span><span>Distributed Erlang &amp; Cluster</span></a></li>
+<li><a class="nav-link" href="hot-code-reloading.html"><span class="nav-num">09</span><span>Bundling &amp; Hot Upgrades</span></a></li>
+<li><a class="nav-link active" href="ffi-and-otp.html"><span class="nav-num">10</span><span>Erlang FFI, .erl &amp; otp:*</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">Reference</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="cli-reference.html"><span class="nav-num">11</span><span>CLI Reference</span></a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html"><span class="nav-num">12</span><span>Node.js Compat &amp; Benchmarks</span></a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.01c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          ifharry/tsbeam
+        </a>
+        <span>OTP 29</span>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <div class="main-container">
+        <main class="content">
+          <div class="page-topbar">
+            <div class="breadcrumb">
+              <a href="index.html">tsbeam</a>
+              <span class="breadcrumb-sep">/</span>
+              <span>Distributed &amp; Production</span>
+              <span class="breadcrumb-sep">/</span>
+              <span>Erlang FFI, .erl &amp; otp:*</span>
+            </div>
+            <a class="edit-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/ffi-and-otp.mjs" target="_blank" rel="noopener noreferrer">Edit on GitHub ↗</a>
+          </div>
+          <h1>Erlang FFI, .erl &amp; otp:*</h1>
+          <p class="page-lead">When you want to tap directly into Erlang's battle-tested ecosystem — from <code>mnesia</code> and <code>dets</code> to custom <code>.erl</code> modules — <code>tsbeam</code> gives you zero-friction, bidirectional interop with automatic JS ↔ Erlang term marshaling.</p>
+
+          
+<h2 id="importing-custom-erl-files-directly">Importing Custom .erl Files Directly<a class="heading-anchor" href="#importing-custom-erl-files-directly" aria-label="Link to Importing Custom .erl Files Directly">#</a></h2>
+<p>
+  Place any Erlang source file alongside your TypeScript code and import it directly with a relative
+  <code>.erl</code> path. <code>tsbeam</code> compiles referenced <code>.erl</code> modules automatically with
+  <code>erlc</code> and exposes every exported Erlang function (dispatching across all arities!) as a
+  callable TypeScript function.
+</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Erlang</span>
+      <span class="code-filename">src/math_extern.erl</span>
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">-module</span>(math_extern).
+<span class="tok-kw">-export</span>([fib/<span class="tok-num">1</span>, dot_product/<span class="tok-num">2</span>, apply_twice/<span class="tok-num">2</span>, stats/<span class="tok-num">1</span>]).
+
+<span class="tok-fn">fib</span>(<span class="tok-num">0</span>) -&gt; <span class="tok-num">0</span>;
+<span class="tok-fn">fib</span>(<span class="tok-num">1</span>) -&gt; <span class="tok-num">1</span>;
+<span class="tok-fn">fib</span>(<span class="tok-type">N</span>) -&gt; <span class="tok-fn">fib</span>(<span class="tok-type">N</span> - <span class="tok-num">1</span>) + <span class="tok-fn">fib</span>(<span class="tok-type">N</span> - <span class="tok-num">2</span>).
+
+<span class="tok-fn">dot_product</span>(<span class="tok-type">A</span>, <span class="tok-type">B</span>) -&gt;
+    <span class="tok-fn">lists</span>:<span class="tok-fn">sum</span>([<span class="tok-type">X</span> * <span class="tok-type">Y</span> || {<span class="tok-type">X</span>, <span class="tok-type">Y</span>} &lt;- <span class="tok-fn">lists</span>:<span class="tok-fn">zip</span>(<span class="tok-type">A</span>, <span class="tok-type">B</span>)]).
+
+<span class="tok-comment">%% Higher-order Erlang function accepting a TypeScript callback!</span>
+<span class="tok-fn">apply_twice</span>(<span class="tok-type">Fun</span>, <span class="tok-type">X</span>) -&gt;
+    <span class="tok-type">Fun</span>(<span class="tok-type">Fun</span>(<span class="tok-type">X</span>)).
+
+<span class="tok-fn">stats</span>(<span class="tok-type">Nums</span>) -&gt;
+    <span class="tok-type">Count</span> = <span class="tok-fn">length</span>(<span class="tok-type">Nums</span>),
+    <span class="tok-type">Sum</span> = <span class="tok-fn">lists</span>:<span class="tok-fn">sum</span>(<span class="tok-type">Nums</span>),
+    #{&lt;&lt;<span class="tok-str">&quot;count&quot;</span>&gt;&gt; =&gt; <span class="tok-type">Count</span>, &lt;&lt;<span class="tok-str">&quot;sum&quot;</span>&gt;&gt; =&gt; <span class="tok-type">Sum</span>, &lt;&lt;<span class="tok-str">&quot;avg&quot;</span>&gt;&gt; =&gt; <span class="tok-type">Sum</span> / <span class="tok-type">Count</span>}.</code></pre>
+</div>
+
+<p>Now import and call it straight from TypeScript — even passing TypeScript arrow functions as Erlang funs:</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">TypeScript</span>
+      <span class="code-filename">src/index.ts</span>
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">import</span> * <span class="tok-kw">as</span> math <span class="tok-kw">from</span> <span class="tok-str">&quot;./math_extern.erl&quot;</span>;
+
+console.<span class="tok-fn">log</span>(math.<span class="tok-fn">fib</span>(<span class="tok-num">20</span>));                        <span class="tok-comment">// 6765</span>
+console.<span class="tok-fn">log</span>(math.<span class="tok-fn">dot_product</span>([<span class="tok-num">1</span>, <span class="tok-num">2</span>, <span class="tok-num">3</span>], [<span class="tok-num">4</span>, <span class="tok-num">5</span>, <span class="tok-num">6</span>])); <span class="tok-comment">// 32</span>
+console.<span class="tok-fn">log</span>(math.<span class="tok-fn">stats</span>([<span class="tok-num">10</span>, <span class="tok-num">20</span>, <span class="tok-num">30</span>, <span class="tok-num">40</span>]));        <span class="tok-comment">// { count: 4, sum: 100, avg: 25 }</span>
+
+<span class="tok-comment">// TypeScript closures marshal directly to native Erlang funs!</span>
+<span class="tok-kw">const</span> result = math.<span class="tok-fn">apply_twice</span>((x: <span class="tok-kw">number</span>) =&gt; x * <span class="tok-num">3</span>, <span class="tok-num">2</span>);
+console.<span class="tok-fn">log</span>(result); <span class="tok-comment">// 18</span></code></pre>
+</div>
+
+<h2 id="calling-any-otp-29-library-via-otp-module">Calling Any OTP 29 Library via &quot;otp:&lt;module&gt;&quot;<a class="heading-anchor" href="#calling-any-otp-29-library-via-otp-module" aria-label="Link to Calling Any OTP 29 Library via &quot;otp:&lt;module&gt;&quot;">#</a></h2>
+<p>
+  Every Erlang/OTP 29 module installed on your system (<strong>1,321+ modules</strong> across 34 OTP applications)
+  is importable immediately with the <code>"otp:&lt;module&gt;"</code> specifier:
+</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">TypeScript</span>
+      <span class="code-filename">src/otp_demo.ts</span>
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">import</span> * <span class="tok-kw">as</span> lists <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:lists&quot;</span>;
+<span class="tok-kw">import</span> * <span class="tok-kw">as</span> maps <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:maps&quot;</span>;
+<span class="tok-kw">import</span> * <span class="tok-kw">as</span> otpCrypto <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:crypto&quot;</span>;
+<span class="tok-kw">import</span> * <span class="tok-kw">as</span> calendar <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:calendar&quot;</span>;
+
+<span class="tok-comment">// Pass TypeScript closures directly to Erlang higher-order functions!</span>
+<span class="tok-kw">const</span> doubled = lists.<span class="tok-fn">map</span>((x: <span class="tok-kw">number</span>) =&gt; x * <span class="tok-num">10</span>, [<span class="tok-num">1</span>, <span class="tok-num">2</span>, <span class="tok-num">3</span>, <span class="tok-num">4</span>]);
+console.<span class="tok-fn">log</span>(doubled); <span class="tok-comment">// [10, 20, 30, 40]</span>
+
+<span class="tok-kw">const</span> folded = lists.<span class="tok-fn">foldl</span>((elem: <span class="tok-kw">number</span>, acc: <span class="tok-kw">number</span>) =&gt; acc + elem, <span class="tok-num">100</span>, [<span class="tok-num">1</span>, <span class="tok-num">2</span>, <span class="tok-num">3</span>, <span class="tok-num">4</span>]);
+console.<span class="tok-fn">log</span>(folded);  <span class="tok-comment">// 110</span>
+
+<span class="tok-comment">// Merge Erlang maps cleanly from plain JS objects</span>
+<span class="tok-kw">const</span> merged = maps.<span class="tok-fn">merge</span>({ lang: <span class="tok-str">&quot;tsbeam&quot;</span> }, { otp: <span class="tok-num">29</span>, fast: <span class="tok-kw">true</span> });
+console.<span class="tok-fn">log</span>(merged);  <span class="tok-comment">// { lang: &quot;tsbeam&quot;, otp: 29, fast: true }</span>
+
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Day of week:&quot;</span>, calendar.<span class="tok-fn">day_of_the_week</span>(<span class="tok-num">2026</span>, <span class="tok-num">12</span>, <span class="tok-num">8</span>));</code></pre>
+</div>
+
+<h2 id="generating-full-otp-typescript-declarations">Generating Full OTP TypeScript Declarations<a class="heading-anchor" href="#generating-full-otp-typescript-declarations" aria-label="Link to Generating Full OTP TypeScript Declarations">#</a></h2>
+<p>
+  Run <code>tsbeam gen-otp-types</code> to introspect every installed OTP 29 module on your machine and
+  generate ambient <code>declare module "otp:*"</code> TypeScript declarations for full IDE autocomplete:
+</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">tsbeam</span> gen-otp-types <span class="tok-atom">-o</span> types/otp
+<span class="tok-comment"># Generated 1,322 declare module &quot;otp:*&quot; declarations across 34 OTP applications</span></code></pre>
+</div>
+
+<h2 id="js-erlang-type-marshaling-table">JS ↔ Erlang Type Marshaling Table<a class="heading-anchor" href="#js-erlang-type-marshaling-table" aria-label="Link to JS ↔ Erlang Type Marshaling Table">#</a></h2>
+<p>
+  When values cross the boundary between TypeScript and an <code>"otp:*"</code> or <code>.erl</code> module,
+  <code>tsbeam_otp</code> automatically converts types in both directions:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>JavaScript / TypeScript</th><th>→ Erlang Term</th><th>Erlang Term →</th><th>JavaScript / TypeScript</th></tr></thead><tbody><tr><td><code>number</code></td><td><code>integer() | float()</code></td><td><code>integer() | float()</code></td><td><code>number</code></td></tr>
+<tr><td><code>boolean</code> / <code>null</code> / <code>undefined</code></td><td>atoms (<code>true</code>, <code>false</code>, …)</td><td><code>true</code> / <code>false</code> / <code>null</code> / <code>undefined</code></td><td>JS primitive</td></tr>
+<tr><td><code>string</code></td><td>UTF-8 <code>binary()</code></td><td>UTF-8 <code>binary()</code></td><td><code>string</code></td></tr>
+<tr><td><code>Array</code></td><td>Proper Erlang <code>list()</code></td><td>Proper <code>list()</code></td><td><code>Array</code></td></tr>
+<tr><td>Plain <code>Object</code></td><td>Erlang <code>map()</code> (binary keys)</td><td><code>map()</code></td><td>Plain <code>Object</code></td></tr>
+<tr><td><code>Buffer</code> / TypedArray</td><td>Raw <code>binary()</code></td><td>Non-UTF8 <code>binary()</code></td><td><code>{ts_otp_bin, Bin}</code></td></tr>
+<tr><td><code>bigint</code></td><td>Arbitrary-precision <code>integer()</code></td><td><code>atom()</code> (e.g. <code>ok</code>)</td><td>String-friendly atom handle</td></tr>
+<tr><td>JS Function / Closure</td><td>Native Erlang <code>fun/0..8</code></td><td><code>tuple()</code></td><td>Destructurable array-like tuple</td></tr>
+<tr><td><code>Pid</code> / <code>MonitorRef</code></td><td>Native <code>pid()</code> / <code>reference()</code></td><td><code>pid()</code> / <code>reference()</code> / <code>port()</code></td><td>Opaque native handle</td></tr></tbody></table></div>
+
+<h3 id="explicit-erlang-terms-with-otp-interop">Explicit Erlang Terms with &quot;otp:interop&quot;<a class="heading-anchor" href="#explicit-erlang-terms-with-otp-interop" aria-label="Link to Explicit Erlang Terms with &quot;otp:interop&quot;">#</a></h3>
+<p>
+  Remember: for day-to-day OTP concurrency (<code>GenServer</code>, <code>Supervisor</code>, <code>ETS</code>,
+  <code>Cluster</code>), import from <code>"tsbeam"</code> — you never need <code>otp:interop</code>!
+  When calling low-level Erlang functions that specifically require an Erlang atom, tuple, or charlist
+  (e.g., <code>filelib:wildcard/1</code>), <code>"otp:interop"</code> gives you explicit constructors:
+</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">TypeScript</span>
+      <span class="code-filename">src/low_level_interop.ts</span>
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">import</span> * <span class="tok-kw">as</span> interop <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:interop&quot;</span>;
+<span class="tok-kw">import</span> * <span class="tok-kw">as</span> ets <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:ets&quot;</span>;
+
+<span class="tok-comment">// Explicit Erlang atom, tuple, and charlist helpers for low-level OTP APIs</span>
+<span class="tok-kw">const</span> atomOk = interop.<span class="tok-fn">atom</span>(<span class="tok-str">&quot;ok&quot;</span>);
+<span class="tok-kw">const</span> pair = interop.<span class="tok-fn">tuple</span>(<span class="tok-str">&quot;key&quot;</span>, <span class="tok-num">42</span>);
+<span class="tok-kw">const</span> chars = interop.<span class="tok-fn">charlist</span>(<span class="tok-str">&quot;*.ts&quot;</span>);
+
+<span class="tok-comment">// Returned Erlang tuples support indexing and array destructuring:</span>
+<span class="tok-kw">const</span> [tag, value] = pair;
+console.<span class="tok-fn">log</span>(<span class="tok-type">String</span>(atomOk), tag, value, interop.<span class="tok-fn">isTuple</span>(pair));</code></pre>
+</div>
+
+<h2 id="native-c-avx2-nif-acceleration">Native C / AVX2 NIF Acceleration<a class="heading-anchor" href="#native-c-avx2-nif-acceleration" aria-label="Link to Native C / AVX2 NIF Acceleration">#</a></h2>
+<p>
+  <code>tsbeam</code> also ships with a high-performance native C NIF library
+  (<code>runtime/nif/tsbeam_nif.c</code>, compiled with <code>-O3 -march=native -flto=auto</code>) using
+  Erlang's dirty-CPU and dirty-IO schedulers so native C operations never block BEAM normal schedulers:
+</p>
+<ul>
+  <li><strong>POSIX <code>fs</code> NIFs</strong> — direct <code>open</code>/<code>fstat</code>/<code>read</code>/<code>write</code>/<code>stat</code> syscalls bypassing Erlang's single-process <code>file_server_2</code>.</li>
+  <li><strong>AVX2/SIMD <code>Buffer</code> &amp; <code>mutbuf</code></strong> — zero-copy mutable native byte buffers with vectorized hex, base64, swap, fill, compare, and <code>memmem</code> <code>indexOf</code>.</li>
+  <li><strong>OpenSSL <code>libcrypto</code> &amp; <code>libdeflate</code></strong> — dirty-CPU parallel PBKDF2, SHA-256, HMAC, AES-256-GCM, gzip/gunzip, and deflate/inflate.</li>
+  <li><strong>Native <code>libsqlite3</code></strong> — prepared statement caching and zero-copy parameter binding for <code>node:sqlite</code>.</li>
+</ul>
+
+
+          <nav class="pager" aria-label="Chapter navigation">
+      <a class="pager-link prev" href="hot-code-reloading.html"><span class="pager-dir">← Previous</span><span class="pager-title">Bundling &amp; Hot Upgrades</span></a>
+      <a class="pager-link next" href="cli-reference.html"><span class="pager-dir">Next →</span><span class="pager-title">CLI Reference</span></a>
+    </nav>
+
+          <footer class="site-footer">
+            <span>tsbeam — TypeScript &amp; Node.js compiled to Erlang/OTP 29 BEAM bytecode</span>
+            <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+          </footer>
+        </main>
+
+        <aside class="toc" aria-label="On this page">
+      <div class="toc-title">On This Page</div>
+      <ul class="toc-list">
+        <li class="toc-item toc-h2"><a class="toc-link" href="#importing-custom-erl-files-directly">Importing Custom .erl Files Directly</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#calling-any-otp-29-library-via-otp-module">Calling Any OTP 29 Library via &quot;otp:&lt;module&gt;&quot;</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#generating-full-otp-typescript-declarations">Generating Full OTP TypeScript Declarations</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#js-erlang-type-marshaling-table">JS ↔ Erlang Type Marshaling Table</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#explicit-erlang-terms-with-otp-interop">Explicit Erlang Terms with &quot;otp:interop&quot;</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#native-c-avx2-nif-acceleration">Native C / AVX2 NIF Acceleration</a></li>
+      </ul>
+    </aside>
+      </div>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

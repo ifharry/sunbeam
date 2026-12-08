@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CLI Reference — tsbeam Docs</title>
+  <meta name="description" content="Complete Bun-style CLI reference for tsbeam: direct execution, init, add, remove, install, run, dev, test, build, bundle, reload, check, disasm, and gen-otp-types.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      var t = localStorage.getItem("tsbeam-docs-theme");
+      if (t !== "dark" && t !== "light") {
+        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="brand" href="index.html">
+        <span class="brand-mark">ts</span>
+        <span class="brand-name">tsbeam</span>
+      </a>
+    </div>
+    <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="brand" href="index.html">
+          <span class="brand-mark">ts</span>
+          <span class="brand-meta">
+            <span class="brand-name">tsbeam</span>
+            <span class="brand-version">v0.1.0 · OTP 29</span>
+          </span>
+        </a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+      </div>
+
+      <div class="sidebar-search">
+        <div class="search-input-wrap">
+          <span class="search-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          </span>
+          <input id="search-input" class="search-input" type="search" placeholder="Search docs..." autocomplete="off" aria-label="Search documentation">
+          <span class="search-kbd">/</span>
+        </div>
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group">
+      <div class="nav-group-title">Getting Started</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html"><span class="nav-num">01</span><span>Introduction</span></a></li>
+<li><a class="nav-link" href="basic-types.html"><span class="nav-num">02</span><span>TypeScript on the BEAM</span></a></li>
+<li><a class="nav-link" href="packages-and-express.html"><span class="nav-num">03</span><span>npm Packages &amp; Express</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">BEAM &amp; OTP Concurrency</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="processes.html"><span class="nav-num">04</span><span>Processes, Agents &amp; Tasks</span></a></li>
+<li><a class="nav-link" href="gen-server.html"><span class="nav-num">05</span><span>GenServer</span></a></li>
+<li><a class="nav-link" href="supervisors.html"><span class="nav-num">06</span><span>Supervisors &amp; Fault Tolerance</span></a></li>
+<li><a class="nav-link" href="ets-and-registry.html"><span class="nav-num">07</span><span>ETS &amp; Process Registry</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">Distributed &amp; Production</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="clustering.html"><span class="nav-num">08</span><span>Distributed Erlang &amp; Cluster</span></a></li>
+<li><a class="nav-link" href="hot-code-reloading.html"><span class="nav-num">09</span><span>Bundling &amp; Hot Upgrades</span></a></li>
+<li><a class="nav-link" href="ffi-and-otp.html"><span class="nav-num">10</span><span>Erlang FFI, .erl &amp; otp:*</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">Reference</div>
+      <ul class="nav-list">
+        <li><a class="nav-link active" href="cli-reference.html"><span class="nav-num">11</span><span>CLI Reference</span></a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html"><span class="nav-num">12</span><span>Node.js Compat &amp; Benchmarks</span></a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.01c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          ifharry/tsbeam
+        </a>
+        <span>OTP 29</span>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <div class="main-container">
+        <main class="content">
+          <div class="page-topbar">
+            <div class="breadcrumb">
+              <a href="index.html">tsbeam</a>
+              <span class="breadcrumb-sep">/</span>
+              <span>Reference</span>
+              <span class="breadcrumb-sep">/</span>
+              <span>CLI Reference</span>
+            </div>
+            <a class="edit-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/cli-reference.mjs" target="_blank" rel="noopener noreferrer">Edit on GitHub ↗</a>
+          </div>
+          <h1>CLI Reference</h1>
+          <p class="page-lead">The <code>tsbeam</code> CLI is designed for crisp, Bun-style developer ergonomics — run TypeScript files directly, scaffold projects, manage npm packages, run tests, build self-contained BEAM releases, and hot-reload live nodes.</p>
+
+          
+<h2 id="command-overview">Command Overview<a class="heading-anchor" href="#command-overview" aria-label="Link to Command Overview">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Command</th><th>Description</th></tr></thead><tbody><tr><td><code>tsbeam &lt;file.ts&gt; [args...]</code></td><td>Direct shorthand: compile and run a TypeScript/JavaScript file (or directory with <code>index.ts</code>) on OTP 29 BEAM.</td></tr>
+<tr><td><code>tsbeam init [dir]</code></td><td>Scaffold a new project (<code>package.json</code>, <code>tsconfig.json</code>, <code>tsbeam.d.ts</code>, <code>src/index.ts</code>).</td></tr>
+<tr><td><code>tsbeam add &lt;pkgs...&gt; [-D|--dev]</code></td><td>Add npm dependencies (wraps <code>npm install</code> with concise output).</td></tr>
+<tr><td><code>tsbeam remove &lt;pkgs...&gt;</code></td><td>Remove npm dependencies.</td></tr>
+<tr><td><code>tsbeam install</code> (<code>i</code>)</td><td>Install all dependencies from <code>package.json</code>.</td></tr>
+<tr><td><code>tsbeam run &lt;file-or-script&gt;</code></td><td>Run a TS/JS entrypoint (with optional Distributed Erlang flags) or a <code>package.json</code> script.</td></tr>
+<tr><td><code>tsbeam dev &lt;file.ts&gt;</code></td><td>Watch project <code>.ts</code>/<code>.tsx</code>/<code>.js</code>/<code>.erl</code> files and restart cleanly on save.</td></tr>
+<tr><td><code>tsbeam test [paths...]</code></td><td>Discover and run tests on BEAM (<code>node --test</code> compatible).</td></tr>
+<tr><td><code>tsbeam build &lt;entry&gt;</code></td><td>Compile a project into genuine OTP 29 <code>.beam</code> bytecode files.</td></tr>
+<tr><td><code>tsbeam bundle &lt;entry&gt;</code></td><td>Build a self-contained BEAM production release bundle with an executable launcher.</td></tr>
+<tr><td><code>tsbeam reload --node &lt;n&gt; &lt;entry&gt;</code></td><td>Perform a zero-downtime hot code upgrade against a live running BEAM node.</td></tr>
+<tr><td><code>tsbeam check &lt;entry&gt;</code></td><td>Parse and validate a TypeScript/JavaScript project with <code>oxc</code> (no codegen).</td></tr>
+<tr><td><code>tsbeam disasm &lt;file.beam&gt;</code></td><td>Disassemble a compiled <code>.beam</code> file via OTP <code>beam_disasm:file/1</code>.</td></tr>
+<tr><td><code>tsbeam gen-otp-types</code></td><td>Generate ambient <code>declare module "otp:*"</code> TypeScript declarations for all installed OTP 29 modules.</td></tr></tbody></table></div>
+
+<h2 id="running-developing">Running &amp; Developing<a class="heading-anchor" href="#running-developing" aria-label="Link to Running &amp; Developing">#</a></h2>
+
+<h3 id="tsbeam-file-ts-args">tsbeam &lt;file.ts&gt; [args...]<a class="heading-anchor" href="#tsbeam-file-ts-args" aria-label="Link to tsbeam &lt;file.ts&gt; [args...]">#</a></h3>
+<p>Execute any TypeScript or JavaScript file immediately with zero configuration:</p>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">tsbeam</span> hello.ts
+<span class="tok-kw">tsbeam</span> src/server.ts <span class="tok-atom">--port</span> 8080</code></pre>
+</div>
+
+<h3 id="tsbeam-init-dir">tsbeam init [dir]<a class="heading-anchor" href="#tsbeam-init-dir" aria-label="Link to tsbeam init [dir]">#</a></h3>
+<p>
+  Scaffolds a fresh <code>tsbeam</code> project in <code>dir</code> (or the current directory if omitted),
+  including <code>package.json</code>, <code>tsconfig.json</code>, embedded <code>tsbeam.d.ts</code> declarations
+  for full IDE IntelliSense, and a working supervised <code>GenServer</code> example in <code>src/index.ts</code>.
+</p>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">tsbeam</span> init my-app
+<span class="tok-kw">cd</span> my-app &amp;&amp; tsbeam src/index.ts</code></pre>
+</div>
+
+<h3 id="tsbeam-add-remove-install">tsbeam add / remove / install<a class="heading-anchor" href="#tsbeam-add-remove-install" aria-label="Link to tsbeam add / remove / install">#</a></h3>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">tsbeam</span> add express zod
+<span class="tok-kw">tsbeam</span> add <span class="tok-atom">-D</span> @types/express
+<span class="tok-kw">tsbeam</span> remove zod
+<span class="tok-kw">tsbeam</span> install   <span class="tok-comment"># or: tsbeam i</span></code></pre>
+</div>
+
+<h3 id="tsbeam-run-file-or-script-flags-args">tsbeam run &lt;file-or-script&gt; [flags] [-- args...]<a class="heading-anchor" href="#tsbeam-run-file-or-script-flags-args" aria-label="Link to tsbeam run &lt;file-or-script&gt; [flags] [-- args...]">#</a></h3>
+<p>
+  If <code>&lt;file-or-script&gt;</code> matches a script key in <code>package.json</code> (and is not a file on
+  disk), <code>tsbeam run</code> executes that script — just like <code>bun run dev</code>. Otherwise it compiles
+  and executes the entrypoint on OTP 29 BEAM with optional Distributed Erlang flags:
+</p>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-comment"># Run a package.json script</span>
+<span class="tok-kw">tsbeam</span> run start
+
+<span class="tok-comment"># Run with Distributed Erlang clustering flags</span>
+<span class="tok-kw">tsbeam</span> run src/node.ts \
+  <span class="tok-atom">--sname</span> app_a \
+  <span class="tok-atom">--cookie</span> cluster_secret \
+  <span class="tok-atom">--erl-arg</span> <span class="tok-str">&quot;+P 1048576&quot;</span> \
+  <span class="tok-atom">--</span> <span class="tok-atom">--env</span>=prod</code></pre>
+</div>
+
+<div class="table-wrap"><table><thead><tr><th>Flag</th><th>Description</th></tr></thead><tbody><tr><td><code>--sname &lt;name&gt;</code></td><td>Start as a short-name Distributed Erlang node (e.g. <code>app_a@hostname</code>).</td></tr>
+<tr><td><code>--name &lt;fqdn&gt;</code></td><td>Start as a long-name Distributed Erlang node (e.g. <code>app@10.0.1.10</code>).</td></tr>
+<tr><td><code>--cookie &lt;cookie&gt;</code></td><td>Shared secret cookie for Distributed Erlang clustering and <code>tsbeam reload</code>.</td></tr>
+<tr><td><code>--tsconfig &lt;path&gt;</code></td><td>Explicit path to a <code>tsconfig.json</code> file.</td></tr>
+<tr><td><code>--extern-dir &lt;dir&gt;</code></td><td>Additional directory containing <code>.erl</code> extern modules.</td></tr>
+<tr><td><code>-o, --out-dir &lt;dir&gt;</code></td><td>Custom directory for compiled <code>.beam</code> output.</td></tr>
+<tr><td><code>--erl-arg &lt;arg&gt;</code></td><td>Forward an extra VM flag directly to <code>erl</code> (repeatable).</td></tr></tbody></table></div>
+
+<h3 id="tsbeam-dev-file-ts">tsbeam dev &lt;file.ts&gt;<a class="heading-anchor" href="#tsbeam-dev-file-ts" aria-label="Link to tsbeam dev &lt;file.ts&gt;">#</a></h3>
+<p>Watches project <code>.ts</code>, <code>.tsx</code>, <code>.js</code>, and <code>.erl</code> files and automatically recompiles and restarts on save:</p>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">tsbeam</span> dev src/server.ts</code></pre>
+</div>
+
+<h3 id="tsbeam-test-paths">tsbeam test [paths...]<a class="heading-anchor" href="#tsbeam-test-paths" aria-label="Link to tsbeam test [paths...]">#</a></h3>
+<p>Discovers test files (<code>*.test.ts</code>, <code>*.spec.ts</code>, etc.) and runs them on the BEAM with full <code>node:test</code> compatibility:</p>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">tsbeam</span> test
+<span class="tok-kw">tsbeam</span> test tests/ <span class="tok-atom">--filter</span> <span class="tok-str">&quot;counter&quot;</span> <span class="tok-atom">--bail</span></code></pre>
+</div>
+
+<h2 id="building-bundling-hot-reloading">Building, Bundling &amp; Hot Reloading<a class="heading-anchor" href="#building-bundling-hot-reloading" aria-label="Link to Building, Bundling &amp; Hot Reloading">#</a></h2>
+
+<h3 id="tsbeam-build-entry-or-dir">tsbeam build &lt;entry-or-dir&gt;<a class="heading-anchor" href="#tsbeam-build-entry-or-dir" aria-label="Link to tsbeam build &lt;entry-or-dir&gt;">#</a></h3>
+<p>Emits OTP 29 <code>.beam</code> bytecode files for your project, referenced <code>node_modules</code>, and <code>.erl</code> externs:</p>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">tsbeam</span> build src/index.ts <span class="tok-atom">-o</span> build/ebin
+<span class="tok-kw">tsbeam</span> build src/index.ts <span class="tok-atom">-o</span> build/ebin <span class="tok-atom">--no-runtime</span></code></pre>
+</div>
+
+<h3 id="tsbeam-bundle-entry-o-outdir-name-app-version-v">tsbeam bundle &lt;entry&gt; [-o &lt;outdir&gt;] [--name &lt;app&gt;] [--version &lt;v&gt;]<a class="heading-anchor" href="#tsbeam-bundle-entry-o-outdir-name-app-version-v" aria-label="Link to tsbeam bundle &lt;entry&gt; [-o &lt;outdir&gt;] [--name &lt;app&gt;] [--version &lt;v&gt;]">#</a></h3>
+<p>
+  Produces a self-contained production BEAM release bundle containing compiled <code>ebin/</code> bytecode,
+  runtime <code>rt/</code> modules + <code>tsbeam_nif.so</code>, <code>manifest.json</code>, and an executable
+  launcher script:
+</p>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">tsbeam</span> bundle src/index.ts <span class="tok-atom">-o</span> dist <span class="tok-atom">--name</span> my-app <span class="tok-atom">--version</span> 1.0.0
+./dist/my-app <span class="tok-atom">--sname</span> my_app <span class="tok-atom">--cookie</span> prod_secret</code></pre>
+</div>
+
+<h3 id="tsbeam-reload-node-target-cookie-cookie-entry-or-bundle">tsbeam reload --node &lt;target&gt; [--cookie &lt;cookie&gt;] &lt;entry-or-bundle&gt;<a class="heading-anchor" href="#tsbeam-reload-node-target-cookie-cookie-entry-or-bundle" aria-label="Link to tsbeam reload --node &lt;target&gt; [--cookie &lt;cookie&gt;] &lt;entry-or-bundle&gt;">#</a></h3>
+<p>
+  Compiles the updated TypeScript source and pushes live <code>.beam</code> binaries over Distributed Erlang to
+  a running node, invoking <code>codeChange</code> on affected live <code>GenServer</code>s with zero downtime:
+</p>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">tsbeam</span> reload <span class="tok-atom">--node</span> my_app@<span class="tok-type">$(hostname</span> <span class="tok-atom">-s</span>) <span class="tok-atom">--cookie</span> prod_secret src/index.ts</code></pre>
+</div>
+
+<h2 id="inspection-tooling">Inspection &amp; Tooling<a class="heading-anchor" href="#inspection-tooling" aria-label="Link to Inspection &amp; Tooling">#</a></h2>
+
+<h3 id="tsbeam-check-disasm-gen-otp-types">tsbeam check / disasm / gen-otp-types<a class="heading-anchor" href="#tsbeam-check-disasm-gen-otp-types" aria-label="Link to tsbeam check / disasm / gen-otp-types">#</a></h3>
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">Shell</span>
+      
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-comment"># Fast syntax &amp; module resolution check via oxc (no bytecode emitted)</span>
+<span class="tok-kw">tsbeam</span> check src/index.ts
+
+<span class="tok-comment"># Disassemble any .beam file using OTP's beam_disasm:file/1</span>
+<span class="tok-kw">tsbeam</span> disasm <span class="tok-str">'build/ebin/tsbeam$mod$src_index_ts_'</span>*.beam
+
+<span class="tok-comment"># Generate declare module &quot;otp:*&quot; .d.ts files for all installed OTP 29 modules</span>
+<span class="tok-kw">tsbeam</span> gen-otp-types <span class="tok-atom">-o</span> types/otp</code></pre>
+</div>
+
+<div class="callout tip">
+  <div class="callout-title">Inspecting ABI Details</div>
+  <p>For the complete binary layout, deterministic module atom formula (<code>tsbeam$mod$&lt;path&gt;_&lt;hash8&gt;</code>), and runtime signature contract, see <code>docs/ABI.md</code> in the repository.</p>
+</div>
+
+
+          <nav class="pager" aria-label="Chapter navigation">
+      <a class="pager-link prev" href="ffi-and-otp.html"><span class="pager-dir">← Previous</span><span class="pager-title">Erlang FFI, .erl &amp; otp:*</span></a>
+      <a class="pager-link next" href="nodejs-compatibility.html"><span class="pager-dir">Next →</span><span class="pager-title">Node.js Compat &amp; Benchmarks</span></a>
+    </nav>
+
+          <footer class="site-footer">
+            <span>tsbeam — TypeScript &amp; Node.js compiled to Erlang/OTP 29 BEAM bytecode</span>
+            <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+          </footer>
+        </main>
+
+        <aside class="toc" aria-label="On this page">
+      <div class="toc-title">On This Page</div>
+      <ul class="toc-list">
+        <li class="toc-item toc-h2"><a class="toc-link" href="#command-overview">Command Overview</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#running-developing">Running &amp; Developing</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#tsbeam-file-ts-args">tsbeam &lt;file.ts&gt; [args...]</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#tsbeam-init-dir">tsbeam init [dir]</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#tsbeam-add-remove-install">tsbeam add / remove / install</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#tsbeam-run-file-or-script-flags-args">tsbeam run &lt;file-or-script&gt; [flags] [-- args...]</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#tsbeam-dev-file-ts">tsbeam dev &lt;file.ts&gt;</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#tsbeam-test-paths">tsbeam test [paths...]</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#building-bundling-hot-reloading">Building, Bundling &amp; Hot Reloading</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#tsbeam-build-entry-or-dir">tsbeam build &lt;entry-or-dir&gt;</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#tsbeam-bundle-entry-o-outdir-name-app-version-v">tsbeam bundle &lt;entry&gt; [-o &lt;outdir&gt;] [--name &lt;app&gt;] [--version &lt;v&gt;]</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#tsbeam-reload-node-target-cookie-cookie-entry-or-bundle">tsbeam reload --node &lt;target&gt; [--cookie &lt;cookie&gt;] &lt;entry-or-bundle&gt;</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#inspection-tooling">Inspection &amp; Tooling</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#tsbeam-check-disasm-gen-otp-types">tsbeam check / disasm / gen-otp-types</a></li>
+      </ul>
+    </aside>
+      </div>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

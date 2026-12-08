@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Supervisors &amp; Fault Tolerance — tsbeam Docs</title>
+  <meta name="description" content="Embrace Let It Crash fault tolerance in TypeScript using OTP Supervisor (one_for_one, one_for_all, rest_for_one), GenServer.childSpec, and DynamicSupervisor.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      var t = localStorage.getItem("tsbeam-docs-theme");
+      if (t !== "dark" && t !== "light") {
+        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      document.documentElement.setAttribute("data-theme", t);
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="brand" href="index.html">
+        <span class="brand-mark">ts</span>
+        <span class="brand-name">tsbeam</span>
+      </a>
+    </div>
+    <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="brand" href="index.html">
+          <span class="brand-mark">ts</span>
+          <span class="brand-meta">
+            <span class="brand-name">tsbeam</span>
+            <span class="brand-version">v0.1.0 · OTP 29</span>
+          </span>
+        </a>
+        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+      </div>
+
+      <div class="sidebar-search">
+        <div class="search-input-wrap">
+          <span class="search-icon" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          </span>
+          <input id="search-input" class="search-input" type="search" placeholder="Search docs..." autocomplete="off" aria-label="Search documentation">
+          <span class="search-kbd">/</span>
+        </div>
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group">
+      <div class="nav-group-title">Getting Started</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html"><span class="nav-num">01</span><span>Introduction</span></a></li>
+<li><a class="nav-link" href="basic-types.html"><span class="nav-num">02</span><span>TypeScript on the BEAM</span></a></li>
+<li><a class="nav-link" href="packages-and-express.html"><span class="nav-num">03</span><span>npm Packages &amp; Express</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">BEAM &amp; OTP Concurrency</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="processes.html"><span class="nav-num">04</span><span>Processes, Agents &amp; Tasks</span></a></li>
+<li><a class="nav-link" href="gen-server.html"><span class="nav-num">05</span><span>GenServer</span></a></li>
+<li><a class="nav-link active" href="supervisors.html"><span class="nav-num">06</span><span>Supervisors &amp; Fault Tolerance</span></a></li>
+<li><a class="nav-link" href="ets-and-registry.html"><span class="nav-num">07</span><span>ETS &amp; Process Registry</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">Distributed &amp; Production</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="clustering.html"><span class="nav-num">08</span><span>Distributed Erlang &amp; Cluster</span></a></li>
+<li><a class="nav-link" href="hot-code-reloading.html"><span class="nav-num">09</span><span>Bundling &amp; Hot Upgrades</span></a></li>
+<li><a class="nav-link" href="ffi-and-otp.html"><span class="nav-num">10</span><span>Erlang FFI, .erl &amp; otp:*</span></a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-group-title">Reference</div>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="cli-reference.html"><span class="nav-num">11</span><span>CLI Reference</span></a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html"><span class="nav-num">12</span><span>Node.js Compat &amp; Benchmarks</span></a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.01c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
+          ifharry/tsbeam
+        </a>
+        <span>OTP 29</span>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <div class="main-container">
+        <main class="content">
+          <div class="page-topbar">
+            <div class="breadcrumb">
+              <a href="index.html">tsbeam</a>
+              <span class="breadcrumb-sep">/</span>
+              <span>BEAM &amp; OTP Concurrency</span>
+              <span class="breadcrumb-sep">/</span>
+              <span>Supervisors &amp; Fault Tolerance</span>
+            </div>
+            <a class="edit-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/supervisors.mjs" target="_blank" rel="noopener noreferrer">Edit on GitHub ↗</a>
+          </div>
+          <h1>Supervisors &amp; Fault Tolerance</h1>
+          <p class="page-lead">Instead of wrapping every line in defensive <code>try</code>/<code>catch</code> blocks that leave corrupted state behind, OTP embraces <strong>"Let it crash"</strong>: isolate stateful workers in processes and let a <code>Supervisor</code> restart failed workers cleanly to a known-good state.</p>
+
+          
+<h2 id="the-let-it-crash-philosophy">The &quot;Let It Crash&quot; Philosophy<a class="heading-anchor" href="#the-let-it-crash-philosophy" aria-label="Link to The &quot;Let It Crash&quot; Philosophy">#</a></h2>
+<p>
+  In traditional single-threaded Node.js servers, an unhandled exception in one subsystem can tear down the
+  entire server or silently corrupt shared memory. On the BEAM, every <code>GenServer</code> runs in an
+  isolated process supervised by an OTP <code>Supervisor</code>.
+</p>
+<p>
+  When a supervised worker encounters an unexpected error or exit signal, it crashes cleanly in isolation.
+  Its <code>Supervisor</code> immediately notices via process links, restarts a fresh instance of the worker
+  according to its supervision strategy, and re-registers its name — while the rest of your application
+  never skips a beat.
+</p>
+
+<h2 id="starting-a-supervision-tree">Starting a Supervision Tree<a class="heading-anchor" href="#starting-a-supervision-tree" aria-label="Link to Starting a Supervision Tree">#</a></h2>
+<p>
+  Pass an array of child specs (built with <code>GenServer.childSpec</code>, <code>Agent.childSpec</code>,
+  <code>Registry.childSpec</code>, <code>Cluster.childSpec</code>, or nested <code>Supervisor.childSpec</code>)
+  to <code>Supervisor.startLink</code>:
+</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">TypeScript</span>
+      <span class="code-filename">src/supervisor_tree.ts</span>
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span>, <span class="tok-type">Supervisor</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+
+<span class="tok-kw">type</span> <span class="tok-type">Call</span> = { <span class="tok-kw">type</span>: <span class="tok-str">&quot;get&quot;</span> } | { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span> } | { <span class="tok-kw">type</span>: <span class="tok-str">&quot;crash&quot;</span> };
+
+<span class="tok-kw">class</span> <span class="tok-type">Counter</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-kw">number</span>, <span class="tok-type">Call</span>&gt; {
+  <span class="tok-fn">init</span>(start: <span class="tok-kw">number</span>) {
+    <span class="tok-kw">return</span> { ok: start };
+  }
+
+  <span class="tok-fn">handleCall</span>(msg: <span class="tok-type">Call</span>, _from: <span class="tok-kw">unknown</span>, count: <span class="tok-kw">number</span>) {
+    <span class="tok-kw">if</span> (msg.<span class="tok-kw">type</span> === <span class="tok-str">&quot;inc&quot;</span>) <span class="tok-kw">return</span> { reply: count + <span class="tok-num">1</span>, state: count + <span class="tok-num">1</span> };
+    <span class="tok-kw">if</span> (msg.<span class="tok-kw">type</span> === <span class="tok-str">&quot;crash&quot;</span>) <span class="tok-kw">throw</span> <span class="tok-kw">new</span> <span class="tok-type">Error</span>(<span class="tok-str">&quot;unexpected failure!&quot;</span>);
+    <span class="tok-kw">return</span> { reply: count, state: count };
+  }
+}
+
+<span class="tok-kw">const</span> sup = <span class="tok-type">Supervisor</span>.<span class="tok-fn">startLink</span>({
+  name: <span class="tok-str">&quot;app_supervisor&quot;</span>,
+  strategy: <span class="tok-str">&quot;one_for_one&quot;</span>,
+  maxRestarts: <span class="tok-num">5</span>,
+  maxSeconds: <span class="tok-num">10</span>,
+  children: [
+    <span class="tok-type">GenServer</span>.<span class="tok-fn">childSpec</span>(<span class="tok-type">Counter</span>, <span class="tok-num">100</span>, {
+      id: <span class="tok-str">&quot;counter_worker&quot;</span>,
+      name: <span class="tok-str">&quot;counter&quot;</span>,
+      restart: <span class="tok-str">&quot;permanent&quot;</span>,
+      shutdown: <span class="tok-num">5000</span>,
+    }),
+  ],
+});
+
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Counts:&quot;</span>, sup.<span class="tok-fn">countChildren</span>());
+<span class="tok-comment">// { specs: 1, active: 1, supervisors: 0, workers: 1 }</span></code></pre>
+</div>
+
+<h2 id="watching-automatic-crash-recovery-live">Watching Automatic Crash Recovery Live<a class="heading-anchor" href="#watching-automatic-crash-recovery-live" aria-label="Link to Watching Automatic Crash Recovery Live">#</a></h2>
+<p>
+  Let's deliberately kill the supervised <code>"counter"</code> process with <code>Process.exit</code> and
+  watch OTP's <code>Supervisor</code> automatically bring it back with a brand-new PID:
+</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">TypeScript</span>
+      <span class="code-filename">src/crash_recovery.ts</span>
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-comment">// 1. Capture the initial PID and increment state</span>
+<span class="tok-kw">const</span> firstRef = <span class="tok-type">GenServer</span>.<span class="tok-fn">whereis</span>(<span class="tok-str">&quot;counter&quot;</span>)!;
+<span class="tok-kw">const</span> firstPid = firstRef.pid;
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Before crash:&quot;</span>, <span class="tok-type">GenServer</span>.<span class="tok-fn">call</span>(<span class="tok-str">&quot;counter&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span> })); <span class="tok-comment">// 101</span>
+
+<span class="tok-comment">// 2. Kill the process abruptly!</span>
+<span class="tok-type">Process</span>.<span class="tok-fn">exit</span>(firstPid, <span class="tok-str">&quot;boom&quot;</span>);
+<span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">50</span>);
+
+<span class="tok-comment">// 3. Supervisor automatically restarted &quot;counter&quot; with a new PID and clean initial state (100)</span>
+<span class="tok-kw">const</span> recoveredRef = <span class="tok-type">GenServer</span>.<span class="tok-fn">whereis</span>(<span class="tok-str">&quot;counter&quot;</span>)!;
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Old PID alive?&quot;</span>, <span class="tok-type">Process</span>.<span class="tok-fn">alive</span>(firstPid));             <span class="tok-comment">// false</span>
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;New PID alive?&quot;</span>, recoveredRef.<span class="tok-fn">alive</span>());                <span class="tok-comment">// true</span>
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Different PID?&quot;</span>, recoveredRef.pid !== firstPid);       <span class="tok-comment">// true</span>
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;After recovery:&quot;</span>, recoveredRef.<span class="tok-fn">call</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;get&quot;</span> })); <span class="tok-comment">// 100</span></code></pre>
+</div>
+
+<h2 id="supervision-strategies">Supervision Strategies<a class="heading-anchor" href="#supervision-strategies" aria-label="Link to Supervision Strategies">#</a></h2>
+<p>
+  Choose the restart strategy that matches the dependencies between sibling children:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Strategy</th><th>Behavior When a Child Crashes</th><th>Best For</th></tr></thead><tbody><tr><td><code>"one_for_one"</code></td><td>Restarts <em>only</em> the failed child process.</td><td>Independent services (caches, workers, HTTP handlers).</td></tr>
+<tr><td><code>"one_for_all"</code></td><td>Terminates and restarts <em>all</em> children in the supervisor.</td><td>Tightly coupled subsystems that cannot function without each other.</td></tr>
+<tr><td><code>"rest_for_one"</code></td><td>Terminates and restarts the failed child plus every child defined <em>after</em> it in <code>children</code>.</td><td>Ordered dependency pipelines (e.g., Registry → Pool → Worker).</td></tr></tbody></table></div>
+
+<h3 id="child-restart-policies">Child Restart Policies<a class="heading-anchor" href="#child-restart-policies" aria-label="Link to Child Restart Policies">#</a></h3>
+<ul>
+  <li><code>"permanent"</code> (default) — always restarted, even on normal exit.</li>
+  <li><code>"transient"</code> — restarted only if the process terminates abnormally (non-normal crash).</li>
+  <li><code>"temporary"</code> — never automatically restarted.</li>
+</ul>
+
+<h2 id="dynamicsupervisor-for-on-demand-workers">DynamicSupervisor for On-Demand Workers<a class="heading-anchor" href="#dynamicsupervisor-for-on-demand-workers" aria-label="Link to DynamicSupervisor for On-Demand Workers">#</a></h2>
+<p>
+  When you don't know the children upfront — such as spawning one stateful process per connected WebSocket user,
+  tenant, or background job — use <code>DynamicSupervisor</code>:
+</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <div class="code-header-left">
+      <span class="code-lang">TypeScript</span>
+      <span class="code-filename">src/dynamic_supervisor.ts</span>
+    </div>
+    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+  </div>
+  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">DynamicSupervisor</span>, <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+
+<span class="tok-kw">class</span> <span class="tok-type">SessionWorker</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;{ userId: <span class="tok-kw">string</span>; ops: <span class="tok-kw">number</span> }&gt; {
+  <span class="tok-fn">init</span>(userId: <span class="tok-kw">string</span>) {
+    <span class="tok-kw">return</span> { ok: { userId, ops: <span class="tok-num">0</span> } };
+  }
+
+  <span class="tok-fn">handleCall</span>(msg: { <span class="tok-kw">type</span>: <span class="tok-str">&quot;ping&quot;</span> }, _from: <span class="tok-kw">unknown</span>, state: { userId: <span class="tok-kw">string</span>; ops: <span class="tok-kw">number</span> }) {
+    <span class="tok-kw">const</span> next = { ...state, ops: state.ops + <span class="tok-num">1</span> };
+    <span class="tok-kw">return</span> { reply: next, state: next };
+  }
+}
+
+<span class="tok-kw">const</span> dynSup = <span class="tok-type">DynamicSupervisor</span>.<span class="tok-fn">startLink</span>({
+  name: <span class="tok-str">&quot;session_supervisor&quot;</span>,
+  maxRestarts: <span class="tok-num">10</span>,
+  maxSeconds: <span class="tok-num">60</span>,
+});
+
+<span class="tok-comment">// Spawn supervised children dynamically at runtime</span>
+<span class="tok-kw">const</span> alicePid = dynSup.<span class="tok-fn">startChild</span>(
+  <span class="tok-type">GenServer</span>.<span class="tok-fn">childSpec</span>(<span class="tok-type">SessionWorker</span>, <span class="tok-str">&quot;alice&quot;</span>, { restart: <span class="tok-str">&quot;transient&quot;</span> })
+);
+<span class="tok-kw">const</span> bobPid = dynSup.<span class="tok-fn">startChild</span>(
+  <span class="tok-type">GenServer</span>.<span class="tok-fn">childSpec</span>(<span class="tok-type">SessionWorker</span>, <span class="tok-str">&quot;bob&quot;</span>, { restart: <span class="tok-str">&quot;transient&quot;</span> })
+);
+
+console.<span class="tok-fn">log</span>(<span class="tok-type">GenServer</span>.<span class="tok-fn">call</span>(alicePid, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;ping&quot;</span> })); <span class="tok-comment">// { userId: &quot;alice&quot;, ops: 1 }</span>
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Active sessions:&quot;</span>, dynSup.<span class="tok-fn">countChildren</span>().active); <span class="tok-comment">// 2</span>
+
+<span class="tok-comment">// Cleanly terminate a single dynamic child</span>
+dynSup.<span class="tok-fn">terminateChild</span>(bobPid);</code></pre>
+</div>
+
+<div class="callout tip">
+  <div class="callout-title">Nesting Supervisors</div>
+  <p>You can compose arbitrarily deep supervision trees by placing <code>Supervisor.childSpec({ id: "sub_sup", ... })</code> or <code>DynamicSupervisor.childSpec({ id: "sessions", name: "session_supervisor" })</code> inside a parent supervisor's <code>children</code> array.</p>
+</div>
+
+
+          <nav class="pager" aria-label="Chapter navigation">
+      <a class="pager-link prev" href="gen-server.html"><span class="pager-dir">← Previous</span><span class="pager-title">GenServer</span></a>
+      <a class="pager-link next" href="ets-and-registry.html"><span class="pager-dir">Next →</span><span class="pager-title">ETS &amp; Process Registry</span></a>
+    </nav>
+
+          <footer class="site-footer">
+            <span>tsbeam — TypeScript &amp; Node.js compiled to Erlang/OTP 29 BEAM bytecode</span>
+            <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+          </footer>
+        </main>
+
+        <aside class="toc" aria-label="On this page">
+      <div class="toc-title">On This Page</div>
+      <ul class="toc-list">
+        <li class="toc-item toc-h2"><a class="toc-link" href="#the-let-it-crash-philosophy">The &quot;Let It Crash&quot; Philosophy</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#starting-a-supervision-tree">Starting a Supervision Tree</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#watching-automatic-crash-recovery-live">Watching Automatic Crash Recovery Live</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#supervision-strategies">Supervision Strategies</a></li>
+<li class="toc-item toc-h3"><a class="toc-link" href="#child-restart-policies">Child Restart Policies</a></li>
+<li class="toc-item toc-h2"><a class="toc-link" href="#dynamicsupervisor-for-on-demand-workers">DynamicSupervisor for On-Demand Workers</a></li>
+      </ul>
+    </aside>
+      </div>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>
