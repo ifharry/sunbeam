@@ -47,6 +47,8 @@ pub enum ImportSource {
     },
     /// Node.js built-in module, normalized without leading `node:` (e.g. `"fs"`, `"fs/promises"`).
     NodeBuiltin { specifier: String },
+    /// First-class `tsbeam` BEAM/OTP standard library module (`"tsbeam"` or `"tsbeam/*"`).
+    TsbeamBuiltin(String),
     /// Erlang/OTP library imported via `"otp:<module>"` (e.g. `module_atom = "lists"`).
     OtpModule { module_atom: String },
     /// Custom `.erl` extern file imported via `"./foo.erl"` or `"erl:<module>"`.
@@ -56,6 +58,25 @@ pub enum ImportSource {
         /// Absolute path to the `.erl` file if resolved on disk (for `erlc` compilation).
         source_path: Option<String>,
     },
+}
+
+/// Built-in `"tsbeam"` / `"tsbeam/*"` BEAM/OTP standard library module specifiers.
+pub const TSBEAM_BUILTINS: &[&str] = &[
+    "tsbeam",
+    "tsbeam/gen_server",
+    "tsbeam/supervisor",
+    "tsbeam/agent",
+    "tsbeam/task",
+    "tsbeam/ets",
+    "tsbeam/registry",
+    "tsbeam/process",
+    "tsbeam/cluster",
+    "tsbeam/hot_reload",
+];
+
+/// Returns `true` if `spec` is `"tsbeam"` or one of the built-in `"tsbeam/*"` OTP modules.
+pub fn is_tsbeam_builtin(spec: &str) -> bool {
+    TSBEAM_BUILTINS.contains(&spec)
 }
 
 /// An external `.erl` file discovered in the project graph that must be compiled with `erlc`.

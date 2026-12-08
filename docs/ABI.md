@@ -7,6 +7,7 @@ This document is the authoritative contract between:
 - `tsbeam-codegen` & `tsbeam-cli` (IR -> BEAM Codegen & Build Driver)
 - `runtime/erl/core/` (`tsbeam_rt`, `tsbeam_js`, `tsbeam_builtins`, `tsbeam_otp`, `tsbeam_event_loop`)
 - `runtime/erl/node/` (`tsbeam_node_registry` & full Node.js stdlib)
+- `runtime/erl/beam/` (`tsbeam_std_registry` & first-class TypeScript BEAM/OTP stdlib)
 
 Target VM: **Erlang/OTP 29**.
 
@@ -51,7 +52,7 @@ Every compiled `.beam` module MUST export:
    ```erlang
    tsbeam_rt:cjs_init(?MODULE, SourcePathBin, RequireMapList)
    ```
-   (where `RequireMapList` is a constant ETF literal `[{SpecBin, Target}, ...]`, with `Target :: {mod, ModAtom, ResolvedPathBin} | {node, BareSpecBin} | {otp, OtpModAtom} | {extern, ExtModAtom, ResolvedPathBin}`).
+   (where `RequireMapList` is a constant ETF literal `[{SpecBin, Target}, ...]`, with `Target :: {mod, ModAtom, ResolvedPathBin} | {node, BareSpecBin} | {tsbeam, SpecBin} | {otp, OtpModAtom} | {extern, ExtModAtom, ResolvedPathBin}`).
    This records `__filename`, `__dirname`, the per-module specifier table, and populates `ModuleObj.id`, `ModuleObj.filename`, and `require.cache[SourcePathBin] = ModuleObj`.
 5. Inside `'__tsbeam_init'/0` (and inside any nested function / `if` / `try` block):
    - ESM exports mutate `ExportsObj`; CJS code may mutate `exports` or reassign `module.exports = fn`.
@@ -208,6 +209,7 @@ When `tsbeam_rt:call(FnVal, ThisVal, ArgsList)` is called:
 |---|---|---|
 | Relative / Package TS/JS | `import { x } from "./util"` | `tsbeam_rt:import_mod('tsbeam$mod$...')` |
 | Node.js Stdlib | `import fs from "node:fs"` or `"fs"` | `tsbeam_rt:import_node(<<"fs">>)` |
+| `tsbeam` BEAM/OTP Stdlib | `import { GenServer } from "tsbeam"` | `tsbeam_rt:import_tsbeam(<<"tsbeam">>)` |
 | OTP Library | `import * as lists from "otp:lists"` | `tsbeam_rt:import_otp(lists)` |
 | `.erl` Extern | `import * as kv from "./kv_server.erl"` | `tsbeam_rt:import_extern(kv_server)` |
 | Dynamic Import | `await import(expr)` | `tsbeam_rt:dynamic_import(ExprVal, ?MODULE)` |
@@ -267,8 +269,10 @@ tsbeam_rt:cjs_dirname(ModAtom :: atom()) -> binary().
 tsbeam_rt:cjs_finish(ModAtom :: atom()) -> JsVal.
 tsbeam_rt:import_mod(ModAtom :: atom()) -> JsVal.
 tsbeam_rt:import_node(SpecBin :: binary()) -> JsVal.
+tsbeam_rt:import_tsbeam(SpecBin :: binary()) -> JsVal.
 tsbeam_rt:import_otp(ModAtom :: atom()) -> JsVal.
 tsbeam_rt:import_extern(ModAtom :: atom()) -> JsVal.
+tsbeam_rt:reload_module(ModAtom :: atom()) -> JsVal.
 tsbeam_rt:dynamic_import(SpecVal :: JsVal, ImporterMod :: atom()) -> JsVal. % Promise
 tsbeam_rt:require(SpecVal :: JsVal, ImporterMod :: atom()) -> JsVal.
 tsbeam_rt:reexport_all(TargetExports :: JsVal, SourceExports :: JsVal) -> ok.
@@ -412,40 +416,45 @@ tsbeam_otp:to_erlang(JsVal) -> term().
 tsbeam_otp:from_erlang(term()) -> JsVal.
 ```
 
----
-
-## 8. TypeScript OTP `gen_server` (`otp:tsbeam_gen_server`) & Distributed Erlang (`disterl`)
-
-### 8.1 `tsbeam_gen_server` (`runtime/erl/core/tsbeam_gen_server.erl`)
-`tsbeam_gen_server` is a real `-behaviour(gen_server)` Erlang/OTP module exposed to TypeScript via `import * as tsGenServer from "otp:tsbeam_gen_server"`.
-
-Exported API:
+### 7.5 `tsbeam_std_registry` & `tsbeam_std_hot_reload` (in `runtime/erl/beam/`)
 ```erlang
-tsbeam_gen_server:start_link(CallbacksObj :: JsVal, InitArg :: JsVal) -> {ok, pid()} | {error, term()}.
-tsbeam_gen_server:start_link(NameSpec :: term(), CallbacksObj :: JsVal, InitArg :: JsVal) -> {ok, pid()} | {error, term()}.
-tsbeam_gen_server:start(CallbacksObj :: JsVal, InitArg :: JsVal) -> {ok, pid()} | {error, term()}.
-tsbeam_gen_server:start(NameSpec :: term(), CallbacksObj :: JsVal, InitArg :: JsVal) -> {ok, pid()} | {error, term()}.
-tsbeam_gen_server:call(ServerRef :: term(), Request :: term()) -> term().
-tsbeam_gen_server:call(ServerRef :: term(), Request :: term(), Timeout :: timeout()) -> term().
-tsbeam_gen_server:cast(ServerRef :: term(), Message :: term()) -> ok.
-tsbeam_gen_server:stop(ServerRef :: term()) -> ok.
-tsbeam_gen_server:stop(ServerRef :: term(), Reason :: term(), Timeout :: timeout()) -> ok.
+tsbeam_std_registry:import_tsbeam(SpecBin :: binary()) -> JsVal.
+tsbeam_std_hot_reload:apply_remote_upgrade(Modules :: [{ModAtom :: atom(), File :: string(), BeamBin :: binary()}]) ->
+    {ok, #{upgraded_modules := [atom()], upgraded_servers := non_neg_integer()}} | {error, term()}.
 ```
 
-- **`NameSpec`**: accepts `{local, Atom}`, `{global, Atom}`, or a bare atom/string `Name` (shorthand for `{local, Atom}`). Registered servers are directly reachable from remote BEAM nodes via standard OTP `gen_server:call({Name, RemoteNode}, Req)` / `gen_server:cast({Name, RemoteNode}, Msg)` or `global:whereis_name(Name)`.
-- **`CallbacksObj` methods** (both camelCase and snake_case accepted):
-  - `init(arg)` → `{ ok: state }` | `tuple(atom("ok"), state)` | `{ stop: reason }` | `tuple(atom("stop"), reason)`
-  - `handleCall(request, from, state)` / `handle_call` → `{ reply, state }` | `tuple(atom("reply"), reply, state)` | `{ noreply: state }` | `{ noreply: true, state }` | `tuple(atom("noreply"), state)` | `{ stop: reason, reply, state }` | `tuple(atom("stop"), reason, reply, state)`
-  - `handleCast(message, state)` / `handle_cast` → `{ noreply: state }` | `{ state }` | `tuple(atom("noreply"), state)` | `{ stop: reason, state }` | `tuple(atom("stop"), reason, state)`
-  - `handleInfo(info, state)` / `handle_info` (optional; defaults to `{noreply, State}`)
-  - `terminate(reason, state)` (optional; defaults to `ok`)
-- **Cross-node `disterl` marshaling invariant**:
-  - Incoming `InitArg`, `Request`, `Message`, and `Info` terms are unmarshaled via `tsbeam_otp:from_erlang/1` before invoking TS callbacks.
-  - Outgoing `Reply` values from `handleCall` are marshaled via `tsbeam_otp:to_erlang/1` into pure Erlang terms (no local ETS refs!) so remote Erlang/Elixir/`tsbeam` nodes receive clean cross-node terms over `disterl`.
-  - Server `state` remains local to the owning BEAM node, allowing arbitrary JS objects/Maps/arrays in state.
+---
 
-### 8.2 Distributed Erlang CLI Flags (`tsbeam run`)
-`tsbeam run` accepts the following distribution flags and forwards them to `erl`:
+## 8. First-Class `tsbeam` BEAM/OTP Stdlib, Hot Code Reloading & Distributed Erlang (`disterl`)
+
+### 8.1 Built-in `"tsbeam"` and `"tsbeam/*"` Modules (`runtime/erl/beam/`)
+TypeScript projects import first-class OTP behaviors directly from `"tsbeam"` (or any subpath) with zero `otp:interop` boilerplate (`types/tsbeam.d.ts` provides full TypeScript declarations):
+
+| Specifier | Exports | Backing Erlang Module |
+|---|---|---|
+| `"tsbeam"` | Barrel re-export of all BEAM/OTP APIs below | `tsbeam_std_registry` |
+| `"tsbeam/gen_server"` | `GenServer`, `default` | `tsbeam_std_gen_server` (`-behaviour(gen_server)`) |
+| `"tsbeam/supervisor"` | `Supervisor`, `DynamicSupervisor`, `default` | `tsbeam_std_supervisor` (`-behaviour(supervisor)`) |
+| `"tsbeam/agent"` | `Agent`, `default` | `tsbeam_std_agent` |
+| `"tsbeam/task"` | `Task`, `default` | `tsbeam_std_task` |
+| `"tsbeam/ets"` | `ETS`, `default` | `tsbeam_std_data` |
+| `"tsbeam/registry"` | `Registry`, `default` | `tsbeam_std_data` |
+| `"tsbeam/process"` | `Process`, `default` | `tsbeam_std_data` |
+| `"tsbeam/cluster"` | `Cluster`, `default` | `tsbeam_std_cluster` (`libcluster`-style strategies + `pg`) |
+| `"tsbeam/hot_reload"` | `HotReload`, `default` | `tsbeam_std_hot_reload` |
+
+### 8.2 Cross-Node `disterl` Marshaling Invariant
+- `GenServer` / `Cluster` / `Process` calls crossing distributed Erlang nodes (`{ name, node }` or `{ global }`) automatically marshal outgoing JS values via `tsbeam_otp:to_erlang/1` into pure, self-contained Erlang terms (no local ETS references!) and automatically unmarshal incoming Erlang terms via `tsbeam_otp:from_erlang/1` into JS values before invoking TypeScript callbacks.
+- Server `state` stays local to the owning BEAM node, allowing arbitrary JS objects, Maps, arrays, or classes in state.
+
+### 8.3 Zero-Downtime Hot Code Upgrades (`tsbeam reload` / `HotReload`)
+1. `tsbeam_rt:reload_module(ModAtom)` clears the cached entry in `tsbeam_modules` for `ModAtom`, re-runs `ModAtom:'__tsbeam_init'()`, and returns the refreshed module exports object.
+2. `tsbeam_std_hot_reload` coordinates live OTP upgrades via:
+   `sys:suspend(Pid)` → `code:purge(Mod)` → `code:load_binary(Mod, File, BeamBin)` → `tsbeam_rt:reload_module(Mod)` → `sys:change_code(Pid, tsbeam_std_gen_server, OldVsn, Extra)` (invoking the upgraded handler's `codeChange(oldVsn, state, extra)` if defined) → `sys:resume(Pid)`.
+3. Remote upgrades invoked by `tsbeam reload --node <target_node> --cookie <cookie>` execute `rpc:call(TargetNode, tsbeam_std_hot_reload, apply_remote_upgrade, [ModulesBinList])`.
+
+### 8.4 Distributed Erlang CLI Flags (`tsbeam run` / `tsbeam bundle` / `tsbeam reload`)
+`tsbeam run` (and generated release bundle launchers) accept the following distribution flags and forward them to `erl`:
 
 | CLI Flag | Forwarded `erl` Argument |
 |---|---|

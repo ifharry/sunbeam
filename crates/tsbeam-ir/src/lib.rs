@@ -19,7 +19,7 @@ pub use module::{IrImport, IrModule, IrProject};
 pub use stmt::{IrCatchClause, IrStmt, IrStmtKind, IrSwitchCase};
 pub use types::{
     CaptureId, ErlExternFile, FuncId, ImportSource, LocalId, ModuleFormat, SpanInfo,
-    module_atom_name,
+    TSBEAM_BUILTINS, is_tsbeam_builtin, module_atom_name,
 };
 
 use thiserror::Error;
@@ -139,6 +139,10 @@ mod tests {
                     is_side_effect_only: false,
                 },
                 IrImport {
+                    source: ImportSource::TsbeamBuiltin("tsbeam/gen_server".into()),
+                    is_side_effect_only: false,
+                },
+                IrImport {
                     source: ImportSource::OtpModule {
                         module_atom: "lists".into(),
                     },
@@ -221,5 +225,21 @@ mod tests {
         assert_eq!(FunctionKind::AsyncGenerator.abi_atom(), "async_generator");
         assert_eq!(FunctionKind::ClassConstructor.abi_atom(), "class");
         assert_eq!(FunctionKind::Method.abi_atom(), "method");
+    }
+
+    #[test]
+    fn test_tsbeam_builtins_helper() {
+        assert!(is_tsbeam_builtin("tsbeam"));
+        assert!(is_tsbeam_builtin("tsbeam/gen_server"));
+        assert!(is_tsbeam_builtin("tsbeam/supervisor"));
+        assert!(is_tsbeam_builtin("tsbeam/agent"));
+        assert!(is_tsbeam_builtin("tsbeam/task"));
+        assert!(is_tsbeam_builtin("tsbeam/ets"));
+        assert!(is_tsbeam_builtin("tsbeam/registry"));
+        assert!(is_tsbeam_builtin("tsbeam/process"));
+        assert!(is_tsbeam_builtin("tsbeam/cluster"));
+        assert!(is_tsbeam_builtin("tsbeam/hot_reload"));
+        assert!(!is_tsbeam_builtin("tsbeam/nonexistent"));
+        assert!(!is_tsbeam_builtin("node:fs"));
     }
 }
