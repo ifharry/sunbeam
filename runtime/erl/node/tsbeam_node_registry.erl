@@ -191,6 +191,13 @@ load_module(Unknown) ->
 
 install_globals(GlobalObj) ->
     ?H:ensure_table(),
+    case ?H:state_get(installed_global_obj) of
+        GlobalObj ->
+            ok;
+        _ ->
+            _ = (catch ets:delete_all_objects(tsbeam_node_state)),
+            ?H:state_put(installed_global_obj, GlobalObj)
+    end,
     %% Core Node globals (non-enumerable in Node v24)
     safe_set_global(GlobalObj, <<"process">>, false, fun() -> tsbeam_node_process:process_object() end),
     safe_set_global(GlobalObj, <<"Buffer">>, false, fun() -> tsbeam_node_buffer:buffer_ctor() end),
