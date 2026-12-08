@@ -715,6 +715,19 @@ cjs_lifecycle_test() ->
     end,
     ?assertEqual(<<"MODULE_NOT_FOUND">>, ErrCode),
 
+    %% cjs_create_require(file://...) resolves relative specs via registered cjs_path_to_mod
+    CreatedReq = tsbeam_rt:cjs_create_require(<<"file:///app/src/index.cjs">>),
+    ?assertEqual(<<"/app/src/helper.cjs">>, tsbeam_rt:call_method(CreatedReq, <<"resolve">>, [<<"./helper">>])),
+    ?assertEqual(<<"/app/src/helper.cjs">>, tsbeam_rt:call_method(CreatedReq, <<"resolve">>, [<<"./helper.cjs">>])),
+
+    %% Non-constructable native methods reject `new` and `Reflect.construct`
+    MethodFn = tsbeam_rt:make_native_fn(fun(_, _) -> undefined end, <<"log">>, 0),
+    ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_rt:construct(MethodFn, [])),
+    Reflect = tsbeam_rt:get_global(<<"Reflect">>),
+    ObjCtor = tsbeam_rt:get_global(<<"Object">>),
+    ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_rt:call_method(Reflect, <<"construct">>, [ObjCtor, tsbeam_js:new_array(), MethodFn])),
+    ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_rt:call_method(Reflect, <<"construct">>, [tsbeam_js:new_object(), tsbeam_js:new_array(), MethodFn])),
+
     %% json_parse/1
     Parsed = tsbeam_js:json_parse(<<"{\"mime\":\"application/json\",\"exts\":[\"json\"]}">>),
     ?assertEqual(<<"application/json">>, tsbeam_js:get_prop(Parsed, <<"mime">>)),

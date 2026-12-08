@@ -22,6 +22,7 @@
     cjs_require/2,
     cjs_resolve/2,
     cjs_require_fn/1,
+    cjs_create_require/1,
     cjs_filename/1,
     cjs_dirname/1,
     cjs_finish/1,
@@ -63,6 +64,8 @@
     call/3,
     call_method/3,
     construct/2,
+    construct/3,
+    is_constructor/1,
     construct_super/3,
     call_super_method/4,
     get_super_prop/3,
@@ -324,6 +327,17 @@ cjs_init(ModAtom, SourcePathBin, RequireMapList) when is_atom(ModAtom) ->
     Cache = get_require_cache(),
     tsbeam_js:set_prop(Cache, PathBin, ModuleObj),
     put_state({cjs_path_to_mod, PathBin}, ModAtom),
+    %% Register every statically resolved dependency path in cjs_path_to_mod so
+    %% dynamic createRequire(import.meta.url)('./relative.js') can find them before load!
+    maps:foreach(
+        fun
+            (_, {mod, TargetAtom, ResolvedPath}) when is_binary(ResolvedPath) ->
+                put_state({cjs_path_to_mod, ResolvedPath}, TargetAtom);
+            (_, _) ->
+                ok
+        end,
+        ReqMap
+    ),
     case get_state(cjs_main_module) of
         undefined -> put_state(cjs_main_module, ModuleObj);
         _ -> ok
@@ -378,11 +392,67 @@ cjs_require_fn(ImporterMod) ->
             Fn
     end.
 
+cjs_create_require(BaseUrlOrPath) ->
+    BasePath = normalize_base_path(BaseUrlOrPath),
+    Fn = make_native_fn(fun(_This, Args) ->
+        cjs_require(arg_at(Args, 0), BasePath)
+    end, <<"require">>, 1),
+    ResolveFn = make_native_fn(fun(_This, Args) ->
+        cjs_resolve(arg_at(Args, 0), BasePath)
+    end, <<"resolve">>, 1),
+    tsbeam_js:set_prop(Fn, <<"resolve">>, ResolveFn),
+    tsbeam_js:set_prop(Fn, <<"cache">>, get_require_cache()),
+    tsbeam_js:set_prop(Fn, <<"main">>, get_state(cjs_main_module, undefined)),
+    tsbeam_js:set_prop(Fn, <<"extensions">>, tsbeam_js:new_object()),
+    Fn.
+
+normalize_base_path(undefined) ->
+    {ok, Cwd} = file:get_cwd(),
+    unicode:characters_to_binary(Cwd);
+normalize_base_path(Val) ->
+    Raw = tsbeam_js:to_string(Val),
+    case Raw of
+        <<"file://", Rest/binary>> ->
+            percent_decode_path(Rest);
+        _ ->
+            Raw
+    end.
+
+percent_decode_path(Bin) ->
+    percent_decode_loop(Bin, []).
+
+percent_decode_loop(<<>>, Acc) -> iolist_to_binary(lists:reverse(Acc));
+percent_decode_loop(<<"%", H1, H2, Rest/binary>>, Acc) ->
+    try
+        B = list_to_integer([H1, H2], 16),
+        percent_decode_loop(Rest, [<<B>> | Acc])
+    catch _:_ ->
+        percent_decode_loop(Rest, [<<"%", H1, H2>> | Acc])
+    end;
+percent_decode_loop(<<C, Rest/binary>>, Acc) ->
+    percent_decode_loop(Rest, [<<C>> | Acc]).
+
+cjs_require(SpecVal, Importer) when is_binary(Importer) ->
+    BasePath = normalize_base_path(Importer),
+    SpecBin = tsbeam_js:to_string(SpecVal),
+    case get_state({cjs_path_to_mod, BasePath}) of
+        {ok, ImporterMod} ->
+            cjs_require_with_fallback_dir(SpecBin, ImporterMod, compute_base_dir(BasePath));
+        undefined ->
+            cjs_require_with_fallback_dir(SpecBin, undefined, compute_base_dir(BasePath))
+    end;
 cjs_require(SpecVal, ImporterMod) ->
     SpecBin = tsbeam_js:to_string(SpecVal),
-    ReqMap = case get_state({cjs_meta, ImporterMod}) of
-        {ok, #{require_map := RM}} -> RM;
-        _ -> #{}
+    cjs_require_with_fallback_dir(SpecBin, ImporterMod, cjs_dirname(ImporterMod)).
+
+cjs_require_with_fallback_dir(SpecBin, ImporterMod, BaseDir) ->
+    ReqMap = case ImporterMod of
+        undefined -> #{};
+        _ ->
+            case get_state({cjs_meta, ImporterMod}) of
+                {ok, #{require_map := RM}} -> RM;
+                _ -> #{}
+            end
     end,
     case maps:find(SpecBin, ReqMap) of
         {ok, {mod, TargetAtom, _ResolvedPath}} ->
@@ -398,41 +468,41 @@ cjs_require(SpecVal, ImporterMod) ->
         {ok, {extern, ExtAtom}} ->
             import_extern(ExtAtom);
         error ->
-            cjs_require_dynamic(SpecBin, ImporterMod)
+            cjs_require_dynamic(SpecBin, BaseDir)
     end.
 
-cjs_require_dynamic(<<"otp:", Rest/binary>>, _ImporterMod) ->
+compute_base_dir(BasePath) ->
+    case filelib:is_dir(BasePath) of
+        true -> BasePath;
+        false -> compute_dirname(BasePath)
+    end.
+
+cjs_require_dynamic(<<"otp:", Rest/binary>>, _BaseDir) ->
     import_otp(binary_to_atom(Rest, utf8));
-cjs_require_dynamic(<<"node:", Rest/binary>>, _ImporterMod) ->
+cjs_require_dynamic(<<"node:", Rest/binary>>, _BaseDir) ->
     import_node(Rest);
-cjs_require_dynamic(SpecBin, ImporterMod) ->
+cjs_require_dynamic(SpecBin, BaseDir) ->
     case is_node_builtin(SpecBin) of
         true ->
             import_node(SpecBin);
         false ->
-            %% Check require.cache / path->mod registry
-            case get_state({cjs_path_to_mod, SpecBin}) of
-                {ok, TargetAtom} ->
+            case lookup_registered_path(SpecBin) of
+                {ok, TargetAtom, _MatchedPath} ->
                     import_mod(TargetAtom);
                 undefined ->
                     case get_state({mod_alias, SpecBin}) of
                         {ok, ModAtom} ->
                             import_mod(ModAtom);
                         undefined ->
-                            cjs_require_fallback(SpecBin, ImporterMod)
+                            cjs_require_fallback(SpecBin, BaseDir)
                     end
             end
     end.
 
-cjs_require_fallback(SpecBin, ImporterMod) ->
-    %% Try resolving relative to ImporterMod's dirname (e.g. dynamic JSON require)
-    Dir = cjs_dirname(ImporterMod),
-    Candidate = case SpecBin of
-        <<"/", _/binary>> -> SpecBin;
-        _ -> filename:join(Dir, SpecBin)
-    end,
-    case get_state({cjs_path_to_mod, Candidate}) of
-        {ok, TargetAtom} ->
+cjs_require_fallback(SpecBin, BaseDir) ->
+    Candidate = resolve_relative_path(BaseDir, SpecBin),
+    case lookup_registered_path(Candidate) of
+        {ok, TargetAtom, _MatchedPath} ->
             import_mod(TargetAtom);
         undefined ->
             case try_load_json_file(SpecBin, Candidate) of
@@ -457,6 +527,46 @@ cjs_require_fallback(SpecBin, ImporterMod) ->
             end
     end.
 
+resolve_relative_path(_BaseDir, <<"/", _/binary>> = Abs) ->
+    normalize_posix_path(Abs);
+resolve_relative_path(BaseDir, Rel) ->
+    normalize_posix_path(filename:join(BaseDir, Rel)).
+
+normalize_posix_path(PathBin) ->
+    IsAbs = case PathBin of <<"/", _/binary>> -> true; _ -> false end,
+    Parts = binary:split(PathBin, <<"/">>, [global]),
+    Cleaned = lists:reverse(lists:foldl(
+        fun
+            (<<>>, Acc) -> Acc;
+            (<<".">>, Acc) -> Acc;
+            (<<"..">>, [_ | Rest]) -> Rest;
+            (<<"..">>, []) when IsAbs -> [];
+            (<<"..">>, Acc) -> [<<"..">> | Acc];
+            (Seg, Acc) -> [Seg | Acc]
+        end,
+        [],
+        Parts
+    )),
+    Joined = iolist_to_binary(lists:join(<<"/">>, Cleaned)),
+    case IsAbs of
+        true -> <<"/", Joined/binary>>;
+        false -> Joined
+    end.
+
+lookup_registered_path(PathBin) ->
+    Suffixes = [<<>>, <<".js">>, <<".cjs">>, <<".mjs">>, <<".ts">>, <<".tsx">>,
+                <<"/index.js">>, <<"/index.cjs">>, <<"/index.mjs">>, <<"/index.ts">>],
+    lookup_registered_path_loop(PathBin, Suffixes).
+
+lookup_registered_path_loop(_Base, []) ->
+    undefined;
+lookup_registered_path_loop(Base, [Suf | Rest]) ->
+    Cand = <<Base/binary, Suf/binary>>,
+    case get_state({cjs_path_to_mod, Cand}) of
+        {ok, ModAtom} -> {ok, ModAtom, Cand};
+        undefined -> lookup_registered_path_loop(Base, Rest)
+    end.
+
 try_load_json_file(SpecBin, Candidate) ->
     case binary:longest_common_suffix([SpecBin, <<".json">>]) =:= 5 of
         true ->
@@ -472,11 +582,25 @@ try_load_json_file(SpecBin, Candidate) ->
             not_found
     end.
 
+cjs_resolve(SpecVal, Importer) when is_binary(Importer) ->
+    BasePath = normalize_base_path(Importer),
+    SpecBin = tsbeam_js:to_string(SpecVal),
+    case get_state({cjs_path_to_mod, BasePath}) of
+        {ok, ImporterMod} -> cjs_resolve_with_dir(SpecBin, ImporterMod, compute_base_dir(BasePath));
+        undefined -> cjs_resolve_with_dir(SpecBin, undefined, compute_base_dir(BasePath))
+    end;
 cjs_resolve(SpecVal, ImporterMod) ->
     SpecBin = tsbeam_js:to_string(SpecVal),
-    ReqMap = case get_state({cjs_meta, ImporterMod}) of
-        {ok, #{require_map := RM}} -> RM;
-        _ -> #{}
+    cjs_resolve_with_dir(SpecBin, ImporterMod, cjs_dirname(ImporterMod)).
+
+cjs_resolve_with_dir(SpecBin, ImporterMod, BaseDir) ->
+    ReqMap = case ImporterMod of
+        undefined -> #{};
+        _ ->
+            case get_state({cjs_meta, ImporterMod}) of
+                {ok, #{require_map := RM}} -> RM;
+                _ -> #{}
+            end
     end,
     case maps:find(SpecBin, ReqMap) of
         {ok, {mod, _TargetAtom, ResolvedPath}} -> ResolvedPath;
@@ -493,9 +617,14 @@ cjs_resolve(SpecVal, ImporterMod) ->
                     case is_node_builtin(SpecBin) of
                         true -> SpecBin;
                         false ->
-                            case get_state({cjs_path_to_mod, SpecBin}) of
-                                {ok, _} -> SpecBin;
-                                undefined -> throw_module_not_found(SpecBin)
+                            Cand = resolve_relative_path(BaseDir, SpecBin),
+                            case lookup_registered_path(Cand) of
+                                {ok, _TargetAtom, MatchedPath} -> MatchedPath;
+                                undefined ->
+                                    case get_state({cjs_path_to_mod, SpecBin}) of
+                                        {ok, _} -> SpecBin;
+                                        undefined -> throw_module_not_found(SpecBin)
+                                    end
                             end
                     end
             end
@@ -755,53 +884,87 @@ call_method(ObjVal, KeyVal, ArgsList) ->
     FnVal = tsbeam_js:get_prop(ObjVal, KeyVal),
     call(FnVal, ObjVal, ArgsList).
 
-construct({ts_proxy, Ref}, ArgsList) when is_list(ArgsList) ->
+is_constructor({ts_proxy, Ref}) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{revoked := false, target := Target}}] -> is_constructor(Target);
+        _ -> false
+    end;
+is_constructor({ts_fn, Ref}) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{kind := Kind}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+            false;
+        [{Ref, #{call := {bound, TargetFn, _, _}}}] ->
+            is_constructor(TargetFn);
+        [{Ref, _}] ->
+            true;
+        [] ->
+            false
+    end;
+is_constructor(_) ->
+    false.
+
+construct(CtorVal, ArgsList) ->
+    construct(CtorVal, ArgsList, CtorVal).
+
+construct({ts_proxy, Ref}, ArgsList, NewTarget) when is_list(ArgsList) ->
     case ets:lookup(tsbeam_heap, Ref) of
         [{Ref, #{revoked := true}}] ->
             throw_js(make_error(<<"TypeError">>, <<"Cannot perform 'construct' on a proxy that has been revoked">>));
         [{Ref, #{target := Target, handler := Handler}}] ->
             case tsbeam_js:get_prop(Handler, <<"construct">>) of
-                undefined -> construct(Target, ArgsList);
-                null -> construct(Target, ArgsList);
-                Trap -> call(Trap, Handler, [Target, tsbeam_js:new_array(ArgsList), {ts_proxy, Ref}])
+                undefined -> construct(Target, ArgsList, NewTarget);
+                null -> construct(Target, ArgsList, NewTarget);
+                Trap -> call(Trap, Handler, [Target, tsbeam_js:new_array(ArgsList), NewTarget])
             end
     end;
-construct({ts_fn, Ref} = CtorVal, ArgsList) when is_list(ArgsList) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{kind := Kind}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
-            throw_js(make_error(<<"TypeError">>, <<"Value is not a constructor">>));
-        [{Ref, #{call := {bound, TargetFn, _BoundThis, BoundArgs}}}] ->
-            construct(TargetFn, BoundArgs ++ ArgsList);
-        [{Ref, #{call := {native_ctor, CtorFun}}}] ->
-            PrevNT = put(tsbeam_new_target, CtorVal),
-            try
-                Proto = get_ctor_proto(CtorVal),
-                Instance = tsbeam_js:new_object_with_proto(Proto),
-                Ret = CtorFun(Instance, ArgsList),
-                case tsbeam_js:is_object_like(Ret) of
-                    true -> Ret;
-                    false -> Instance
-                end
-            after
-                restore_new_target(PrevNT)
-            end;
-        [{Ref, Entry}] ->
-            PrevNT = put(tsbeam_new_target, CtorVal),
-            try
-                Proto = get_ctor_proto(CtorVal),
-                Instance = tsbeam_js:new_object_with_proto(Proto),
-                Ret = invoke_sync(Entry, Instance, ArgsList),
-                case tsbeam_js:is_object_like(Ret) of
-                    true -> Ret;
-                    false -> Instance
-                end
-            after
-                restore_new_target(PrevNT)
-            end;
-        [] ->
-            throw_js(make_error(<<"TypeError">>, <<"Constructor not found">>))
+construct({ts_fn, Ref} = CtorVal, ArgsList, NewTarget) when is_list(ArgsList) ->
+    case is_constructor(NewTarget) of
+        false ->
+            throw_js(make_error(<<"TypeError">>, <<"newTarget is not a constructor">>));
+        true ->
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, #{kind := Kind, name := Name}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+                    Label = case Name of <<>> -> <<"Value">>; _ -> Name end,
+                    throw_js(make_error(<<"TypeError">>, <<Label/binary, " is not a constructor">>));
+                [{Ref, #{call := {bound, TargetFn, _BoundThis, BoundArgs}}}] ->
+                    EffNT = case NewTarget =:= CtorVal of true -> TargetFn; false -> NewTarget end,
+                    construct(TargetFn, BoundArgs ++ ArgsList, EffNT);
+                [{Ref, #{call := {native_ctor, CtorFun}}}] ->
+                    PrevNT = put(tsbeam_new_target, NewTarget),
+                    try
+                        Proto = get_ctor_proto(NewTarget),
+                        Instance = tsbeam_js:new_object_with_proto(Proto),
+                        Ret = CtorFun(Instance, ArgsList),
+                        case tsbeam_js:is_object_like(Ret) of
+                            true ->
+                                case NewTarget =/= CtorVal of
+                                    true -> tsbeam_js:set_proto(Ret, Proto);
+                                    false -> ok
+                                end,
+                                Ret;
+                            false -> Instance
+                        end
+                    after
+                        restore_new_target(PrevNT)
+                    end;
+                [{Ref, Entry}] ->
+                    PrevNT = put(tsbeam_new_target, NewTarget),
+                    try
+                        Proto = get_ctor_proto(NewTarget),
+                        Instance = tsbeam_js:new_object_with_proto(Proto),
+                        Ret = invoke_sync(Entry, Instance, ArgsList),
+                        case tsbeam_js:is_object_like(Ret) of
+                            true -> Ret;
+                            false -> Instance
+                        end
+                    after
+                        restore_new_target(PrevNT)
+                    end;
+                [] ->
+                    throw_js(make_error(<<"TypeError">>, <<"Constructor not found">>))
+            end
     end;
-construct(Other, _ArgsList) ->
+construct(Other, _ArgsList, _NewTarget) ->
     TypeStr = tsbeam_js:typeof(Other),
     throw_js(make_error(<<"TypeError">>, <<TypeStr/binary, " is not a constructor">>)).
 

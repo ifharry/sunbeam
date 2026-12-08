@@ -2429,8 +2429,34 @@ install_proxy_reflect(GlobalObj) ->
         tsbeam_rt:apply_fn(arg(Args, 0), arg(Args, 1), arg(Args, 2))
     end),
     def_fn(Reflect, <<"construct">>, 2, fun(_, Args) ->
-        ArgsList = tsbeam_js:array_to_list(arg(Args, 1)),
-        tsbeam_rt:construct(arg(Args, 0), ArgsList)
+        Target = arg(Args, 0),
+        case tsbeam_rt:is_constructor(Target) of
+            false ->
+                tsbeam_rt:throw_js(new_error(<<"TypeError">>, <<"Target is not a constructor">>));
+            true ->
+                NewTarget = case length(Args) >= 3 of
+                    true -> arg(Args, 2);
+                    false -> Target
+                end,
+                case tsbeam_rt:is_constructor(NewTarget) of
+                    false ->
+                        tsbeam_rt:throw_js(new_error(<<"TypeError">>, <<"newTarget is not a constructor">>));
+                    true ->
+                        ArgsArg = arg(Args, 1),
+                        ArgsList = case ArgsArg of
+                            {ts_arr, _} -> tsbeam_js:array_to_list(ArgsArg);
+                            _ ->
+                                case tsbeam_js:is_object_like(ArgsArg) of
+                                    true ->
+                                        Len = tsbeam_js:to_uint32(tsbeam_js:get_prop(ArgsArg, <<"length">>)),
+                                        [tsbeam_js:get_prop(ArgsArg, I) || I <- lists:seq(0, Len - 1)];
+                                    false ->
+                                        tsbeam_rt:throw_js(new_error(<<"TypeError">>, <<"CreateListFromArrayLike called on non-object">>))
+                                end
+                        end,
+                        tsbeam_rt:construct(Target, ArgsList, NewTarget)
+                end
+        end
     end),
     def_fn(Reflect, <<"ownKeys">>, 1, fun(_, Args) ->
         tsbeam_js:new_array(tsbeam_js:own_keys(arg(Args, 0)))
