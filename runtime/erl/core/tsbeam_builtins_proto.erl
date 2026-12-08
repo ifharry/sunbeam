@@ -1233,7 +1233,11 @@ install_string(GlobalObj, StrProto) ->
         utf16_slice(S, Start, min(Len, Start + Count))
     end),
     def_fn(StrProto, <<"concat">>, 1, fun(This, Args) ->
-        iolist_to_binary([tsbeam_js:to_string(This) | [tsbeam_js:to_string(A) || A <- Args]])
+        lists:foldl(
+            fun(A, Acc) -> tsbeam_js:concat_wtf8(Acc, tsbeam_js:to_string(A)) end,
+            tsbeam_js:to_string(This),
+            Args
+        )
     end),
     def_fn(StrProto, <<"toLowerCase">>, 0, fun(This, _) ->
         string:lowercase(tsbeam_js:to_string(This))

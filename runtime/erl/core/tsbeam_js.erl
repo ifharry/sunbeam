@@ -109,6 +109,7 @@
     is_object_like/1,
     format_number/1,
     parse_number_str/1,
+    concat_wtf8/2,
     concat_template/1,
     tagged_template/5
 ]).
@@ -1487,7 +1488,7 @@ add(A, B) ->
     PB = to_primitive(B, default),
     case is_binary(PA) orelse is_binary(PB) orelse is_otp_atom(PA) orelse is_otp_atom(PB) of
         true ->
-            <<(to_string(PA))/binary, (to_string(PB))/binary>>;
+            concat_wtf8(to_string(PA), to_string(PB));
         false ->
             case {PA, PB} of
                 {{ts_bigint, X}, {ts_bigint, Y}} -> {ts_bigint, X + Y};
@@ -2054,8 +2055,25 @@ ordinary_to_primitive(Obj, [Method | Rest]) ->
             ordinary_to_primitive(Obj, Rest)
     end.
 
+%% Concatenate two WTF-8/UTF-8 JS strings, merging a trailing high surrogate
+%% (ED A0..AF 80..BF) + leading low surrogate (ED B0..BF 80..BF) into 4-byte UTF-8.
+concat_wtf8(A, <<16#ED, C2, C3, Post/binary>> = B) when
+    C2 >= 16#B0, C2 =< 16#BF, C3 >= 16#80, C3 =< 16#BF, byte_size(A) >= 3 ->
+    PreLen = byte_size(A) - 3,
+    case A of
+        <<Pre:PreLen/binary, 16#ED, B2, B3>> when B2 >= 16#A0, B2 =< 16#AF, B3 >= 16#80, B3 =< 16#BF ->
+            Hi = 16#D800 + ((B2 - 16#A0) bsl 6) + (B3 - 16#80),
+            Lo = 16#DC00 + ((C2 - 16#B0) bsl 6) + (C3 - 16#80),
+            CP = 16#10000 + ((Hi - 16#D800) bsl 10) + (Lo - 16#DC00),
+            <<Pre/binary, CP/utf8, Post/binary>>;
+        _ ->
+            <<A/binary, B/binary>>
+    end;
+concat_wtf8(A, B) ->
+    <<A/binary, B/binary>>.
+
 concat_template(Parts) when is_list(Parts) ->
-    iolist_to_binary([to_string(P) || P <- Parts]).
+    lists:foldl(fun(P, Acc) -> concat_wtf8(Acc, to_string(P)) end, <<>>, Parts).
 
 tagged_template(TagFn, ThisVal, Cooked, Raw, Exprs) ->
     CookedArr = new_array(Cooked),

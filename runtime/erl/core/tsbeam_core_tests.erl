@@ -692,12 +692,16 @@ express_js_semantics_test() ->
     M = tsbeam_rt:call_method(ReNamed, <<"exec">>, [<<"/items/42">>]),
     ?assertEqual(<<"42">>, tsbeam_js:get_prop(tsbeam_js:get_prop(M, <<"groups">>), <<"id">>)),
 
-    %% WTF-8 lone surrogates in String.fromCharCode + charCodeAt + length
+    %% WTF-8 lone surrogates in String.fromCharCode + charCodeAt + length + surrogate-pair concat merge
     StrCtor = tsbeam_rt:get_global(<<"String">>),
     LoneSurr = tsbeam_rt:call_method(StrCtor, <<"fromCharCode">>, [16#D801]),
     ?assertEqual(<<16#ED, 16#A0, 16#81>>, LoneSurr),
     ?assertEqual(1, tsbeam_js:get_prop(LoneSurr, <<"length">>)),
     ?assertEqual(16#D801, tsbeam_rt:call_method(LoneSurr, <<"charCodeAt">>, [0])),
+    HiSurr = tsbeam_rt:call_method(StrCtor, <<"fromCharCode">>, [16#D83D]),
+    LoSurr = tsbeam_rt:call_method(StrCtor, <<"fromCharCode">>, [16#DC4D]),
+    ?assertEqual(<<16#1F44D/utf8>>, tsbeam_js:add(HiSurr, LoSurr)),
+    ?assertEqual(<<16#1F44D/utf8>>, tsbeam_js:concat_template([HiSurr, LoSurr])),
 
     %% Boxed primitives preserve internal primitive_value & prototypes
     BoolCtor = tsbeam_rt:get_global(<<"Boolean">>),
