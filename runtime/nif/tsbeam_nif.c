@@ -42,7 +42,7 @@
 #define FS_DIRTY_WRITE_THRESHOLD  (64 * 1024)
 #define CRYPTO_DIRTY_BYTES        (64 * 1024)
 #define PBKDF2_DIRTY_ITERS        1000
-#define ZLIB_DIRTY_BYTES          (128 * 1024)
+#define ZLIB_DIRTY_BYTES          (32 * 1024)
 
 /* =========================================================================
  * Optional libdeflate.so.0 SIMD DEFLATE/gzip/zlib accelerator (via dlopen)
