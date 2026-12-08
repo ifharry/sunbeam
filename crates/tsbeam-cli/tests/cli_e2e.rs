@@ -289,8 +289,7 @@ fn test_cli_shorthand_init_pkg_script_and_bundle() {
 
     let starter_src = std::fs::read_to_string(init_dir.join("src/index.ts")).unwrap();
     assert!(starter_src.contains("from \"tsbeam\""));
-    assert!(!starter_src.contains("otp:interop"));
-    assert!(!starter_src.contains("tsbeam_gen_server"));
+    assert!(!starter_src.contains("otp:"));
 
     // Verify `tsbeam check` AND direct execution succeed on the scaffolded project
     let check_init = Command::new(tsbeam_bin())
