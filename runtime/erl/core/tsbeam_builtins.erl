@@ -203,15 +203,24 @@ handle_pmgr({add_waiter, Ref, Pid, WTag}) ->
     case tsbeam_js:get_heap(Ref) of
         #{state := pending, reactions := Reactions} = Entry ->
             tsbeam_js:put_heap(Ref, Entry#{reactions => [{waiter, Pid, WTag} | Reactions], handled => true}),
+            tsbeam_event_loop:async_parked(Pid),
             pending;
         #{state := State, value := Val} = Entry ->
             tsbeam_js:put_heap(Ref, Entry#{handled => true}),
-            {settled, State, Val};
+            tsbeam_event_loop:async_yield_microtask(Pid, fun() ->
+                Pid ! {tsbeam_promise_settled, WTag, State, Val}
+            end),
+            pending;
         _ ->
-            {settled, rejected, new_error(<<"Error">>, <<"Invalid promise">>)}
+            Err = new_error(<<"Error">>, <<"Invalid promise">>),
+            tsbeam_event_loop:async_yield_microtask(Pid, fun() ->
+                Pid ! {tsbeam_promise_settled, WTag, rejected, Err}
+            end),
+            pending
     end.
 
 trigger_reaction({waiter, Pid, WTag}, State, Val) ->
+    tsbeam_event_loop:async_resumed(Pid),
     Pid ! {tsbeam_promise_settled, WTag, State, Val},
     ok;
 trigger_reaction({then, OnFulfilled, OnRejected, ChildPromise}, State, Val) ->
@@ -305,26 +314,12 @@ promise_then({ts_promise, Ref}, OnFulfilled, OnRejected) ->
 promise_await({ts_promise, Ref}) ->
     WTag = make_ref(),
     Self = self(),
-    case promise_mgr_call({add_waiter, Ref, Self, WTag}) of
-        {settled, fulfilled, Val} ->
-            %% Yield one microtask tick so JS await microtask ordering holds
-            tsbeam_event_loop:async_parked(Self),
-            tsbeam_event_loop:queue_microtask(fun() -> Self ! {tsbeam_resume, WTag} end),
-            receive {tsbeam_resume, WTag} -> tsbeam_event_loop:async_resumed(Self), Val end;
-        {settled, rejected, Reason} ->
-            tsbeam_event_loop:async_parked(Self),
-            tsbeam_event_loop:queue_microtask(fun() -> Self ! {tsbeam_resume, WTag} end),
-            receive {tsbeam_resume, WTag} -> tsbeam_event_loop:async_resumed(Self), tsbeam_rt:throw_js(Reason) end;
-        pending ->
-            tsbeam_event_loop:async_parked(Self),
-            receive
-                {tsbeam_promise_settled, WTag, fulfilled, Val} ->
-                    tsbeam_event_loop:async_resumed(Self),
-                    Val;
-                {tsbeam_promise_settled, WTag, rejected, Reason} ->
-                    tsbeam_event_loop:async_resumed(Self),
-                    tsbeam_rt:throw_js(Reason)
-            end
+    pending = promise_mgr_call({add_waiter, Ref, Self, WTag}),
+    receive
+        {tsbeam_promise_settled, WTag, fulfilled, Val} ->
+            Val;
+        {tsbeam_promise_settled, WTag, rejected, Reason} ->
+            tsbeam_rt:throw_js(Reason)
     end.
 
 install_promise(GlobalObj) ->

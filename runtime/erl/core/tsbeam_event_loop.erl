@@ -23,6 +23,7 @@
     async_started/1,
     async_parked/1,
     async_resumed/1,
+    async_yield_microtask/2,
     async_finished/1,
     drain/0,
     drain_microtasks/0,
@@ -105,15 +106,15 @@ unref_timer(_) ->
 
 queue_microtask(Fun) when is_function(Fun, 0) ->
     ensure_started(),
-    gen_server:cast(?MODULE, {queue_microtask, Fun}).
+    gen_server:call(?MODULE, {queue_microtask, Fun}).
 
 next_tick(Fun) when is_function(Fun, 0) ->
     ensure_started(),
-    gen_server:cast(?MODULE, {next_tick, Fun}).
+    gen_server:call(?MODULE, {next_tick, Fun}).
 
 post_callback(Fun) when is_function(Fun, 0) ->
     ensure_started(),
-    gen_server:cast(?MODULE, {post_callback, Fun}).
+    gen_server:call(?MODULE, {post_callback, Fun}).
 
 add_ref(HandleId) ->
     ensure_started(),
@@ -129,15 +130,19 @@ async_started(Pid) when is_pid(Pid) ->
 
 async_parked(Pid) when is_pid(Pid) ->
     ensure_started(),
-    gen_server:cast(?MODULE, {async_parked, Pid}).
+    gen_server:call(?MODULE, {async_parked, Pid}).
 
 async_resumed(Pid) when is_pid(Pid) ->
     ensure_started(),
-    gen_server:cast(?MODULE, {async_resumed, Pid}).
+    gen_server:call(?MODULE, {async_resumed, Pid}).
+
+async_yield_microtask(Pid, WakeFun) when is_pid(Pid), is_function(WakeFun, 0) ->
+    ensure_started(),
+    gen_server:call(?MODULE, {async_yield_microtask, Pid, WakeFun}).
 
 async_finished(Pid) when is_pid(Pid) ->
     ensure_started(),
-    gen_server:cast(?MODULE, {async_finished, Pid}).
+    gen_server:call(?MODULE, {async_finished, Pid}).
 
 has_active_handles() ->
     ensure_started(),
@@ -259,6 +264,9 @@ handle_call(pop_microtask, _From, State = #state{next_ticks = NT, microtasks = M
             {reply, {ok, Fun}, State#state{next_ticks = NT1}};
         {empty, _} ->
             case queue:out(MT) of
+                {{value, {async_wake, Pid, WakeFun}}, MT1} ->
+                    State1 = resume_async_pid(Pid, State#state{microtasks = MT1}),
+                    {reply, {ok, WakeFun}, State1};
                 {{value, Fun}, MT1} ->
                     {reply, {ok, Fun}, State#state{microtasks = MT1}};
                 {empty, _} ->
@@ -289,44 +297,47 @@ handle_call({next_action, WaiterPid}, _From, State = #state{
             end
     end;
 
-handle_call(_Req, _From, State) ->
-    {reply, {error, unknown_call}, State}.
+handle_call({queue_microtask, Fun}, _From, State = #state{microtasks = MT}) ->
+    {reply, ok, wake_waiter(State#state{microtasks = queue:in(Fun, MT)})};
 
-handle_cast({queue_microtask, Fun}, State = #state{microtasks = MT}) ->
-    {noreply, wake_waiter(State#state{microtasks = queue:in(Fun, MT)})};
+handle_call({next_tick, Fun}, _From, State = #state{next_ticks = NT}) ->
+    {reply, ok, wake_waiter(State#state{next_ticks = queue:in(Fun, NT)})};
 
-handle_cast({next_tick, Fun}, State = #state{next_ticks = NT}) ->
-    {noreply, wake_waiter(State#state{next_ticks = queue:in(Fun, NT)})};
+handle_call({post_callback, Fun}, _From, State = #state{callbacks = CB}) ->
+    {reply, ok, wake_waiter(State#state{callbacks = queue:in(Fun, CB)})};
 
-handle_cast({post_callback, Fun}, State = #state{callbacks = CB}) ->
-    {noreply, wake_waiter(State#state{callbacks = queue:in(Fun, CB)})};
-
-handle_cast({async_parked, Pid}, State = #state{running_async = Running, parked_async = Parked}) ->
+handle_call({async_parked, Pid}, _From, State = #state{running_async = Running, parked_async = Parked}) ->
     State1 = case maps:take(Pid, Running) of
         {MRef, Running1} ->
             State#state{running_async = Running1, parked_async = Parked#{Pid => MRef}};
         error ->
             State
     end,
-    {noreply, wake_waiter(State1)};
+    {reply, ok, wake_waiter(State1)};
 
-handle_cast({async_resumed, Pid}, State = #state{running_async = Running, parked_async = Parked}) ->
-    State1 = case maps:take(Pid, Parked) of
-        {MRef, Parked1} ->
-            State#state{running_async = Running#{Pid => MRef}, parked_async = Parked1};
+handle_call({async_resumed, Pid}, _From, State) ->
+    {reply, ok, wake_waiter(resume_async_pid(Pid, State))};
+
+handle_call({async_yield_microtask, Pid, WakeFun}, _From, State = #state{
+    running_async = Running,
+    parked_async = Parked,
+    microtasks = MT
+}) ->
+    State1 = case maps:take(Pid, Running) of
+        {MRef, Running1} ->
+            State#state{running_async = Running1, parked_async = Parked#{Pid => MRef}};
         error ->
-            case maps:is_key(Pid, Running) of
-                true -> State;
-                false ->
-                    MRef = erlang:monitor(process, Pid),
-                    State#state{running_async = Running#{Pid => MRef}}
-            end
+            State
     end,
-    {noreply, wake_waiter(State1)};
+    MT1 = queue:in({async_wake, Pid, WakeFun}, MT),
+    {reply, ok, wake_waiter(State1#state{microtasks = MT1})};
 
-handle_cast({async_finished, Pid}, State = #state{running_async = Running, parked_async = Parked}) ->
+handle_call({async_finished, Pid}, _From, State = #state{running_async = Running, parked_async = Parked}) ->
     State1 = remove_async_pid(Pid, Running, Parked, State),
-    {noreply, wake_waiter(State1)};
+    {reply, ok, wake_waiter(State1)};
+
+handle_call(_Req, _From, State) ->
+    {reply, {error, unknown_call}, State}.
 
 handle_cast(_Msg, State) ->
     {noreply, State}.
@@ -385,6 +396,24 @@ wake_waiter(State = #state{waiter = undefined}) ->
 wake_waiter(State = #state{waiter = Pid}) ->
     Pid ! tsbeam_loop_wake,
     State#state{waiter = undefined}.
+
+resume_async_pid(Pid, State = #state{running_async = Running, parked_async = Parked}) ->
+    case maps:take(Pid, Parked) of
+        {MRef, Parked1} ->
+            State#state{running_async = Running#{Pid => MRef}, parked_async = Parked1};
+        error ->
+            case maps:is_key(Pid, Running) of
+                true -> State;
+                false ->
+                    case is_process_alive(Pid) of
+                        true ->
+                            MRef = erlang:monitor(process, Pid),
+                            State#state{running_async = Running#{Pid => MRef}};
+                        false ->
+                            State
+                    end
+            end
+    end.
 
 remove_async_pid(Pid, Running, Parked, State) ->
     {Running1, MRef1} = case maps:take(Pid, Running) of

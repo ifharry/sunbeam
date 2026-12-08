@@ -896,13 +896,11 @@ await(Val) ->
 await_microtask_tick(Val) ->
     Self = self(),
     Tag = make_ref(),
-    tsbeam_event_loop:async_parked(Self),
-    tsbeam_event_loop:queue_microtask(fun() ->
+    tsbeam_event_loop:async_yield_microtask(Self, fun() ->
         Self ! {tsbeam_tick, Tag}
     end),
     receive
         {tsbeam_tick, Tag} ->
-            tsbeam_event_loop:async_resumed(Self),
             Val
     end.
 
