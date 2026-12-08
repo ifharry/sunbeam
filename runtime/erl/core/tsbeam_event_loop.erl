@@ -1,6 +1,12 @@
 %%%-------------------------------------------------------------------
-%%% @doc Event loop, microtasks, nextTick, timers, and active handle
-%%% refcounting for tsbeam on Erlang/OTP 29.
+%%% @doc Lock-free 16-core event loop, microtasks, nextTick, timers,
+%%% and active handle refcounting for tsbeam on Erlang/OTP 29.
+%%%
+%%% Hot paths (queue_microtask, next_tick, post_callback, set_immediate,
+%%% add_ref, remove_ref, async_started/parked/resumed/finished,
+%%% drain_microtasks) operate directly on lock-free atomics + public
+%%% ETS tables ({write_concurrency, auto}, {decentralized_counters, true})
+%%% with zero gen_server serialization!
 %%%-------------------------------------------------------------------
 -module(tsbeam_event_loop).
 -behaviour(gen_server).
@@ -41,17 +47,14 @@
     code_change/3
 ]).
 
+-define(IDX_REFS, 1).
+-define(IDX_ASYNC, 2).
+-define(IDX_TIMERS, 3).
+-define(IDX_PENDING, 4).
+-define(PT_ATOMICS, tsbeam_el_atomics).
+
 -record(state, {
-    next_timer_id = 1 :: pos_integer(),
-    timers = #{} :: #{pos_integer() => map()},
-    cancelled_timers = #{} :: #{pos_integer() => true},
-    next_ticks = queue:new() :: queue:queue(),
-    microtasks = queue:new() :: queue:queue(),
-    callbacks = queue:new() :: queue:queue(),
-    handles = #{} :: #{term() => true},
-    running_async = #{} :: #{pid() => reference()},
-    parked_async = #{} :: #{pid() => reference()},
-    waiter = undefined :: undefined | pid()
+    timers = #{} :: #{pos_integer() => map()}
 }).
 
 %%====================================================================
@@ -59,17 +62,23 @@
 %%====================================================================
 
 ensure_started() ->
-    case whereis(?MODULE) of
+    case persistent_term:get(?PT_ATOMICS, undefined) of
         undefined ->
-            case gen_server:start({local, ?MODULE}, ?MODULE, [], []) of
-                {ok, _Pid} -> ok;
-                {error, {already_started, _Pid}} -> ok
-            end;
-        _Pid ->
-            ok
+            start_server();
+        _ ->
+            case whereis(?MODULE) of
+                undefined -> start_server();
+                _ -> ok
+            end
     end.
 
-%% Reset timers/queues/handles (useful between EUnit tests).
+start_server() ->
+    case gen_server:start({local, ?MODULE}, ?MODULE, [], []) of
+        {ok, _Pid} -> ok;
+        {error, {already_started, _Pid}} -> ok
+    end.
+
+%% Reset timers/queues/handles (primarily between EUnit tests).
 reset() ->
     ensure_started(),
     gen_server:call(?MODULE, reset).
@@ -77,160 +86,299 @@ reset() ->
 set_timeout(Fun, Ms) when is_function(Fun, 0) ->
     ensure_started(),
     Delay = normalize_delay(Ms),
-    gen_server:call(?MODULE, {set_timer, timeout, wrap_als(Fun), Delay}).
+    Id = erlang:unique_integer([positive]),
+    gen_server:call(?MODULE, {set_timer, Id, timeout, wrap_als(Fun), Delay}).
 
 set_interval(Fun, Ms) when is_function(Fun, 0) ->
     ensure_started(),
     Delay = max(1, normalize_delay(Ms)),
-    gen_server:call(?MODULE, {set_timer, interval, wrap_als(Fun), Delay}).
+    Id = erlang:unique_integer([positive]),
+    gen_server:call(?MODULE, {set_timer, Id, interval, wrap_als(Fun), Delay}).
 
+%% Lock-free setImmediate — zero gen_server round-trip!
 set_immediate(Fun) when is_function(Fun, 0) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {set_timer, immediate, wrap_als(Fun), 0}).
+    A = get_atomics(),
+    Id = erlang:unique_integer([positive]),
+    Seq = erlang:unique_integer([monotonic, positive]),
+    ets:insert(tsbeam_el_callbacks, {Seq, {timer_cb, Id, wrap_als(Fun)}}),
+    atomics:add(A, ?IDX_PENDING, 1),
+    wake_waiter(),
+    Id.
 
 clear_timer(TimerId) when is_integer(TimerId) ->
     ensure_started(),
-    gen_server:call(?MODULE, {clear_timer, TimerId});
+    ets:insert(tsbeam_el_cancelled, {TimerId, true}),
+    case ets:member(tsbeam_el_active_timers, TimerId) of
+        true ->
+            gen_server:call(?MODULE, {clear_timer, TimerId});
+        false ->
+            ok
+    end;
 clear_timer(_) ->
     ok.
 
 ref_timer(TimerId) when is_integer(TimerId) ->
     ensure_started(),
-    gen_server:call(?MODULE, {set_timer_ref, TimerId, true});
+    case ets:member(tsbeam_el_active_timers, TimerId) of
+        true -> gen_server:call(?MODULE, {set_timer_ref, TimerId, true});
+        false -> ok
+    end;
 ref_timer(_) ->
     ok.
 
 unref_timer(TimerId) when is_integer(TimerId) ->
     ensure_started(),
-    gen_server:call(?MODULE, {set_timer_ref, TimerId, false});
+    case ets:member(tsbeam_el_active_timers, TimerId) of
+        true -> gen_server:call(?MODULE, {set_timer_ref, TimerId, false});
+        false -> ok
+    end;
 unref_timer(_) ->
     ok.
 
+%% Lock-free microtask / nextTick / callback enqueueing!
 queue_microtask(Fun) when is_function(Fun, 0) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {queue_microtask, wrap_als(Fun)}).
+    A = get_atomics(),
+    Seq = erlang:unique_integer([monotonic, positive]),
+    ets:insert(tsbeam_el_microtasks, {Seq, wrap_als(Fun)}),
+    atomics:add(A, ?IDX_PENDING, 1),
+    wake_waiter(),
+    ok.
 
 next_tick(Fun) when is_function(Fun, 0) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {next_tick, wrap_als(Fun)}).
+    A = get_atomics(),
+    Seq = erlang:unique_integer([monotonic, positive]),
+    ets:insert(tsbeam_el_next_ticks, {Seq, wrap_als(Fun)}),
+    atomics:add(A, ?IDX_PENDING, 1),
+    wake_waiter(),
+    ok.
 
 post_callback(Fun) when is_function(Fun, 0) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {post_callback, wrap_als(Fun)}).
+    A = get_atomics(),
+    Seq = erlang:unique_integer([monotonic, positive]),
+    ets:insert(tsbeam_el_callbacks, {Seq, wrap_als(Fun)}),
+    atomics:add(A, ?IDX_PENDING, 1),
+    wake_waiter(),
+    ok.
 
+%% Lock-free idempotent active handle refcounting!
 add_ref(HandleId) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {add_ref, HandleId}).
+    A = get_atomics(),
+    case ets:insert_new(tsbeam_el_refs, {HandleId, true}) of
+        true ->
+            atomics:add(A, ?IDX_REFS, 1),
+            ok;
+        false ->
+            ok
+    end.
 
 remove_ref(HandleId) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {remove_ref, HandleId}).
+    A = get_atomics(),
+    case ets:take(tsbeam_el_refs, HandleId) of
+        [{HandleId, true}] ->
+            case atomics:sub_get(A, ?IDX_REFS, 1) of
+                0 -> wake_waiter();
+                _ -> ok
+            end;
+        [] ->
+            ok
+    end.
 
+%% Lock-free atomic CAS async process lifecycle tracking!
 async_started(Pid) when is_pid(Pid) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {async_started, Pid}).
+    A = get_atomics(),
+    case ets:insert_new(tsbeam_el_async, {Pid, running}) of
+        true ->
+            atomics:add(A, ?IDX_ASYNC, 1),
+            ok;
+        false ->
+            ok
+    end.
 
 async_parked(Pid) when is_pid(Pid) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {async_parked, Pid}).
+    A = get_atomics(),
+    case ets:select_replace(tsbeam_el_async, [{{Pid, running}, [], [{{Pid, parked}}]}]) of
+        1 ->
+            case atomics:sub_get(A, ?IDX_ASYNC, 1) of
+                0 -> wake_waiter();
+                _ -> ok
+            end;
+        0 ->
+            ok
+    end.
 
 async_resumed(Pid) when is_pid(Pid) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {async_resumed, Pid}).
+    A = get_atomics(),
+    case ets:select_replace(tsbeam_el_async, [{{Pid, parked}, [], [{{Pid, running}}]}]) of
+        1 ->
+            atomics:add(A, ?IDX_ASYNC, 1),
+            wake_waiter(),
+            ok;
+        0 ->
+            ok
+    end.
 
+%% Atomically enqueue wake microtask BEFORE parking Pid so pending+running never dips to 0!
 async_yield_microtask(Pid, WakeFun) when is_pid(Pid), is_function(WakeFun, 0) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {async_yield_microtask, Pid, WakeFun}).
+    A = get_atomics(),
+    Seq = erlang:unique_integer([monotonic, positive]),
+    ets:insert(tsbeam_el_microtasks, {Seq, {async_wake, Pid, WakeFun}}),
+    atomics:add(A, ?IDX_PENDING, 1),
+    async_parked(Pid),
+    wake_waiter(),
+    ok.
 
 async_finished(Pid) when is_pid(Pid) ->
-    ensure_started(),
-    gen_server:call(?MODULE, {async_finished, Pid}).
+    A = get_atomics(),
+    case ets:take(tsbeam_el_async, Pid) of
+        [{Pid, running}] ->
+            case atomics:sub_get(A, ?IDX_ASYNC, 1) of
+                0 -> wake_waiter();
+                _ -> ok
+            end;
+        _ ->
+            ok
+    end.
 
 has_active_handles() ->
-    ensure_started(),
-    gen_server:call(?MODULE, has_active_handles).
+    A = get_atomics(),
+    is_active_atomics(A).
 
+%% Lock-free tight microtask drain loop!
 drain_microtasks() ->
-    ensure_started(),
-    case gen_server:call(?MODULE, pop_microtask) of
+    A = get_atomics(),
+    drain_microtasks_loop(A).
+
+drain_microtasks_loop(A) ->
+    case pop_ordered(tsbeam_el_next_ticks) of
         {ok, Fun} ->
+            atomics:sub(A, ?IDX_PENDING, 1),
             Fun(),
-            drain_microtasks();
+            drain_microtasks_loop(A);
         empty ->
-            ok
+            case pop_ordered(tsbeam_el_microtasks) of
+                {ok, {async_wake, Pid, WakeFun}} ->
+                    %% Resume Pid BEFORE decrementing pending so active count never dips to 0!
+                    async_resumed(Pid),
+                    atomics:sub(A, ?IDX_PENDING, 1),
+                    WakeFun(),
+                    drain_microtasks_loop(A);
+                {ok, Fun} ->
+                    atomics:sub(A, ?IDX_PENDING, 1),
+                    Fun(),
+                    drain_microtasks_loop(A);
+                empty ->
+                    ok
+            end
     end.
 
 %% Drain microtasks, callbacks, timers, active async tasks, and active handles
 %% until nothing refed/pending remains.
 drain() ->
-    ensure_started(),
-    drain_loop().
+    A = get_atomics(),
+    drain_loop(A).
 
-drain_loop() ->
-    drain_microtasks(),
-    case gen_server:call(?MODULE, {next_action, self()}) of
-        {run_callback, Fun} ->
+drain_loop(A) ->
+    drain_microtasks_loop(A),
+    case pop_live_callback(A) of
+        {ok, Fun} ->
             Fun(),
-            drain_loop();
-        {wait} ->
-            receive
-                tsbeam_loop_wake ->
-                    drain_loop()
-            after 100 ->
-                drain_loop()
-            end;
-        done ->
-            ok
+            drain_loop(A);
+        empty ->
+            %% Register waiter BEFORE double-checking counters to avoid lost wakeups!
+            ets:insert(tsbeam_el_waiter, {waiter, self()}),
+            case has_pending_work(A) of
+                true ->
+                    ets:delete(tsbeam_el_waiter, waiter),
+                    drain_loop(A);
+                false ->
+                    case is_active_atomics(A) of
+                        true ->
+                            receive
+                                tsbeam_loop_wake ->
+                                    ets:delete(tsbeam_el_waiter, waiter),
+                                    drain_loop(A)
+                            after 50 ->
+                                ets:delete(tsbeam_el_waiter, waiter),
+                                drain_loop(A)
+                            end;
+                        false ->
+                            ets:delete(tsbeam_el_waiter, waiter),
+                            %% Final check in case work arrived right before delete
+                            case has_pending_work(A) orelse is_active_atomics(A) of
+                                true -> drain_loop(A);
+                                false -> ok
+                            end
+                    end
+            end
     end.
 
-%% Pump the event loop on the calling process (e.g., main process during
+%% Pump the event loop on the calling process (e.g. main process during
 %% top-level `await`) until `{tsbeam_promise_settled, WTag, State, Val}` arrives.
 drain_until_settled(WTag) ->
-    ensure_started(),
-    drain_until_loop(WTag).
+    A = get_atomics(),
+    drain_until_loop(WTag, A).
 
-drain_until_loop(WTag) ->
+drain_until_loop(WTag, A) ->
     receive
         {tsbeam_promise_settled, WTag, State, Val} ->
             {State, Val}
     after 0 ->
-        drain_microtasks(),
+        drain_microtasks_loop(A),
         receive
             {tsbeam_promise_settled, WTag, State, Val} ->
                 {State, Val}
         after 0 ->
-            case gen_server:call(?MODULE, {next_action, self()}) of
-                {run_callback, Fun} ->
+            case pop_live_callback(A) of
+                {ok, Fun} ->
                     Fun(),
-                    drain_until_loop(WTag);
-                {wait} ->
-                    receive
-                        {tsbeam_promise_settled, WTag, State, Val} ->
-                            {State, Val};
-                        tsbeam_loop_wake ->
-                            drain_until_loop(WTag)
-                    after 50 ->
-                        drain_until_loop(WTag)
-                    end;
-                done ->
-                    receive
-                        {tsbeam_promise_settled, WTag, State, Val} ->
-                            {State, Val};
-                        tsbeam_loop_wake ->
-                            drain_until_loop(WTag)
-                    after 50 ->
-                        drain_until_loop(WTag)
+                    drain_until_loop(WTag, A);
+                empty ->
+                    ets:insert(tsbeam_el_waiter, {waiter, self()}),
+                    case has_pending_work(A) of
+                        true ->
+                            ets:delete(tsbeam_el_waiter, waiter),
+                            drain_until_loop(WTag, A);
+                        false ->
+                            receive
+                                {tsbeam_promise_settled, WTag, State, Val} ->
+                                    ets:delete(tsbeam_el_waiter, waiter),
+                                    {State, Val};
+                                tsbeam_loop_wake ->
+                                    ets:delete(tsbeam_el_waiter, waiter),
+                                    drain_until_loop(WTag, A)
+                            after 25 ->
+                                ets:delete(tsbeam_el_waiter, waiter),
+                                drain_until_loop(WTag, A)
+                            end
                     end
             end
         end
     end.
 
 %%====================================================================
-%% gen_server callbacks
+%% gen_server callbacks (Timers & Table Ownership ONLY)
 %%====================================================================
 
 init([]) ->
+    SetOpts = [named_table, public, set, {read_concurrency, true}, {write_concurrency, auto}, {decentralized_counters, true}],
+    OrdOpts = [named_table, public, ordered_set, {read_concurrency, true}, {write_concurrency, auto}],
+    ensure_tab(tsbeam_el_next_ticks, OrdOpts),
+    ensure_tab(tsbeam_el_microtasks, OrdOpts),
+    ensure_tab(tsbeam_el_callbacks, OrdOpts),
+    ensure_tab(tsbeam_el_refs, SetOpts),
+    ensure_tab(tsbeam_el_async, SetOpts),
+    ensure_tab(tsbeam_el_cancelled, SetOpts),
+    ensure_tab(tsbeam_el_active_timers, SetOpts),
+    ensure_tab(tsbeam_el_waiter, SetOpts),
+    A = atomics:new(4, [{signed, true}]),
+    persistent_term:put(?PT_ATOMICS, A),
     {ok, #state{}}.
+
+ensure_tab(Name, Opts) ->
+    case ets:info(Name) of
+        undefined -> ets:new(Name, Opts);
+        _ -> Name
+    end.
 
 handle_call(reset, _From, State) ->
     maps:foreach(
@@ -242,16 +390,23 @@ handle_call(reset, _From, State) ->
         end,
         State#state.timers
     ),
+    ets:delete_all_objects(tsbeam_el_next_ticks),
+    ets:delete_all_objects(tsbeam_el_microtasks),
+    ets:delete_all_objects(tsbeam_el_callbacks),
+    ets:delete_all_objects(tsbeam_el_refs),
+    ets:delete_all_objects(tsbeam_el_async),
+    ets:delete_all_objects(tsbeam_el_cancelled),
+    ets:delete_all_objects(tsbeam_el_active_timers),
+    ets:delete_all_objects(tsbeam_el_waiter),
+    A = persistent_term:get(?PT_ATOMICS),
+    atomics:put(A, ?IDX_REFS, 0),
+    atomics:put(A, ?IDX_ASYNC, 0),
+    atomics:put(A, ?IDX_TIMERS, 0),
+    atomics:put(A, ?IDX_PENDING, 0),
     {reply, ok, #state{}};
 
-handle_call({set_timer, Kind, Fun, Delay}, _From, State = #state{next_timer_id = Id, timers = Timers}) ->
-    TRef = case Kind of
-        immediate ->
-            self() ! {timer_fired, Id},
-            undefined;
-        _ ->
-            erlang:send_after(Delay, self(), {timer_fired, Id})
-    end,
+handle_call({set_timer, Id, Kind, Fun, Delay}, _From, State = #state{timers = Timers}) ->
+    TRef = erlang:send_after(Delay, self(), {timer_fired, Id}),
     Entry = #{
         id => Id,
         kind => Kind,
@@ -260,129 +415,53 @@ handle_call({set_timer, Kind, Fun, Delay}, _From, State = #state{next_timer_id =
         tref => TRef,
         refed => true
     },
-    State1 = State#state{
-        next_timer_id = Id + 1,
-        timers = Timers#{Id => Entry}
-    },
-    {reply, Id, wake_waiter(State1)};
+    ets:insert(tsbeam_el_active_timers, {Id, true}),
+    A = persistent_term:get(?PT_ATOMICS),
+    atomics:add(A, ?IDX_TIMERS, 1),
+    {reply, Id, State#state{timers = Timers#{Id => Entry}}};
 
-handle_call({clear_timer, TimerId}, _From, State = #state{timers = Timers, cancelled_timers = Cancelled}) ->
+handle_call({clear_timer, TimerId}, _From, State = #state{timers = Timers}) ->
+    ets:delete(tsbeam_el_active_timers, TimerId),
     State1 = case maps:take(TimerId, Timers) of
-        {#{tref := TRef}, Rest} ->
+        {#{tref := TRef, refed := Refed}, Rest} ->
             case TRef of
                 undefined -> ok;
                 _ -> erlang:cancel_timer(TRef)
             end,
-            State#state{timers = Rest, cancelled_timers = Cancelled#{TimerId => true}};
+            case Refed of
+                true ->
+                    A = persistent_term:get(?PT_ATOMICS),
+                    case atomics:sub_get(A, ?IDX_TIMERS, 1) of
+                        0 -> wake_waiter();
+                        _ -> ok
+                    end;
+                false -> ok
+            end,
+            State#state{timers = Rest};
         error ->
-            %% Timer may already have fired into the `callbacks` queue (e.g. setImmediate);
-            %% record it as cancelled so it is skipped when popped!
-            State#state{cancelled_timers = Cancelled#{TimerId => true}}
+            State
     end,
-    {reply, ok, wake_waiter(State1)};
+    {reply, ok, State1};
 
 handle_call({set_timer_ref, TimerId, Refed}, _From, State = #state{timers = Timers}) ->
     State1 = case maps:find(TimerId, Timers) of
+        {ok, #{refed := Refed}} ->
+            State;
         {ok, Entry} ->
+            A = persistent_term:get(?PT_ATOMICS),
+            case Refed of
+                true -> atomics:add(A, ?IDX_TIMERS, 1);
+                false ->
+                    case atomics:sub_get(A, ?IDX_TIMERS, 1) of
+                        0 -> wake_waiter();
+                        _ -> ok
+                    end
+            end,
             State#state{timers = Timers#{TimerId => Entry#{refed => Refed}}};
         error ->
             State
     end,
-    {reply, ok, wake_waiter(State1)};
-
-handle_call({add_ref, HandleId}, _From, State = #state{handles = Handles}) ->
-    {reply, ok, State#state{handles = Handles#{HandleId => true}}};
-
-handle_call({remove_ref, HandleId}, _From, State = #state{handles = Handles}) ->
-    State1 = State#state{handles = maps:remove(HandleId, Handles)},
-    {reply, ok, wake_waiter(State1)};
-
-handle_call({async_started, Pid}, _From, State = #state{running_async = Running}) ->
-    MRef = erlang:monitor(process, Pid),
-    {reply, ok, State#state{running_async = Running#{Pid => MRef}}};
-
-handle_call(has_active_handles, _From, State) ->
-    {reply, is_active(State), State};
-
-handle_call(pop_microtask, _From, State = #state{next_ticks = NT, microtasks = MT}) ->
-    case queue:out(NT) of
-        {{value, Fun}, NT1} ->
-            {reply, {ok, Fun}, State#state{next_ticks = NT1}};
-        {empty, _} ->
-            case queue:out(MT) of
-                {{value, {async_wake, Pid, WakeFun}}, MT1} ->
-                    State1 = resume_async_pid(Pid, State#state{microtasks = MT1}),
-                    {reply, {ok, WakeFun}, State1};
-                {{value, Fun}, MT1} ->
-                    {reply, {ok, Fun}, State#state{microtasks = MT1}};
-                {empty, _} ->
-                    {reply, empty, State}
-            end
-    end;
-
-handle_call({next_action, WaiterPid}, _From, State = #state{
-    next_ticks = NT,
-    microtasks = MT,
-    callbacks = CB,
-    cancelled_timers = Cancelled
-}) ->
-    case queue:is_empty(NT) andalso queue:is_empty(MT) of
-        false ->
-            %% Microtask arrived right before next_action; wake immediately
-            {reply, {run_callback, fun() -> ok end}, State#state{waiter = undefined}};
-        true ->
-            case pop_live_callback(CB, Cancelled) of
-                {ok, Fun, CB1, Cancelled1} ->
-                    {reply, {run_callback, Fun}, State#state{callbacks = CB1, cancelled_timers = Cancelled1, waiter = undefined}};
-                {empty, CB1, Cancelled1} ->
-                    State1 = State#state{callbacks = CB1, cancelled_timers = Cancelled1},
-                    case is_active(State1) of
-                        true ->
-                            {reply, {wait}, State1#state{waiter = WaiterPid}};
-                        false ->
-                            {reply, done, State1#state{waiter = undefined}}
-                    end
-            end
-    end;
-
-handle_call({queue_microtask, Fun}, _From, State = #state{microtasks = MT}) ->
-    {reply, ok, wake_waiter(State#state{microtasks = queue:in(Fun, MT)})};
-
-handle_call({next_tick, Fun}, _From, State = #state{next_ticks = NT}) ->
-    {reply, ok, wake_waiter(State#state{next_ticks = queue:in(Fun, NT)})};
-
-handle_call({post_callback, Fun}, _From, State = #state{callbacks = CB}) ->
-    {reply, ok, wake_waiter(State#state{callbacks = queue:in(Fun, CB)})};
-
-handle_call({async_parked, Pid}, _From, State = #state{running_async = Running, parked_async = Parked}) ->
-    State1 = case maps:take(Pid, Running) of
-        {MRef, Running1} ->
-            State#state{running_async = Running1, parked_async = Parked#{Pid => MRef}};
-        error ->
-            State
-    end,
-    {reply, ok, wake_waiter(State1)};
-
-handle_call({async_resumed, Pid}, _From, State) ->
-    {reply, ok, wake_waiter(resume_async_pid(Pid, State))};
-
-handle_call({async_yield_microtask, Pid, WakeFun}, _From, State = #state{
-    running_async = Running,
-    parked_async = Parked,
-    microtasks = MT
-}) ->
-    State1 = case maps:take(Pid, Running) of
-        {MRef, Running1} ->
-            State#state{running_async = Running1, parked_async = Parked#{Pid => MRef}};
-        error ->
-            State
-    end,
-    MT1 = queue:in({async_wake, Pid, WakeFun}, MT),
-    {reply, ok, wake_waiter(State1#state{microtasks = MT1})};
-
-handle_call({async_finished, Pid}, _From, State = #state{running_async = Running, parked_async = Parked}) ->
-    State1 = remove_async_pid(Pid, Running, Parked, State),
-    {reply, ok, wake_waiter(State1)};
+    {reply, ok, State1};
 
 handle_call(_Req, _From, State) ->
     {reply, {error, unknown_call}, State}.
@@ -390,25 +469,33 @@ handle_call(_Req, _From, State) ->
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
-handle_info({timer_fired, TimerId}, State = #state{timers = Timers, callbacks = CB}) ->
+handle_info({timer_fired, TimerId}, State = #state{timers = Timers}) ->
     case maps:find(TimerId, Timers) of
         {ok, Entry = #{kind := interval, cb := Fun, delay := Delay}} ->
             NewTRef = erlang:send_after(Delay, self(), {timer_fired, TimerId}),
             Timers1 = Timers#{TimerId => Entry#{tref => NewTRef}},
-            CB1 = queue:in({timer_cb, TimerId, Fun}, CB),
-            {noreply, wake_waiter(State#state{timers = Timers1, callbacks = CB1})};
-        {ok, #{cb := Fun}} ->
+            A = persistent_term:get(?PT_ATOMICS),
+            Seq = erlang:unique_integer([monotonic, positive]),
+            ets:insert(tsbeam_el_callbacks, {Seq, {timer_cb, TimerId, Fun}}),
+            atomics:add(A, ?IDX_PENDING, 1),
+            wake_waiter(),
+            {noreply, State#state{timers = Timers1}};
+        {ok, #{cb := Fun, refed := Refed}} ->
+            ets:delete(tsbeam_el_active_timers, TimerId),
             Timers1 = maps:remove(TimerId, Timers),
-            CB1 = queue:in({timer_cb, TimerId, Fun}, CB),
-            {noreply, wake_waiter(State#state{timers = Timers1, callbacks = CB1})};
+            A = persistent_term:get(?PT_ATOMICS),
+            Seq = erlang:unique_integer([monotonic, positive]),
+            ets:insert(tsbeam_el_callbacks, {Seq, {timer_cb, TimerId, Fun}}),
+            atomics:add(A, ?IDX_PENDING, 1),
+            case Refed of
+                true -> atomics:sub(A, ?IDX_TIMERS, 1);
+                false -> ok
+            end,
+            wake_waiter(),
+            {noreply, State#state{timers = Timers1}};
         error ->
-            %% Timer was cleared
             {noreply, State}
     end;
-
-handle_info({'DOWN', _MRef, process, Pid, _Reason}, State = #state{running_async = Running, parked_async = Parked}) ->
-    State1 = remove_async_pid(Pid, Running, Parked, State),
-    {noreply, wake_waiter(State1)};
 
 handle_info(_Info, State) ->
     {noreply, State}.
@@ -420,77 +507,69 @@ code_change(_OldVsn, State, _Extra) ->
     {ok, State}.
 
 %%====================================================================
-%% Internal helpers
+%% Internal Helpers
 %%====================================================================
+
+get_atomics() ->
+    case persistent_term:get(?PT_ATOMICS, undefined) of
+        undefined ->
+            ensure_started(),
+            persistent_term:get(?PT_ATOMICS);
+        A ->
+            A
+    end.
+
+is_active_atomics(A) ->
+    (atomics:get(A, ?IDX_REFS) > 0) orelse
+    (atomics:get(A, ?IDX_ASYNC) > 0) orelse
+    (atomics:get(A, ?IDX_TIMERS) > 0).
+
+has_pending_work(A) ->
+    atomics:get(A, ?IDX_PENDING) > 0.
+
+wake_waiter() ->
+    case ets:lookup(tsbeam_el_waiter, waiter) of
+        [{waiter, Pid}] ->
+            Pid ! tsbeam_loop_wake,
+            ok;
+        [] ->
+            ok
+    end.
+
+pop_ordered(Tab) ->
+    case ets:first(Tab) of
+        '$end_of_table' ->
+            empty;
+        Key ->
+            case ets:take(Tab, Key) of
+                [{Key, Val}] -> {ok, Val};
+                [] -> pop_ordered(Tab)
+            end
+    end.
+
+pop_live_callback(A) ->
+    case pop_ordered(tsbeam_el_callbacks) of
+        {ok, {timer_cb, TimerId, Fun}} ->
+            atomics:sub(A, ?IDX_PENDING, 1),
+            case ets:take(tsbeam_el_cancelled, TimerId) of
+                [{TimerId, true}] ->
+                    pop_live_callback(A);
+                [] ->
+                    {ok, Fun}
+            end;
+        {ok, Fun} ->
+            atomics:sub(A, ?IDX_PENDING, 1),
+            {ok, Fun};
+        empty ->
+            empty
+    end.
 
 normalize_delay(Ms) when is_integer(Ms), Ms >= 0 -> Ms;
 normalize_delay(Ms) when is_float(Ms), Ms >= 0.0 -> trunc(Ms);
 normalize_delay(_) -> 0.
-
-pop_live_callback(CB, Cancelled) ->
-    case queue:out(CB) of
-        {{value, {timer_cb, TimerId, Fun}}, CB1} ->
-            case maps:is_key(TimerId, Cancelled) of
-                true ->
-                    pop_live_callback(CB1, maps:remove(TimerId, Cancelled));
-                false ->
-                    {ok, Fun, CB1, Cancelled}
-            end;
-        {{value, Fun}, CB1} ->
-            {ok, Fun, CB1, Cancelled};
-        {empty, CB1} ->
-            {empty, CB1, Cancelled}
-    end.
 
 wrap_als(Fun) ->
     case tsbeam_rt:capture_als() of
         [] -> Fun;
         Als -> fun() -> tsbeam_rt:with_als(Als, Fun) end
     end.
-
-is_active(#state{timers = Timers, handles = Handles, running_async = Running}) ->
-    (map_size(Handles) > 0) orelse
-    (map_size(Running) > 0) orelse
-    has_refed_timer(Timers).
-
-has_refed_timer(Timers) ->
-    maps:fold(
-        fun(_Id, #{refed := Refed}, Acc) -> Acc orelse Refed end,
-        false,
-        Timers
-    ).
-
-wake_waiter(State = #state{waiter = undefined}) ->
-    State;
-wake_waiter(State = #state{waiter = Pid}) ->
-    Pid ! tsbeam_loop_wake,
-    State#state{waiter = undefined}.
-
-resume_async_pid(Pid, State = #state{running_async = Running, parked_async = Parked}) ->
-    case maps:take(Pid, Parked) of
-        {MRef, Parked1} ->
-            State#state{running_async = Running#{Pid => MRef}, parked_async = Parked1};
-        error ->
-            %% Only parked async_spawn processes transition back to running_async;
-            %% never insert the main process into running_async.
-            State
-    end.
-
-remove_async_pid(Pid, Running, Parked, State) ->
-    {Running1, MRef1} = case maps:take(Pid, Running) of
-        {R1, Rem1} -> {Rem1, R1};
-        error -> {Running, undefined}
-    end,
-    {Parked1, MRef2} = case maps:take(Pid, Parked) of
-        {R2, Rem2} -> {Rem2, R2};
-        error -> {Parked, undefined}
-    end,
-    case MRef1 of
-        undefined -> ok;
-        _ -> erlang:demonitor(MRef1, [flush])
-    end,
-    case MRef2 of
-        undefined -> ok;
-        _ -> erlang:demonitor(MRef2, [flush])
-    end,
-    State#state{running_async = Running1, parked_async = Parked1}.

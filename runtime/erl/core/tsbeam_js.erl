@@ -546,6 +546,58 @@ collect_iterator(Iter, Acc) ->
 %% Property Access (get_prop, set_prop, del_prop, has_prop)
 %%====================================================================
 
+get_prop({ts_obj, Ref} = Obj, Key) when is_binary(Key) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{props := Props} = Entry}] ->
+            case maps:find(Key, Props) of
+                {ok, {v, Val}} -> Val;
+                {ok, Desc} -> eval_desc_get(Desc, Obj);
+                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+            end;
+        [] ->
+            undefined
+    end;
+get_prop({ts_arr, Ref}, <<"length">>) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{len := Len}}] -> Len;
+        [] -> undefined
+    end;
+get_prop({ts_arr, Ref} = Arr, Idx) when is_integer(Idx), Idx >= 0 ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{elems := Elems} = Entry}] ->
+            case maps:find(Idx, Elems) of
+                {ok, Val} -> Val;
+                error -> lookup_props_then_proto(Entry, integer_to_binary(Idx), Arr)
+            end;
+        [] ->
+            undefined
+    end;
+get_prop({ts_buf, Ref}, <<"length">>) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{byte_length := BLen}}] -> BLen;
+        [] -> undefined
+    end;
+get_prop({ts_buf, Ref}, <<"byteLength">>) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{byte_length := BLen}}] -> BLen;
+        [] -> undefined
+    end;
+get_prop({ts_buf, Ref} = Buf, Idx) when is_integer(Idx), Idx >= 0 ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{bin := Bin, byte_offset := Off, byte_length := BLen}}] when Idx < BLen ->
+            binary:at(Bin, Off + Idx);
+        [{Ref, Entry}] ->
+            lookup_props_then_proto(Entry, integer_to_binary(Idx), Buf);
+        [] ->
+            undefined
+    end;
+get_prop({ts_typed_arr, Ref}, <<"length">>) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{length := Len}}] -> Len;
+        [] -> undefined
+    end;
+get_prop({ts_typed_arr, _} = TA, Idx) when is_integer(Idx), Idx >= 0 ->
+    tsbeam_builtins:typed_array_get(TA, Idx);
 get_prop(Obj, Key) ->
     get_prop_with_receiver(Obj, Key, Obj).
 
@@ -785,6 +837,33 @@ eval_desc_get(_, _Recv) -> undefined.
 %% set_prop
 %%--------------------------------------------------------------------
 
+set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{props := Props} = Entry}] ->
+            case maps:find(Key, Props) of
+                {ok, {v, _}} ->
+                    ets:insert(tsbeam_heap, {Ref, Entry#{props => Props#{Key => {v, Val}}}}),
+                    Val;
+                _ ->
+                    set_heap_prop(Obj, Ref, Entry, Key, Val, Obj)
+            end;
+        [] ->
+            Val
+    end;
+set_prop({ts_arr, Ref}, Idx, Val) when is_integer(Idx), Idx >= 0, Idx < 4294967295 ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{elems := Elems, len := Len, extensible := true, props := Props} = Entry}] when map_size(Props) =:= 0 ->
+            NewLen = if Idx >= Len -> Idx + 1; true -> Len end,
+            ets:insert(tsbeam_heap, {Ref, Entry#{elems => Elems#{Idx => Val}, len => NewLen}}),
+            Val;
+        [{Ref, _Entry}] ->
+            set_prop_with_receiver({ts_arr, Ref}, Idx, Val, {ts_arr, Ref});
+        [] ->
+            Val
+    end;
+set_prop({ts_typed_arr, _} = TA, Idx, Val) when is_integer(Idx), Idx >= 0 ->
+    tsbeam_builtins:typed_array_set(TA, Idx, Val),
+    Val;
 set_prop(Obj, Key, Val) ->
     set_prop_with_receiver(Obj, Key, Val, Obj).
 
@@ -1519,6 +1598,9 @@ define_accessor(ClassFn, Key, Kind, Fn, IsStatic) ->
 %% Operators & Coercions
 %%====================================================================
 
+add(A, B) when is_integer(A), is_integer(B) -> A + B;
+add(A, B) when is_binary(A), is_binary(B) -> concat_wtf8(A, B);
+add(A, B) when is_number(A), is_number(B) -> safe_num(A + B);
 add(A, B) ->
     PA = to_primitive(A, default),
     PB = to_primitive(B, default),
@@ -1534,16 +1616,24 @@ add(A, B) ->
             end
     end.
 
+sub(A, B) when is_integer(A), is_integer(B) -> A - B;
+sub(A, B) when is_number(A), is_number(B) -> safe_num(A - B);
 sub({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X - Y};
 sub({ts_bigint, _}, _) -> bigint_mix_error();
 sub(_, {ts_bigint, _}) -> bigint_mix_error();
 sub(A, B) -> num_sub(to_number(A), to_number(B)).
 
+mul(A, B) when is_integer(A), is_integer(B), A >= -67108864, A =< 67108864, B >= -67108864, B =< 67108864 -> A * B;
 mul({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X * Y};
 mul({ts_bigint, _}, _) -> bigint_mix_error();
 mul(_, {ts_bigint, _}) -> bigint_mix_error();
 mul(A, B) -> num_mul(to_number(A), to_number(B)).
 
+div_op(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    case A rem B of
+        0 -> A div B;
+        _ -> A / B
+    end;
 div_op({ts_bigint, _}, {ts_bigint, 0}) ->
     tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"Division by zero">>));
 div_op({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X div Y};
@@ -1551,6 +1641,7 @@ div_op({ts_bigint, _}, _) -> bigint_mix_error();
 div_op(_, {ts_bigint, _}) -> bigint_mix_error();
 div_op(A, B) -> num_div(to_number(A), to_number(B)).
 
+rem_op(A, B) when is_integer(A), is_integer(B), B =/= 0 -> A rem B;
 rem_op({ts_bigint, _}, {ts_bigint, 0}) ->
     tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"Division by zero">>));
 rem_op({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X rem Y};
@@ -1688,12 +1779,15 @@ safe_num(F) when is_float(F) ->
 safe_num(I) when is_integer(I) -> I.
 
 %% Bitwise
+bit_and(A, B) when is_integer(A), is_integer(B), A >= -2147483648, A =< 2147483647, B >= -2147483648, B =< 2147483647 -> A band B;
 bit_and({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X band Y};
 bit_and(A, B) -> to_int32(to_int32(A) band to_int32(B)).
 
+bit_or(A, B) when is_integer(A), is_integer(B), A >= -2147483648, A =< 2147483647, B >= -2147483648, B =< 2147483647 -> A bor B;
 bit_or({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X bor Y};
 bit_or(A, B) -> to_int32(to_int32(A) bor to_int32(B)).
 
+bit_xor(A, B) when is_integer(A), is_integer(B), A >= -2147483648, A =< 2147483647, B >= -2147483648, B =< 2147483647 -> A bxor B;
 bit_xor({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X bxor Y};
 bit_xor(A, B) -> to_int32(to_int32(A) bxor to_int32(B)).
 
@@ -1733,6 +1827,8 @@ bigint_mix_error() ->
 %% Equality & Comparisons
 %%--------------------------------------------------------------------
 
+strict_eq(A, B) when is_integer(A), is_integer(B) -> A =:= B;
+strict_eq(A, B) when is_binary(A), is_binary(B) -> A =:= B;
 strict_eq({ts_num, nan}, _) -> false;
 strict_eq(_, {ts_num, nan}) -> false;
 strict_eq({ts_otp_atom, A}, {ts_otp_atom, B}) -> A =:= B;
@@ -1741,6 +1837,8 @@ strict_eq(A, {ts_otp_atom, B}) when is_binary(A) -> A =:= atom_to_binary(B, utf8
 strict_eq(A, B) when is_number(A), is_number(B) -> A == B;
 strict_eq(A, B) -> A =:= B.
 
+strict_neq(A, B) when is_integer(A), is_integer(B) -> A =/= B;
+strict_neq(A, B) when is_binary(A), is_binary(B) -> A =/= B;
 strict_neq(A, B) -> not strict_eq(A, B).
 
 same_value({ts_num, nan}, {ts_num, nan}) -> true;
@@ -1791,6 +1889,9 @@ eq(A, B) ->
 
 neq(A, B) -> not eq(A, B).
 
+lt(A, B) when is_integer(A), is_integer(B) -> A < B;
+lt(A, B) when is_number(A), is_number(B) -> A < B;
+lt(A, B) when is_binary(A), is_binary(B) -> A < B;
 lt(A, B) ->
     PA = to_primitive(A, number),
     PB = to_primitive(B, number),
@@ -1802,6 +1903,9 @@ lt(A, B) ->
         _ -> num_lt(to_number(PA), to_number(PB))
     end.
 
+lte(A, B) when is_integer(A), is_integer(B) -> A =< B;
+lte(A, B) when is_number(A), is_number(B) -> A =< B;
+lte(A, B) when is_binary(A), is_binary(B) -> A =< B;
 lte(A, B) ->
     PA = to_primitive(A, number),
     PB = to_primitive(B, number),
@@ -1816,7 +1920,14 @@ lte(A, B) ->
             (NA =/= {ts_num, nan}) andalso (NB =/= {ts_num, nan}) andalso (not num_lt(NB, NA))
     end.
 
+gt(A, B) when is_integer(A), is_integer(B) -> A > B;
+gt(A, B) when is_number(A), is_number(B) -> A > B;
+gt(A, B) when is_binary(A), is_binary(B) -> A > B;
 gt(A, B) -> lt(B, A).
+
+gte(A, B) when is_integer(A), is_integer(B) -> A >= B;
+gte(A, B) when is_number(A), is_number(B) -> A >= B;
+gte(A, B) when is_binary(A), is_binary(B) -> A >= B;
 gte(A, B) -> lte(B, A).
 
 num_lt({ts_num, nan}, _) -> false;

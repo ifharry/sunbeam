@@ -127,6 +127,7 @@ init() ->
             ets:insert(tsbeam_state, {initialized, initializing}),
             GlobalObj = tsbeam_js:new_object(),
             ets:insert(tsbeam_state, {global_this, GlobalObj}),
+            persistent_term:put({tsbeam_pt, global_this}, GlobalObj),
             tsbeam_builtins:install_globals(GlobalObj),
             %% Optionally install Node.js globals if runtime/erl/node is compiled & present
             case code:ensure_loaded(tsbeam_node_registry) of
@@ -146,6 +147,13 @@ reset() ->
     ets:delete_all_objects(tsbeam_heap),
     ets:delete_all_objects(tsbeam_modules),
     ets:delete_all_objects(tsbeam_state),
+    lists:foreach(
+        fun
+            ({{tsbeam_pt, _} = K, _}) -> persistent_term:erase(K);
+            (_) -> ok
+        end,
+        persistent_term:get()
+    ),
     init().
 
 ensure_ets_tables() ->
@@ -168,7 +176,7 @@ ensure_ets_tables() ->
 ets_owner_loop(Caller, Tag) ->
     try register(tsbeam_ets_owner, self()) of
         true ->
-            Opts = [named_table, public, set, {read_concurrency, true}, {write_concurrency, true}],
+            Opts = [named_table, public, set, {read_concurrency, true}, {write_concurrency, auto}, {decentralized_counters, true}],
             _ = ets:new(tsbeam_heap, Opts),
             _ = ets:new(tsbeam_modules, Opts),
             _ = ets:new(tsbeam_state, Opts),
@@ -197,18 +205,37 @@ ets_owner_wait() ->
         _ -> ets_owner_wait()
     end.
 
+get_state({proto, _} = Key) ->
+    case persistent_term:get({tsbeam_pt, Key}, undefined) of
+        undefined ->
+            case ets:lookup(tsbeam_state, Key) of
+                [{Key, Val}] -> {ok, Val};
+                [] -> undefined
+            end;
+        Val ->
+            {ok, Val}
+    end;
 get_state(Key) ->
     case ets:lookup(tsbeam_state, Key) of
         [{Key, Val}] -> {ok, Val};
         [] -> undefined
     end.
 
+get_state({proto, _} = Key, Default) ->
+    case persistent_term:get({tsbeam_pt, Key}, undefined) of
+        undefined -> Default;
+        Val -> Val
+    end;
 get_state(Key, Default) ->
     case ets:lookup(tsbeam_state, Key) of
         [{Key, Val}] -> Val;
         [] -> Default
     end.
 
+put_state({proto, _} = Key, Val) ->
+    ets:insert(tsbeam_state, {Key, Val}),
+    persistent_term:put({tsbeam_pt, Key}, Val),
+    ok;
 put_state(Key, Val) ->
     ets:insert(tsbeam_state, {Key, Val}),
     ok.
@@ -732,11 +759,15 @@ is_node_builtin(SpecBin) ->
 %%====================================================================
 
 global_this() ->
-    case ets:lookup(tsbeam_state, global_this) of
-        [{global_this, Obj}] -> Obj;
-        [] ->
-            init(),
-            [{global_this, Obj}] = ets:lookup(tsbeam_state, global_this),
+    case persistent_term:get({tsbeam_pt, global_this}, undefined) of
+        undefined ->
+            case ets:lookup(tsbeam_state, global_this) of
+                [{global_this, Obj}] -> Obj;
+                [] ->
+                    init(),
+                    persistent_term:get({tsbeam_pt, global_this})
+            end;
+        Obj ->
             Obj
     end.
 
@@ -825,6 +856,26 @@ make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
 
 call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
     case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{kind := arrow, call := {fun2, BeamFun2}}}] ->
+            BeamFun2(ThisVal, ArgsList);
+        [{Ref, #{kind := method, call := {native, NativeFun}}}] ->
+            case get(tsbeam_new_target) of
+                undefined -> NativeFun(ThisVal, ArgsList);
+                PrevNT ->
+                    erase(tsbeam_new_target),
+                    try NativeFun(ThisVal, ArgsList)
+                    after put(tsbeam_new_target, PrevNT)
+                    end
+            end;
+        [{Ref, #{kind := regular, call := {fun2, BeamFun2}}}] ->
+            case get(tsbeam_new_target) of
+                undefined -> BeamFun2(ThisVal, ArgsList);
+                PrevNT ->
+                    erase(tsbeam_new_target),
+                    try BeamFun2(ThisVal, ArgsList)
+                    after put(tsbeam_new_target, PrevNT)
+                    end
+            end;
         [{Ref, Entry}] ->
             invoke_entry(Entry, ThisVal, ArgsList, false);
         [] ->
@@ -861,12 +912,17 @@ invoke_entry(#{kind := arrow} = Entry, ThisVal, ArgsList, false) ->
     %% Arrow functions inherit lexical new.target
     invoke_sync(Entry, ThisVal, ArgsList);
 invoke_entry(Entry, ThisVal, ArgsList, false) ->
-    %% Per ECMAScript [[Call]], non-construct calls have new.target === undefined
-    PrevNT = erase(tsbeam_new_target),
-    try
-        invoke_sync(Entry, ThisVal, ArgsList)
-    after
-        restore_new_target(PrevNT)
+    %% Fast path: skip erase/restore & try/after when not inside a constructor (99.9% of calls!)
+    case get(tsbeam_new_target) of
+        undefined ->
+            invoke_sync(Entry, ThisVal, ArgsList);
+        PrevNT ->
+            erase(tsbeam_new_target),
+            try
+                invoke_sync(Entry, ThisVal, ArgsList)
+            after
+                put(tsbeam_new_target, PrevNT)
+            end
     end;
 invoke_entry(Entry, ThisVal, ArgsList, true) ->
     invoke_sync(Entry, ThisVal, ArgsList).
@@ -1197,12 +1253,13 @@ async_spawn(Thunk) when is_function(Thunk, 0) ->
     Caller = self(),
     Tag = make_ref(),
     AlsEntries = capture_als(),
-    Pid = spawn(fun() ->
-        receive
-            go -> ok
-        end,
+    _Pid = spawn(fun() ->
+        tsbeam_event_loop:async_started(self()),
         put(tsbeam_in_async_proc, true),
-        install_als(AlsEntries),
+        case AlsEntries of
+            [] -> ok;
+            _ -> install_als(AlsEntries)
+        end,
         put(tsbeam_async_caller, {Caller, Tag}),
         try
             Val = Thunk(),
@@ -1219,14 +1276,8 @@ async_spawn(Thunk) when is_function(Thunk, 0) ->
             tsbeam_event_loop:async_finished(self())
         end
     end),
-    tsbeam_event_loop:async_started(Pid),
-    MRef = erlang:monitor(process, Pid),
-    Pid ! go,
     receive
         {tsbeam_async_yielded, Tag} ->
-            erlang:demonitor(MRef, [flush]),
-            Promise;
-        {'DOWN', MRef, process, Pid, _Reason} ->
             Promise
     end.
 

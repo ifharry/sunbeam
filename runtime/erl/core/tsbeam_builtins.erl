@@ -130,10 +130,21 @@ install_globals(GlobalObj) ->
     ok.
 
 %%====================================================================
-%% Promise Manager (Race-free Atomic Transitions Across BEAM Processes)
+%% 16-Way Sharded Promise Manager + Lock-Free Settled Fast Paths
 %%====================================================================
 
+-define(PMGR_SHARDS, 16).
+-define(PT_PMGR, tsbeam_pmgr_shards).
+
 ensure_promise_mgr() ->
+    case persistent_term:get(?PT_PMGR, undefined) of
+        undefined ->
+            start_promise_mgr_pool();
+        _ ->
+            ok
+    end.
+
+start_promise_mgr_pool() ->
     case whereis(tsbeam_promise_mgr) of
         undefined ->
             Self = self(),
@@ -141,10 +152,16 @@ ensure_promise_mgr() ->
             spawn(fun() ->
                 try register(tsbeam_promise_mgr, self()) of
                     true ->
+                        Shards = list_to_tuple([
+                            spawn_link(fun() -> promise_mgr_loop() end)
+                            || _ <- lists:seq(1, ?PMGR_SHARDS)
+                        ]),
+                        persistent_term:put(?PT_PMGR, Shards),
                         Self ! {pmgr_ready, Tag},
-                        promise_mgr_loop()
+                        pmgr_supervisor_wait()
                 catch
                     error:badarg ->
+                        wait_for_pmgr_pt(50),
                         Self ! {pmgr_ready, Tag}
                 end
             end),
@@ -154,13 +171,32 @@ ensure_promise_mgr() ->
                 error(promise_mgr_start_timeout)
             end;
         _Pid ->
+            wait_for_pmgr_pt(50),
             ok
     end.
 
-promise_mgr_call(Req) ->
-    ensure_promise_mgr(),
+wait_for_pmgr_pt(0) -> ok;
+wait_for_pmgr_pt(N) ->
+    case persistent_term:get(?PT_PMGR, undefined) of
+        undefined -> timer:sleep(1), wait_for_pmgr_pt(N - 1);
+        _ -> ok
+    end.
+
+pmgr_supervisor_wait() ->
+    receive
+        _ -> pmgr_supervisor_wait()
+    end.
+
+promise_mgr_call(Ref, Req) ->
+    Shards = case persistent_term:get(?PT_PMGR, undefined) of
+        undefined ->
+            ensure_promise_mgr(),
+            persistent_term:get(?PT_PMGR);
+        S -> S
+    end,
+    ShardPid = element((Ref band (?PMGR_SHARDS - 1)) + 1, Shards),
     Tag = make_ref(),
-    tsbeam_promise_mgr ! {pmgr_call, self(), Tag, Req},
+    ShardPid ! {pmgr_call, self(), Tag, Req},
     receive
         {pmgr_reply, Tag, Reply} -> Reply
     end.
@@ -296,40 +332,70 @@ promise_resolve({ts_promise, Ref} = Self, Val) ->
                     end,
                     ok;
                 _ ->
-                    _ = promise_mgr_call({settle, Ref, fulfilled, Val}),
+                    _ = promise_mgr_call(Ref, {settle, Ref, fulfilled, Val}),
                     ok
             end;
         false ->
-            _ = promise_mgr_call({settle, Ref, fulfilled, Val}),
+            _ = promise_mgr_call(Ref, {settle, Ref, fulfilled, Val}),
             ok
     end.
 
 promise_reject({ts_promise, Ref}, Reason) ->
-    _ = promise_mgr_call({settle, Ref, rejected, Reason}),
+    _ = promise_mgr_call(Ref, {settle, Ref, rejected, Reason}),
     ok.
 
 promise_then({ts_promise, Ref}, OnFulfilled, OnRejected) ->
     Child = promise_new(),
     AlsCtx = tsbeam_rt:capture_als(),
-    _ = promise_mgr_call({add_reaction, Ref, {then, OnFulfilled, OnRejected, Child, AlsCtx}}),
-    Child.
+    %% Fast lock-free path when promise is already settled!
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{state := State, value := Val}}] when State =/= pending ->
+            trigger_reaction({then, OnFulfilled, OnRejected, Child, AlsCtx}, State, Val),
+            Child;
+        _ ->
+            _ = promise_mgr_call(Ref, {add_reaction, Ref, {then, OnFulfilled, OnRejected, Child, AlsCtx}}),
+            Child
+    end.
 
 promise_await({ts_promise, Ref}) ->
-    WTag = make_ref(),
-    Self = self(),
-    pending = promise_mgr_call({add_waiter, Ref, Self, WTag}),
-    {State, Res} = case get(tsbeam_in_async_proc) of
-        true ->
-            receive
-                {tsbeam_promise_settled, WTag, S, V} -> {S, V}
+    %% Fast lock-free path when promise is already settled!
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{state := State, value := Val}}] when State =/= pending ->
+            case get(tsbeam_in_async_proc) of
+                true ->
+                    WTag = make_ref(),
+                    Self = self(),
+                    tsbeam_event_loop:async_yield_microtask(Self, fun() ->
+                        Self ! {tsbeam_promise_settled, WTag, State, Val}
+                    end),
+                    receive
+                        {tsbeam_promise_settled, WTag, fulfilled, V} -> V;
+                        {tsbeam_promise_settled, WTag, rejected, R} -> tsbeam_rt:throw_js(R)
+                    end;
+                _ ->
+                    tsbeam_event_loop:drain_microtasks(),
+                    case State of
+                        fulfilled -> Val;
+                        rejected -> tsbeam_rt:throw_js(Val)
+                    end
             end;
         _ ->
-            %% Top-level `await` (or await on main/non-async process): pump event loop!
-            tsbeam_event_loop:drain_until_settled(WTag)
-    end,
-    case State of
-        fulfilled -> Res;
-        rejected -> tsbeam_rt:throw_js(Res)
+            WTag = make_ref(),
+            Self = self(),
+            pending = promise_mgr_call(Ref, {add_waiter, Ref, Self, WTag}),
+            {State, Res} = case get(tsbeam_in_async_proc) of
+                true ->
+                    receive
+                        {tsbeam_promise_settled, WTag, S, V} -> {S, V}
+                    end;
+                _ ->
+                    %% Top-level `await` (or await on main/non-async process): pump event loop!
+                    tsbeam_event_loop:drain_until_settled(WTag)
+            end,
+            case State of
+                fulfilled -> Res;
+                rejected -> tsbeam_rt:throw_js(Res)
+            end
     end.
 
 install_promise(GlobalObj) ->
@@ -410,9 +476,7 @@ install_promise(GlobalObj) ->
     %% Static methods
     def_fn(PromiseCtor, <<"resolve">>, 1, fun(_, Args) -> promise_resolve_val(arg(Args, 0)) end),
     def_fn(PromiseCtor, <<"reject">>, 1, fun(_, Args) ->
-        P = promise_new(),
-        promise_reject(P, arg(Args, 0)),
-        P
+        promise_new_settled(rejected, arg(Args, 0))
     end),
     def_fn(PromiseCtor, <<"withResolvers">>, 0, fun(_, _) ->
         P = promise_new(),
@@ -428,11 +492,33 @@ install_promise(GlobalObj) ->
     def_prop(GlobalObj, <<"Promise">>, PromiseCtor),
     ok.
 
+promise_new_settled(State, Val) ->
+    Ref = tsbeam_js:alloc_ref(),
+    Proto = tsbeam_rt:get_state({proto, promise}, undefined),
+    Entry = #{
+        type => promise,
+        state => State,
+        value => Val,
+        reactions => [],
+        handled => false,
+        props => #{},
+        order => [],
+        proto => Proto,
+        extensible => true
+    },
+    tsbeam_js:put_heap(Ref, Entry),
+    {ts_promise, Ref}.
+
 promise_resolve_val({ts_promise, _} = P) -> P;
 promise_resolve_val(Val) ->
-    P = promise_new(),
-    promise_resolve(P, Val),
-    P.
+    case tsbeam_js:is_object_like(Val) of
+        false ->
+            promise_new_settled(fulfilled, Val);
+        true ->
+            P = promise_new(),
+            promise_resolve(P, Val),
+            P
+    end.
 
 promise_all(Iterable) ->
     Items = collect_iterable(Iterable),
