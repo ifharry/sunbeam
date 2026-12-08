@@ -1,0 +1,7 @@
+{
+  "name": "compat-fixture",
+  "version": "1.2.3",
+  "nested": {
+    "items": [10, 20, 30]
+  }
+}
