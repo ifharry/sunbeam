@@ -3809,6 +3809,7 @@ static struct {
 
 static ErlNifResourceType *g_sqlite_db_rt = NULL;
 static ErlNifResourceType *g_sqlite_stmt_rt = NULL;
+static ErlNifResourceType *g_mutbuf_rt = NULL;
 
 typedef struct {
     sqlite3 *db;
@@ -4427,6 +4428,608 @@ static ERL_NIF_TERM nif_sqlite_expanded_sql(ErlNifEnv *env, int argc, const ERL_
 }
 
 /* =========================================================================
+ * 8. Mutable Native Byte Buffer NIF Resource (true Buffer/ArrayBuffer backing)
+ *    Enables O(1) zero-copy byte/int writes, subarray views, in-place fill/swap.
+ * ========================================================================= */
+
+typedef struct {
+    unsigned char *data;
+    size_t len;
+} MutBufRes;
+
+static void mutbuf_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    MutBufRes *r = (MutBufRes *)obj;
+    if (r->data) {
+        free(r->data);
+        r->data = NULL;
+    }
+    r->len = 0;
+}
+
+static ERL_NIF_TERM mutbuf_create_impl(ErlNifEnv *env, size_t len, bool zero_init, const unsigned char *init_data) {
+    MutBufRes *r = (MutBufRes *)enif_alloc_resource(g_mutbuf_rt, sizeof(MutBufRes));
+    if (!r) return enif_make_badarg(env);
+    r->data = NULL;
+    r->len = len;
+    if (len > 0) {
+        r->data = zero_init ? (unsigned char *)calloc(1, len) : (unsigned char *)malloc(len);
+        if (!r->data) {
+            enif_release_resource(r);
+            return enif_make_badarg(env);
+        }
+        if (init_data) {
+            memcpy(r->data, init_data, len);
+        }
+    }
+    ERL_NIF_TERM term = enif_make_resource(env, r);
+    enif_release_resource(r);
+    return term;
+}
+
+static ERL_NIF_TERM nif_mutbuf_alloc(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifSInt64 len = 0;
+    if (!enif_get_int64(env, argv[0], &len) || len < 0) return enif_make_badarg(env);
+    return mutbuf_create_impl(env, (size_t)len, true, NULL);
+}
+
+static ERL_NIF_TERM nif_mutbuf_alloc_unsafe(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifSInt64 len = 0;
+    if (!enif_get_int64(env, argv[0], &len) || len < 0) return enif_make_badarg(env);
+    return mutbuf_create_impl(env, (size_t)len, false, NULL);
+}
+
+static ERL_NIF_TERM nif_mutbuf_from_bin(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[0], &in)) return enif_make_badarg(env);
+    return mutbuf_create_impl(env, in.size, false, in.data);
+}
+
+static ERL_NIF_TERM nif_mutbuf_len(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r)) return enif_make_badarg(env);
+    return enif_make_uint64(env, (ErlNifUInt64)r->len);
+}
+
+static ERL_NIF_TERM nif_mutbuf_to_bin1(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r)) return enif_make_badarg(env);
+    return make_bin_copy(env, r->data, r->len);
+}
+
+static ERL_NIF_TERM nif_mutbuf_to_bin3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, len = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &len) ||
+        off < 0 || len < 0 || (size_t)off > r->len || (size_t)len > r->len - (size_t)off) {
+        return enif_make_badarg(env);
+    }
+    return make_bin_copy(env, r->data + (size_t)off, (size_t)len);
+}
+
+static ERL_NIF_TERM nif_mutbuf_get_u8(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off >= r->len) {
+        return enif_make_badarg(env);
+    }
+    return enif_make_uint(env, (unsigned int)r->data[(size_t)off]);
+}
+
+static ERL_NIF_TERM nif_mutbuf_set_u8(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, val = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &val) ||
+        off < 0 || (size_t)off >= r->len) {
+        return enif_make_badarg(env);
+    }
+    r->data[(size_t)off] = (unsigned char)(val & 0xFF);
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_read_u16_be(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off + 2 > r->len) return enif_make_badarg(env);
+    uint16_t v;
+    memcpy(&v, r->data + (size_t)off, 2);
+    return enif_make_uint(env, (unsigned int)__builtin_bswap16(v));
+}
+
+static ERL_NIF_TERM nif_mutbuf_read_u16_le(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off + 2 > r->len) return enif_make_badarg(env);
+    uint16_t v;
+    memcpy(&v, r->data + (size_t)off, 2);
+    return enif_make_uint(env, (unsigned int)v);
+}
+
+static ERL_NIF_TERM nif_mutbuf_write_u16_be(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, val = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &val) ||
+        off < 0 || (size_t)off + 2 > r->len) return enif_make_badarg(env);
+    uint16_t v = __builtin_bswap16((uint16_t)(val & 0xFFFF));
+    memcpy(r->data + (size_t)off, &v, 2);
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_write_u16_le(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, val = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &val) ||
+        off < 0 || (size_t)off + 2 > r->len) return enif_make_badarg(env);
+    uint16_t v = (uint16_t)(val & 0xFFFF);
+    memcpy(r->data + (size_t)off, &v, 2);
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_read_u32_be(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off + 4 > r->len) return enif_make_badarg(env);
+    uint32_t v;
+    memcpy(&v, r->data + (size_t)off, 4);
+    return enif_make_uint(env, (unsigned int)__builtin_bswap32(v));
+}
+
+static ERL_NIF_TERM nif_mutbuf_read_u32_le(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off + 4 > r->len) return enif_make_badarg(env);
+    uint32_t v;
+    memcpy(&v, r->data + (size_t)off, 4);
+    return enif_make_uint(env, (unsigned int)v);
+}
+
+static ERL_NIF_TERM nif_mutbuf_read_i32_be(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off + 4 > r->len) return enif_make_badarg(env);
+    uint32_t v;
+    memcpy(&v, r->data + (size_t)off, 4);
+    int32_t sv = (int32_t)__builtin_bswap32(v);
+    return enif_make_int(env, (int)sv);
+}
+
+static ERL_NIF_TERM nif_mutbuf_read_i32_le(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off + 4 > r->len) return enif_make_badarg(env);
+    int32_t sv;
+    memcpy(&sv, r->data + (size_t)off, 4);
+    return enif_make_int(env, (int)sv);
+}
+
+static ERL_NIF_TERM nif_mutbuf_write_u32_be(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, val = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &val) ||
+        off < 0 || (size_t)off + 4 > r->len) return enif_make_badarg(env);
+    uint32_t v = __builtin_bswap32((uint32_t)(val & 0xFFFFFFFFULL));
+    memcpy(r->data + (size_t)off, &v, 4);
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_write_u32_le(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, val = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &val) ||
+        off < 0 || (size_t)off + 4 > r->len) return enif_make_badarg(env);
+    uint32_t v = (uint32_t)(val & 0xFFFFFFFFULL);
+    memcpy(r->data + (size_t)off, &v, 4);
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_read_f64_be(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off + 8 > r->len) return enif_make_badarg(env);
+    uint64_t u;
+    memcpy(&u, r->data + (size_t)off, 8);
+    u = __builtin_bswap64(u);
+    double d;
+    memcpy(&d, &u, 8);
+    return enif_make_double(env, d);
+}
+
+static ERL_NIF_TERM nif_mutbuf_read_f64_le(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off + 8 > r->len) return enif_make_badarg(env);
+    double d;
+    memcpy(&d, r->data + (size_t)off, 8);
+    return enif_make_double(env, d);
+}
+
+static ERL_NIF_TERM nif_mutbuf_write_f64_be(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    double d = 0.0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off + 8 > r->len) return enif_make_badarg(env);
+    if (!enif_get_double(env, argv[2], &d)) {
+        ErlNifSInt64 iv = 0;
+        if (!enif_get_int64(env, argv[2], &iv)) return enif_make_badarg(env);
+        d = (double)iv;
+    }
+    uint64_t u;
+    memcpy(&u, &d, 8);
+    u = __builtin_bswap64(u);
+    memcpy(r->data + (size_t)off, &u, 8);
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_write_f64_le(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    double d = 0.0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        off < 0 || (size_t)off + 8 > r->len) return enif_make_badarg(env);
+    if (!enif_get_double(env, argv[2], &d)) {
+        ErlNifSInt64 iv = 0;
+        if (!enif_get_int64(env, argv[2], &iv)) return enif_make_badarg(env);
+        d = (double)iv;
+    }
+    memcpy(r->data + (size_t)off, &d, 8);
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_fill(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 start = 0, end = 0;
+    ErlNifBinary pat;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &start) ||
+        !enif_get_int64(env, argv[2], &end) ||
+        !enif_inspect_binary(env, argv[3], &pat) ||
+        start < 0 || end < start || (size_t)end > r->len) {
+        return enif_make_badarg(env);
+    }
+    size_t len = (size_t)(end - start);
+    if (len == 0) return A.ok;
+    unsigned char *out = r->data + (size_t)start;
+    if (pat.size == 0) {
+        memset(out, 0, len);
+        return A.ok;
+    }
+    if (pat.size == 1) {
+        memset(out, pat.data[0], len);
+        return A.ok;
+    }
+    size_t filled = pat.size < len ? pat.size : len;
+    memcpy(out, pat.data, filled);
+    while (filled < len) {
+        size_t chunk = (len - filled < filled) ? (len - filled) : filled;
+        memcpy(out + filled, out, chunk);
+        filled += chunk;
+    }
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_swap16(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, len = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &len) ||
+        off < 0 || len < 0 || (len & 1) != 0 ||
+        (size_t)off > r->len || (size_t)len > r->len - (size_t)off) {
+        return enif_make_badarg(env);
+    }
+    unsigned char *p = r->data + (size_t)off;
+    size_t count = (size_t)len >> 1;
+    for (size_t i = 0; i < count; i++) {
+        uint16_t v;
+        memcpy(&v, p + (i << 1), 2);
+        v = __builtin_bswap16(v);
+        memcpy(p + (i << 1), &v, 2);
+    }
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_swap32(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, len = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &len) ||
+        off < 0 || len < 0 || (len & 3) != 0 ||
+        (size_t)off > r->len || (size_t)len > r->len - (size_t)off) {
+        return enif_make_badarg(env);
+    }
+    unsigned char *p = r->data + (size_t)off;
+    size_t count = (size_t)len >> 2;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t v;
+        memcpy(&v, p + (i << 2), 4);
+        v = __builtin_bswap32(v);
+        memcpy(p + (i << 2), &v, 4);
+    }
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_swap64(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, len = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &len) ||
+        off < 0 || len < 0 || (len & 7) != 0 ||
+        (size_t)off > r->len || (size_t)len > r->len - (size_t)off) {
+        return enif_make_badarg(env);
+    }
+    unsigned char *p = r->data + (size_t)off;
+    size_t count = (size_t)len >> 3;
+    for (size_t i = 0; i < count; i++) {
+        uint64_t v;
+        memcpy(&v, p + (i << 3), 8);
+        v = __builtin_bswap64(v);
+        memcpy(p + (i << 3), &v, 8);
+    }
+    return A.ok;
+}
+
+static ERL_NIF_TERM nif_mutbuf_write_bytes(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0;
+    ErlNifBinary src;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_inspect_binary(env, argv[2], &src) ||
+        off < 0 || (size_t)off > r->len) {
+        return enif_make_badarg(env);
+    }
+    size_t avail = r->len - (size_t)off;
+    size_t to_copy = src.size < avail ? src.size : avail;
+    if (to_copy > 0) {
+        memcpy(r->data + (size_t)off, src.data, to_copy);
+    }
+    return enif_make_uint64(env, (ErlNifUInt64)to_copy);
+}
+
+static ERL_NIF_TERM nif_mutbuf_copy(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *src = NULL, *dst = NULL;
+    ErlNifSInt64 dst_off = 0, src_start = 0, src_end = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&src) ||
+        !enif_get_resource(env, argv[1], g_mutbuf_rt, (void **)&dst) ||
+        !enif_get_int64(env, argv[2], &dst_off) ||
+        !enif_get_int64(env, argv[3], &src_start) ||
+        !enif_get_int64(env, argv[4], &src_end) ||
+        dst_off < 0 || src_start < 0 || src_end < src_start ||
+        (size_t)dst_off > dst->len || (size_t)src_end > src->len) {
+        return enif_make_badarg(env);
+    }
+    size_t slen = (size_t)(src_end - src_start);
+    size_t davail = dst->len - (size_t)dst_off;
+    size_t n = slen < davail ? slen : davail;
+    if (n > 0) {
+        memmove(dst->data + (size_t)dst_off, src->data + (size_t)src_start, n);
+    }
+    return enif_make_uint64(env, (ErlNifUInt64)n);
+}
+
+static ERL_NIF_TERM nif_mutbuf_equals(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *a = NULL, *b = NULL;
+    ErlNifSInt64 oa = 0, la = 0, ob = 0, lb = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&a) ||
+        !enif_get_int64(env, argv[1], &oa) || !enif_get_int64(env, argv[2], &la) ||
+        !enif_get_resource(env, argv[3], g_mutbuf_rt, (void **)&b) ||
+        !enif_get_int64(env, argv[4], &ob) || !enif_get_int64(env, argv[5], &lb) ||
+        oa < 0 || la < 0 || ob < 0 || lb < 0 ||
+        (size_t)oa > a->len || (size_t)la > a->len - (size_t)oa ||
+        (size_t)ob > b->len || (size_t)lb > b->len - (size_t)ob) {
+        return enif_make_badarg(env);
+    }
+    if (la != lb) return A.a_false;
+    if (la == 0) return A.a_true;
+    return (memcmp(a->data + (size_t)oa, b->data + (size_t)ob, (size_t)la) == 0) ? A.a_true : A.a_false;
+}
+
+static ERL_NIF_TERM nif_mutbuf_compare(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *a = NULL, *b = NULL;
+    ErlNifSInt64 oa = 0, la = 0, ob = 0, lb = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&a) ||
+        !enif_get_int64(env, argv[1], &oa) || !enif_get_int64(env, argv[2], &la) ||
+        !enif_get_resource(env, argv[3], g_mutbuf_rt, (void **)&b) ||
+        !enif_get_int64(env, argv[4], &ob) || !enif_get_int64(env, argv[5], &lb) ||
+        oa < 0 || la < 0 || ob < 0 || lb < 0 ||
+        (size_t)oa > a->len || (size_t)la > a->len - (size_t)oa ||
+        (size_t)ob > b->len || (size_t)lb > b->len - (size_t)ob) {
+        return enif_make_badarg(env);
+    }
+    size_t min_len = (size_t)(la < lb ? la : lb);
+    int cmp = min_len > 0 ? memcmp(a->data + (size_t)oa, b->data + (size_t)ob, min_len) : 0;
+    if (cmp < 0) return enif_make_int(env, -1);
+    if (cmp > 0) return enif_make_int(env, 1);
+    if (la < lb) return enif_make_int(env, -1);
+    if (la > lb) return enif_make_int(env, 1);
+    return enif_make_int(env, 0);
+}
+
+static ERL_NIF_TERM nif_mutbuf_index_of(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, len = 0, start_off = 0;
+    ErlNifBinary needle;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &len) ||
+        !enif_inspect_binary(env, argv[3], &needle) ||
+        !enif_get_int64(env, argv[4], &start_off) ||
+        off < 0 || len < 0 || (size_t)off > r->len || (size_t)len > r->len - (size_t)off) {
+        return enif_make_badarg(env);
+    }
+    if (start_off < 0) {
+        start_off += len;
+        if (start_off < 0) start_off = 0;
+    }
+    if (needle.size == 0) {
+        return enif_make_int64(env, start_off > len ? len : start_off);
+    }
+    if (start_off >= len || (size_t)(len - start_off) < needle.size) {
+        return enif_make_int64(env, -1);
+    }
+    const unsigned char *base = r->data + (size_t)off + (size_t)start_off;
+    size_t rem = (size_t)len - (size_t)start_off;
+    const void *found = (needle.size == 1)
+        ? memchr(base, needle.data[0], rem)
+        : memmem(base, rem, needle.data, needle.size);
+    if (!found) return enif_make_int64(env, -1);
+    return enif_make_int64(env, (ErlNifSInt64)((const unsigned char *)found - (r->data + (size_t)off)));
+}
+
+static ERL_NIF_TERM nif_mutbuf_hex_encode(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, len = 0;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &len) ||
+        off < 0 || len < 0 || (size_t)off > r->len || (size_t)len > r->len - (size_t)off) {
+        return enif_make_badarg(env);
+    }
+    size_t n = (size_t)len;
+    if (n == 0) return make_empty_bin(env);
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, n * 2, &res);
+    const unsigned char *src = r->data + (size_t)off;
+    size_t i = 0;
+#ifdef __AVX2__
+    if (n >= 16) {
+        const __m256i hex_lut = _mm256_broadcastsi128_si256(
+            _mm_loadu_si128((const __m128i *)"0123456789abcdef")
+        );
+        const __m128i mask_lo = _mm_set1_epi8(0x0F);
+        for (; i + 16 <= n; i += 16) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(src + i));
+            __m128i hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo);
+            __m128i lo = _mm_and_si128(v, mask_lo);
+            __m128i inter_lo = _mm_unpacklo_epi8(hi, lo);
+            __m128i inter_hi = _mm_unpackhi_epi8(hi, lo);
+            __m256i nibs = _mm256_inserti128_si256(_mm256_castsi128_si256(inter_lo), inter_hi, 1);
+            __m256i ascii = _mm256_shuffle_epi8(hex_lut, nibs);
+            _mm256_storeu_si256((__m256i *)(out + i * 2), ascii);
+        }
+    }
+#endif
+    for (; i < n; i++) {
+        memcpy(out + i * 2, HEX_LOWER + ((size_t)src[i] << 1), 2);
+    }
+    return res;
+}
+
+static ERL_NIF_TERM nif_mutbuf_b64_encode(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, len = 0;
+    bool url_safe = false;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &len) ||
+        !get_bool_arg(argv[3], &url_safe) ||
+        off < 0 || len < 0 || (size_t)off > r->len || (size_t)len > r->len - (size_t)off) {
+        return enif_make_badarg(env);
+    }
+    size_t n = (size_t)len;
+    if (n == 0) return make_empty_bin(env);
+    const char *tbl = url_safe ? B64_URL_ENC : B64_STD_ENC;
+    size_t full_groups = n / 3;
+    size_t rem = n % 3;
+    size_t out_len = full_groups * 4 + (rem > 0 ? (url_safe ? (rem + 1) : 4) : 0);
+
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, out_len, &res);
+    const unsigned char *s = r->data + (size_t)off;
+    unsigned char *d = out;
+    for (size_t g = 0; g < full_groups; g++) {
+        uint32_t v = ((uint32_t)s[0] << 16) | ((uint32_t)s[1] << 8) | (uint32_t)s[2];
+        d[0] = (unsigned char)tbl[(v >> 18) & 63];
+        d[1] = (unsigned char)tbl[(v >> 12) & 63];
+        d[2] = (unsigned char)tbl[(v >> 6) & 63];
+        d[3] = (unsigned char)tbl[v & 63];
+        s += 3;
+        d += 4;
+    }
+    if (rem == 1) {
+        uint32_t v = (uint32_t)s[0] << 16;
+        d[0] = (unsigned char)tbl[(v >> 18) & 63];
+        d[1] = (unsigned char)tbl[(v >> 12) & 63];
+        if (!url_safe) { d[2] = '='; d[3] = '='; }
+    } else if (rem == 2) {
+        uint32_t v = ((uint32_t)s[0] << 16) | ((uint32_t)s[1] << 8);
+        d[0] = (unsigned char)tbl[(v >> 18) & 63];
+        d[1] = (unsigned char)tbl[(v >> 12) & 63];
+        d[2] = (unsigned char)tbl[(v >> 6) & 63];
+        if (!url_safe) { d[3] = '='; }
+    }
+    return res;
+}
+
+/* =========================================================================
  * NIF Module Registration
  * ========================================================================= */
 
@@ -4440,7 +5043,11 @@ static int init_resources(ErlNifEnv *env) {
         env, NULL, "tsbeam_sqlite_stmt", sqlite_stmt_dtor,
         ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, &tried
     );
-    if (!g_sqlite_db_rt || !g_sqlite_stmt_rt) return -1;
+    g_mutbuf_rt = enif_open_resource_type(
+        env, NULL, "tsbeam_mutbuf", mutbuf_dtor,
+        ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, &tried
+    );
+    if (!g_sqlite_db_rt || !g_sqlite_stmt_rt || !g_mutbuf_rt) return -1;
     init_libdeflate_dl();
     init_sqlite3_dl();
     return 0;
@@ -4539,7 +5146,42 @@ static ErlNifFunc nif_funcs[] = {
     {"sqlite_all",           2, nif_sqlite_all,           0},
     {"sqlite_get_map",       2, nif_sqlite_get_map,       0},
     {"sqlite_all_maps",      2, nif_sqlite_all_maps,      0},
-    {"sqlite_expanded_sql",  1, nif_sqlite_expanded_sql,  0}
+    {"sqlite_expanded_sql",  1, nif_sqlite_expanded_sql,  0},
+
+    /* Mutable Native Byte Buffer Resource */
+    {"mutbuf_alloc",         1, nif_mutbuf_alloc,         0},
+    {"mutbuf_alloc_unsafe",  1, nif_mutbuf_alloc_unsafe,  0},
+    {"mutbuf_from_bin",      1, nif_mutbuf_from_bin,      0},
+    {"mutbuf_len",           1, nif_mutbuf_len,           0},
+    {"mutbuf_to_bin",        1, nif_mutbuf_to_bin1,       0},
+    {"mutbuf_to_bin",        3, nif_mutbuf_to_bin3,       0},
+    {"mutbuf_get_u8",        2, nif_mutbuf_get_u8,        0},
+    {"mutbuf_set_u8",        3, nif_mutbuf_set_u8,        0},
+    {"mutbuf_read_u16_be",   2, nif_mutbuf_read_u16_be,   0},
+    {"mutbuf_read_u16_le",   2, nif_mutbuf_read_u16_le,   0},
+    {"mutbuf_write_u16_be",  3, nif_mutbuf_write_u16_be,  0},
+    {"mutbuf_write_u16_le",  3, nif_mutbuf_write_u16_le,  0},
+    {"mutbuf_read_u32_be",   2, nif_mutbuf_read_u32_be,   0},
+    {"mutbuf_read_u32_le",   2, nif_mutbuf_read_u32_le,   0},
+    {"mutbuf_read_i32_be",   2, nif_mutbuf_read_i32_be,   0},
+    {"mutbuf_read_i32_le",   2, nif_mutbuf_read_i32_le,   0},
+    {"mutbuf_write_u32_be",  3, nif_mutbuf_write_u32_be,  0},
+    {"mutbuf_write_u32_le",  3, nif_mutbuf_write_u32_le,  0},
+    {"mutbuf_read_f64_be",   2, nif_mutbuf_read_f64_be,   0},
+    {"mutbuf_read_f64_le",   2, nif_mutbuf_read_f64_le,   0},
+    {"mutbuf_write_f64_be",  3, nif_mutbuf_write_f64_be,  0},
+    {"mutbuf_write_f64_le",  3, nif_mutbuf_write_f64_le,  0},
+    {"mutbuf_fill",          4, nif_mutbuf_fill,          0},
+    {"mutbuf_swap16",        3, nif_mutbuf_swap16,        0},
+    {"mutbuf_swap32",        3, nif_mutbuf_swap32,        0},
+    {"mutbuf_swap64",        3, nif_mutbuf_swap64,        0},
+    {"mutbuf_write_bytes",   3, nif_mutbuf_write_bytes,   0},
+    {"mutbuf_copy",          5, nif_mutbuf_copy,          0},
+    {"mutbuf_equals",        6, nif_mutbuf_equals,        0},
+    {"mutbuf_compare",       6, nif_mutbuf_compare,       0},
+    {"mutbuf_index_of",      5, nif_mutbuf_index_of,      0},
+    {"mutbuf_hex_encode",    3, nif_mutbuf_hex_encode,    0},
+    {"mutbuf_b64_encode",    4, nif_mutbuf_b64_encode,    0}
 };
 
 ERL_NIF_INIT(tsbeam_nif, nif_funcs, nif_load, NULL, nif_upgrade, NULL)

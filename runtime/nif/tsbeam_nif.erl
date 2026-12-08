@@ -88,7 +88,42 @@
     sqlite_all/2,
     sqlite_get_map/2,
     sqlite_all_maps/2,
-    sqlite_expanded_sql/1
+    sqlite_expanded_sql/1,
+
+    %% 7. Mutable Native Byte Buffer Resource (O(1) zero-copy Buffer backing)
+    mutbuf_alloc/1,
+    mutbuf_alloc_unsafe/1,
+    mutbuf_from_bin/1,
+    mutbuf_len/1,
+    mutbuf_to_bin/1,
+    mutbuf_to_bin/3,
+    mutbuf_get_u8/2,
+    mutbuf_set_u8/3,
+    mutbuf_read_u16_be/2,
+    mutbuf_read_u16_le/2,
+    mutbuf_write_u16_be/3,
+    mutbuf_write_u16_le/3,
+    mutbuf_read_u32_be/2,
+    mutbuf_read_u32_le/2,
+    mutbuf_read_i32_be/2,
+    mutbuf_read_i32_le/2,
+    mutbuf_write_u32_be/3,
+    mutbuf_write_u32_le/3,
+    mutbuf_read_f64_be/2,
+    mutbuf_read_f64_le/2,
+    mutbuf_write_f64_be/3,
+    mutbuf_write_f64_le/3,
+    mutbuf_fill/4,
+    mutbuf_swap16/3,
+    mutbuf_swap32/3,
+    mutbuf_swap64/3,
+    mutbuf_write_bytes/3,
+    mutbuf_copy/5,
+    mutbuf_equals/6,
+    mutbuf_compare/6,
+    mutbuf_index_of/5,
+    mutbuf_hex_encode/3,
+    mutbuf_b64_encode/4
 ]).
 
 %%====================================================================
@@ -215,3 +250,37 @@ sqlite_all(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
 sqlite_get_map(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
 sqlite_all_maps(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
 sqlite_expanded_sql(_StmtRef) -> erlang:nif_error(nif_not_loaded).
+
+mutbuf_alloc(_Len) -> erlang:nif_error(nif_not_loaded).
+mutbuf_alloc_unsafe(_Len) -> erlang:nif_error(nif_not_loaded).
+mutbuf_from_bin(_Bin) -> erlang:nif_error(nif_not_loaded).
+mutbuf_len(_Res) -> erlang:nif_error(nif_not_loaded).
+mutbuf_to_bin(_Res) -> erlang:nif_error(nif_not_loaded).
+mutbuf_to_bin(_Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+mutbuf_get_u8(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
+mutbuf_set_u8(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
+mutbuf_read_u16_be(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
+mutbuf_read_u16_le(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
+mutbuf_write_u16_be(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
+mutbuf_write_u16_le(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
+mutbuf_read_u32_be(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
+mutbuf_read_u32_le(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
+mutbuf_read_i32_be(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
+mutbuf_read_i32_le(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
+mutbuf_write_u32_be(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
+mutbuf_write_u32_le(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
+mutbuf_read_f64_be(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
+mutbuf_read_f64_le(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
+mutbuf_write_f64_be(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
+mutbuf_write_f64_le(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
+mutbuf_fill(_Res, _Start, _End, _PatternBin) -> erlang:nif_error(nif_not_loaded).
+mutbuf_swap16(_Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+mutbuf_swap32(_Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+mutbuf_swap64(_Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+mutbuf_write_bytes(_Res, _Off, _Bin) -> erlang:nif_error(nif_not_loaded).
+mutbuf_copy(_SrcRes, _DstRes, _DstOff, _SrcStart, _SrcEnd) -> erlang:nif_error(nif_not_loaded).
+mutbuf_equals(_ResA, _OffA, _LenA, _ResB, _OffB, _LenB) -> erlang:nif_error(nif_not_loaded).
+mutbuf_compare(_ResA, _OffA, _LenA, _ResB, _OffB, _LenB) -> erlang:nif_error(nif_not_loaded).
+mutbuf_index_of(_Res, _Off, _Len, _NeedleBin, _StartOff) -> erlang:nif_error(nif_not_loaded).
+mutbuf_hex_encode(_Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+mutbuf_b64_encode(_Res, _Off, _Len, _UrlSafeBool) -> erlang:nif_error(nif_not_loaded).

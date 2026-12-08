@@ -500,6 +500,55 @@ sqlite_native_test() ->
         _ = file:delete(binary_to_list(TmpDb))
     end.
 
+mutbuf_test() ->
+    R0 = tsbeam_nif:mutbuf_alloc(16),
+    ?assertEqual(16, tsbeam_nif:mutbuf_len(R0)),
+    ?assertEqual(<<0:128>>, tsbeam_nif:mutbuf_to_bin(R0)),
+
+    %% O(1) u8 / u16 / u32 / i32 / f64 reads & writes
+    ok = tsbeam_nif:mutbuf_set_u8(R0, 0, 16#AB),
+    ?assertEqual(16#AB, tsbeam_nif:mutbuf_get_u8(R0, 0)),
+    ok = tsbeam_nif:mutbuf_write_u16_be(R0, 0, 16#1234),
+    ?assertEqual(16#1234, tsbeam_nif:mutbuf_read_u16_be(R0, 0)),
+    ?assertEqual(16#3412, tsbeam_nif:mutbuf_read_u16_le(R0, 0)),
+    ok = tsbeam_nif:mutbuf_write_u32_be(R0, 0, 16#DEADBEEF),
+    ?assertEqual(16#DEADBEEF, tsbeam_nif:mutbuf_read_u32_be(R0, 0)),
+    ?assertEqual(16#EFBEADDE, tsbeam_nif:mutbuf_read_u32_le(R0, 0)),
+    ok = tsbeam_nif:mutbuf_write_u32_le(R0, 4, -1),
+    ?assertEqual(-1, tsbeam_nif:mutbuf_read_i32_le(R0, 4)),
+    ?assertEqual(-1, tsbeam_nif:mutbuf_read_i32_be(R0, 4)),
+    ok = tsbeam_nif:mutbuf_write_f64_be(R0, 8, 3.14159),
+    ?assertEqual(3.14159, tsbeam_nif:mutbuf_read_f64_be(R0, 8)),
+    ok = tsbeam_nif:mutbuf_write_f64_le(R0, 8, -42.5),
+    ?assertEqual(-42.5, tsbeam_nif:mutbuf_read_f64_le(R0, 8)),
+
+    %% Bounds checking
+    ?assertError(badarg, tsbeam_nif:mutbuf_get_u8(R0, 16)),
+    ?assertError(badarg, tsbeam_nif:mutbuf_write_u32_be(R0, 13, 1)),
+
+    %% fill / swap32 / write_bytes / copy (overlapping) / equals / compare / index_of / hex / b64
+    ok = tsbeam_nif:mutbuf_fill(R0, 0, 16, <<"abcd">>),
+    ?assertEqual(<<"abcdabcdabcdabcd">>, tsbeam_nif:mutbuf_to_bin(R0)),
+    ?assertEqual(<<"bcda">>, tsbeam_nif:mutbuf_to_bin(R0, 1, 4)),
+    ok = tsbeam_nif:mutbuf_swap32(R0, 0, 8),
+    ?assertEqual(<<"dcbadcbaabcdabcd">>, tsbeam_nif:mutbuf_to_bin(R0)),
+    ?assertEqual(8, tsbeam_nif:mutbuf_index_of(R0, 0, 16, <<"abcd">>, 0)),
+    ?assertEqual(0, tsbeam_nif:mutbuf_index_of(R0, 8, 8, <<"abcd">>, 0)),
+
+    R1 = tsbeam_nif:mutbuf_from_bin(<<"hello world">>),
+    R2 = tsbeam_nif:mutbuf_from_bin(<<"hello world">>),
+    ?assertEqual(true, tsbeam_nif:mutbuf_equals(R1, 0, 11, R2, 0, 11)),
+    ?assertEqual(0, tsbeam_nif:mutbuf_compare(R1, 0, 11, R2, 0, 11)),
+    ?assertEqual(5, tsbeam_nif:mutbuf_write_bytes(R2, 6, <<"BEAM!">>)),
+    ?assertEqual(<<"hello BEAM!">>, tsbeam_nif:mutbuf_to_bin(R2)),
+    ?assertEqual(false, tsbeam_nif:mutbuf_equals(R1, 0, 11, R2, 0, 11)),
+    ?assertEqual(<<"68656c6c6f">>, tsbeam_nif:mutbuf_hex_encode(R1, 0, 5)),
+    ?assertEqual(<<"aGVsbG8=">>, tsbeam_nif:mutbuf_b64_encode(R1, 0, 5, false)),
+    ?assertEqual(<<"aGVsbG8">>, tsbeam_nif:mutbuf_b64_encode(R1, 0, 5, true)),
+    %% Overlapping memmove copy
+    ?assertEqual(5, tsbeam_nif:mutbuf_copy(R1, R1, 2, 0, 5)),
+    ?assertEqual(<<"hehelloorld">>, tsbeam_nif:mutbuf_to_bin(R1)).
+
 %%====================================================================
 %% 6. 16-Core Parallel Concurrency Stress Test
 %%====================================================================
@@ -628,6 +677,12 @@ bench() ->
     T_sq1 = erlang:monotonic_time(microsecond),
     io:format("sqlite 13-sqlite workload (4400 ops):~.2fms (vs 7347ms pure-Erlang / 14.14ms Bun!)~n",
               [(T_sq1 - T_sq0) / 1000.0]),
+
+    %% 8. mutbuf 524,288 writeUInt32BE on 64KB buffer (vs 7,900ms immutable binary copies!)
+    Mb64 = tsbeam_nif:mutbuf_alloc(65536),
+    T_mb = time_loop(524288, fun() -> tsbeam_nif:mutbuf_write_u32_be(Mb64, 16, 16#12345678) end),
+    io:format("mutbuf_write_u32_be (524k on 64KB):  ~.2fms (~.1f ns/op vs 7900ms immutable!)~n",
+              [T_mb, (T_mb * 1000000.0) / 524288.0]),
 
     _ = file:delete(TmpStr),
     ok.
