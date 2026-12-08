@@ -1,19 +1,25 @@
-import { codeBlock, callout, h2, h3, table } from "../lib/render.mjs";
+import { codeBlock, admonition, h2, h3, table } from "../lib/render.mjs";
 
 export default {
   slug: "ets-and-registry",
-  title: "ETS & Process Registry",
-  group: "BEAM & OTP Concurrency",
+  title: "ETS and Registry",
+  group: "Getting Started",
   description:
-    "Use typed ETS shared in-memory tables with lock-free read/write concurrency and atomic counters, plus Registry for dynamic process lookup and pubsub dispatch.",
-  lead:
-    "While a <code>GenServer</code> serializes messages through one process mailbox, <strong>ETS</strong> (Erlang Term Storage) gives you lock-free, constant-time in-memory tables shared across all processes on a node — and <strong>Registry</strong> maps dynamic keys to live processes with automatic cleanup on exit.",
+    "Store shared in-memory key-value data in ETS tables and map dynamic keys to live processes with Registry.",
   body: `
-${h2("Typed ETS Tables")}
 <p>
-  <code>ETS.new&lt;K, V&gt;(opts?)</code> creates a real Erlang ETS table with a clean, Map-like TypeScript API.
-  By enabling <code>readConcurrency</code> and <code>writeConcurrency: "auto"</code>, dozens of BEAM processes
-  can read and mutate entries concurrently across 16+ CPU cores without a single-process bottleneck:
+  A <code>GenServer</code> processes one message at a time, which is great for serialized state transitions
+  but can become a bottleneck for heavy concurrent reads. Erlang Term Storage (<code>ETS</code>) provides
+  shared in-memory tables that any process on the same node can read and write concurrently.
+</p>
+<p>
+  <code>Registry</code> builds on ETS and process monitors to let you look up processes by arbitrary keys
+  or publish messages to groups of local subscribers.
+</p>
+
+${h2("Creating and using an ETS table")}
+<p>
+  Create a typed table with <code>ETS.new&lt;K, V&gt;(opts?)</code>:
 </p>
 
 ${codeBlock(
@@ -21,148 +27,169 @@ ${codeBlock(
 
 interface Session {
   userId: string;
-  role: "admin" | "member";
-  expiresAt: number;
+  role: string;
 }
 
 const sessions = ETS.new<string, Session>({
-  name: "active_sessions",
+  name: "sessions",
   type: "set",
   access: "public",
   readConcurrency: true,
   writeConcurrency: "auto",
 });
 
-sessions.set("tok_abc", {
-  userId: "u_42",
-  role: "admin",
-  expiresAt: Date.now() + 3_600_000,
-});
+sessions.set("tok_1", { userId: "42", role: "admin" });
+console.log(sessions.get("tok_1"));
+console.log("Size:", sessions.size);
 
-console.log("Has token?", sessions.has("tok_abc")); // true
-console.log("Session:", sessions.get("tok_abc"));
-console.log("Size:", sessions.size);                // 1
+// Another file can open the same named table
+const handle = ETS.open<string, Session>("sessions")!;
+console.log("Keys:", handle.keys());
 
-// Another module or process can open the named table directly:
-const sameTable = ETS.open<string, Session>("active_sessions")!;
-console.log("Keys:", sameTable.keys());             // ["tok_abc"]
-
-sessions.delete("tok_abc");
-sessions.drop(); // Destroy the ETS table when no longer needed`,
-  "ts",
-  "src/ets_cache.ts"
+sessions.delete("tok_1");
+sessions.drop();`,
+  "ts"
 )}
 
-${h3("Atomic Counters with updateCounter")}
+<p>Output:</p>
+
+${codeBlock(
+`{ userId: '42', role: 'admin' }
+Size: 1
+Keys: [ 'tok_1' ]`,
+  "text"
+)}
+
+${h3("Atomic counters")}
 <p>
-  Need ultra-fast rate limiters, metrics, or sequence generators? <code>table.updateCounter(key, incr, defaultVal?)</code>
-  performs an atomic increment directly inside ETS without locking a GenServer:
+  Use <code>updateCounter(key, increment, defaultVal?)</code> to increment an integer atomically across
+  concurrent processes:
 </p>
 
 ${codeBlock(
 `import { ETS, Task } from "tsbeam";
 
-const counters = ETS.new<string, number>({
-  name: "metrics",
-  writeConcurrency: "auto",
-});
+const metrics = ETS.new<string, number>({ writeConcurrency: "auto" });
 
-// Increment from 8 concurrent BEAM tasks simultaneously
 Task.asyncStream(
-  Array.from({ length: 1000 }, (_, i) => i),
-  () => counters.updateCounter("requests", 1, 0),
+  Array.from({ length: 100 }, (_, i) => i),
+  () => metrics.updateCounter("hits", 1, 0),
   { maxConcurrency: 8 }
 );
 
-console.log("Total requests:", counters.get("requests")); // 1000`,
-  "ts",
-  "src/ets_counters.ts"
+console.log("Total hits:", metrics.get("hits"));
+metrics.drop();`,
+  "ts"
+)}
+
+${codeBlock(
+`Total hits: 100`,
+  "text"
 )}
 
 ${table(
-  ["Option / Method", "Details"],
+  ["Option or method", "Description"],
   [
-    ["<code>type</code>", "<code>\"set\"</code> (default), <code>\"ordered_set\"</code> (sorted keys), <code>\"bag\"</code>, or <code>\"duplicate_bag\"</code>."],
-    ["<code>access</code>", "<code>\"public\"</code> (any process R/W), <code>\"protected\"</code> (owner W, any R), or <code>\"private\"</code> (owner only)."],
-    ["<code>readConcurrency</code> / <code>writeConcurrency</code>", "<code>true</code> / <code>\"auto\"</code> optimizes ETS internal locks for multi-core workloads."],
-    ["<code>get / set / put / has / delete</code>", "O(1) hash-table operations (O(log N) for <code>ordered_set</code>)."],
-    ["<code>entries / keys / values / size / clear / drop</code>", "Full inspection and lifecycle management."],
-    ["<code>updateCounter(key, incr, defaultVal?)</code>", "Atomic integer increment/decrement inside ETS."],
+    ["<code>type</code>", "<code>\"set\"</code> (default), <code>\"ordered_set\"</code>, <code>\"bag\"</code>, or <code>\"duplicate_bag\"</code>."],
+    ["<code>access</code>", "<code>\"public\"</code> (default), <code>\"protected\"</code>, or <code>\"private\"</code>."],
+    ["<code>get</code>, <code>set</code>, <code>put</code>, <code>has</code>, <code>delete</code>", "Basic key-value operations."],
+    ["<code>keys</code>, <code>values</code>, <code>entries</code>, <code>size</code>", "Inspect table contents."],
+    ["<code>clear</code>, <code>drop</code>", "Remove all rows or delete the table."],
+    ["<code>updateCounter(k, incr, default?)</code>", "Atomically increment or decrement an integer entry."],
   ]
 )}
 
-${h2("Process Registry & Local PubSub")}
+${h2("Process lookup with Registry")}
 <p>
-  Erlang's built-in process registry only accepts static string/atom names, which isn't suitable for dynamic
-  entities like <code>"room:lobby"</code> or <code>"tenant:9812"</code>.
-  <code>Registry</code> solves this by combining an ETS table with OTP process monitors:
+  Local process names registered with <code>Process.register</code> are fixed strings. When you want to
+  index workers by dynamic keys like <code>"room:lobby"</code> or <code>"user:42"</code>, start a
+  <code>Registry</code>. Each entry is tied to the registering process: if that process exits, the
+  registry removes its entries automatically.
 </p>
-<ul>
-  <li><strong>Automatic cleanup</strong> — if a registered process crashes or exits, its entries vanish automatically.</li>
-  <li><strong>Unique mode</strong> (<code>keys: "unique"</code>) — map each dynamic key to at most one process (ideal for named entity workers).</li>
-  <li><strong>Duplicate mode</strong> (<code>keys: "duplicate"</code>) — allow many processes to subscribe to the same topic key and fan out events via <code>dispatch</code> (local PubSub!).</li>
-</ul>
 
-${h3("Unique Keys: Dynamic Process Lookup")}
 ${codeBlock(
 `import { Registry, Process } from "tsbeam";
 
 const reg = Registry.startLink<string, { role: string }>({
-  name: "workers_registry",
+  name: "workers",
   keys: "unique",
 });
 
-const workerPid = Process.spawn(() => {
-  Registry.register("workers_registry", "job:42", { role: "encoder" });
+Process.spawn(() => {
+  Registry.register("workers", "job:42", { role: "encoder" });
   const msg = Process.receive(5000);
-  console.log("Worker got:", msg);
+  console.log("Worker received:", msg);
 });
 
 Process.sleep(20);
-const matches = reg.lookup("job:42");
-console.log("Found:", matches.length, matches[0]?.value); // 1 { role: "encoder" }
 
-if (matches[0]) {
-  Process.send(matches[0].pid, { action: "start" });
-}`,
-  "ts",
-  "src/registry_unique.ts"
+const entries = reg.lookup("job:42");
+console.log("Lookup:", entries.length, entries[0]?.value);
+if (entries[0]) {
+  Process.send(entries[0].pid, "start");
+}
+
+Process.sleep(20);
+reg.stop();`,
+  "ts"
 )}
 
-${h3("Duplicate Keys: Topic PubSub with dispatch")}
+${codeBlock(
+`Lookup: 1 { role: 'encoder' }
+Worker received: start`,
+  "text"
+)}
+
+${h2("Local pubsub with duplicate keys")}
+<p>
+  With <code>keys: "duplicate"</code>, multiple processes can register under the same key. Calling
+  <code>dispatch(key, fn)</code> passes all current subscribers for that key to your callback:
+</p>
+
 ${codeBlock(
 `import { Registry, Process } from "tsbeam";
 
 const pubsub = Registry.startLink<string, string>({
-  name: "chat_pubsub",
+  name: "events",
   keys: "duplicate",
 });
 
-// Two processes subscribe to the same topic "room:general"
 for (const name of ["alice", "bob"]) {
   Process.spawn(() => {
-    Registry.register("chat_pubsub", "room:general", name);
-    const event = Process.receive(5000);
-    console.log(\`[\${name}] received:\`, event);
+    Registry.register("events", "news", name);
+    const msg = Process.receive(5000);
+    console.log(name, "got:", msg);
   });
 }
 
-Process.sleep(25);
+Process.sleep(20);
 
-// Broadcast to all subscribers in "room:general"
-pubsub.dispatch("room:general", (entries) => {
-  for (const { pid, value: subscriber } of entries) {
-    Process.send(pid, { room: "general", to: subscriber, text: "Hello BEAM!" });
+pubsub.dispatch("news", (entries) => {
+  for (const { pid } of entries) {
+    Process.send(pid, "hello subscribers");
   }
-});`,
-  "ts",
-  "src/registry_pubsub.ts"
+});
+
+Process.sleep(20);
+pubsub.stop();`,
+  "ts"
 )}
 
-${callout(
-  "important",
-  "Supervise Your Registries",
-  `<p>Include <code>Registry.childSpec({ name: "workers_registry", keys: "unique" })</code> at the top of your application's <code>Supervisor</code> children list (often with <code>strategy: "rest_for_one"</code>) so the registry is always alive before workers register themselves.</p>`
+${codeBlock(
+`alice got: hello subscribers
+bob got: hello subscribers`,
+  "text"
 )}
+
+${admonition(
+  "note",
+  "Note",
+  `<p>You can place <code>Registry.childSpec({ name: "workers", keys: "unique" })</code> inside a <code>Supervisor</code> so the registry starts before any workers that depend on it.</p>`
+)}
+
+<p>
+  Up to this point everything has run on a single BEAM node. In the next chapter, we connect multiple
+  nodes into a cluster.
+</p>
 `,
 };

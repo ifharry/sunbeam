@@ -1,38 +1,32 @@
-import { codeBlock, callout, h2, h3, table } from "../lib/render.mjs";
+import { codeBlock, admonition, h2, h3, table } from "../lib/render.mjs";
 
 export default {
   slug: "supervisors",
-  title: "Supervisors & Fault Tolerance",
-  group: "BEAM & OTP Concurrency",
+  title: "Supervisors",
+  group: "Getting Started",
   description:
-    "Embrace Let It Crash fault tolerance in TypeScript using OTP Supervisor (one_for_one, one_for_all, rest_for_one), GenServer.childSpec, and DynamicSupervisor.",
-  lead:
-    "Instead of wrapping every line in defensive <code>try</code>/<code>catch</code> blocks that leave corrupted state behind, OTP embraces <strong>\"Let it crash\"</strong>: isolate stateful workers in processes and let a <code>Supervisor</code> restart failed workers cleanly to a known-good state.",
+    "Supervise GenServer workers with Supervisor and DynamicSupervisor so crashed processes restart automatically.",
   body: `
-${h2("The \"Let It Crash\" Philosophy")}
 <p>
-  In traditional single-threaded Node.js servers, an unhandled exception in one subsystem can tear down the
-  entire server or silently corrupt shared memory. On the BEAM, every <code>GenServer</code> runs in an
-  isolated process supervised by an OTP <code>Supervisor</code>.
+  In the previous chapter we started a <code>GenServer</code> directly. If that process encounters an
+  unexpected error and exits, nothing brings it back.
 </p>
 <p>
-  When a supervised worker encounters an unexpected error or exit signal, it crashes cleanly in isolation.
-  Its <code>Supervisor</code> immediately notices via process links, restarts a fresh instance of the worker
-  according to its supervision strategy, and re-registers its name — while the rest of your application
-  never skips a beat.
+  A <code>Supervisor</code> is a process whose job is to monitor other processes (called children) and
+  restart them if they crash. Instead of trying to catch every possible failure inside a worker, you let
+  the worker crash and let its supervisor start a clean instance.
 </p>
 
-${h2("Starting a Supervision Tree")}
+${h2("Starting a supervisor")}
 <p>
-  Pass an array of child specs (built with <code>GenServer.childSpec</code>, <code>Agent.childSpec</code>,
-  <code>Registry.childSpec</code>, <code>Cluster.childSpec</code>, or nested <code>Supervisor.childSpec</code>)
-  to <code>Supervisor.startLink</code>:
+  Use <code>GenServer.childSpec</code> to describe how a worker should be started, and pass it to
+  <code>Supervisor.startLink</code>:
 </p>
 
 ${codeBlock(
 `import { GenServer, Supervisor, Process } from "tsbeam";
 
-type Call = { type: "get" } | { type: "inc" } | { type: "crash" };
+type Call = { type: "get" } | { type: "inc" };
 
 class Counter implements GenServer<number, Call> {
   init(start: number) {
@@ -41,126 +35,143 @@ class Counter implements GenServer<number, Call> {
 
   handleCall(msg: Call, _from: unknown, count: number) {
     if (msg.type === "inc") return { reply: count + 1, state: count + 1 };
-    if (msg.type === "crash") throw new Error("unexpected failure!");
     return { reply: count, state: count };
   }
 }
 
 const sup = Supervisor.startLink({
-  name: "app_supervisor",
+  name: "app_sup",
   strategy: "one_for_one",
-  maxRestarts: 5,
-  maxSeconds: 10,
   children: [
-    GenServer.childSpec(Counter, 100, {
-      id: "counter_worker",
-      name: "counter",
-      restart: "permanent",
-      shutdown: 5000,
-    }),
+    GenServer.childSpec(Counter, 100, { id: "counter", name: "counter" }),
   ],
 });
 
-console.log("Counts:", sup.countChildren());
-// { specs: 1, active: 1, supervisors: 0, workers: 1 }`,
-  "ts",
-  "src/supervisor_tree.ts"
+console.log(sup.countChildren());`,
+  "ts"
 )}
 
-${h2("Watching Automatic Crash Recovery Live")}
+<p>Output:</p>
+
+${codeBlock(
+`{ specs: 1, active: 1, supervisors: 0, workers: 1 }`,
+  "text"
+)}
+
+${h2("Watching a crashed child restart")}
 <p>
-  Let's deliberately kill the supervised <code>"counter"</code> process with <code>Process.exit</code> and
-  watch OTP's <code>Supervisor</code> automatically bring it back with a brand-new PID:
+  Now let's crash the <code>"counter"</code> process on purpose with <code>Process.exit</code> and see
+  what the supervisor does:
 </p>
 
 ${codeBlock(
-`// 1. Capture the initial PID and increment state
-const firstRef = GenServer.whereis("counter")!;
-const firstPid = firstRef.pid;
-console.log("Before crash:", GenServer.call("counter", { type: "inc" })); // 101
+`const first = GenServer.whereis("counter")!;
+console.log("Before crash:", first.call({ type: "inc" }));
 
-// 2. Kill the process abruptly!
-Process.exit(firstPid, "boom");
+// Kill the child process abnormally
+Process.exit(first.pid, "boom");
 Process.sleep(50);
 
-// 3. Supervisor automatically restarted "counter" with a new PID and clean initial state (100)
-const recoveredRef = GenServer.whereis("counter")!;
-console.log("Old PID alive?", Process.alive(firstPid));             // false
-console.log("New PID alive?", recoveredRef.alive());                // true
-console.log("Different PID?", recoveredRef.pid !== firstPid);       // true
-console.log("After recovery:", recoveredRef.call({ type: "get" })); // 100`,
-  "ts",
-  "src/crash_recovery.ts"
+// Look up "counter" again — the supervisor already started a new process
+const restarted = GenServer.whereis("counter")!;
+console.log("Old PID alive?", Process.alive(first.pid));
+console.log("New PID alive?", restarted.alive());
+console.log("Different PID?", restarted.pid !== first.pid);
+console.log("State after restart:", restarted.call({ type: "get" }));
+
+sup.stop();`,
+  "ts"
 )}
 
-${h2("Supervision Strategies")}
+<p>Output:</p>
+
+${codeBlock(
+`Before crash: 101
+Old PID alive? false
+New PID alive? true
+Different PID? true
+State after restart: 100`,
+  "text"
+)}
+
 <p>
-  Choose the restart strategy that matches the dependencies between sibling children:
+  The old process died, the supervisor noticed immediately through the process link, started a fresh
+  <code>Counter</code> with its initial argument <code>100</code>, and re-registered it under
+  <code>"counter"</code>.
+</p>
+
+${h2("Supervision strategies")}
+<p>
+  Set <code>strategy</code> based on how your children depend on each other:
 </p>
 
 ${table(
-  ["Strategy", "Behavior When a Child Crashes", "Best For"],
+  ["Strategy", "Behavior when a child crashes"],
   [
-    ["<code>\"one_for_one\"</code>", "Restarts <em>only</em> the failed child process.", "Independent services (caches, workers, HTTP handlers)."],
-    ["<code>\"one_for_all\"</code>", "Terminates and restarts <em>all</em> children in the supervisor.", "Tightly coupled subsystems that cannot function without each other."],
-    ["<code>\"rest_for_one\"</code>", "Terminates and restarts the failed child plus every child defined <em>after</em> it in <code>children</code>.", "Ordered dependency pipelines (e.g., Registry → Pool → Worker)."],
+    ["<code>\"one_for_one\"</code>", "Restarts only the child that crashed."],
+    ["<code>\"one_for_all\"</code>", "Terminates and restarts every child in the supervisor."],
+    ["<code>\"rest_for_one\"</code>", "Terminates and restarts the crashed child and any child listed after it."],
   ]
 )}
 
-${h3("Child Restart Policies")}
-<ul>
-  <li><code>"permanent"</code> (default) — always restarted, even on normal exit.</li>
-  <li><code>"transient"</code> — restarted only if the process terminates abnormally (non-normal crash).</li>
-  <li><code>"temporary"</code> — never automatically restarted.</li>
-</ul>
-
-${h2("DynamicSupervisor for On-Demand Workers")}
 <p>
-  When you don't know the children upfront — such as spawning one stateful process per connected WebSocket user,
-  tenant, or background job — use <code>DynamicSupervisor</code>:
+  You can also configure <code>maxRestarts</code> (default <code>3</code>) and <code>maxSeconds</code>
+  (default <code>5</code>) to control how many restarts are allowed before the supervisor itself gives up.
+  Each child spec also accepts a <code>restart</code> policy: <code>"permanent"</code> (always restart),
+  <code>"transient"</code> (restart only on abnormal exit), or <code>"temporary"</code> (never restart).
+</p>
+
+${h2("DynamicSupervisor")}
+<p>
+  <code>Supervisor</code> expects a fixed list of children at startup. When you need to start and stop
+  supervised workers dynamically at runtime — for example, one worker per user session or background job —
+  use <code>DynamicSupervisor</code>:
 </p>
 
 ${codeBlock(
 `import { DynamicSupervisor, GenServer } from "tsbeam";
 
-class SessionWorker implements GenServer<{ userId: string; ops: number }> {
-  init(userId: string) {
-    return { ok: { userId, ops: 0 } };
+class Worker implements GenServer<string> {
+  init(name: string) {
+    return { ok: name };
   }
 
-  handleCall(msg: { type: "ping" }, _from: unknown, state: { userId: string; ops: number }) {
-    const next = { ...state, ops: state.ops + 1 };
-    return { reply: next, state: next };
+  handleCall(_msg: "who", _from: unknown, name: string) {
+    return { reply: name, state: name };
   }
 }
 
-const dynSup = DynamicSupervisor.startLink({
-  name: "session_supervisor",
-  maxRestarts: 10,
-  maxSeconds: 60,
-});
+const dyn = DynamicSupervisor.startLink({ name: "workers" });
 
-// Spawn supervised children dynamically at runtime
-const alicePid = dynSup.startChild(
-  GenServer.childSpec(SessionWorker, "alice", { restart: "transient" })
-);
-const bobPid = dynSup.startChild(
-  GenServer.childSpec(SessionWorker, "bob", { restart: "transient" })
-);
+const p1 = dyn.startChild(GenServer.childSpec(Worker, "alice", { restart: "transient" }));
+const p2 = dyn.startChild(GenServer.childSpec(Worker, "bob", { restart: "transient" }));
 
-console.log(GenServer.call(alicePid, { type: "ping" })); // { userId: "alice", ops: 1 }
-console.log("Active sessions:", dynSup.countChildren().active); // 2
+console.log(GenServer.call(p1, "who"), GenServer.call(p2, "who"));
+console.log("Active:", dyn.countChildren().active);
 
-// Cleanly terminate a single dynamic child
-dynSup.terminateChild(bobPid);`,
-  "ts",
-  "src/dynamic_supervisor.ts"
+dyn.terminateChild(p2);
+console.log("Active after stop:", dyn.countChildren().active);
+
+dyn.stop();`,
+  "ts"
 )}
 
-${callout(
+${codeBlock(
+`alice bob
+Active: 2
+Active after stop: 1`,
+  "text"
+)}
+
+${admonition(
   "tip",
-  "Nesting Supervisors",
-  `<p>You can compose arbitrarily deep supervision trees by placing <code>Supervisor.childSpec({ id: "sub_sup", ... })</code> or <code>DynamicSupervisor.childSpec({ id: "sessions", name: "session_supervisor" })</code> inside a parent supervisor's <code>children</code> array.</p>`
+  "Tip",
+  `<p>Supervisors can supervise other supervisors. Pass <code>Supervisor.childSpec(...)</code> or <code>DynamicSupervisor.childSpec(...)</code> inside a parent supervisor's <code>children</code> array to build a supervision tree.</p>`
 )}
+
+<p>
+  When a supervised process restarts, its in-memory state resets. If you want shared in-memory data that
+  lives outside any single worker process, ETS is the right tool. We cover ETS and Registry next.
+</p>
 `,
 };

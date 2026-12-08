@@ -1,40 +1,33 @@
-import { codeBlock, callout, h2, h3, table } from "../lib/render.mjs";
+import { codeBlock, admonition, h2, h3, table } from "../lib/render.mjs";
 
 export default {
   slug: "gen-server",
   title: "GenServer",
-  group: "BEAM & OTP Concurrency",
+  group: "Getting Started",
   description:
-    "Build genuine Erlang/OTP gen_server processes in pure TypeScript using class implements GenServer or plain object literals — with zero otp:interop boilerplate.",
-  lead:
-    "<code>GenServer</code> is the workhorse of OTP applications: a stateful, isolated BEAM process that handles synchronous requests (<code>call</code>), asynchronous fire-and-forget messages (<code>cast</code>), raw mailbox messages (<code>handleInfo</code>), graceful shutdown (<code>terminate</code>), and live hot code upgrades (<code>codeChange</code>).",
+    "Build stateful OTP GenServer processes step-by-step in TypeScript using classes or plain objects.",
   body: `
-${h2("Zero Boilerplate, Genuine OTP gen_server")}
 <p>
-  Every <code>tsbeam</code> <code>GenServer</code> runs on a genuine Erlang/OTP 29 <code>-behaviour(gen_server)</code>
-  process. Messages and replies are plain TypeScript values — objects, unions, arrays, numbers, strings, booleans —
-  with <strong>zero</strong> Erlang tuple or atom wrappers required.
+  A <code>GenServer</code> (generic server) is a BEAM process that holds state and processes messages one
+  at a time. It handles synchronous requests (<code>call</code>), asynchronous fire-and-forget messages
+  (<code>cast</code>), raw process messages (<code>handleInfo</code>), shutdown hooks
+  (<code>terminate</code>), and live code upgrades (<code>codeChange</code>).
 </p>
 <p>
-  <code>tsbeam</code> supports <strong>two equally ergonomic styles</strong>: a TypeScript <code>class</code>
-  implementing <code>GenServer&lt;State, Call, Cast&gt;</code>, or a plain object literal typed with
-  <code>GenServer&lt;State, Call, Cast&gt;</code>.
+  Every <code>tsbeam</code> <code>GenServer</code> runs on Erlang/OTP's real <code>gen_server</code>
+  behavior. Messages and replies are normal TypeScript values — you do not need Erlang tuples or atoms.
 </p>
 
-${h2("Style 1: Class Implementing GenServer")}
+${h2("Building a counter GenServer")}
 <p>
-  When you pass a class constructor to <code>GenServer.startLink</code>, <code>tsbeam</code> instantiates
-  <code>new Counter()</code> inside the OTP server process and invokes its lifecycle callbacks cleanly:
+  Let's build a small stateful counter step by step. Start by defining the message types and a class that
+  implements <code>GenServer&lt;State, Call, Cast&gt;</code>:
 </p>
 
 ${codeBlock(
 `import { GenServer, type GenServerFrom } from "tsbeam";
 
-type CallMsg =
-  | { type: "get" }
-  | { type: "inc"; by: number }
-  | { type: "reset" };
-
+type CallMsg = { type: "get" } | { type: "inc"; by: number };
 type CastMsg = { type: "add"; by: number };
 
 class Counter implements GenServer<number, CallMsg, CastMsg> {
@@ -43,170 +36,165 @@ class Counter implements GenServer<number, CallMsg, CastMsg> {
   }
 
   handleCall(msg: CallMsg, _from: GenServerFrom, count: number) {
-    switch (msg.type) {
-      case "get":
-        return { reply: count, state: count };
-      case "inc": {
-        const next = count + msg.by;
-        return { reply: next, state: next };
-      }
-      case "reset":
-        return { reply: count, state: 0 };
+    if (msg.type === "inc") {
+      const next = count + msg.by;
+      return { reply: next, state: next };
     }
+    return { reply: count, state: count };
   }
 
   handleCast(msg: CastMsg, count: number) {
     return { noreply: count + msg.by };
   }
-
-  terminate(reason: unknown, finalCount: number) {
-    console.log("Counter shutting down:", reason, "final count =", finalCount);
-  }
-}
-
-// Start locally registered as "counter" (no atom() wrapper needed!)
-const ref = GenServer.startLink(Counter, 10, { name: "counter" });
-
-console.log(ref.call({ type: "get" }));          // 10
-console.log(ref.call({ type: "inc", by: 5 }));   // 15
-ref.cast({ type: "add", by: 20 });
-console.log(GenServer.call("counter", { type: "get" })); // 35
-
-ref.stop();`,
-  "ts",
-  "src/counter_class.ts"
+}`,
+  "ts"
 )}
 
-${h2("Style 2: Plain Object Literal GenServer")}
+<p>Now start the server with <code>GenServer.startLink</code> and interact with it:</p>
+
+${codeBlock(
+`const counter = GenServer.startLink(Counter, 10, { name: "counter" });
+
+console.log(counter.call({ type: "get" }));
+console.log(counter.call({ type: "inc", by: 5 }));
+
+counter.cast({ type: "add", by: 20 });
+console.log(GenServer.call("counter", { type: "get" }));
+
+counter.stop();`,
+  "ts"
+)}
+
+<p>Save and run this file to see:</p>
+
+${codeBlock(
+`10
+15
+35`,
+  "text"
+)}
+
+<p>Notice two things:</p>
+<ul>
+  <li><code>call</code> blocks until <code>handleCall</code> returns a reply.</li>
+  <li><code>cast</code> returns immediately without waiting. Because messages are processed in order, the <code>get</code> call right after <code>cast</code> sees the updated value <code>35</code>.</li>
+</ul>
+
+${h2("Using a plain object instead of a class")}
 <p>
-  Prefer a functional/module style without classes? Pass a plain object literal directly to
-  <code>GenServer.startLink</code> (or a factory function <code>() =&gt; handler</code>):
+  If you prefer not to use classes, you can pass a plain object literal typed with <code>GenServer</code>
+  directly to <code>GenServer.startLink</code>:
 </p>
 
 ${codeBlock(
 `import { GenServer } from "tsbeam";
 
-type AuditCall = { type: "list" } | { type: "count" };
-type AuditCast = { type: "record"; event: string };
-
-const AuditLog: GenServer<string[], AuditCall, AuditCast> = {
+const AuditLog: GenServer<string[], { type: "list" }, { type: "log"; entry: string }> = {
   init(seed: string[] = []) {
     return { ok: [...seed] };
   },
 
-  handleCall(msg, _from, entries) {
-    if (msg.type === "list") return [entries, entries]; // [reply, state] tuple shorthand!
-    return { reply: entries.length, state: entries };
+  handleCall(_msg, _from, entries) {
+    return [entries, entries];
   },
 
   handleCast(msg, entries) {
-    return [...entries, msg.event]; // bare newState shorthand!
+    return [...entries, msg.entry];
   },
 };
 
-const log = GenServer.startLink(AuditLog, ["boot"], { name: "audit_log" });
-log.cast({ type: "record", event: "user:login" });
-log.cast({ type: "record", event: "order:created" });
-
-console.log(log.call({ type: "list" })); // ["boot", "user:login", "order:created"]`,
-  "ts",
-  "src/audit_log.ts"
+const log = GenServer.startLink(AuditLog, ["started"]);
+log.cast({ type: "log", entry: "user signed in" });
+console.log(log.call({ type: "list" }));
+log.stop();`,
+  "ts"
 )}
 
-${h2("Ergonomic Callback Return Shapes")}
+${codeBlock(
+`[ 'started', 'user signed in' ]`,
+  "text"
+)}
+
+${h2("Callback return values")}
 <p>
-  Every callback accepts concise, idiomatic TypeScript return forms so you can pick the style that reads best:
+  Callbacks accept either explicit objects or short forms:
 </p>
 
 ${table(
-  ["Callback", "Accepted Return Values"],
+  ["Callback", "Accepted return shapes"],
   [
-    ["<code>init(arg)</code>", "<code>{ ok: state }</code> · <code>{ stop: reason }</code> · <code>{ ignore: true }</code> · bare <code>state</code>"],
-    ["<code>handleCall(msg, from, state)</code>", "<code>{ reply, state }</code> · <code>[reply, state]</code> · <code>{ noreply: state }</code> · <code>{ noreply: true, state }</code> · <code>{ stop: reason, reply, state }</code> · <code>{ stop: reason, state }</code>"],
-    ["<code>handleCast(msg, state)</code>", "<code>{ noreply: state }</code> · <code>{ stop: reason, state }</code> · bare <code>newState</code>"],
-    ["<code>handleInfo(msg, state)</code>", "<code>{ noreply: state }</code> · <code>{ stop: reason, state }</code> · bare <code>newState</code>"],
-    ["<code>codeChange(oldVsn, state, extra)</code>", "<code>{ ok: newState }</code> · bare <code>newState</code>"],
-    ["<code>terminate(reason, state)</code>", "<code>void</code> (optional cleanup hook)"],
+    ["<code>init(arg)</code>", "<code>{ ok: state }</code>, <code>{ stop: reason }</code>, <code>{ ignore: true }</code>, or <code>state</code>"],
+    ["<code>handleCall(msg, from, state)</code>", "<code>{ reply, state }</code>, <code>[reply, state]</code>, <code>{ noreply: state }</code>, <code>{ stop: reason, reply, state }</code>, or <code>{ stop: reason, state }</code>"],
+    ["<code>handleCast(msg, state)</code>", "<code>{ noreply: state }</code>, <code>{ stop: reason, state }</code>, or <code>newState</code>"],
+    ["<code>handleInfo(msg, state)</code>", "<code>{ noreply: state }</code>, <code>{ stop: reason, state }</code>, or <code>newState</code>"],
+    ["<code>codeChange(oldVsn, state, extra)</code>", "<code>{ ok: newState }</code> or <code>newState</code>"],
+    ["<code>terminate(reason, state)</code>", "Optional cleanup hook returning <code>void</code>"],
   ]
 )}
 
-${h2("handleInfo, Deferred Replies & GenServer.reply")}
+${h2("handleInfo and deferred replies")}
 <p>
-  Raw messages sent to a GenServer's PID with <code>Process.send(ref, msg)</code> (or cluster broadcasts via
-  <code>Cluster.pgBroadcast</code>) arrive in <code>handleInfo(msg, state)</code>.
+  Messages sent with <code>Process.send</code> arrive in <code>handleInfo(msg, state)</code> rather than
+  <code>handleCall</code> or <code>handleCast</code>.
 </p>
 <p>
-  When a <code>handleCall</code> wants to offload slow work without blocking the GenServer's mailbox, return
-  <code>{ noreply: state }</code> and reply asynchronously from a worker process using
+  If a <code>handleCall</code> needs to do slow work without blocking other callers, return
+  <code>{ noreply: state }</code> and answer later from a spawned process using
   <code>GenServer.reply(from, value)</code>:
 </p>
 
 ${codeBlock(
 `import { GenServer, Process, type GenServerFrom } from "tsbeam";
 
-class AsyncLookup implements GenServer<number> {
+class LookupServer implements GenServer<number> {
   init() {
     return { ok: 0 };
   }
 
   handleCall(msg: { key: string }, from: GenServerFrom, count: number) {
-    // Delegate work to another BEAM process so this GenServer stays responsive
     Process.spawn(() => {
-      Process.sleep(25);
-      GenServer.reply(from, { key: msg.key, value: \`resolved-\${msg.key}\` });
+      Process.sleep(20);
+      GenServer.reply(from, \`value-for-\${msg.key}\`);
     });
     return { noreply: count + 1 };
   }
 
-  handleInfo(info: unknown, count: number) {
-    console.log("Out-of-band info message:", info);
+  handleInfo(msg: unknown, count: number) {
+    console.log("Received info:", msg);
     return { noreply: count };
   }
-}`,
-  "ts",
-  "src/async_reply.ts"
-)}
+}
 
-${h2("Local, Remote & Global Addressing")}
-<p>
-  <code>GenServer.call</code>, <code>GenServer.cast</code>, <code>GenServer.stop</code>, and
-  <code>GenServer.whereis</code> all accept flexible targets — local or across a distributed BEAM cluster:
-</p>
+const srv = GenServer.startLink(LookupServer);
+Process.send(srv, "ping");
+console.log(srv.call({ key: "abc" }));
+srv.stop();`,
+  "ts"
+)}
 
 ${codeBlock(
-`// 1. Direct GenServerRef returned by startLink / start / whereis
-ref.call({ type: "get" });
-
-// 2. Local registered string name
-GenServer.call("counter", { type: "get" });
-
-// 3. Named GenServer on a remote BEAM cluster node
-GenServer.call({ name: "counter", node: "app@host2" }, { type: "inc", by: 1 });
-
-// 4. Cluster-wide globally registered GenServer (started with { global: "singleton_counter" })
-GenServer.startLink(Counter, 0, { global: "singleton_counter" });
-GenServer.call({ global: "singleton_counter" }, { type: "get" });
-
-// Look up any local or global server dynamically (returns GenServerRef | null)
-const found = GenServer.whereis({ global: "singleton_counter" });
-if (found && found.alive()) {
-  found.cast({ type: "add", by: 3 });
-}`,
-  "ts",
-  "src/addressing.ts"
+`Received info: ping
+value-for-abc`,
+  "text"
 )}
 
-${callout(
-  "note",
-  "Automatic Cross-Node Marshaling",
-  `<p>When calling a remote <code>{ name, node }</code> or <code>{ global }</code> GenServer, <code>tsbeam</code> automatically marshals JS objects, arrays, and primitives into pure Erlang terms over Distributed Erlang and unmarshals them back on the receiving node — zero local ETS references ever leak across nodes.</p>`
-)}
-
-${h2("Preparing for Supervision")}
+${h2("Naming and addressing")}
 <p>
-  In production OTP apps, you rarely start GenServers standalone with <code>GenServer.startLink</code>.
-  Instead, you describe them with <code>GenServer.childSpec(handler, initArg, opts)</code> and hand them to
-  a <a href="supervisors.html">Supervisor</a> so crashes are automatically detected and recovered.
+  <code>GenServer.call</code>, <code>GenServer.cast</code>, <code>GenServer.stop</code>, and
+  <code>GenServer.whereis</code> accept any of these targets:
 </p>
+<ul>
+  <li>A <code>GenServerRef</code> returned by <code>startLink</code> or <code>whereis</code></li>
+  <li>A raw <code>Pid</code></li>
+  <li>A local string name (registered with <code>{ name: "counter" }</code>)</li>
+  <li>A remote node target: <code>{ name: "counter", node: "app@host" }</code></li>
+  <li>A cluster-wide global name (registered with <code>{ global: "counter" }</code>): <code>{ global: "counter" }</code></li>
+</ul>
+
+${admonition(
+  "note",
+  "Note",
+  `<p>Starting a <code>GenServer</code> directly with <code>startLink</code> links it to the current process. In real applications, start your servers under a <code>Supervisor</code> so they restart automatically if they crash. That is the topic of the next chapter.</p>`
+)}
 `,
 };

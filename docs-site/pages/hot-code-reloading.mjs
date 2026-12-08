@@ -1,66 +1,61 @@
-import { codeBlock, callout, h2, h3 } from "../lib/render.mjs";
+import { codeBlock, admonition, h2 } from "../lib/render.mjs";
 
 export default {
   slug: "hot-code-reloading",
-  title: "Bundling & Zero-Downtime Upgrades",
-  group: "Distributed & Production",
+  title: "Bundling and Hot Upgrades",
+  group: "Getting Started",
   description:
-    "Package self-contained BEAM release bundles with tsbeam bundle and perform live zero-downtime hot code upgrades over Distributed Erlang using tsbeam reload and GenServer codeChange.",
-  lead:
-    "One of the BEAM's signature superpowers is <strong>live hot code reloading</strong>: swapping compiled <code>.beam</code> modules in a running production node without dropping TCP connections, restarting processes, or losing in-memory <code>GenServer</code> state.",
+    "Package an application with tsbeam bundle and upgrade running GenServers without downtime using codeChange and tsbeam reload.",
   body: `
-${h2("Building a Self-Contained Release Bundle")}
 <p>
-  <code>tsbeam bundle</code> compiles your entire TypeScript project (including <code>node_modules</code> and
-  <code>.erl</code> externs), packages the <code>tsbeam</code> Erlang runtime (<code>core</code>,
-  <code>node</code>, <code>beam</code>) and native <code>tsbeam_nif.so</code>, and generates an executable
-  launcher script:
+  When you are ready to run an application outside of development, <code>tsbeam bundle</code> packages
+  your compiled bytecode, the runtime modules, and a launcher script into a single directory. While a
+  bundled node is running, <code>tsbeam reload</code> can replace compiled modules in memory without
+  restarting processes or losing live <code>GenServer</code> state.
+</p>
+
+${h2("Bundling a release")}
+<p>
+  Run <code>tsbeam bundle</code> against your entry file:
 </p>
 
 ${codeBlock(
-`tsbeam bundle src/index.ts -o dist --name my-service --version 1.0.0`,
+`tsbeam bundle src/index.ts -o dist --name my_app --version 1.0.0`,
   "bash"
 )}
 
-<p>The resulting bundle is completely self-contained and ready to ship to production:</p>
+<p>This creates a standalone directory:</p>
 
 ${codeBlock(
 `dist/
-├── my-service       # Executable launcher supporting --sname, --name, --cookie
-├── manifest.json    # App name, version, entry module, and deterministic module atoms
-├── ebin/            # Compiled TypeScript & .erl extern .beam bytecode
-└── rt/              # tsbeam runtime .beam files + native tsbeam_nif.so`,
-  "text",
-  "Release bundle layout"
+├── my_app          # Executable launcher
+├── manifest.json   # App metadata and compiled module list
+├── ebin/           # Your compiled .beam files
+└── rt/             # Runtime .beam files and tsbeam_nif.so`,
+  "text"
 )}
 
-<p>Start the bundled release as a named distributed node so it can accept live upgrades:</p>
+<p>Start the release as a named node so it can accept reload requests:</p>
 
 ${codeBlock(
-`epmd -daemon
-./dist/my-service --sname prod_app --cookie release_secret`,
+`./dist/my_app --sname my_app --cookie release_secret`,
   "bash"
 )}
 
-${h2("Implementing codeChange in a GenServer")}
+${h2("Migrating state with codeChange")}
 <p>
-  Suppose Version 1 of our service runs a stateful <code>Counter</code> <code>GenServer</code> whose state
-  is a simple object <code>{ count: number }</code>:
+  Suppose version 1 of a <code>Counter</code> server holds <code>{ count: number }</code>:
 </p>
 
 ${codeBlock(
 `import { GenServer } from "tsbeam";
 
-export interface StateV1 {
-  count: number;
-}
-
-export class Counter implements GenServer<StateV1> {
+export class Counter implements GenServer<{ count: number }> {
   init(start: number) {
     return { ok: { count: start } };
   }
 
-  handleCall(msg: { type: "inc"; by?: number } | { type: "info" }, _from: unknown, state: StateV1) {
+  handleCall(msg: { type: "inc"; by?: number } | { type: "info" }, _from: unknown, state: { count: number }) {
     if (msg.type === "inc") {
       const next = { count: state.count + (msg.by ?? 1) };
       return { reply: next.count, state: next };
@@ -68,106 +63,103 @@ export class Counter implements GenServer<StateV1> {
     return { reply: { version: "v1", count: state.count }, state };
   }
 }`,
-  "ts",
-  "src/counter.ts (v1)"
+  "ts"
 )}
 
 <p>
-  While the node is live in production, traffic increments <code>count</code> to <code>42</code>.
-  Now we want to deploy Version 2, which adds a <code>version</code> field to state, doubles increments,
-  and preserves the live <code>count = 42</code> without restarting the process!
-</p>
-<p>
-  Update <code>src/counter.ts</code> and implement <code>codeChange(oldVsn, state, extra)</code>:
+  Now suppose the running server has been incremented to <code>count = 42</code>, and we want to deploy
+  version 2 where increments multiply by <code>2</code> and state includes a <code>version</code> field.
+  Add a <code>codeChange(oldVsn, state, extra)</code> method to convert the live v1 state into v2 state:
 </p>
 
 ${codeBlock(
 `import { GenServer } from "tsbeam";
 
-export interface StateV2 {
+interface StateV2 {
   count: number;
   version: "v2";
-  upgradedAt: number;
 }
 
 export class Counter implements GenServer<StateV2> {
   init(start: number) {
-    return { ok: { count: start, version: "v2", upgradedAt: Date.now() } };
+    return { ok: { count: start, version: "v2" as const } };
   }
 
   handleCall(msg: { type: "inc"; by?: number } | { type: "info" }, _from: unknown, state: StateV2) {
     if (msg.type === "inc") {
-      // New v2 behavior: 2x multiplier!
       const next = { ...state, count: state.count + (msg.by ?? 1) * 2 };
       return { reply: next.count, state: next };
     }
     return { reply: { version: state.version, count: state.count }, state };
   }
 
-  // Called atomically by OTP during hot upgrade while the process is suspended!
   codeChange(_oldVsn: unknown, oldState: { count: number }, _extra: unknown) {
-    return {
-      ok: {
-        count: oldState.count, // Live count = 42 preserved with ZERO loss!
-        version: "v2" as const,
-        upgradedAt: Date.now(),
-      },
-    };
+    return { ok: { count: oldState.count, version: "v2" as const } };
   }
 }`,
-  "ts",
-  "src/counter.ts (v2)"
+  "ts"
 )}
 
-${h2("Pushing a Live Upgrade with tsbeam reload")}
+${h2("Reloading a live node")}
 <p>
-  Run <code>tsbeam reload</code> pointing at the running node and your updated source (or new bundle):
+  Push the updated code to the running node with <code>tsbeam reload</code>:
 </p>
 
 ${codeBlock(
-`tsbeam reload --node prod_app@$(hostname -s) --cookie release_secret src/index.ts`,
+`tsbeam reload --node my_app@$(hostname -s) --cookie release_secret src/index.ts`,
   "bash"
 )}
 
-<p>Here is what happens inside the running BEAM node in just a few milliseconds:</p>
-<ol>
-  <li><code>tsbeam</code> compiles the updated TypeScript files using the exact same deterministic BEAM module atoms (<code>tsbeam$mod$&lt;path&gt;_&lt;hash8&gt;</code>).</li>
-  <li>A transient reloader node connects to <code>prod_app@host</code> over Distributed Erlang and sends the new <code>.beam</code> binaries via RPC to <code>tsbeam_std_hot_reload:apply_remote_upgrade/1</code>.</li>
-  <li>For each live <code>GenServer</code> owned by an upgraded module, OTP executes:
-    <code>sys:suspend(Pid)</code> → <code>code:purge(Mod)</code> → <code>code:load_binary(Mod, File, BeamBin)</code> → <code>tsbeam_rt:reload_module(Mod)</code> → <code>sys:change_code(Pid, ...)</code> (running your new <code>codeChange</code> callback!) → <code>sys:resume(Pid)</code>.
-  </li>
-  <li>Incoming messages during those few microseconds wait safely in the process mailbox and are processed immediately by the v2 handler once resumed.</li>
-</ol>
+<p>Output:</p>
 
-${callout(
-  "important",
-  "Same PID, Live State Preserved, Zero Downtime",
-  `<p>After <code>tsbeam reload</code> finishes, the <code>Counter</code> process still has the <strong>exact same BEAM PID</strong>, its live <code>count</code> is still <code>42</code>, and the very next <code>{ type: "info" }</code> call returns <code>{ version: "v2", count: 42 }</code>!</p>`
+${codeBlock(
+`Reloaded 2 module(s), 1 live GenServer(s) upgraded in 134ms`,
+  "text"
 )}
 
-${h2("Programmatic Upgrades via HotReload")}
+<p>During the reload, OTP performs these steps inside the target node:</p>
+<ol>
+  <li>Suspends each live <code>GenServer</code> whose module is being replaced (<code>sys:suspend</code>).</li>
+  <li>Purges the old version and loads the new <code>.beam</code> binary (<code>code:purge</code> and <code>code:load_binary</code>).</li>
+  <li>Refreshes the module exports in the runtime cache.</li>
+  <li>Calls <code>sys:change_code</code>, which runs your new <code>codeChange</code> callback with the process's live state.</li>
+  <li>Resumes the process (<code>sys:resume</code>) with the same PID and any messages that arrived while suspended.</li>
+</ol>
+
 <p>
-  You can also trigger hot code upgrades programmatically from inside a running BEAM node using the
-  <code>HotReload</code> module from <code>"tsbeam"</code> (or <code>"tsbeam/hot_reload"</code>):
+  After the reload completes, the running <code>Counter</code> still has the same PID and
+  <code>count = 42</code>, and the next <code>{ type: "info" }</code> call returns
+  <code>{ version: "v2", count: 42 }</code>.
+</p>
+
+${h2("Programmatic upgrades with HotReload")}
+<p>
+  You can also load upgraded <code>.beam</code> files from inside a running node with the
+  <code>HotReload</code> module:
 </p>
 
 ${codeBlock(
 `import { HotReload } from "tsbeam";
 import fs from "node:fs";
 
-// Upgrade a single module from raw .beam bytes
-const beamBytes = fs.readFileSync("./dist/ebin/tsbeam$mod$src_counter_ts_a1b2c3d4.beam");
-const res1 = HotReload.upgradeModule("tsbeam$mod$src_counter_ts_a1b2c3d4", beamBytes, {
-  oldVsn: "1.0.0",
-  extra: { reason: "v2-migration" },
-});
-console.log("Upgraded modules:", res1.upgradedModules, "Live servers:", res1.upgradedServers);
+const bytes = fs.readFileSync("./dist/ebin/tsbeam$mod$src_counter_ts_a1b2c3d4.beam");
+const res = HotReload.upgradeModule("tsbeam$mod$src_counter_ts_a1b2c3d4", bytes);
+console.log(res.upgradedModules, res.upgradedServers);
 
-// Or upgrade every updated .beam file in a directory atomically
-const res2 = HotReload.upgradeFromDir("./dist/ebin");
-console.log("Directory upgrade:", res2);`,
-  "ts",
-  "src/programmatic_reload.ts"
+// Or upgrade every module in a directory
+HotReload.upgradeFromDir("./dist/ebin");`,
+  "ts"
 )}
+
+${admonition(
+  "warning",
+  "Note on module paths",
+  `<p>Compiled BEAM module names are derived from each file's relative path in the project. Keep the file path unchanged between v1 and v2 so the reloaded module replaces the existing one.</p>`
+)}
+
+<p>
+  That concludes the core Getting Started chapters. The next chapters cover calling Erlang code directly,
+  the CLI reference, and Node.js compatibility details.
+</p>
 `,
 };

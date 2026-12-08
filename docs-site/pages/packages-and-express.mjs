@@ -1,166 +1,129 @@
-import { codeBlock, callout, h2, h3 } from "../lib/render.mjs";
+import { codeBlock, admonition, h2 } from "../lib/render.mjs";
 
 export default {
   slug: "packages-and-express",
-  title: "npm Packages & Express API",
+  title: "Packages and HTTP",
   group: "Getting Started",
   description:
-    "Install npm packages with tsbeam add, mix ESM and CommonJS seamlessly, and run a complete Express REST API compiled to genuine .beam bytecode.",
-  lead:
-    "<code>tsbeam</code> resolves <code>node_modules</code> packages natively using <code>oxc_resolver</code> — supporting ESM, CommonJS, conditional <code>exports</code>, scoped packages, circular <code>require()</code>, and JSON modules — compiling the entire dependency tree into <code>.beam</code> bytecode.",
+    "Install npm packages with tsbeam add and run an Express HTTP API compiled to BEAM bytecode.",
   body: `
-${h2("Managing npm Packages")}
 <p>
-  <code>tsbeam</code> includes Bun-style package management commands that wrap <code>npm</code> cleanly so you
-  never have to leave your workflow:
+  <code>tsbeam</code> resolves packages from <code>node_modules</code> using <code>oxc_resolver</code>,
+  handling both ES modules and CommonJS, <code>package.json</code> <code>exports</code> maps, JSON imports,
+  and circular <code>require()</code> calls. Every imported file in <code>node_modules</code> is compiled
+  to <code>.beam</code> bytecode alongside your source files.
+</p>
+
+${h2("Installing npm packages")}
+<p>
+  Create a project and install <code>express</code>:
 </p>
 
 ${codeBlock(
-`# Create a new project
-tsbeam init express-demo && cd express-demo
-
-# Install production dependencies
+`tsbeam init web_demo
+cd web_demo
 tsbeam add express
-
-# Install devDependencies
-tsbeam add -D @types/express
-
-# Install all dependencies from package.json
-tsbeam install   # shorthand: tsbeam i
-
-# Remove a package
-tsbeam remove lodash`,
+tsbeam add -D @types/express`,
   "bash"
 )}
 
-${h2("ESM & CommonJS Interoperability")}
 <p>
-  Real-world <code>npm</code> packages heavily mix ES Modules and CommonJS. <code>tsbeam</code> supports
-  both seamlessly in the same project:
+  Other package commands follow the same pattern: <code>tsbeam install</code> (or <code>tsbeam i</code>)
+  installs dependencies listed in <code>package.json</code>, and <code>tsbeam remove &lt;pkg&gt;</code>
+  removes them.
 </p>
-<ul>
-  <li><code>package.json</code> resolution for <code>main</code>, <code>module</code>, <code>exports</code>, <code>imports</code>, and <code>"type": "module"</code>.</li>
-  <li><code>tsconfig.json</code> JSONC comments, <code>extends</code>, <code>baseUrl</code>, and <code>paths</code> aliases.</li>
-  <li>Full CommonJS runtime semantics: <code>require()</code>, <code>require.resolve()</code>, <code>require.cache</code>, <code>__filename</code>, <code>__dirname</code>, circular <code>require()</code>, and optional <code>try { require("optional-dep") } catch {}</code> throwing <code>MODULE_NOT_FOUND</code>.</li>
-  <li>Large <code>.json</code> imports (such as Express's <code>mime-db/db.json</code>) compiled directly as literal binaries in the <code>.beam</code> <code>LitT</code> chunk.</li>
-  <li>Exact ECMAScript <code>fn.length</code> formal arity on compiled closures — crucial for Express's 4-argument error middleware detection <code>(err, req, res, next)</code>!</li>
-</ul>
 
-${h2("Building a Full Express REST API on BEAM")}
+${h2("Writing an Express server")}
 <p>
-  Let's build a real Express application using <code>express@4.21.2</code> (which compiles cleanly into
-  <strong>147 verified <code>.beam</code> modules</strong>) with JSON body parsing, custom middleware,
-  route parameters, and 4-argument error handling.
+  Replace <code>src/index.ts</code> with a small JSON API:
 </p>
 
 ${codeBlock(
 `import express from "express";
-import type { Request, Response, NextFunction } from "express";
 
-interface Item {
+interface Todo {
   id: number;
-  name: string;
-  done: boolean;
+  title: string;
 }
 
-const items: Item[] = [
-  { id: 1, name: "Compile TypeScript to BEAM", done: true },
-  { id: 2, name: "Deploy supervised OTP cluster", done: false },
-];
+const todos: Todo[] = [{ id: 1, title: "Read the getting started guide" }];
 
 const app = express();
 app.use(express.json());
 
-// Request-ID middleware
-let reqCounter = 0;
-app.use((req: Request, res: Response, next: NextFunction) => {
-  const id = \`req-\${++reqCounter}\`;
-  res.setHeader("x-request-id", id);
-  next();
-});
-
 app.get("/health", (_req, res) => {
-  res.json({ status: "ok", runtime: "tsbeam-otp29" });
+  res.json({ status: "ok" });
 });
 
-app.get("/api/items", (_req, res) => {
-  res.json({ items });
+app.get("/todos", (_req, res) => {
+  res.json(todos);
 });
 
-app.post("/api/items", (req, res) => {
-  const name = String(req.body?.name ?? "").trim();
-  if (!name) {
-    res.status(400).json({ error: "name is required" });
+app.post("/todos", (req, res) => {
+  const title = String(req.body?.title ?? "").trim();
+  if (!title) {
+    res.status(400).json({ error: "title is required" });
     return;
   }
-  const item: Item = { id: items.length + 1, name, done: false };
-  items.push(item);
+  const item = { id: todos.length + 1, title };
+  todos.push(item);
   res.status(201).json(item);
 });
 
-// 4-argument Express error middleware (relies on fn.length === 4)
-app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-  res.status(500).json({ error: "internal_error", message: err.message });
+// 4-argument error handler
+app.use((err: Error, _req: any, res: any, _next: any) => {
+  res.status(500).json({ error: err.message });
 });
 
-const port = Number(process.env.PORT ?? 3000);
-app.listen(port, () => {
-  console.log(\`Express API listening on http://127.0.0.1:\${port} (OTP 29 BEAM)\`);
+app.listen(3000, () => {
+  console.log("Listening on http://127.0.0.1:3000");
 });`,
-  "ts",
-  "src/server.ts"
+  "ts"
 )}
 
-<p>Run the server directly with <code>tsbeam</code> (or watch for changes with <code>tsbeam dev</code>):</p>
+<p>Start the server:</p>
 
 ${codeBlock(
-`tsbeam src/server.ts
-
-# In another terminal:
-curl http://127.0.0.1:3000/health
-curl -X POST http://127.0.0.1:3000/api/items \\
-  -H "content-type: application/json" \\
-  -d '{"name":"Try zero-downtime hot reload"}'`,
+`tsbeam src/index.ts`,
   "bash"
 )}
 
-${h3("Combining Express with OTP GenServers & ETS")}
-<p>
-  Because your Express routes run directly on the BEAM, you can combine Express HTTP routing with OTP
-  primitives in the exact same file! For example, back your endpoints with a supervised <code>GenServer</code>
-  or a lock-free <code>ETS</code> cache instead of mutable global arrays:
-</p>
+<p>In another terminal, test the endpoints with <code>curl</code>:</p>
 
 ${codeBlock(
-`import express from "express";
-import { ETS, GenServer } from "tsbeam";
+`curl -s http://127.0.0.1:3000/health
+# {"status":"ok"}
 
-const rateLimits = ETS.new<string, number>({
-  name: "http_rate_limits",
-  readConcurrency: true,
-  writeConcurrency: "auto",
-});
-
-const app = express();
-app.use((req, res, next) => {
-  const ip = req.ip ?? "local";
-  const hits = rateLimits.updateCounter(ip, 1, 0);
-  res.setHeader("x-rate-hits", String(hits));
-  next();
-});
-
-app.post("/api/counter/inc", (_req, res) => {
-  const value = GenServer.call("counter", { type: "inc", by: 1 });
-  res.json({ value });
-});`,
-  "ts",
-  "src/express_otp.ts"
+curl -s -X POST http://127.0.0.1:3000/todos \\
+  -H "content-type: application/json" \\
+  -d '{"title":"Try BEAM processes"}'
+# {"id":2,"title":"Try BEAM processes"}`,
+  "bash"
 )}
 
-${callout(
+<p>
+  While developing, you can run <code>tsbeam dev src/index.ts</code> to watch your source files and
+  restart the server automatically when you save.
+</p>
+
+${h2("Mixing ESM and CommonJS")}
+<p>
+  Many npm packages still ship CommonJS. Inside a <code>tsbeam</code> project you can import CommonJS
+  packages using standard <code>import</code> syntax or call <code>require()</code> directly. Standard
+  CommonJS globals (<code>__filename</code>, <code>__dirname</code>, <code>require.resolve</code>, and
+  <code>require.cache</code>) are supported, and compiled functions preserve their formal
+  <code>fn.length</code> arity so Express recognizes 4-argument error middleware.
+</p>
+
+${admonition(
   "tip",
-  "Multi-Core HTTP Performance",
-  `<p><code>tsbeam</code>'s <code>node:http</code> implementation handles Keep-Alive connections in parallel across all BEAM schedulers — outperforming both Bun 1.4.4 (<strong>1.10x faster</strong>) and Node.js v24.22.3 (<strong>1.90x faster</strong>) on our 640-request live concurrent HTTP benchmark. See <a href="nodejs-compatibility.html">Node.js Compatibility &amp; Benchmarks</a> for full numbers.</p>`
+  "Tip",
+  `<p>You can combine Express routes with the BEAM primitives from the next chapters — for example, storing request counters in an <code>ETS</code> table or forwarding writes to a supervised <code>GenServer</code>.</p>`
 )}
+
+<p>
+  So far we have only used standard TypeScript and Node.js APIs. In the next chapter, we start working
+  directly with BEAM processes.
+</p>
 `,
 };

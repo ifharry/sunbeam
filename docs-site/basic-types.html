@@ -1,33 +1,28 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
+  <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TypeScript on the BEAM — tsbeam Docs</title>
-  <meta name="description" content="How TypeScript types, primitives, closures, classes, async/await, and generators compile to OTP 29 BEAM bytecode and map onto BEAM terms and ETS.">
+  <title>TypeScript on the BEAM — tsbeam v0.1.0</title>
+  <meta name="description" content="How TypeScript types, numbers, strings, objects, closures, classes, and async/await work when compiled to BEAM bytecode.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      var t = localStorage.getItem("tsbeam-docs-theme");
-      if (t !== "dark" && t !== "light") {
-        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
       }
-      document.documentElement.setAttribute("data-theme", t);
     })();
   </script>
 </head>
 <body>
   <header class="mobile-header">
     <div class="mobile-header-left">
-      <button id="mobile-menu-btn" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="brand" href="index.html">
-        <span class="brand-mark">ts</span>
-        <span class="brand-name">tsbeam</span>
-      </a>
+      <a class="mobile-brand" href="introduction.html">tsbeam</a>
     </div>
-    <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
 
   <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
@@ -35,24 +30,12 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="brand" href="index.html">
-          <span class="brand-mark">ts</span>
-          <span class="brand-meta">
-            <span class="brand-name">tsbeam</span>
-            <span class="brand-version">v0.1.0 · OTP 29</span>
-          </span>
-        </a>
-        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+        <a class="sidebar-title" href="introduction.html">tsbeam</a>
+        <div class="sidebar-version">v0.1.0</div>
       </div>
 
       <div class="sidebar-search">
-        <div class="search-input-wrap">
-          <span class="search-icon" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          </span>
-          <input id="search-input" class="search-input" type="search" placeholder="Search docs..." autocomplete="off" aria-label="Search documentation">
-          <span class="search-kbd">/</span>
-        </div>
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
         <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
       </div>
 
@@ -61,192 +44,125 @@
     <div class="nav-group">
       <div class="nav-group-title">Getting Started</div>
       <ul class="nav-list">
-        <li><a class="nav-link" href="introduction.html"><span class="nav-num">01</span><span>Introduction</span></a></li>
-<li><a class="nav-link active" href="basic-types.html"><span class="nav-num">02</span><span>TypeScript on the BEAM</span></a></li>
-<li><a class="nav-link" href="packages-and-express.html"><span class="nav-num">03</span><span>npm Packages &amp; Express</span></a></li>
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link active" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS and Registry</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
       </ul>
     </div>
 
     <div class="nav-group">
-      <div class="nav-group-title">BEAM &amp; OTP Concurrency</div>
+      <div class="nav-group-title">Interop and Reference</div>
       <ul class="nav-list">
-        <li><a class="nav-link" href="processes.html"><span class="nav-num">04</span><span>Processes, Agents &amp; Tasks</span></a></li>
-<li><a class="nav-link" href="gen-server.html"><span class="nav-num">05</span><span>GenServer</span></a></li>
-<li><a class="nav-link" href="supervisors.html"><span class="nav-num">06</span><span>Supervisors &amp; Fault Tolerance</span></a></li>
-<li><a class="nav-link" href="ets-and-registry.html"><span class="nav-num">07</span><span>ETS &amp; Process Registry</span></a></li>
-      </ul>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-group-title">Distributed &amp; Production</div>
-      <ul class="nav-list">
-        <li><a class="nav-link" href="clustering.html"><span class="nav-num">08</span><span>Distributed Erlang &amp; Cluster</span></a></li>
-<li><a class="nav-link" href="hot-code-reloading.html"><span class="nav-num">09</span><span>Bundling &amp; Hot Upgrades</span></a></li>
-<li><a class="nav-link" href="ffi-and-otp.html"><span class="nav-num">10</span><span>Erlang FFI, .erl &amp; otp:*</span></a></li>
-      </ul>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-group-title">Reference</div>
-      <ul class="nav-list">
-        <li><a class="nav-link" href="cli-reference.html"><span class="nav-num">11</span><span>CLI Reference</span></a></li>
-<li><a class="nav-link" href="nodejs-compatibility.html"><span class="nav-num">12</span><span>Node.js Compat &amp; Benchmarks</span></a></li>
+        <li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and OTP</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Node.js Compatibility</a></li>
       </ul>
     </div>
       </nav>
 
       <div class="sidebar-footer">
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.01c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
-          ifharry/tsbeam
-        </a>
-        <span>OTP 29</span>
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
     <div class="main-wrap">
-      <div class="main-container">
-        <main class="content">
-          <div class="page-topbar">
-            <div class="breadcrumb">
-              <a href="index.html">tsbeam</a>
-              <span class="breadcrumb-sep">/</span>
-              <span>Getting Started</span>
-              <span class="breadcrumb-sep">/</span>
-              <span>TypeScript on the BEAM</span>
-            </div>
-            <a class="edit-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/basic-types.mjs" target="_blank" rel="noopener noreferrer">Edit on GitHub ↗</a>
-          </div>
+      <main class="content">
+        <div class="page-header">
           <h1>TypeScript on the BEAM</h1>
-          <p class="page-lead"><code>tsbeam</code> parses full modern TypeScript and JavaScript using <code>oxc</code>, erases static type annotations at compile time, and lowers runtime constructs onto native BEAM terms, ETS heap cells, and OTP 29 JIT fast paths.</p>
+          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/basic-types.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
 
-          
-<h2 id="type-erasure-with-oxc">Type Erasure with oxc<a class="heading-anchor" href="#type-erasure-with-oxc" aria-label="Link to Type Erasure with oxc">#</a></h2>
+        
 <p>
-  <code>tsbeam-frontend</code> uses <code>oxc_parser</code>, <code>oxc_semantic</code>, <code>oxc_resolver</code>,
-  and <code>oxc_transformer</code> to handle <code>.ts</code>, <code>.tsx</code>, <code>.mts</code>,
-  <code>.cts</code>, <code>.js</code>, <code>.jsx</code>, <code>.mjs</code>, and <code>.cjs</code> files.
-  Interfaces, type aliases, generic parameters, <code>implements</code> clauses, <code>as</code> casts,
-  and <code>satisfies</code> expressions are erased cleanly with zero runtime cost, while runtime TypeScript
-  features such as <code>enum</code>, <code>const enum</code>, merged <code>namespace</code>s, parameter
-  properties, and JSX/TSX compile directly to BEAM bytecode.
+  In this chapter we look at how standard TypeScript and JavaScript constructs map onto the Erlang VM.
+  If you already know TypeScript, almost everything works the way you expect, with a few details worth
+  understanding early.
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">types_and_enums.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">interface</span> <span class="tok-type">User</span> {
+<h2 id="type-annotations">Type annotations<a class="heading-anchor" href="#type-annotations" aria-label="Link to Type annotations">#</a></h2>
+<p>
+  <code>tsbeam</code> parses <code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.mjs</code>, and
+  <code>.cjs</code> files with <code>oxc</code>. Static syntax such as interfaces, type aliases,
+  <code>implements</code>, <code>as</code>, and <code>satisfies</code> is removed during compilation.
+  Runtime TypeScript features like <code>enum</code>, parameter properties, and namespaces are compiled
+  into normal BEAM code.
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">enum</span> <span class="tok-type">Status</span> {
+  <span class="tok-type">Open</span> = <span class="tok-str">&quot;open&quot;</span>,
+  <span class="tok-type">Closed</span> = <span class="tok-str">&quot;closed&quot;</span>,
+}
+
+<span class="tok-kw">interface</span> <span class="tok-type">Ticket</span> {
   id: <span class="tok-kw">number</span>;
-  name: <span class="tok-kw">string</span>;
-  role: <span class="tok-type">Role</span>;
+  title: <span class="tok-kw">string</span>;
+  status: <span class="tok-type">Status</span>;
 }
 
-<span class="tok-kw">enum</span> <span class="tok-type">Role</span> {
-  <span class="tok-type">Admin</span> = <span class="tok-str">&quot;admin&quot;</span>,
-  <span class="tok-type">Member</span> = <span class="tok-str">&quot;member&quot;</span>,
+<span class="tok-kw">function</span> <span class="tok-fn">formatTicket</span>(t: <span class="tok-type">Ticket</span>): <span class="tok-kw">string</span> {
+  <span class="tok-kw">return</span> <span class="tok-str">`#${t.id} [${t.status}] ${t.title}`</span>;
 }
 
-<span class="tok-kw">const</span> config = {
-  maxRetries: <span class="tok-num">3</span>,
-  timeoutMs: <span class="tok-num">5000</span>,
-} <span class="tok-kw">satisfies</span> <span class="tok-type">Record</span>&lt;<span class="tok-kw">string</span>, <span class="tok-kw">number</span>&gt;;
+console.<span class="tok-fn">log</span>(<span class="tok-fn">formatTicket</span>({ id: <span class="tok-num">7</span>, title: <span class="tok-str">&quot;Add tests&quot;</span>, status: <span class="tok-type">Status</span>.<span class="tok-type">Open</span> }));</code></pre></div>
 
-<span class="tok-kw">function</span> <span class="tok-fn">summarize</span>(user: <span class="tok-type">User</span>): <span class="tok-kw">string</span> {
-  <span class="tok-kw">return</span> <span class="tok-str">`#${user.id} ${user.name} (${user.role})`</span>;
-}
+<p>Running this prints:</p>
 
-console.<span class="tok-fn">log</span>(<span class="tok-fn">summarize</span>({ id: <span class="tok-num">1</span>, name: <span class="tok-str">&quot;Ada&quot;</span>, role: <span class="tok-type">Role</span>.<span class="tok-type">Admin</span> }));
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Retries:&quot;</span>, config.maxRetries);</code></pre>
-</div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>#7 [open] Add tests</code></pre></div>
 
-<h2 id="how-javascript-values-map-to-beam-terms">How JavaScript Values Map to BEAM Terms<a class="heading-anchor" href="#how-javascript-values-map-to-beam-terms" aria-label="Link to How JavaScript Values Map to BEAM Terms">#</a></h2>
+<h2 id="values-on-the-beam">Values on the BEAM<a class="heading-anchor" href="#values-on-the-beam" aria-label="Link to Values on the BEAM">#</a></h2>
 <p>
-  Every JavaScript value in <code>tsbeam</code> is a valid Erlang term. Immutable primitives map directly onto
-  unboxed BEAM terms so the OTP 29 JIT can operate on integers, floats, booleans, and UTF-8 binaries at native speed:
+  Every JavaScript value is represented as an Erlang term. Immutable primitives map directly to BEAM terms,
+  while mutable values (objects, arrays, maps, sets, functions) are stored in a shared ETS heap table and
+  passed around by reference.
 </p>
 
-<div class="table-wrap"><table><thead><tr><th>TypeScript / JS Value</th><th>BEAM Term Representation</th><th>Notes</th></tr></thead><tbody><tr><td><code>undefined</code> / <code>null</code></td><td><code>undefined</code> / <code>null</code> (atoms)</td><td>Zero allocation</td></tr>
-<tr><td><code>true</code> / <code>false</code></td><td><code>true</code> / <code>false</code> (atoms)</td><td>Direct BEAM branch guards</td></tr>
-<tr><td>Finite <code>number</code></td><td>BEAM <code>integer()</code> or <code>float()</code></td><td>Inline JIT <code>is_integer</code> fast paths</td></tr>
-<tr><td><code>NaN</code>, <code>±Infinity</code></td><td><code>{ts_num, nan | inf | neg_inf}</code></td><td>Full IEEE-754 JS semantics</td></tr>
-<tr><td><code>string</code></td><td>UTF-8 BEAM <code>binary()</code></td><td>Zero-copy sub-binaries &amp; direct OTP interop</td></tr>
-<tr><td><code>bigint</code></td><td><code>{ts_bigint, Int}</code></td><td>Native BEAM arbitrary-precision integers</td></tr>
-<tr><td><code>symbol</code></td><td><code>{ts_sym, Id, Desc}</code></td><td>Includes all well-known ES symbols</td></tr>
-<tr><td>Objects, Arrays, Maps, Sets, Functions</td><td><code>{ts_obj, Ref}</code>, <code>{ts_arr, Ref}</code>, …</td><td>Backed by lock-free public ETS heap</td></tr>
-<tr><td><code>Buffer</code> / TypedArrays</td><td><code>{ts_buf, Ref}</code> / <code>{ts_typed_arr, Ref}</code></td><td>Zero-copy native C <code>mutbuf</code> + AVX2 NIFs</td></tr>
-<tr><td>BEAM <code>Pid</code> / <code>MonitorRef</code></td><td>Native <code>pid()</code> / <code>reference()</code></td><td>Passed through untouched as opaque handles</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>JavaScript value</th><th>BEAM representation</th></tr></thead><tbody><tr><td><code>undefined</code>, <code>null</code></td><td>atoms <code>undefined</code>, <code>null</code></td></tr>
+<tr><td><code>true</code>, <code>false</code></td><td>atoms <code>true</code>, <code>false</code></td></tr>
+<tr><td>Finite <code>number</code></td><td>BEAM <code>integer()</code> or <code>float()</code></td></tr>
+<tr><td><code>NaN</code>, <code>Infinity</code>, <code>-Infinity</code></td><td><code>{ts_num, nan | inf | neg_inf}</code></td></tr>
+<tr><td><code>string</code></td><td>UTF-8 <code>binary()</code></td></tr>
+<tr><td><code>bigint</code></td><td><code>{ts_bigint, Int}</code></td></tr>
+<tr><td>Object, Array, Map, Set, Function</td><td>ETS reference (<code>{ts_obj, Ref}</code>, <code>{ts_arr, Ref}</code>, ...)</td></tr>
+<tr><td><code>Buffer</code>, TypedArray</td><td><code>{ts_buf, Ref}</code>, <code>{ts_typed_arr, Ref}</code></td></tr>
+<tr><td>BEAM <code>Pid</code>, <code>MonitorRef</code></td><td>native <code>pid()</code>, <code>reference()</code></td></tr></tbody></table></div>
 
-<h3 id="mutable-heap-in-concurrent-ets">Mutable Heap in Concurrent ETS<a class="heading-anchor" href="#mutable-heap-in-concurrent-ets" aria-label="Link to Mutable Heap in Concurrent ETS">#</a></h3>
+<div class="admonition note"><div class="admonition-title">Note</div><p>Because mutable JavaScript objects live in a public ETS table, lightweight processes on the same node can read and update shared objects. When you send messages across <em>separate</em> BEAM nodes, <code>tsbeam</code> converts objects and arrays into plain Erlang terms automatically.</p></div>
+
+<h2 id="functions-and-closures">Functions and closures<a class="heading-anchor" href="#functions-and-closures" aria-label="Link to Functions and closures">#</a></h2>
 <p>
-  Erlang terms are immutable, whereas JavaScript objects, arrays, and maps are mutable. To reconcile both worlds
-  cleanly across concurrent BEAM processes, mutable JavaScript objects live in a lock-free public ETS table
-  (<code>tsbeam_heap</code> configured with <code>read_concurrency</code> and <code>write_concurrency: auto</code>),
-  referenced by compact tagged handles like <code>{ts_obj, Ref}</code>.
-</p>
-<p>
-  Because ETS tables are shared across processes on the same BEAM node, lightweight processes spawned by
-  <code>async</code> functions, HTTP servers, or generators can read and update JS objects without copying
-  entire object graphs. When messages cross <em>distributed</em> BEAM nodes (via <code>GenServer</code> or
-  <code>Cluster</code>), <code>tsbeam</code> automatically marshals JS objects into self-contained Erlang maps
-  and lists with zero local ETS references.
+  Functions compile to native BEAM closures. If a closure reads a variable from an outer scope without
+  reassigning it, the compiler stores that value directly in the closure's environment tuple. If the outer
+  variable is mutated, the compiler allocates a shared mutable cell so changes are visible everywhere the
+  closure runs.
 </p>
 
-<h2 id="closures-immutable-capture-unboxing">Closures &amp; Immutable Capture Unboxing<a class="heading-anchor" href="#closures-immutable-capture-unboxing" aria-label="Link to Closures &amp; Immutable Capture Unboxing">#</a></h2>
-<p>
-  JavaScript closures compile to native OTP 29 <code>make_fun3</code> closures with a uniform 3-argument ABI
-  (<code>This</code>, <code>ArgsList</code>, <code>EnvTuple</code>) and ES-spec <code>fn.length</code> formal
-  parameter counts (required by libraries like Express to detect 4-argument error middleware).
-</p>
-<p>
-  During semantic analysis, <code>tsbeam-frontend</code> identifies whether each captured outer variable is ever
-  reassigned:
-</p>
-<ul>
-  <li><strong>Read-only captures</strong> are unboxed and stored directly in the closure's BEAM <code>EnvTuple</code> — zero ETS cell allocation!</li>
-  <li><strong>Mutated captures</strong> share a lightweight <code>{ts_cell, Ref}</code> so updates stay visible across closures just as ECMAScript specifies.</li>
-</ul>
-
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">closures.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">function</span> <span class="tok-fn">makeCounter</span>(step: <span class="tok-kw">number</span>) {
-  <span class="tok-kw">let</span> total = <span class="tok-num">0</span>; <span class="tok-comment">// mutated capture -&gt; shared cell</span>
-  <span class="tok-comment">// 'step' is read-only -&gt; unboxed directly in BEAM EnvTuple!</span>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">function</span> <span class="tok-fn">makeAdder</span>(step: <span class="tok-kw">number</span>) {
+  <span class="tok-kw">let</span> total = <span class="tok-num">0</span>;
   <span class="tok-kw">return</span> () =&gt; {
     total += step;
     <span class="tok-kw">return</span> total;
   };
 }
 
-<span class="tok-kw">const</span> nextFive = <span class="tok-fn">makeCounter</span>(<span class="tok-num">5</span>);
-console.<span class="tok-fn">log</span>(<span class="tok-fn">nextFive</span>(), <span class="tok-fn">nextFive</span>(), <span class="tok-fn">nextFive</span>()); <span class="tok-comment">// 5 10 15</span></code></pre>
-</div>
+<span class="tok-kw">const</span> next = <span class="tok-fn">makeAdder</span>(<span class="tok-num">5</span>);
+console.<span class="tok-fn">log</span>(<span class="tok-fn">next</span>(), <span class="tok-fn">next</span>(), <span class="tok-fn">next</span>());</code></pre></div>
 
-<h2 id="classes-inheritance-private-fields">Classes, Inheritance &amp; Private Fields<a class="heading-anchor" href="#classes-inheritance-private-fields" aria-label="Link to Classes, Inheritance &amp; Private Fields">#</a></h2>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>5 10 15</code></pre></div>
+
+<h2 id="classes">Classes<a class="heading-anchor" href="#classes" aria-label="Link to Classes">#</a></h2>
 <p>
-  <code>tsbeam</code> supports full ES/TS classes including <code>extends</code>, <code>super</code>,
-  <code>#private</code> fields, getters/setters, static members, and TypeScript parameter properties:
+  Classes support inheritance with <code>extends</code> and <code>super</code>, private fields
+  (<code>#field</code>), getters, setters, static methods, and parameter properties:
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">classes.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">class</span> <span class="tok-type">Account</span> {
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">class</span> <span class="tok-type">BankAccount</span> {
   #balance: <span class="tok-kw">number</span>;
 
   <span class="tok-kw">constructor</span>(<span class="tok-kw">public</span> <span class="tok-kw">readonly</span> owner: <span class="tok-kw">string</span>, initial: <span class="tok-kw">number</span>) {
@@ -258,87 +174,62 @@ console.<span class="tok-fn">log</span>(<span class="tok-fn">nextFive</span>(), 
   }
 
   <span class="tok-fn">deposit</span>(amount: <span class="tok-kw">number</span>): <span class="tok-kw">number</span> {
-    <span class="tok-kw">if</span> (amount &lt;= <span class="tok-num">0</span>) <span class="tok-kw">throw</span> <span class="tok-kw">new</span> <span class="tok-type">Error</span>(<span class="tok-str">&quot;Amount must be positive&quot;</span>);
     <span class="tok-kw">this</span>.#balance += amount;
     <span class="tok-kw">return</span> <span class="tok-kw">this</span>.#balance;
   }
 }
 
-<span class="tok-kw">class</span> <span class="tok-type">SavingsAccount</span> <span class="tok-kw">extends</span> <span class="tok-type">Account</span> {
-  <span class="tok-kw">constructor</span>(owner: <span class="tok-kw">string</span>, initial: <span class="tok-kw">number</span>, <span class="tok-kw">private</span> rate: <span class="tok-kw">number</span>) {
-    <span class="tok-kw">super</span>(owner, initial);
-  }
+<span class="tok-kw">const</span> acct = <span class="tok-kw">new</span> <span class="tok-type">BankAccount</span>(<span class="tok-str">&quot;Ada&quot;</span>, <span class="tok-num">100</span>);
+console.<span class="tok-fn">log</span>(acct.owner, acct.<span class="tok-fn">deposit</span>(<span class="tok-num">25</span>));</code></pre></div>
 
-  <span class="tok-fn">applyInterest</span>(): <span class="tok-kw">number</span> {
-    <span class="tok-kw">return</span> <span class="tok-kw">this</span>.<span class="tok-fn">deposit</span>(<span class="tok-kw">this</span>.balance * <span class="tok-kw">this</span>.rate);
-  }
-}
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Ada 125</code></pre></div>
 
-<span class="tok-kw">const</span> acct = <span class="tok-kw">new</span> <span class="tok-type">SavingsAccount</span>(<span class="tok-str">&quot;Grace&quot;</span>, <span class="tok-num">1000</span>, <span class="tok-num">0.05</span>);
-console.<span class="tok-fn">log</span>(acct.owner, acct.<span class="tok-fn">applyInterest</span>()); <span class="tok-comment">// Grace 1050</span></code></pre>
-</div>
-
-<h2 id="async-await-generators-as-beam-coroutines">Async/Await &amp; Generators as BEAM Coroutines<a class="heading-anchor" href="#async-await-generators-as-beam-coroutines" aria-label="Link to Async/Await &amp; Generators as BEAM Coroutines">#</a></h2>
+<h2 id="async-await-and-generators">Async/await and generators<a class="heading-anchor" href="#async-await-and-generators" aria-label="Link to Async/await and generators">#</a></h2>
 <p>
-  Rather than rewriting your functions into giant state machines, <code>tsbeam</code> leverages the BEAM's
-  native lightweight processes for both <code>async</code>/<code>await</code> and generators:
+  An <code>async</code> function runs inside its own BEAM process and returns a <code>Promise</code>.
+  <code>await</code> suspends that process until the promise settles, and a rejected promise throws into
+  normal <code>try</code>/<code>catch</code> blocks.
 </p>
-<ul>
-  <li><strong><code>async function</code></strong> runs its body inside a lightweight BEAM process and returns a standard JS <code>Promise</code>. <code>await</code> parks that process cleanly until the promise settles, and rejected promises throw directly into native BEAM <code>try</code>/<code>catch</code> blocks.</li>
-  <li><strong><code>function*</code> and <code>async function*</code></strong> run as suspended BEAM coroutine processes communicating via <code>yield</code> and <code>yield*</code>, honoring <code>try</code>/<code>finally</code> cleanup on <code>.return()</code> and <code>.throw()</code>.</li>
-</ul>
+<p>
+  Generators (<code>function*</code>) and async generators (<code>async function*</code>) also run as
+  BEAM processes, suspending on each <code>yield</code> and resuming when <code>.next()</code> is called.
+</p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">async_and_gen.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">function</span>* <span class="tok-fn">range</span>(start: <span class="tok-kw">number</span>, end: <span class="tok-kw">number</span>) {
-  <span class="tok-kw">for</span> (<span class="tok-kw">let</span> i = start; i &lt;= end; i++) {
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">function</span>* <span class="tok-fn">countdown</span>(<span class="tok-kw">from</span>: <span class="tok-kw">number</span>) {
+  <span class="tok-kw">for</span> (<span class="tok-kw">let</span> i = <span class="tok-kw">from</span>; i &gt; <span class="tok-num">0</span>; i--) {
     <span class="tok-kw">yield</span> i;
   }
 }
 
-<span class="tok-kw">async</span> <span class="tok-kw">function</span> <span class="tok-fn">fetchTwice</span>(url: <span class="tok-kw">string</span>) {
-  <span class="tok-kw">const</span> [a, b] = <span class="tok-kw">await</span> <span class="tok-type">Promise</span>.<span class="tok-fn">all</span>([<span class="tok-fn">fetch</span>(url), <span class="tok-fn">fetch</span>(url)]);
-  <span class="tok-kw">return</span> [a.status, b.status];
+<span class="tok-kw">async</span> <span class="tok-kw">function</span> <span class="tok-fn">doubleLater</span>(n: <span class="tok-kw">number</span>): <span class="tok-type">Promise</span>&lt;<span class="tok-kw">number</span>&gt; {
+  <span class="tok-kw">return</span> n * <span class="tok-num">2</span>;
 }
 
-console.<span class="tok-fn">log</span>([...<span class="tok-fn">range</span>(<span class="tok-num">1</span>, <span class="tok-num">5</span>)]); <span class="tok-comment">// [1, 2, 3, 4, 5]</span></code></pre>
-</div>
+<span class="tok-kw">async</span> <span class="tok-kw">function</span> <span class="tok-fn">main</span>() {
+  console.<span class="tok-fn">log</span>([...<span class="tok-fn">countdown</span>(<span class="tok-num">3</span>)]);
+  console.<span class="tok-fn">log</span>(<span class="tok-kw">await</span> <span class="tok-fn">doubleLater</span>(<span class="tok-num">21</span>));
+}
 
-<div class="callout important">
-  <div class="callout-title">Native BEAM try/catch/finally</div>
-  <p>JavaScript <code>try</code>/<code>catch</code>/<code>finally</code> compiles to genuine BEAM <code>try</code>/<code>try_case</code> instructions. Throwing a JS <code>Error</code> (or catching a rejected <code>await</code>) unwinds the BEAM stack natively and preserves stack traces.</p>
-</div>
+<span class="tok-fn">main</span>();</code></pre></div>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>[ 3, 2, 1 ]
+42</code></pre></div>
+
+<p>
+  Next, we will add an npm package and build an HTTP server with Express.
+</p>
 
 
-          <nav class="pager" aria-label="Chapter navigation">
-      <a class="pager-link prev" href="introduction.html"><span class="pager-dir">← Previous</span><span class="pager-title">Introduction</span></a>
-      <a class="pager-link next" href="packages-and-express.html"><span class="pager-dir">Next →</span><span class="pager-title">npm Packages &amp; Express</span></a>
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="introduction.html">&larr; Introduction</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="packages-and-express.html">Packages and HTTP &rarr;</a></div>
     </nav>
 
-          <footer class="site-footer">
-            <span>tsbeam — TypeScript &amp; Node.js compiled to Erlang/OTP 29 BEAM bytecode</span>
-            <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
-          </footer>
-        </main>
-
-        <aside class="toc" aria-label="On this page">
-      <div class="toc-title">On This Page</div>
-      <ul class="toc-list">
-        <li class="toc-item toc-h2"><a class="toc-link" href="#type-erasure-with-oxc">Type Erasure with oxc</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#how-javascript-values-map-to-beam-terms">How JavaScript Values Map to BEAM Terms</a></li>
-<li class="toc-item toc-h3"><a class="toc-link" href="#mutable-heap-in-concurrent-ets">Mutable Heap in Concurrent ETS</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#closures-immutable-capture-unboxing">Closures &amp; Immutable Capture Unboxing</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#classes-inheritance-private-fields">Classes, Inheritance &amp; Private Fields</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#async-await-generators-as-beam-coroutines">Async/Await &amp; Generators as BEAM Coroutines</a></li>
-      </ul>
-    </aside>
-      </div>
+        <footer class="site-footer">
+          <span>tsbeam v0.1.0</span>
+          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+        </footer>
+      </main>
     </div>
   </div>
 

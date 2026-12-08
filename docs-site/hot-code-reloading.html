@@ -1,33 +1,28 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
+  <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Bundling &amp; Zero-Downtime Upgrades — tsbeam Docs</title>
-  <meta name="description" content="Package self-contained BEAM release bundles with tsbeam bundle and perform live zero-downtime hot code upgrades over Distributed Erlang using tsbeam reload and GenServer codeChange.">
+  <title>Bundling and Hot Upgrades — tsbeam v0.1.0</title>
+  <meta name="description" content="Package an application with tsbeam bundle and upgrade running GenServers without downtime using codeChange and tsbeam reload.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      var t = localStorage.getItem("tsbeam-docs-theme");
-      if (t !== "dark" && t !== "light") {
-        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
       }
-      document.documentElement.setAttribute("data-theme", t);
     })();
   </script>
 </head>
 <body>
   <header class="mobile-header">
     <div class="mobile-header-left">
-      <button id="mobile-menu-btn" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="brand" href="index.html">
-        <span class="brand-mark">ts</span>
-        <span class="brand-name">tsbeam</span>
-      </a>
+      <a class="mobile-brand" href="introduction.html">tsbeam</a>
     </div>
-    <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
 
   <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
@@ -35,24 +30,12 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="brand" href="index.html">
-          <span class="brand-mark">ts</span>
-          <span class="brand-meta">
-            <span class="brand-name">tsbeam</span>
-            <span class="brand-version">v0.1.0 · OTP 29</span>
-          </span>
-        </a>
-        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+        <a class="sidebar-title" href="introduction.html">tsbeam</a>
+        <div class="sidebar-version">v0.1.0</div>
       </div>
 
       <div class="sidebar-search">
-        <div class="search-input-wrap">
-          <span class="search-icon" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          </span>
-          <input id="search-input" class="search-input" type="search" placeholder="Search docs..." autocomplete="off" aria-label="Search documentation">
-          <span class="search-kbd">/</span>
-        </div>
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
         <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
       </div>
 
@@ -61,286 +44,180 @@
     <div class="nav-group">
       <div class="nav-group-title">Getting Started</div>
       <ul class="nav-list">
-        <li><a class="nav-link" href="introduction.html"><span class="nav-num">01</span><span>Introduction</span></a></li>
-<li><a class="nav-link" href="basic-types.html"><span class="nav-num">02</span><span>TypeScript on the BEAM</span></a></li>
-<li><a class="nav-link" href="packages-and-express.html"><span class="nav-num">03</span><span>npm Packages &amp; Express</span></a></li>
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS and Registry</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link active" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
       </ul>
     </div>
 
     <div class="nav-group">
-      <div class="nav-group-title">BEAM &amp; OTP Concurrency</div>
+      <div class="nav-group-title">Interop and Reference</div>
       <ul class="nav-list">
-        <li><a class="nav-link" href="processes.html"><span class="nav-num">04</span><span>Processes, Agents &amp; Tasks</span></a></li>
-<li><a class="nav-link" href="gen-server.html"><span class="nav-num">05</span><span>GenServer</span></a></li>
-<li><a class="nav-link" href="supervisors.html"><span class="nav-num">06</span><span>Supervisors &amp; Fault Tolerance</span></a></li>
-<li><a class="nav-link" href="ets-and-registry.html"><span class="nav-num">07</span><span>ETS &amp; Process Registry</span></a></li>
-      </ul>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-group-title">Distributed &amp; Production</div>
-      <ul class="nav-list">
-        <li><a class="nav-link" href="clustering.html"><span class="nav-num">08</span><span>Distributed Erlang &amp; Cluster</span></a></li>
-<li><a class="nav-link active" href="hot-code-reloading.html"><span class="nav-num">09</span><span>Bundling &amp; Hot Upgrades</span></a></li>
-<li><a class="nav-link" href="ffi-and-otp.html"><span class="nav-num">10</span><span>Erlang FFI, .erl &amp; otp:*</span></a></li>
-      </ul>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-group-title">Reference</div>
-      <ul class="nav-list">
-        <li><a class="nav-link" href="cli-reference.html"><span class="nav-num">11</span><span>CLI Reference</span></a></li>
-<li><a class="nav-link" href="nodejs-compatibility.html"><span class="nav-num">12</span><span>Node.js Compat &amp; Benchmarks</span></a></li>
+        <li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and OTP</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Node.js Compatibility</a></li>
       </ul>
     </div>
       </nav>
 
       <div class="sidebar-footer">
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.01c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
-          ifharry/tsbeam
-        </a>
-        <span>OTP 29</span>
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
     <div class="main-wrap">
-      <div class="main-container">
-        <main class="content">
-          <div class="page-topbar">
-            <div class="breadcrumb">
-              <a href="index.html">tsbeam</a>
-              <span class="breadcrumb-sep">/</span>
-              <span>Distributed &amp; Production</span>
-              <span class="breadcrumb-sep">/</span>
-              <span>Bundling &amp; Zero-Downtime Upgrades</span>
-            </div>
-            <a class="edit-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/hot-code-reloading.mjs" target="_blank" rel="noopener noreferrer">Edit on GitHub ↗</a>
-          </div>
-          <h1>Bundling &amp; Zero-Downtime Upgrades</h1>
-          <p class="page-lead">One of the BEAM's signature superpowers is <strong>live hot code reloading</strong>: swapping compiled <code>.beam</code> modules in a running production node without dropping TCP connections, restarting processes, or losing in-memory <code>GenServer</code> state.</p>
+      <main class="content">
+        <div class="page-header">
+          <h1>Bundling and Hot Upgrades</h1>
+          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/hot-code-reloading.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
 
-          
-<h2 id="building-a-self-contained-release-bundle">Building a Self-Contained Release Bundle<a class="heading-anchor" href="#building-a-self-contained-release-bundle" aria-label="Link to Building a Self-Contained Release Bundle">#</a></h2>
+        
 <p>
-  <code>tsbeam bundle</code> compiles your entire TypeScript project (including <code>node_modules</code> and
-  <code>.erl</code> externs), packages the <code>tsbeam</code> Erlang runtime (<code>core</code>,
-  <code>node</code>, <code>beam</code>) and native <code>tsbeam_nif.so</code>, and generates an executable
-  launcher script:
+  When you are ready to run an application outside of development, <code>tsbeam bundle</code> packages
+  your compiled bytecode, the runtime modules, and a launcher script into a single directory. While a
+  bundled node is running, <code>tsbeam reload</code> can replace compiled modules in memory without
+  restarting processes or losing live <code>GenServer</code> state.
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">Shell</span>
-      
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">tsbeam</span> bundle src/index.ts <span class="tok-atom">-o</span> dist <span class="tok-atom">--name</span> my-service <span class="tok-atom">--version</span> 1.0.0</code></pre>
-</div>
-
-<p>The resulting bundle is completely self-contained and ready to ship to production:</p>
-
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">text</span>
-      <span class="code-filename">Release bundle layout</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code>dist/
-├── my-service       # Executable launcher supporting --sname, --name, --cookie
-├── manifest.json    # App name, version, entry module, and deterministic module atoms
-├── ebin/            # Compiled TypeScript &amp; .erl extern .beam bytecode
-└── rt/              # tsbeam runtime .beam files + native tsbeam_nif.so</code></pre>
-</div>
-
-<p>Start the bundled release as a named distributed node so it can accept live upgrades:</p>
-
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">Shell</span>
-      
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">epmd</span> <span class="tok-atom">-daemon</span>
-./dist/my-service <span class="tok-atom">--sname</span> prod_app <span class="tok-atom">--cookie</span> release_secret</code></pre>
-</div>
-
-<h2 id="implementing-codechange-in-a-genserver">Implementing codeChange in a GenServer<a class="heading-anchor" href="#implementing-codechange-in-a-genserver" aria-label="Link to Implementing codeChange in a GenServer">#</a></h2>
+<h2 id="bundling-a-release">Bundling a release<a class="heading-anchor" href="#bundling-a-release" aria-label="Link to Bundling a release">#</a></h2>
 <p>
-  Suppose Version 1 of our service runs a stateful <code>Counter</code> <code>GenServer</code> whose state
-  is a simple object <code>{ count: number }</code>:
+  Run <code>tsbeam bundle</code> against your entry file:
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/counter.ts (v1)</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">tsbeam</span> bundle src/index.ts <span class="tok-atom">-o</span> dist <span class="tok-atom">--name</span> my_app <span class="tok-atom">--version</span> 1.0.0</code></pre></div>
 
-<span class="tok-kw">export</span> <span class="tok-kw">interface</span> <span class="tok-type">StateV1</span> {
-  count: <span class="tok-kw">number</span>;
-}
+<p>This creates a standalone directory:</p>
 
-<span class="tok-kw">export</span> <span class="tok-kw">class</span> <span class="tok-type">Counter</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-type">StateV1</span>&gt; {
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>dist/
+├── my_app          # Executable launcher
+├── manifest.json   # App metadata and compiled module list
+├── ebin/           # Your compiled .beam files
+└── rt/             # Runtime .beam files and tsbeam_nif.so</code></pre></div>
+
+<p>Start the release as a named node so it can accept reload requests:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>./dist/my_app <span class="tok-atom">--sname</span> my_app <span class="tok-atom">--cookie</span> release_secret</code></pre></div>
+
+<h2 id="migrating-state-with-codechange">Migrating state with codeChange<a class="heading-anchor" href="#migrating-state-with-codechange" aria-label="Link to Migrating state with codeChange">#</a></h2>
+<p>
+  Suppose version 1 of a <code>Counter</code> server holds <code>{ count: number }</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+
+<span class="tok-kw">export</span> <span class="tok-kw">class</span> <span class="tok-type">Counter</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;{ count: <span class="tok-kw">number</span> }&gt; {
   <span class="tok-fn">init</span>(start: <span class="tok-kw">number</span>) {
     <span class="tok-kw">return</span> { ok: { count: start } };
   }
 
-  <span class="tok-fn">handleCall</span>(msg: { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span>; by?: <span class="tok-kw">number</span> } | { <span class="tok-kw">type</span>: <span class="tok-str">&quot;info&quot;</span> }, _from: <span class="tok-kw">unknown</span>, state: <span class="tok-type">StateV1</span>) {
+  <span class="tok-fn">handleCall</span>(msg: { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span>; by?: <span class="tok-kw">number</span> } | { <span class="tok-kw">type</span>: <span class="tok-str">&quot;info&quot;</span> }, _from: <span class="tok-kw">unknown</span>, state: { count: <span class="tok-kw">number</span> }) {
     <span class="tok-kw">if</span> (msg.<span class="tok-kw">type</span> === <span class="tok-str">&quot;inc&quot;</span>) {
       <span class="tok-kw">const</span> next = { count: state.count + (msg.by ?? <span class="tok-num">1</span>) };
       <span class="tok-kw">return</span> { reply: next.count, state: next };
     }
     <span class="tok-kw">return</span> { reply: { version: <span class="tok-str">&quot;v1&quot;</span>, count: state.count }, state };
   }
-}</code></pre>
-</div>
+}</code></pre></div>
 
 <p>
-  While the node is live in production, traffic increments <code>count</code> to <code>42</code>.
-  Now we want to deploy Version 2, which adds a <code>version</code> field to state, doubles increments,
-  and preserves the live <code>count = 42</code> without restarting the process!
-</p>
-<p>
-  Update <code>src/counter.ts</code> and implement <code>codeChange(oldVsn, state, extra)</code>:
+  Now suppose the running server has been incremented to <code>count = 42</code>, and we want to deploy
+  version 2 where increments multiply by <code>2</code> and state includes a <code>version</code> field.
+  Add a <code>codeChange(oldVsn, state, extra)</code> method to convert the live v1 state into v2 state:
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/counter.ts (v2)</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
 
-<span class="tok-kw">export</span> <span class="tok-kw">interface</span> <span class="tok-type">StateV2</span> {
+<span class="tok-kw">interface</span> <span class="tok-type">StateV2</span> {
   count: <span class="tok-kw">number</span>;
   version: <span class="tok-str">&quot;v2&quot;</span>;
-  upgradedAt: <span class="tok-kw">number</span>;
 }
 
 <span class="tok-kw">export</span> <span class="tok-kw">class</span> <span class="tok-type">Counter</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-type">StateV2</span>&gt; {
   <span class="tok-fn">init</span>(start: <span class="tok-kw">number</span>) {
-    <span class="tok-kw">return</span> { ok: { count: start, version: <span class="tok-str">&quot;v2&quot;</span>, upgradedAt: <span class="tok-type">Date</span>.<span class="tok-fn">now</span>() } };
+    <span class="tok-kw">return</span> { ok: { count: start, version: <span class="tok-str">&quot;v2&quot;</span> <span class="tok-kw">as</span> <span class="tok-kw">const</span> } };
   }
 
   <span class="tok-fn">handleCall</span>(msg: { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span>; by?: <span class="tok-kw">number</span> } | { <span class="tok-kw">type</span>: <span class="tok-str">&quot;info&quot;</span> }, _from: <span class="tok-kw">unknown</span>, state: <span class="tok-type">StateV2</span>) {
     <span class="tok-kw">if</span> (msg.<span class="tok-kw">type</span> === <span class="tok-str">&quot;inc&quot;</span>) {
-      <span class="tok-comment">// New v2 behavior: 2x multiplier!</span>
       <span class="tok-kw">const</span> next = { ...state, count: state.count + (msg.by ?? <span class="tok-num">1</span>) * <span class="tok-num">2</span> };
       <span class="tok-kw">return</span> { reply: next.count, state: next };
     }
     <span class="tok-kw">return</span> { reply: { version: state.version, count: state.count }, state };
   }
 
-  <span class="tok-comment">// Called atomically by OTP during hot upgrade while the process is suspended!</span>
   <span class="tok-fn">codeChange</span>(_oldVsn: <span class="tok-kw">unknown</span>, oldState: { count: <span class="tok-kw">number</span> }, _extra: <span class="tok-kw">unknown</span>) {
-    <span class="tok-kw">return</span> {
-      ok: {
-        count: oldState.count, <span class="tok-comment">// Live count = 42 preserved with ZERO loss!</span>
-        version: <span class="tok-str">&quot;v2&quot;</span> <span class="tok-kw">as</span> <span class="tok-kw">const</span>,
-        upgradedAt: <span class="tok-type">Date</span>.<span class="tok-fn">now</span>(),
-      },
-    };
+    <span class="tok-kw">return</span> { ok: { count: oldState.count, version: <span class="tok-str">&quot;v2&quot;</span> <span class="tok-kw">as</span> <span class="tok-kw">const</span> } };
   }
-}</code></pre>
-</div>
+}</code></pre></div>
 
-<h2 id="pushing-a-live-upgrade-with-tsbeam-reload">Pushing a Live Upgrade with tsbeam reload<a class="heading-anchor" href="#pushing-a-live-upgrade-with-tsbeam-reload" aria-label="Link to Pushing a Live Upgrade with tsbeam reload">#</a></h2>
+<h2 id="reloading-a-live-node">Reloading a live node<a class="heading-anchor" href="#reloading-a-live-node" aria-label="Link to Reloading a live node">#</a></h2>
 <p>
-  Run <code>tsbeam reload</code> pointing at the running node and your updated source (or new bundle):
+  Push the updated code to the running node with <code>tsbeam reload</code>:
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">Shell</span>
-      
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">tsbeam</span> reload <span class="tok-atom">--node</span> prod_app@<span class="tok-type">$(hostname</span> <span class="tok-atom">-s</span>) <span class="tok-atom">--cookie</span> release_secret src/index.ts</code></pre>
-</div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">tsbeam</span> reload <span class="tok-atom">--node</span> my_app@<span class="tok-type">$(hostname</span> <span class="tok-atom">-s</span>) <span class="tok-atom">--cookie</span> release_secret src/index.ts</code></pre></div>
 
-<p>Here is what happens inside the running BEAM node in just a few milliseconds:</p>
+<p>Output:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Reloaded 2 module(s), 1 live GenServer(s) upgraded in 134ms</code></pre></div>
+
+<p>During the reload, OTP performs these steps inside the target node:</p>
 <ol>
-  <li><code>tsbeam</code> compiles the updated TypeScript files using the exact same deterministic BEAM module atoms (<code>tsbeam$mod$&lt;path&gt;_&lt;hash8&gt;</code>).</li>
-  <li>A transient reloader node connects to <code>prod_app@host</code> over Distributed Erlang and sends the new <code>.beam</code> binaries via RPC to <code>tsbeam_std_hot_reload:apply_remote_upgrade/1</code>.</li>
-  <li>For each live <code>GenServer</code> owned by an upgraded module, OTP executes:
-    <code>sys:suspend(Pid)</code> → <code>code:purge(Mod)</code> → <code>code:load_binary(Mod, File, BeamBin)</code> → <code>tsbeam_rt:reload_module(Mod)</code> → <code>sys:change_code(Pid, ...)</code> (running your new <code>codeChange</code> callback!) → <code>sys:resume(Pid)</code>.
-  </li>
-  <li>Incoming messages during those few microseconds wait safely in the process mailbox and are processed immediately by the v2 handler once resumed.</li>
+  <li>Suspends each live <code>GenServer</code> whose module is being replaced (<code>sys:suspend</code>).</li>
+  <li>Purges the old version and loads the new <code>.beam</code> binary (<code>code:purge</code> and <code>code:load_binary</code>).</li>
+  <li>Refreshes the module exports in the runtime cache.</li>
+  <li>Calls <code>sys:change_code</code>, which runs your new <code>codeChange</code> callback with the process's live state.</li>
+  <li>Resumes the process (<code>sys:resume</code>) with the same PID and any messages that arrived while suspended.</li>
 </ol>
 
-<div class="callout important">
-  <div class="callout-title">Same PID, Live State Preserved, Zero Downtime</div>
-  <p>After <code>tsbeam reload</code> finishes, the <code>Counter</code> process still has the <strong>exact same BEAM PID</strong>, its live <code>count</code> is still <code>42</code>, and the very next <code>{ type: "info" }</code> call returns <code>{ version: "v2", count: 42 }</code>!</p>
-</div>
-
-<h2 id="programmatic-upgrades-via-hotreload">Programmatic Upgrades via HotReload<a class="heading-anchor" href="#programmatic-upgrades-via-hotreload" aria-label="Link to Programmatic Upgrades via HotReload">#</a></h2>
 <p>
-  You can also trigger hot code upgrades programmatically from inside a running BEAM node using the
-  <code>HotReload</code> module from <code>"tsbeam"</code> (or <code>"tsbeam/hot_reload"</code>):
+  After the reload completes, the running <code>Counter</code> still has the same PID and
+  <code>count = 42</code>, and the next <code>{ type: "info" }</code> call returns
+  <code>{ version: "v2", count: 42 }</code>.
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/programmatic_reload.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">HotReload</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<h2 id="programmatic-upgrades-with-hotreload">Programmatic upgrades with HotReload<a class="heading-anchor" href="#programmatic-upgrades-with-hotreload" aria-label="Link to Programmatic upgrades with HotReload">#</a></h2>
+<p>
+  You can also load upgraded <code>.beam</code> files from inside a running node with the
+  <code>HotReload</code> module:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">HotReload</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
 <span class="tok-kw">import</span> fs <span class="tok-kw">from</span> <span class="tok-str">&quot;node:fs&quot;</span>;
 
-<span class="tok-comment">// Upgrade a single module from raw .beam bytes</span>
-<span class="tok-kw">const</span> beamBytes = fs.<span class="tok-fn">readFileSync</span>(<span class="tok-str">&quot;./dist/ebin/tsbeam$mod$src_counter_ts_a1b2c3d4.beam&quot;</span>);
-<span class="tok-kw">const</span> res1 = <span class="tok-type">HotReload</span>.<span class="tok-fn">upgradeModule</span>(<span class="tok-str">&quot;tsbeam$mod$src_counter_ts_a1b2c3d4&quot;</span>, beamBytes, {
-  oldVsn: <span class="tok-str">&quot;1.0.0&quot;</span>,
-  extra: { reason: <span class="tok-str">&quot;v2-migration&quot;</span> },
-});
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Upgraded modules:&quot;</span>, res1.upgradedModules, <span class="tok-str">&quot;Live servers:&quot;</span>, res1.upgradedServers);
+<span class="tok-kw">const</span> bytes = fs.<span class="tok-fn">readFileSync</span>(<span class="tok-str">&quot;./dist/ebin/tsbeam$mod$src_counter_ts_a1b2c3d4.beam&quot;</span>);
+<span class="tok-kw">const</span> res = <span class="tok-type">HotReload</span>.<span class="tok-fn">upgradeModule</span>(<span class="tok-str">&quot;tsbeam$mod$src_counter_ts_a1b2c3d4&quot;</span>, bytes);
+console.<span class="tok-fn">log</span>(res.upgradedModules, res.upgradedServers);
 
-<span class="tok-comment">// Or upgrade every updated .beam file in a directory atomically</span>
-<span class="tok-kw">const</span> res2 = <span class="tok-type">HotReload</span>.<span class="tok-fn">upgradeFromDir</span>(<span class="tok-str">&quot;./dist/ebin&quot;</span>);
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Directory upgrade:&quot;</span>, res2);</code></pre>
-</div>
+<span class="tok-comment">// Or upgrade every module in a directory</span>
+<span class="tok-type">HotReload</span>.<span class="tok-fn">upgradeFromDir</span>(<span class="tok-str">&quot;./dist/ebin&quot;</span>);</code></pre></div>
+
+<div class="admonition warning"><div class="admonition-title">Note on module paths</div><p>Compiled BEAM module names are derived from each file's relative path in the project. Keep the file path unchanged between v1 and v2 so the reloaded module replaces the existing one.</p></div>
+
+<p>
+  That concludes the core Getting Started chapters. The next chapters cover calling Erlang code directly,
+  the CLI reference, and Node.js compatibility details.
+</p>
 
 
-          <nav class="pager" aria-label="Chapter navigation">
-      <a class="pager-link prev" href="clustering.html"><span class="pager-dir">← Previous</span><span class="pager-title">Distributed Erlang &amp; Cluster</span></a>
-      <a class="pager-link next" href="ffi-and-otp.html"><span class="pager-dir">Next →</span><span class="pager-title">Erlang FFI, .erl &amp; otp:*</span></a>
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="clustering.html">&larr; Clustering</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="ffi-and-otp.html">Erlang FFI and OTP &rarr;</a></div>
     </nav>
 
-          <footer class="site-footer">
-            <span>tsbeam — TypeScript &amp; Node.js compiled to Erlang/OTP 29 BEAM bytecode</span>
-            <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
-          </footer>
-        </main>
-
-        <aside class="toc" aria-label="On this page">
-      <div class="toc-title">On This Page</div>
-      <ul class="toc-list">
-        <li class="toc-item toc-h2"><a class="toc-link" href="#building-a-self-contained-release-bundle">Building a Self-Contained Release Bundle</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#implementing-codechange-in-a-genserver">Implementing codeChange in a GenServer</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#pushing-a-live-upgrade-with-tsbeam-reload">Pushing a Live Upgrade with tsbeam reload</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#programmatic-upgrades-via-hotreload">Programmatic Upgrades via HotReload</a></li>
-      </ul>
-    </aside>
-      </div>
+        <footer class="site-footer">
+          <span>tsbeam v0.1.0</span>
+          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+        </footer>
+      </main>
     </div>
   </div>
 

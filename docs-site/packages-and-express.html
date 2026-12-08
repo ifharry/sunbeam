@@ -1,33 +1,28 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
+  <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>npm Packages &amp; Express API — tsbeam Docs</title>
-  <meta name="description" content="Install npm packages with tsbeam add, mix ESM and CommonJS seamlessly, and run a complete Express REST API compiled to genuine .beam bytecode.">
+  <title>Packages and HTTP — tsbeam v0.1.0</title>
+  <meta name="description" content="Install npm packages with tsbeam add and run an Express HTTP API compiled to BEAM bytecode.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      var t = localStorage.getItem("tsbeam-docs-theme");
-      if (t !== "dark" && t !== "light") {
-        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
       }
-      document.documentElement.setAttribute("data-theme", t);
     })();
   </script>
 </head>
 <body>
   <header class="mobile-header">
     <div class="mobile-header-left">
-      <button id="mobile-menu-btn" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="brand" href="index.html">
-        <span class="brand-mark">ts</span>
-        <span class="brand-name">tsbeam</span>
-      </a>
+      <a class="mobile-brand" href="introduction.html">tsbeam</a>
     </div>
-    <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
 
   <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
@@ -35,24 +30,12 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="brand" href="index.html">
-          <span class="brand-mark">ts</span>
-          <span class="brand-meta">
-            <span class="brand-name">tsbeam</span>
-            <span class="brand-version">v0.1.0 · OTP 29</span>
-          </span>
-        </a>
-        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+        <a class="sidebar-title" href="introduction.html">tsbeam</a>
+        <div class="sidebar-version">v0.1.0</div>
       </div>
 
       <div class="sidebar-search">
-        <div class="search-input-wrap">
-          <span class="search-icon" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          </span>
-          <input id="search-input" class="search-input" type="search" placeholder="Search docs..." autocomplete="off" aria-label="Search documentation">
-          <span class="search-kbd">/</span>
-        </div>
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
         <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
       </div>
 
@@ -61,263 +44,156 @@
     <div class="nav-group">
       <div class="nav-group-title">Getting Started</div>
       <ul class="nav-list">
-        <li><a class="nav-link" href="introduction.html"><span class="nav-num">01</span><span>Introduction</span></a></li>
-<li><a class="nav-link" href="basic-types.html"><span class="nav-num">02</span><span>TypeScript on the BEAM</span></a></li>
-<li><a class="nav-link active" href="packages-and-express.html"><span class="nav-num">03</span><span>npm Packages &amp; Express</span></a></li>
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link active" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS and Registry</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
       </ul>
     </div>
 
     <div class="nav-group">
-      <div class="nav-group-title">BEAM &amp; OTP Concurrency</div>
+      <div class="nav-group-title">Interop and Reference</div>
       <ul class="nav-list">
-        <li><a class="nav-link" href="processes.html"><span class="nav-num">04</span><span>Processes, Agents &amp; Tasks</span></a></li>
-<li><a class="nav-link" href="gen-server.html"><span class="nav-num">05</span><span>GenServer</span></a></li>
-<li><a class="nav-link" href="supervisors.html"><span class="nav-num">06</span><span>Supervisors &amp; Fault Tolerance</span></a></li>
-<li><a class="nav-link" href="ets-and-registry.html"><span class="nav-num">07</span><span>ETS &amp; Process Registry</span></a></li>
-      </ul>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-group-title">Distributed &amp; Production</div>
-      <ul class="nav-list">
-        <li><a class="nav-link" href="clustering.html"><span class="nav-num">08</span><span>Distributed Erlang &amp; Cluster</span></a></li>
-<li><a class="nav-link" href="hot-code-reloading.html"><span class="nav-num">09</span><span>Bundling &amp; Hot Upgrades</span></a></li>
-<li><a class="nav-link" href="ffi-and-otp.html"><span class="nav-num">10</span><span>Erlang FFI, .erl &amp; otp:*</span></a></li>
-      </ul>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-group-title">Reference</div>
-      <ul class="nav-list">
-        <li><a class="nav-link" href="cli-reference.html"><span class="nav-num">11</span><span>CLI Reference</span></a></li>
-<li><a class="nav-link" href="nodejs-compatibility.html"><span class="nav-num">12</span><span>Node.js Compat &amp; Benchmarks</span></a></li>
+        <li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and OTP</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Node.js Compatibility</a></li>
       </ul>
     </div>
       </nav>
 
       <div class="sidebar-footer">
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.01c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
-          ifharry/tsbeam
-        </a>
-        <span>OTP 29</span>
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
     <div class="main-wrap">
-      <div class="main-container">
-        <main class="content">
-          <div class="page-topbar">
-            <div class="breadcrumb">
-              <a href="index.html">tsbeam</a>
-              <span class="breadcrumb-sep">/</span>
-              <span>Getting Started</span>
-              <span class="breadcrumb-sep">/</span>
-              <span>npm Packages &amp; Express API</span>
-            </div>
-            <a class="edit-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/packages-and-express.mjs" target="_blank" rel="noopener noreferrer">Edit on GitHub ↗</a>
-          </div>
-          <h1>npm Packages &amp; Express API</h1>
-          <p class="page-lead"><code>tsbeam</code> resolves <code>node_modules</code> packages natively using <code>oxc_resolver</code> — supporting ESM, CommonJS, conditional <code>exports</code>, scoped packages, circular <code>require()</code>, and JSON modules — compiling the entire dependency tree into <code>.beam</code> bytecode.</p>
+      <main class="content">
+        <div class="page-header">
+          <h1>Packages and HTTP</h1>
+          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/packages-and-express.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
 
-          
-<h2 id="managing-npm-packages">Managing npm Packages<a class="heading-anchor" href="#managing-npm-packages" aria-label="Link to Managing npm Packages">#</a></h2>
+        
 <p>
-  <code>tsbeam</code> includes Bun-style package management commands that wrap <code>npm</code> cleanly so you
-  never have to leave your workflow:
+  <code>tsbeam</code> resolves packages from <code>node_modules</code> using <code>oxc_resolver</code>,
+  handling both ES modules and CommonJS, <code>package.json</code> <code>exports</code> maps, JSON imports,
+  and circular <code>require()</code> calls. Every imported file in <code>node_modules</code> is compiled
+  to <code>.beam</code> bytecode alongside your source files.
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">Shell</span>
-      
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-comment"># Create a new project</span>
-<span class="tok-kw">tsbeam</span> init express-demo &amp;&amp; cd express-demo
+<h2 id="installing-npm-packages">Installing npm packages<a class="heading-anchor" href="#installing-npm-packages" aria-label="Link to Installing npm packages">#</a></h2>
+<p>
+  Create a project and install <code>express</code>:
+</p>
 
-<span class="tok-comment"># Install production dependencies</span>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">tsbeam</span> init web_demo
+<span class="tok-kw">cd</span> web_demo
 <span class="tok-kw">tsbeam</span> add express
+<span class="tok-kw">tsbeam</span> add <span class="tok-atom">-D</span> @types/express</code></pre></div>
 
-<span class="tok-comment"># Install devDependencies</span>
-<span class="tok-kw">tsbeam</span> add <span class="tok-atom">-D</span> @types/express
-
-<span class="tok-comment"># Install all dependencies from package.json</span>
-<span class="tok-kw">tsbeam</span> install   <span class="tok-comment"># shorthand: tsbeam i</span>
-
-<span class="tok-comment"># Remove a package</span>
-<span class="tok-kw">tsbeam</span> remove lodash</code></pre>
-</div>
-
-<h2 id="esm-commonjs-interoperability">ESM &amp; CommonJS Interoperability<a class="heading-anchor" href="#esm-commonjs-interoperability" aria-label="Link to ESM &amp; CommonJS Interoperability">#</a></h2>
 <p>
-  Real-world <code>npm</code> packages heavily mix ES Modules and CommonJS. <code>tsbeam</code> supports
-  both seamlessly in the same project:
-</p>
-<ul>
-  <li><code>package.json</code> resolution for <code>main</code>, <code>module</code>, <code>exports</code>, <code>imports</code>, and <code>"type": "module"</code>.</li>
-  <li><code>tsconfig.json</code> JSONC comments, <code>extends</code>, <code>baseUrl</code>, and <code>paths</code> aliases.</li>
-  <li>Full CommonJS runtime semantics: <code>require()</code>, <code>require.resolve()</code>, <code>require.cache</code>, <code>__filename</code>, <code>__dirname</code>, circular <code>require()</code>, and optional <code>try { require("optional-dep") } catch {}</code> throwing <code>MODULE_NOT_FOUND</code>.</li>
-  <li>Large <code>.json</code> imports (such as Express's <code>mime-db/db.json</code>) compiled directly as literal binaries in the <code>.beam</code> <code>LitT</code> chunk.</li>
-  <li>Exact ECMAScript <code>fn.length</code> formal arity on compiled closures — crucial for Express's 4-argument error middleware detection <code>(err, req, res, next)</code>!</li>
-</ul>
-
-<h2 id="building-a-full-express-rest-api-on-beam">Building a Full Express REST API on BEAM<a class="heading-anchor" href="#building-a-full-express-rest-api-on-beam" aria-label="Link to Building a Full Express REST API on BEAM">#</a></h2>
-<p>
-  Let's build a real Express application using <code>express@4.21.2</code> (which compiles cleanly into
-  <strong>147 verified <code>.beam</code> modules</strong>) with JSON body parsing, custom middleware,
-  route parameters, and 4-argument error handling.
+  Other package commands follow the same pattern: <code>tsbeam install</code> (or <code>tsbeam i</code>)
+  installs dependencies listed in <code>package.json</code>, and <code>tsbeam remove &lt;pkg&gt;</code>
+  removes them.
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/server.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> express <span class="tok-kw">from</span> <span class="tok-str">&quot;express&quot;</span>;
-<span class="tok-kw">import</span> <span class="tok-kw">type</span> { <span class="tok-type">Request</span>, <span class="tok-type">Response</span>, <span class="tok-type">NextFunction</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;express&quot;</span>;
+<h2 id="writing-an-express-server">Writing an Express server<a class="heading-anchor" href="#writing-an-express-server" aria-label="Link to Writing an Express server">#</a></h2>
+<p>
+  Replace <code>src/index.ts</code> with a small JSON API:
+</p>
 
-<span class="tok-kw">interface</span> <span class="tok-type">Item</span> {
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> express <span class="tok-kw">from</span> <span class="tok-str">&quot;express&quot;</span>;
+
+<span class="tok-kw">interface</span> <span class="tok-type">Todo</span> {
   id: <span class="tok-kw">number</span>;
-  name: <span class="tok-kw">string</span>;
-  done: <span class="tok-kw">boolean</span>;
+  title: <span class="tok-kw">string</span>;
 }
 
-<span class="tok-kw">const</span> items: <span class="tok-type">Item</span>[] = [
-  { id: <span class="tok-num">1</span>, name: <span class="tok-str">&quot;Compile TypeScript to BEAM&quot;</span>, done: <span class="tok-kw">true</span> },
-  { id: <span class="tok-num">2</span>, name: <span class="tok-str">&quot;Deploy supervised OTP cluster&quot;</span>, done: <span class="tok-kw">false</span> },
-];
+<span class="tok-kw">const</span> todos: <span class="tok-type">Todo</span>[] = [{ id: <span class="tok-num">1</span>, title: <span class="tok-str">&quot;Read the getting started guide&quot;</span> }];
 
 <span class="tok-kw">const</span> app = <span class="tok-fn">express</span>();
 app.<span class="tok-fn">use</span>(express.<span class="tok-fn">json</span>());
 
-<span class="tok-comment">// Request-ID middleware</span>
-<span class="tok-kw">let</span> reqCounter = <span class="tok-num">0</span>;
-app.<span class="tok-fn">use</span>((req: <span class="tok-type">Request</span>, res: <span class="tok-type">Response</span>, next: <span class="tok-type">NextFunction</span>) =&gt; {
-  <span class="tok-kw">const</span> id = <span class="tok-str">`req-${++reqCounter}`</span>;
-  res.<span class="tok-fn">setHeader</span>(<span class="tok-str">&quot;x-request-id&quot;</span>, id);
-  <span class="tok-fn">next</span>();
-});
-
 app.<span class="tok-fn">get</span>(<span class="tok-str">&quot;/health&quot;</span>, (_req, res) =&gt; {
-  res.<span class="tok-fn">json</span>({ status: <span class="tok-str">&quot;ok&quot;</span>, runtime: <span class="tok-str">&quot;tsbeam-otp29&quot;</span> });
+  res.<span class="tok-fn">json</span>({ status: <span class="tok-str">&quot;ok&quot;</span> });
 });
 
-app.<span class="tok-fn">get</span>(<span class="tok-str">&quot;/api/items&quot;</span>, (_req, res) =&gt; {
-  res.<span class="tok-fn">json</span>({ items });
+app.<span class="tok-fn">get</span>(<span class="tok-str">&quot;/todos&quot;</span>, (_req, res) =&gt; {
+  res.<span class="tok-fn">json</span>(todos);
 });
 
-app.<span class="tok-fn">post</span>(<span class="tok-str">&quot;/api/items&quot;</span>, (req, res) =&gt; {
-  <span class="tok-kw">const</span> name = <span class="tok-type">String</span>(req.body?.name ?? <span class="tok-str">&quot;&quot;</span>).<span class="tok-fn">trim</span>();
-  <span class="tok-kw">if</span> (!name) {
-    res.<span class="tok-fn">status</span>(<span class="tok-num">400</span>).<span class="tok-fn">json</span>({ error: <span class="tok-str">&quot;name is required&quot;</span> });
+app.<span class="tok-fn">post</span>(<span class="tok-str">&quot;/todos&quot;</span>, (req, res) =&gt; {
+  <span class="tok-kw">const</span> title = <span class="tok-type">String</span>(req.body?.title ?? <span class="tok-str">&quot;&quot;</span>).<span class="tok-fn">trim</span>();
+  <span class="tok-kw">if</span> (!title) {
+    res.<span class="tok-fn">status</span>(<span class="tok-num">400</span>).<span class="tok-fn">json</span>({ error: <span class="tok-str">&quot;title is required&quot;</span> });
     <span class="tok-kw">return</span>;
   }
-  <span class="tok-kw">const</span> item: <span class="tok-type">Item</span> = { id: items.length + <span class="tok-num">1</span>, name, done: <span class="tok-kw">false</span> };
-  items.<span class="tok-fn">push</span>(item);
+  <span class="tok-kw">const</span> item = { id: todos.length + <span class="tok-num">1</span>, title };
+  todos.<span class="tok-fn">push</span>(item);
   res.<span class="tok-fn">status</span>(<span class="tok-num">201</span>).<span class="tok-fn">json</span>(item);
 });
 
-<span class="tok-comment">// 4-argument Express error middleware (relies on fn.length === 4)</span>
-app.<span class="tok-fn">use</span>((err: <span class="tok-type">Error</span>, _req: <span class="tok-type">Request</span>, res: <span class="tok-type">Response</span>, _next: <span class="tok-type">NextFunction</span>) =&gt; {
-  res.<span class="tok-fn">status</span>(<span class="tok-num">500</span>).<span class="tok-fn">json</span>({ error: <span class="tok-str">&quot;internal_error&quot;</span>, message: err.message });
+<span class="tok-comment">// 4-argument error handler</span>
+app.<span class="tok-fn">use</span>((err: <span class="tok-type">Error</span>, _req: <span class="tok-kw">any</span>, res: <span class="tok-kw">any</span>, _next: <span class="tok-kw">any</span>) =&gt; {
+  res.<span class="tok-fn">status</span>(<span class="tok-num">500</span>).<span class="tok-fn">json</span>({ error: err.message });
 });
 
-<span class="tok-kw">const</span> port = <span class="tok-type">Number</span>(process.env.<span class="tok-type">PORT</span> ?? <span class="tok-num">3000</span>);
-app.<span class="tok-fn">listen</span>(port, () =&gt; {
-  console.<span class="tok-fn">log</span>(<span class="tok-str">`Express API listening on http://127.0.0.1:${port} (OTP 29 BEAM)`</span>);
-});</code></pre>
-</div>
+app.<span class="tok-fn">listen</span>(<span class="tok-num">3000</span>, () =&gt; {
+  console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Listening on http://127.0.0.1:3000&quot;</span>);
+});</code></pre></div>
 
-<p>Run the server directly with <code>tsbeam</code> (or watch for changes with <code>tsbeam dev</code>):</p>
+<p>Start the server:</p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">Shell</span>
-      
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">tsbeam</span> src/server.ts
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">tsbeam</span> src/index.ts</code></pre></div>
 
-<span class="tok-comment"># In another terminal:</span>
-<span class="tok-kw">curl</span> http://127.0.0.1:3000/health
-<span class="tok-kw">curl</span> <span class="tok-atom">-X</span> POST http://127.0.0.1:3000/api/items \
+<p>In another terminal, test the endpoints with <code>curl</code>:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">curl</span> <span class="tok-atom">-s</span> http://127.0.0.1:3000/health
+<span class="tok-comment"># {&quot;status&quot;:&quot;ok&quot;}</span>
+
+<span class="tok-kw">curl</span> <span class="tok-atom">-s</span> <span class="tok-atom">-X</span> POST http://127.0.0.1:3000/todos \
   <span class="tok-atom">-H</span> <span class="tok-str">&quot;content-type: application/json&quot;</span> \
-  <span class="tok-atom">-d</span> <span class="tok-str">'{&quot;name&quot;:&quot;Try zero-downtime hot reload&quot;}'</span></code></pre>
-</div>
+  <span class="tok-atom">-d</span> <span class="tok-str">'{&quot;title&quot;:&quot;Try BEAM processes&quot;}'</span>
+<span class="tok-comment"># {&quot;id&quot;:2,&quot;title&quot;:&quot;Try BEAM processes&quot;}</span></code></pre></div>
 
-<h3 id="combining-express-with-otp-genservers-ets">Combining Express with OTP GenServers &amp; ETS<a class="heading-anchor" href="#combining-express-with-otp-genservers-ets" aria-label="Link to Combining Express with OTP GenServers &amp; ETS">#</a></h3>
 <p>
-  Because your Express routes run directly on the BEAM, you can combine Express HTTP routing with OTP
-  primitives in the exact same file! For example, back your endpoints with a supervised <code>GenServer</code>
-  or a lock-free <code>ETS</code> cache instead of mutable global arrays:
+  While developing, you can run <code>tsbeam dev src/index.ts</code> to watch your source files and
+  restart the server automatically when you save.
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/express_otp.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> express <span class="tok-kw">from</span> <span class="tok-str">&quot;express&quot;</span>;
-<span class="tok-kw">import</span> { <span class="tok-type">ETS</span>, <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<h2 id="mixing-esm-and-commonjs">Mixing ESM and CommonJS<a class="heading-anchor" href="#mixing-esm-and-commonjs" aria-label="Link to Mixing ESM and CommonJS">#</a></h2>
+<p>
+  Many npm packages still ship CommonJS. Inside a <code>tsbeam</code> project you can import CommonJS
+  packages using standard <code>import</code> syntax or call <code>require()</code> directly. Standard
+  CommonJS globals (<code>__filename</code>, <code>__dirname</code>, <code>require.resolve</code>, and
+  <code>require.cache</code>) are supported, and compiled functions preserve their formal
+  <code>fn.length</code> arity so Express recognizes 4-argument error middleware.
+</p>
 
-<span class="tok-kw">const</span> rateLimits = <span class="tok-type">ETS</span>.<span class="tok-kw">new</span>&lt;<span class="tok-kw">string</span>, <span class="tok-kw">number</span>&gt;({
-  name: <span class="tok-str">&quot;http_rate_limits&quot;</span>,
-  readConcurrency: <span class="tok-kw">true</span>,
-  writeConcurrency: <span class="tok-str">&quot;auto&quot;</span>,
-});
+<div class="admonition tip"><div class="admonition-title">Tip</div><p>You can combine Express routes with the BEAM primitives from the next chapters — for example, storing request counters in an <code>ETS</code> table or forwarding writes to a supervised <code>GenServer</code>.</p></div>
 
-<span class="tok-kw">const</span> app = <span class="tok-fn">express</span>();
-app.<span class="tok-fn">use</span>((req, res, next) =&gt; {
-  <span class="tok-kw">const</span> ip = req.ip ?? <span class="tok-str">&quot;local&quot;</span>;
-  <span class="tok-kw">const</span> hits = rateLimits.<span class="tok-fn">updateCounter</span>(ip, <span class="tok-num">1</span>, <span class="tok-num">0</span>);
-  res.<span class="tok-fn">setHeader</span>(<span class="tok-str">&quot;x-rate-hits&quot;</span>, <span class="tok-type">String</span>(hits));
-  <span class="tok-fn">next</span>();
-});
-
-app.<span class="tok-fn">post</span>(<span class="tok-str">&quot;/api/counter/inc&quot;</span>, (_req, res) =&gt; {
-  <span class="tok-kw">const</span> value = <span class="tok-type">GenServer</span>.<span class="tok-fn">call</span>(<span class="tok-str">&quot;counter&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span>, by: <span class="tok-num">1</span> });
-  res.<span class="tok-fn">json</span>({ value });
-});</code></pre>
-</div>
-
-<div class="callout tip">
-  <div class="callout-title">Multi-Core HTTP Performance</div>
-  <p><code>tsbeam</code>'s <code>node:http</code> implementation handles Keep-Alive connections in parallel across all BEAM schedulers — outperforming both Bun 1.4.4 (<strong>1.10x faster</strong>) and Node.js v24.22.3 (<strong>1.90x faster</strong>) on our 640-request live concurrent HTTP benchmark. See <a href="nodejs-compatibility.html">Node.js Compatibility &amp; Benchmarks</a> for full numbers.</p>
-</div>
+<p>
+  So far we have only used standard TypeScript and Node.js APIs. In the next chapter, we start working
+  directly with BEAM processes.
+</p>
 
 
-          <nav class="pager" aria-label="Chapter navigation">
-      <a class="pager-link prev" href="basic-types.html"><span class="pager-dir">← Previous</span><span class="pager-title">TypeScript on the BEAM</span></a>
-      <a class="pager-link next" href="processes.html"><span class="pager-dir">Next →</span><span class="pager-title">Processes, Agents &amp; Tasks</span></a>
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="basic-types.html">&larr; TypeScript on the BEAM</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="processes.html">Processes &rarr;</a></div>
     </nav>
 
-          <footer class="site-footer">
-            <span>tsbeam — TypeScript &amp; Node.js compiled to Erlang/OTP 29 BEAM bytecode</span>
-            <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
-          </footer>
-        </main>
-
-        <aside class="toc" aria-label="On this page">
-      <div class="toc-title">On This Page</div>
-      <ul class="toc-list">
-        <li class="toc-item toc-h2"><a class="toc-link" href="#managing-npm-packages">Managing npm Packages</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#esm-commonjs-interoperability">ESM &amp; CommonJS Interoperability</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#building-a-full-express-rest-api-on-beam">Building a Full Express REST API on BEAM</a></li>
-<li class="toc-item toc-h3"><a class="toc-link" href="#combining-express-with-otp-genservers-ets">Combining Express with OTP GenServers &amp; ETS</a></li>
-      </ul>
-    </aside>
-      </div>
+        <footer class="site-footer">
+          <span>tsbeam v0.1.0</span>
+          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+        </footer>
+      </main>
     </div>
   </div>
 

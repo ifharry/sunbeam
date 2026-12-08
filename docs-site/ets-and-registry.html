@@ -1,33 +1,28 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
+  <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ETS &amp; Process Registry — tsbeam Docs</title>
-  <meta name="description" content="Use typed ETS shared in-memory tables with lock-free read/write concurrency and atomic counters, plus Registry for dynamic process lookup and pubsub dispatch.">
+  <title>ETS and Registry — tsbeam v0.1.0</title>
+  <meta name="description" content="Store shared in-memory key-value data in ETS tables and map dynamic keys to live processes with Registry.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      var t = localStorage.getItem("tsbeam-docs-theme");
-      if (t !== "dark" && t !== "light") {
-        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
       }
-      document.documentElement.setAttribute("data-theme", t);
     })();
   </script>
 </head>
 <body>
   <header class="mobile-header">
     <div class="mobile-header-left">
-      <button id="mobile-menu-btn" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="brand" href="index.html">
-        <span class="brand-mark">ts</span>
-        <span class="brand-name">tsbeam</span>
-      </a>
+      <a class="mobile-brand" href="introduction.html">tsbeam</a>
     </div>
-    <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
 
   <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
@@ -35,24 +30,12 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="brand" href="index.html">
-          <span class="brand-mark">ts</span>
-          <span class="brand-meta">
-            <span class="brand-name">tsbeam</span>
-            <span class="brand-version">v0.1.0 · OTP 29</span>
-          </span>
-        </a>
-        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+        <a class="sidebar-title" href="introduction.html">tsbeam</a>
+        <div class="sidebar-version">v0.1.0</div>
       </div>
 
       <div class="sidebar-search">
-        <div class="search-input-wrap">
-          <span class="search-icon" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          </span>
-          <input id="search-input" class="search-input" type="search" placeholder="Search docs..." autocomplete="off" aria-label="Search documentation">
-          <span class="search-kbd">/</span>
-        </div>
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
         <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
       </div>
 
@@ -61,259 +44,205 @@
     <div class="nav-group">
       <div class="nav-group-title">Getting Started</div>
       <ul class="nav-list">
-        <li><a class="nav-link" href="introduction.html"><span class="nav-num">01</span><span>Introduction</span></a></li>
-<li><a class="nav-link" href="basic-types.html"><span class="nav-num">02</span><span>TypeScript on the BEAM</span></a></li>
-<li><a class="nav-link" href="packages-and-express.html"><span class="nav-num">03</span><span>npm Packages &amp; Express</span></a></li>
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link active" href="ets-and-registry.html">ETS and Registry</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
       </ul>
     </div>
 
     <div class="nav-group">
-      <div class="nav-group-title">BEAM &amp; OTP Concurrency</div>
+      <div class="nav-group-title">Interop and Reference</div>
       <ul class="nav-list">
-        <li><a class="nav-link" href="processes.html"><span class="nav-num">04</span><span>Processes, Agents &amp; Tasks</span></a></li>
-<li><a class="nav-link" href="gen-server.html"><span class="nav-num">05</span><span>GenServer</span></a></li>
-<li><a class="nav-link" href="supervisors.html"><span class="nav-num">06</span><span>Supervisors &amp; Fault Tolerance</span></a></li>
-<li><a class="nav-link active" href="ets-and-registry.html"><span class="nav-num">07</span><span>ETS &amp; Process Registry</span></a></li>
-      </ul>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-group-title">Distributed &amp; Production</div>
-      <ul class="nav-list">
-        <li><a class="nav-link" href="clustering.html"><span class="nav-num">08</span><span>Distributed Erlang &amp; Cluster</span></a></li>
-<li><a class="nav-link" href="hot-code-reloading.html"><span class="nav-num">09</span><span>Bundling &amp; Hot Upgrades</span></a></li>
-<li><a class="nav-link" href="ffi-and-otp.html"><span class="nav-num">10</span><span>Erlang FFI, .erl &amp; otp:*</span></a></li>
-      </ul>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-group-title">Reference</div>
-      <ul class="nav-list">
-        <li><a class="nav-link" href="cli-reference.html"><span class="nav-num">11</span><span>CLI Reference</span></a></li>
-<li><a class="nav-link" href="nodejs-compatibility.html"><span class="nav-num">12</span><span>Node.js Compat &amp; Benchmarks</span></a></li>
+        <li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and OTP</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Node.js Compatibility</a></li>
       </ul>
     </div>
       </nav>
 
       <div class="sidebar-footer">
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.01c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
-          ifharry/tsbeam
-        </a>
-        <span>OTP 29</span>
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
     <div class="main-wrap">
-      <div class="main-container">
-        <main class="content">
-          <div class="page-topbar">
-            <div class="breadcrumb">
-              <a href="index.html">tsbeam</a>
-              <span class="breadcrumb-sep">/</span>
-              <span>BEAM &amp; OTP Concurrency</span>
-              <span class="breadcrumb-sep">/</span>
-              <span>ETS &amp; Process Registry</span>
-            </div>
-            <a class="edit-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/ets-and-registry.mjs" target="_blank" rel="noopener noreferrer">Edit on GitHub ↗</a>
-          </div>
-          <h1>ETS &amp; Process Registry</h1>
-          <p class="page-lead">While a <code>GenServer</code> serializes messages through one process mailbox, <strong>ETS</strong> (Erlang Term Storage) gives you lock-free, constant-time in-memory tables shared across all processes on a node — and <strong>Registry</strong> maps dynamic keys to live processes with automatic cleanup on exit.</p>
+      <main class="content">
+        <div class="page-header">
+          <h1>ETS and Registry</h1>
+          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/ets-and-registry.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
 
-          
-<h2 id="typed-ets-tables">Typed ETS Tables<a class="heading-anchor" href="#typed-ets-tables" aria-label="Link to Typed ETS Tables">#</a></h2>
+        
 <p>
-  <code>ETS.new&lt;K, V&gt;(opts?)</code> creates a real Erlang ETS table with a clean, Map-like TypeScript API.
-  By enabling <code>readConcurrency</code> and <code>writeConcurrency: "auto"</code>, dozens of BEAM processes
-  can read and mutate entries concurrently across 16+ CPU cores without a single-process bottleneck:
+  A <code>GenServer</code> processes one message at a time, which is great for serialized state transitions
+  but can become a bottleneck for heavy concurrent reads. Erlang Term Storage (<code>ETS</code>) provides
+  shared in-memory tables that any process on the same node can read and write concurrently.
+</p>
+<p>
+  <code>Registry</code> builds on ETS and process monitors to let you look up processes by arbitrary keys
+  or publish messages to groups of local subscribers.
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/ets_cache.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">ETS</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<h2 id="creating-and-using-an-ets-table">Creating and using an ETS table<a class="heading-anchor" href="#creating-and-using-an-ets-table" aria-label="Link to Creating and using an ETS table">#</a></h2>
+<p>
+  Create a typed table with <code>ETS.new&lt;K, V&gt;(opts?)</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">ETS</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
 
 <span class="tok-kw">interface</span> <span class="tok-type">Session</span> {
   userId: <span class="tok-kw">string</span>;
-  role: <span class="tok-str">&quot;admin&quot;</span> | <span class="tok-str">&quot;member&quot;</span>;
-  expiresAt: <span class="tok-kw">number</span>;
+  role: <span class="tok-kw">string</span>;
 }
 
 <span class="tok-kw">const</span> sessions = <span class="tok-type">ETS</span>.<span class="tok-kw">new</span>&lt;<span class="tok-kw">string</span>, <span class="tok-type">Session</span>&gt;({
-  name: <span class="tok-str">&quot;active_sessions&quot;</span>,
+  name: <span class="tok-str">&quot;sessions&quot;</span>,
   <span class="tok-kw">type</span>: <span class="tok-str">&quot;set&quot;</span>,
   access: <span class="tok-str">&quot;public&quot;</span>,
   readConcurrency: <span class="tok-kw">true</span>,
   writeConcurrency: <span class="tok-str">&quot;auto&quot;</span>,
 });
 
-sessions.<span class="tok-fn">set</span>(<span class="tok-str">&quot;tok_abc&quot;</span>, {
-  userId: <span class="tok-str">&quot;u_42&quot;</span>,
-  role: <span class="tok-str">&quot;admin&quot;</span>,
-  expiresAt: <span class="tok-type">Date</span>.<span class="tok-fn">now</span>() + 3_600_000,
-});
+sessions.<span class="tok-fn">set</span>(<span class="tok-str">&quot;tok_1&quot;</span>, { userId: <span class="tok-str">&quot;42&quot;</span>, role: <span class="tok-str">&quot;admin&quot;</span> });
+console.<span class="tok-fn">log</span>(sessions.<span class="tok-fn">get</span>(<span class="tok-str">&quot;tok_1&quot;</span>));
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Size:&quot;</span>, sessions.size);
 
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Has token?&quot;</span>, sessions.<span class="tok-fn">has</span>(<span class="tok-str">&quot;tok_abc&quot;</span>)); <span class="tok-comment">// true</span>
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Session:&quot;</span>, sessions.<span class="tok-fn">get</span>(<span class="tok-str">&quot;tok_abc&quot;</span>));
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Size:&quot;</span>, sessions.size);                <span class="tok-comment">// 1</span>
+<span class="tok-comment">// Another file can open the same named table</span>
+<span class="tok-kw">const</span> handle = <span class="tok-type">ETS</span>.open&lt;<span class="tok-kw">string</span>, <span class="tok-type">Session</span>&gt;(<span class="tok-str">&quot;sessions&quot;</span>)!;
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Keys:&quot;</span>, handle.<span class="tok-fn">keys</span>());
 
-<span class="tok-comment">// Another module or process can open the named table directly:</span>
-<span class="tok-kw">const</span> sameTable = <span class="tok-type">ETS</span>.open&lt;<span class="tok-kw">string</span>, <span class="tok-type">Session</span>&gt;(<span class="tok-str">&quot;active_sessions&quot;</span>)!;
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Keys:&quot;</span>, sameTable.<span class="tok-fn">keys</span>());             <span class="tok-comment">// [&quot;tok_abc&quot;]</span>
+sessions.<span class="tok-kw">delete</span>(<span class="tok-str">&quot;tok_1&quot;</span>);
+sessions.<span class="tok-fn">drop</span>();</code></pre></div>
 
-sessions.<span class="tok-kw">delete</span>(<span class="tok-str">&quot;tok_abc&quot;</span>);
-sessions.<span class="tok-fn">drop</span>(); <span class="tok-comment">// Destroy the ETS table when no longer needed</span></code></pre>
-</div>
+<p>Output:</p>
 
-<h3 id="atomic-counters-with-updatecounter">Atomic Counters with updateCounter<a class="heading-anchor" href="#atomic-counters-with-updatecounter" aria-label="Link to Atomic Counters with updateCounter">#</a></h3>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>{ userId: '42', role: 'admin' }
+Size: 1
+Keys: [ 'tok_1' ]</code></pre></div>
+
+<h3 id="atomic-counters">Atomic counters<a class="heading-anchor" href="#atomic-counters" aria-label="Link to Atomic counters">#</a></h3>
 <p>
-  Need ultra-fast rate limiters, metrics, or sequence generators? <code>table.updateCounter(key, incr, defaultVal?)</code>
-  performs an atomic increment directly inside ETS without locking a GenServer:
+  Use <code>updateCounter(key, increment, defaultVal?)</code> to increment an integer atomically across
+  concurrent processes:
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/ets_counters.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">ETS</span>, <span class="tok-type">Task</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">ETS</span>, <span class="tok-type">Task</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
 
-<span class="tok-kw">const</span> counters = <span class="tok-type">ETS</span>.<span class="tok-kw">new</span>&lt;<span class="tok-kw">string</span>, <span class="tok-kw">number</span>&gt;({
-  name: <span class="tok-str">&quot;metrics&quot;</span>,
-  writeConcurrency: <span class="tok-str">&quot;auto&quot;</span>,
-});
+<span class="tok-kw">const</span> metrics = <span class="tok-type">ETS</span>.<span class="tok-kw">new</span>&lt;<span class="tok-kw">string</span>, <span class="tok-kw">number</span>&gt;({ writeConcurrency: <span class="tok-str">&quot;auto&quot;</span> });
 
-<span class="tok-comment">// Increment from 8 concurrent BEAM tasks simultaneously</span>
 <span class="tok-type">Task</span>.<span class="tok-fn">asyncStream</span>(
-  <span class="tok-type">Array</span>.<span class="tok-kw">from</span>({ length: <span class="tok-num">1000</span> }, (_, i) =&gt; i),
-  () =&gt; counters.<span class="tok-fn">updateCounter</span>(<span class="tok-str">&quot;requests&quot;</span>, <span class="tok-num">1</span>, <span class="tok-num">0</span>),
+  <span class="tok-type">Array</span>.<span class="tok-kw">from</span>({ length: <span class="tok-num">100</span> }, (_, i) =&gt; i),
+  () =&gt; metrics.<span class="tok-fn">updateCounter</span>(<span class="tok-str">&quot;hits&quot;</span>, <span class="tok-num">1</span>, <span class="tok-num">0</span>),
   { maxConcurrency: <span class="tok-num">8</span> }
 );
 
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Total requests:&quot;</span>, counters.<span class="tok-fn">get</span>(<span class="tok-str">&quot;requests&quot;</span>)); <span class="tok-comment">// 1000</span></code></pre>
-</div>
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Total hits:&quot;</span>, metrics.<span class="tok-fn">get</span>(<span class="tok-str">&quot;hits&quot;</span>));
+metrics.<span class="tok-fn">drop</span>();</code></pre></div>
 
-<div class="table-wrap"><table><thead><tr><th>Option / Method</th><th>Details</th></tr></thead><tbody><tr><td><code>type</code></td><td><code>"set"</code> (default), <code>"ordered_set"</code> (sorted keys), <code>"bag"</code>, or <code>"duplicate_bag"</code>.</td></tr>
-<tr><td><code>access</code></td><td><code>"public"</code> (any process R/W), <code>"protected"</code> (owner W, any R), or <code>"private"</code> (owner only).</td></tr>
-<tr><td><code>readConcurrency</code> / <code>writeConcurrency</code></td><td><code>true</code> / <code>"auto"</code> optimizes ETS internal locks for multi-core workloads.</td></tr>
-<tr><td><code>get / set / put / has / delete</code></td><td>O(1) hash-table operations (O(log N) for <code>ordered_set</code>).</td></tr>
-<tr><td><code>entries / keys / values / size / clear / drop</code></td><td>Full inspection and lifecycle management.</td></tr>
-<tr><td><code>updateCounter(key, incr, defaultVal?)</code></td><td>Atomic integer increment/decrement inside ETS.</td></tr></tbody></table></div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Total hits: 100</code></pre></div>
 
-<h2 id="process-registry-local-pubsub">Process Registry &amp; Local PubSub<a class="heading-anchor" href="#process-registry-local-pubsub" aria-label="Link to Process Registry &amp; Local PubSub">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Option or method</th><th>Description</th></tr></thead><tbody><tr><td><code>type</code></td><td><code>"set"</code> (default), <code>"ordered_set"</code>, <code>"bag"</code>, or <code>"duplicate_bag"</code>.</td></tr>
+<tr><td><code>access</code></td><td><code>"public"</code> (default), <code>"protected"</code>, or <code>"private"</code>.</td></tr>
+<tr><td><code>get</code>, <code>set</code>, <code>put</code>, <code>has</code>, <code>delete</code></td><td>Basic key-value operations.</td></tr>
+<tr><td><code>keys</code>, <code>values</code>, <code>entries</code>, <code>size</code></td><td>Inspect table contents.</td></tr>
+<tr><td><code>clear</code>, <code>drop</code></td><td>Remove all rows or delete the table.</td></tr>
+<tr><td><code>updateCounter(k, incr, default?)</code></td><td>Atomically increment or decrement an integer entry.</td></tr></tbody></table></div>
+
+<h2 id="process-lookup-with-registry">Process lookup with Registry<a class="heading-anchor" href="#process-lookup-with-registry" aria-label="Link to Process lookup with Registry">#</a></h2>
 <p>
-  Erlang's built-in process registry only accepts static string/atom names, which isn't suitable for dynamic
-  entities like <code>"room:lobby"</code> or <code>"tenant:9812"</code>.
-  <code>Registry</code> solves this by combining an ETS table with OTP process monitors:
+  Local process names registered with <code>Process.register</code> are fixed strings. When you want to
+  index workers by dynamic keys like <code>"room:lobby"</code> or <code>"user:42"</code>, start a
+  <code>Registry</code>. Each entry is tied to the registering process: if that process exits, the
+  registry removes its entries automatically.
 </p>
-<ul>
-  <li><strong>Automatic cleanup</strong> — if a registered process crashes or exits, its entries vanish automatically.</li>
-  <li><strong>Unique mode</strong> (<code>keys: "unique"</code>) — map each dynamic key to at most one process (ideal for named entity workers).</li>
-  <li><strong>Duplicate mode</strong> (<code>keys: "duplicate"</code>) — allow many processes to subscribe to the same topic key and fan out events via <code>dispatch</code> (local PubSub!).</li>
-</ul>
 
-<h3 id="unique-keys-dynamic-process-lookup">Unique Keys: Dynamic Process Lookup<a class="heading-anchor" href="#unique-keys-dynamic-process-lookup" aria-label="Link to Unique Keys: Dynamic Process Lookup">#</a></h3>
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/registry_unique.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">Registry</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Registry</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
 
 <span class="tok-kw">const</span> reg = <span class="tok-type">Registry</span>.startLink&lt;<span class="tok-kw">string</span>, { role: <span class="tok-kw">string</span> }&gt;({
-  name: <span class="tok-str">&quot;workers_registry&quot;</span>,
+  name: <span class="tok-str">&quot;workers&quot;</span>,
   keys: <span class="tok-str">&quot;unique&quot;</span>,
 });
 
-<span class="tok-kw">const</span> workerPid = <span class="tok-type">Process</span>.<span class="tok-fn">spawn</span>(() =&gt; {
-  <span class="tok-type">Registry</span>.<span class="tok-fn">register</span>(<span class="tok-str">&quot;workers_registry&quot;</span>, <span class="tok-str">&quot;job:42&quot;</span>, { role: <span class="tok-str">&quot;encoder&quot;</span> });
+<span class="tok-type">Process</span>.<span class="tok-fn">spawn</span>(() =&gt; {
+  <span class="tok-type">Registry</span>.<span class="tok-fn">register</span>(<span class="tok-str">&quot;workers&quot;</span>, <span class="tok-str">&quot;job:42&quot;</span>, { role: <span class="tok-str">&quot;encoder&quot;</span> });
   <span class="tok-kw">const</span> msg = <span class="tok-type">Process</span>.<span class="tok-fn">receive</span>(<span class="tok-num">5000</span>);
-  console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Worker got:&quot;</span>, msg);
+  console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Worker received:&quot;</span>, msg);
 });
 
 <span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">20</span>);
-<span class="tok-kw">const</span> matches = reg.<span class="tok-fn">lookup</span>(<span class="tok-str">&quot;job:42&quot;</span>);
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Found:&quot;</span>, matches.length, matches[<span class="tok-num">0</span>]?.value); <span class="tok-comment">// 1 { role: &quot;encoder&quot; }</span>
 
-<span class="tok-kw">if</span> (matches[<span class="tok-num">0</span>]) {
-  <span class="tok-type">Process</span>.<span class="tok-fn">send</span>(matches[<span class="tok-num">0</span>].pid, { action: <span class="tok-str">&quot;start&quot;</span> });
-}</code></pre>
-</div>
+<span class="tok-kw">const</span> entries = reg.<span class="tok-fn">lookup</span>(<span class="tok-str">&quot;job:42&quot;</span>);
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Lookup:&quot;</span>, entries.length, entries[<span class="tok-num">0</span>]?.value);
+<span class="tok-kw">if</span> (entries[<span class="tok-num">0</span>]) {
+  <span class="tok-type">Process</span>.<span class="tok-fn">send</span>(entries[<span class="tok-num">0</span>].pid, <span class="tok-str">&quot;start&quot;</span>);
+}
 
-<h3 id="duplicate-keys-topic-pubsub-with-dispatch">Duplicate Keys: Topic PubSub with dispatch<a class="heading-anchor" href="#duplicate-keys-topic-pubsub-with-dispatch" aria-label="Link to Duplicate Keys: Topic PubSub with dispatch">#</a></h3>
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/registry_pubsub.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">Registry</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">20</span>);
+reg.<span class="tok-fn">stop</span>();</code></pre></div>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Lookup: 1 { role: 'encoder' }
+Worker received: start</code></pre></div>
+
+<h2 id="local-pubsub-with-duplicate-keys">Local pubsub with duplicate keys<a class="heading-anchor" href="#local-pubsub-with-duplicate-keys" aria-label="Link to Local pubsub with duplicate keys">#</a></h2>
+<p>
+  With <code>keys: "duplicate"</code>, multiple processes can register under the same key. Calling
+  <code>dispatch(key, fn)</code> passes all current subscribers for that key to your callback:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Registry</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
 
 <span class="tok-kw">const</span> pubsub = <span class="tok-type">Registry</span>.startLink&lt;<span class="tok-kw">string</span>, <span class="tok-kw">string</span>&gt;({
-  name: <span class="tok-str">&quot;chat_pubsub&quot;</span>,
+  name: <span class="tok-str">&quot;events&quot;</span>,
   keys: <span class="tok-str">&quot;duplicate&quot;</span>,
 });
 
-<span class="tok-comment">// Two processes subscribe to the same topic &quot;room:general&quot;</span>
 <span class="tok-kw">for</span> (<span class="tok-kw">const</span> name <span class="tok-kw">of</span> [<span class="tok-str">&quot;alice&quot;</span>, <span class="tok-str">&quot;bob&quot;</span>]) {
   <span class="tok-type">Process</span>.<span class="tok-fn">spawn</span>(() =&gt; {
-    <span class="tok-type">Registry</span>.<span class="tok-fn">register</span>(<span class="tok-str">&quot;chat_pubsub&quot;</span>, <span class="tok-str">&quot;room:general&quot;</span>, name);
-    <span class="tok-kw">const</span> event = <span class="tok-type">Process</span>.<span class="tok-fn">receive</span>(<span class="tok-num">5000</span>);
-    console.<span class="tok-fn">log</span>(<span class="tok-str">`[${name}] received:`</span>, event);
+    <span class="tok-type">Registry</span>.<span class="tok-fn">register</span>(<span class="tok-str">&quot;events&quot;</span>, <span class="tok-str">&quot;news&quot;</span>, name);
+    <span class="tok-kw">const</span> msg = <span class="tok-type">Process</span>.<span class="tok-fn">receive</span>(<span class="tok-num">5000</span>);
+    console.<span class="tok-fn">log</span>(name, <span class="tok-str">&quot;got:&quot;</span>, msg);
   });
 }
 
-<span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">25</span>);
+<span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">20</span>);
 
-<span class="tok-comment">// Broadcast to all subscribers in &quot;room:general&quot;</span>
-pubsub.<span class="tok-fn">dispatch</span>(<span class="tok-str">&quot;room:general&quot;</span>, (entries) =&gt; {
-  <span class="tok-kw">for</span> (<span class="tok-kw">const</span> { pid, value: subscriber } <span class="tok-kw">of</span> entries) {
-    <span class="tok-type">Process</span>.<span class="tok-fn">send</span>(pid, { room: <span class="tok-str">&quot;general&quot;</span>, to: subscriber, text: <span class="tok-str">&quot;Hello BEAM!&quot;</span> });
+pubsub.<span class="tok-fn">dispatch</span>(<span class="tok-str">&quot;news&quot;</span>, (entries) =&gt; {
+  <span class="tok-kw">for</span> (<span class="tok-kw">const</span> { pid } <span class="tok-kw">of</span> entries) {
+    <span class="tok-type">Process</span>.<span class="tok-fn">send</span>(pid, <span class="tok-str">&quot;hello subscribers&quot;</span>);
   }
-});</code></pre>
-</div>
+});
 
-<div class="callout important">
-  <div class="callout-title">Supervise Your Registries</div>
-  <p>Include <code>Registry.childSpec({ name: "workers_registry", keys: "unique" })</code> at the top of your application's <code>Supervisor</code> children list (often with <code>strategy: "rest_for_one"</code>) so the registry is always alive before workers register themselves.</p>
-</div>
+<span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">20</span>);
+pubsub.<span class="tok-fn">stop</span>();</code></pre></div>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>alice got: hello subscribers
+bob got: hello subscribers</code></pre></div>
+
+<div class="admonition note"><div class="admonition-title">Note</div><p>You can place <code>Registry.childSpec({ name: "workers", keys: "unique" })</code> inside a <code>Supervisor</code> so the registry starts before any workers that depend on it.</p></div>
+
+<p>
+  Up to this point everything has run on a single BEAM node. In the next chapter, we connect multiple
+  nodes into a cluster.
+</p>
 
 
-          <nav class="pager" aria-label="Chapter navigation">
-      <a class="pager-link prev" href="supervisors.html"><span class="pager-dir">← Previous</span><span class="pager-title">Supervisors &amp; Fault Tolerance</span></a>
-      <a class="pager-link next" href="clustering.html"><span class="pager-dir">Next →</span><span class="pager-title">Distributed Erlang &amp; Cluster</span></a>
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="supervisors.html">&larr; Supervisors</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="clustering.html">Clustering &rarr;</a></div>
     </nav>
 
-          <footer class="site-footer">
-            <span>tsbeam — TypeScript &amp; Node.js compiled to Erlang/OTP 29 BEAM bytecode</span>
-            <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
-          </footer>
-        </main>
-
-        <aside class="toc" aria-label="On this page">
-      <div class="toc-title">On This Page</div>
-      <ul class="toc-list">
-        <li class="toc-item toc-h2"><a class="toc-link" href="#typed-ets-tables">Typed ETS Tables</a></li>
-<li class="toc-item toc-h3"><a class="toc-link" href="#atomic-counters-with-updatecounter">Atomic Counters with updateCounter</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#process-registry-local-pubsub">Process Registry &amp; Local PubSub</a></li>
-<li class="toc-item toc-h3"><a class="toc-link" href="#unique-keys-dynamic-process-lookup">Unique Keys: Dynamic Process Lookup</a></li>
-<li class="toc-item toc-h3"><a class="toc-link" href="#duplicate-keys-topic-pubsub-with-dispatch">Duplicate Keys: Topic PubSub with dispatch</a></li>
-      </ul>
-    </aside>
-      </div>
+        <footer class="site-footer">
+          <span>tsbeam v0.1.0</span>
+          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+        </footer>
+      </main>
     </div>
   </div>
 

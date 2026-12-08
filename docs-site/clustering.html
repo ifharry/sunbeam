@@ -1,33 +1,28 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8">
+  <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Distributed Erlang &amp; Cluster — tsbeam Docs</title>
-  <meta name="description" content="Automatically discover and mesh BEAM nodes with libcluster-style Cluster strategies (LocalEpmd, Epmd, Gossip, Dns), cross-node GenServer calls, global servers, and OTP pg process groups.">
+  <title>Clustering — tsbeam v0.1.0</title>
+  <meta name="description" content="Connect multiple BEAM nodes with Cluster discovery strategies, call remote GenServers, and broadcast with distributed process groups.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      var t = localStorage.getItem("tsbeam-docs-theme");
-      if (t !== "dark" && t !== "light") {
-        t = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
       }
-      document.documentElement.setAttribute("data-theme", t);
     })();
   </script>
 </head>
 <body>
   <header class="mobile-header">
     <div class="mobile-header-left">
-      <button id="mobile-menu-btn" class="icon-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="brand" href="index.html">
-        <span class="brand-mark">ts</span>
-        <span class="brand-name">tsbeam</span>
-      </a>
+      <a class="mobile-brand" href="introduction.html">tsbeam</a>
     </div>
-    <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
 
   <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
@@ -35,24 +30,12 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="brand" href="index.html">
-          <span class="brand-mark">ts</span>
-          <span class="brand-meta">
-            <span class="brand-name">tsbeam</span>
-            <span class="brand-version">v0.1.0 · OTP 29</span>
-          </span>
-        </a>
-        <button class="icon-btn" type="button" data-theme-toggle aria-label="Toggle theme"></button>
+        <a class="sidebar-title" href="introduction.html">tsbeam</a>
+        <div class="sidebar-version">v0.1.0</div>
       </div>
 
       <div class="sidebar-search">
-        <div class="search-input-wrap">
-          <span class="search-icon" aria-hidden="true">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          </span>
-          <input id="search-input" class="search-input" type="search" placeholder="Search docs..." autocomplete="off" aria-label="Search documentation">
-          <span class="search-kbd">/</span>
-        </div>
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
         <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
       </div>
 
@@ -61,279 +44,190 @@
     <div class="nav-group">
       <div class="nav-group-title">Getting Started</div>
       <ul class="nav-list">
-        <li><a class="nav-link" href="introduction.html"><span class="nav-num">01</span><span>Introduction</span></a></li>
-<li><a class="nav-link" href="basic-types.html"><span class="nav-num">02</span><span>TypeScript on the BEAM</span></a></li>
-<li><a class="nav-link" href="packages-and-express.html"><span class="nav-num">03</span><span>npm Packages &amp; Express</span></a></li>
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS and Registry</a></li>
+<li><a class="nav-link active" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
       </ul>
     </div>
 
     <div class="nav-group">
-      <div class="nav-group-title">BEAM &amp; OTP Concurrency</div>
+      <div class="nav-group-title">Interop and Reference</div>
       <ul class="nav-list">
-        <li><a class="nav-link" href="processes.html"><span class="nav-num">04</span><span>Processes, Agents &amp; Tasks</span></a></li>
-<li><a class="nav-link" href="gen-server.html"><span class="nav-num">05</span><span>GenServer</span></a></li>
-<li><a class="nav-link" href="supervisors.html"><span class="nav-num">06</span><span>Supervisors &amp; Fault Tolerance</span></a></li>
-<li><a class="nav-link" href="ets-and-registry.html"><span class="nav-num">07</span><span>ETS &amp; Process Registry</span></a></li>
-      </ul>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-group-title">Distributed &amp; Production</div>
-      <ul class="nav-list">
-        <li><a class="nav-link active" href="clustering.html"><span class="nav-num">08</span><span>Distributed Erlang &amp; Cluster</span></a></li>
-<li><a class="nav-link" href="hot-code-reloading.html"><span class="nav-num">09</span><span>Bundling &amp; Hot Upgrades</span></a></li>
-<li><a class="nav-link" href="ffi-and-otp.html"><span class="nav-num">10</span><span>Erlang FFI, .erl &amp; otp:*</span></a></li>
-      </ul>
-    </div>
-
-    <div class="nav-group">
-      <div class="nav-group-title">Reference</div>
-      <ul class="nav-list">
-        <li><a class="nav-link" href="cli-reference.html"><span class="nav-num">11</span><span>CLI Reference</span></a></li>
-<li><a class="nav-link" href="nodejs-compatibility.html"><span class="nav-num">12</span><span>Node.js Compat &amp; Benchmarks</span></a></li>
+        <li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and OTP</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Node.js Compatibility</a></li>
       </ul>
     </div>
       </nav>
 
       <div class="sidebar-footer">
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56v-2.01c-3.2.7-3.87-1.36-3.87-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11.05 11.05 0 0 1 5.79 0c2.21-1.49 3.18-1.18 3.18-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.69 5.4-5.25 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z"/></svg>
-          ifharry/tsbeam
-        </a>
-        <span>OTP 29</span>
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
     <div class="main-wrap">
-      <div class="main-container">
-        <main class="content">
-          <div class="page-topbar">
-            <div class="breadcrumb">
-              <a href="index.html">tsbeam</a>
-              <span class="breadcrumb-sep">/</span>
-              <span>Distributed &amp; Production</span>
-              <span class="breadcrumb-sep">/</span>
-              <span>Distributed Erlang &amp; Cluster</span>
-            </div>
-            <a class="edit-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/clustering.mjs" target="_blank" rel="noopener noreferrer">Edit on GitHub ↗</a>
-          </div>
-          <h1>Distributed Erlang &amp; Cluster</h1>
-          <p class="page-lead">Distribution is built into the BEAM VM itself. <code>tsbeam</code> provides a first-class <code>libcluster</code>-inspired <code>Cluster</code> module that automatically discovers peer nodes, monitors topology changes, and lets you call <code>GenServer</code>s or broadcast across process groups seamlessly across machines.</p>
+      <main class="content">
+        <div class="page-header">
+          <h1>Clustering</h1>
+          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/clustering.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
 
-          
-<h2 id="starting-distributed-beam-nodes">Starting Distributed BEAM Nodes<a class="heading-anchor" href="#starting-distributed-beam-nodes" aria-label="Link to Starting Distributed BEAM Nodes">#</a></h2>
+        
 <p>
-  To participate in a BEAM cluster, start each instance with a node name (<code>--sname</code> for short
-  local names or <code>--name</code> for FQDN/IP long names) and a shared secret <code>--cookie</code>:
+  BEAM nodes can connect to each other over a network using Distributed Erlang. Once connected, processes
+  on one node can send messages to processes on another node, call remote <code>GenServer</code>s, and
+  join cluster-wide process groups.
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">Shell</span>
-      
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-comment"># Ensure the Erlang Port Mapper Daemon is running (usually started automatically)</span>
-<span class="tok-kw">epmd</span> <span class="tok-atom">-daemon</span>
-
-<span class="tok-comment"># Terminal 1 — Node A</span>
-<span class="tok-kw">tsbeam</span> run <span class="tok-atom">--sname</span> app_a <span class="tok-atom">--cookie</span> my_cluster_secret src/node.ts
-
-<span class="tok-comment"># Terminal 2 — Node B</span>
-<span class="tok-kw">tsbeam</span> run <span class="tok-atom">--sname</span> app_b <span class="tok-atom">--cookie</span> my_cluster_secret src/node.ts</code></pre>
-</div>
-
-<h2 id="libcluster-style-automatic-clustering">libcluster-Style Automatic Clustering<a class="heading-anchor" href="#libcluster-style-automatic-clustering" aria-label="Link to libcluster-Style Automatic Clustering">#</a></h2>
+<h2 id="starting-two-named-nodes">Starting two named nodes<a class="heading-anchor" href="#starting-two-named-nodes" aria-label="Link to Starting two named nodes">#</a></h2>
 <p>
-  Instead of manually pinging every peer, add <code>Cluster.childSpec</code> to your application's
-  <code>Supervisor</code> with one or more discovery strategies:
+  To run a distributed node, pass <code>--sname</code> (short name for local networks) or
+  <code>--name</code> (fully qualified host or IP) together with a shared <code>--cookie</code>:
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/cluster_node.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span>, <span class="tok-type">GenServer</span>, <span class="tok-type">Supervisor</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-comment"># Terminal 1</span>
+<span class="tok-kw">tsbeam</span> run <span class="tok-atom">--sname</span> node_a <span class="tok-atom">--cookie</span> my_secret src/node.ts
+
+<span class="tok-comment"># Terminal 2</span>
+<span class="tok-kw">tsbeam</span> run <span class="tok-atom">--sname</span> node_b <span class="tok-atom">--cookie</span> my_secret src/node.ts</code></pre></div>
+
+<p>
+  Nodes with different cookies cannot connect to each other. <code>tsbeam</code> starts <code>epmd</code>
+  automatically when you pass <code>--sname</code> or <code>--name</code>.
+</p>
+
+<h2 id="automatic-discovery-with-cluster">Automatic discovery with Cluster<a class="heading-anchor" href="#automatic-discovery-with-cluster" aria-label="Link to Automatic discovery with Cluster">#</a></h2>
+<p>
+  Rather than connecting nodes manually, add <code>Cluster.childSpec</code> to your supervisor with a
+  discovery strategy. On a single machine during development, <code>Cluster.Strategy.LocalEpmd</code>
+  queries the local EPMD daemon and connects to sibling nodes matching a prefix:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span>, <span class="tok-type">GenServer</span>, <span class="tok-type">Supervisor</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+
+<span class="tok-kw">class</span> <span class="tok-type">Counter</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-kw">number</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span> }&gt; {
+  <span class="tok-fn">init</span>() {
+    <span class="tok-kw">return</span> { ok: <span class="tok-num">0</span> };
+  }
+
+  <span class="tok-fn">handleCall</span>(_msg: { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span> }, _from: <span class="tok-kw">unknown</span>, n: <span class="tok-kw">number</span>) {
+    <span class="tok-kw">return</span> { reply: n + <span class="tok-num">1</span>, state: n + <span class="tok-num">1</span> };
+  }
+}
 
 <span class="tok-type">Supervisor</span>.<span class="tok-fn">startLink</span>({
   strategy: <span class="tok-str">&quot;one_for_one&quot;</span>,
   children: [
     <span class="tok-type">Cluster</span>.<span class="tok-fn">childSpec</span>({
       topologies: {
-        <span class="tok-comment">// Zero-config local dev: auto-discovers all sibling nodes whose name starts with &quot;app_&quot;</span>
-        local: <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">LocalEpmd</span>({ prefix: <span class="tok-str">&quot;app_&quot;</span>, pollingInterval: <span class="tok-num">1000</span> }),
+        local: <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">LocalEpmd</span>({ prefix: <span class="tok-str">&quot;node_&quot;</span>, pollingInterval: <span class="tok-num">1000</span> }),
       },
     }),
-    <span class="tok-type">GenServer</span>.<span class="tok-fn">childSpec</span>(<span class="tok-type">Counter</span>, <span class="tok-num">0</span>, { name: <span class="tok-str">&quot;counter&quot;</span> }),
+    <span class="tok-type">GenServer</span>.<span class="tok-fn">childSpec</span>(<span class="tok-type">Counter</span>, <span class="tok-kw">undefined</span>, { name: <span class="tok-str">&quot;counter&quot;</span> }),
   ],
 });
 
-<span class="tok-comment">// React whenever nodes join or leave the cluster</span>
-<span class="tok-kw">const</span> unsubUp = <span class="tok-type">Cluster</span>.<span class="tok-fn">onNodeUp</span>((node) =&gt; {
-  console.<span class="tok-fn">log</span>(<span class="tok-str">`[+] Node joined: ${node} (peers: ${Cluster.nodes().join(&quot;, &quot;)})`</span>);
+<span class="tok-type">Cluster</span>.<span class="tok-fn">onNodeUp</span>((peer) =&gt; {
+  console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Connected to:&quot;</span>, peer);
+  <span class="tok-kw">const</span> reply = <span class="tok-type">GenServer</span>.<span class="tok-fn">call</span>({ name: <span class="tok-str">&quot;counter&quot;</span>, node: peer }, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span> });
+  console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Remote counter on&quot;</span>, peer, <span class="tok-str">&quot;is now&quot;</span>, reply);
 });
 
-<span class="tok-kw">const</span> unsubDown = <span class="tok-type">Cluster</span>.<span class="tok-fn">onNodeDown</span>((node) =&gt; {
-  console.<span class="tok-fn">log</span>(<span class="tok-str">`[-] Node left: ${node}`</span>);
-});
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Running as:&quot;</span>, <span class="tok-type">Cluster</span>.<span class="tok-fn">self</span>());
+<span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(60_000);</code></pre></div>
 
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Self node:&quot;</span>, <span class="tok-type">Cluster</span>.<span class="tok-fn">self</span>(), <span class="tok-str">&quot;Distributed?&quot;</span>, <span class="tok-type">Cluster</span>.<span class="tok-fn">isDistributed</span>());</code></pre>
-</div>
+<p>When both terminals are running, each node prints:</p>
 
-<h2 id="built-in-discovery-strategies">Built-in Discovery Strategies<a class="heading-anchor" href="#built-in-discovery-strategies" aria-label="Link to Built-in Discovery Strategies">#</a></h2>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Running as: node_b@myhost
+Connected to: node_a@myhost
+Remote counter on node_a@myhost is now 1</code></pre></div>
+
+<h2 id="discovery-strategies">Discovery strategies<a class="heading-anchor" href="#discovery-strategies" aria-label="Link to Discovery strategies">#</a></h2>
 <p>
-  <code>Cluster.Strategy</code> ships with four production-ready strategies built on OTP <code>net_adm</code>,
-  <code>gen_udp</code>, and <code>inet_res</code>:
+  <code>Cluster.Strategy</code> provides four strategies depending on where your nodes run:
 </p>
 
-<div class="table-wrap"><table><thead><tr><th>Strategy</th><th>Options</th><th>Best Environment</th></tr></thead><tbody><tr><td><code>Cluster.Strategy.LocalEpmd</code></td><td><code>{ prefix?, pollingInterval? }</code></td><td>Zero-config local development — queries local EPMD via <code>net_adm:names()</code> and connects to all matching sibling nodes.</td></tr>
-<tr><td><code>Cluster.Strategy.Epmd</code></td><td><code>{ hosts: string[], pollingInterval? }</code></td><td>Static node lists (bare metal, VMs, Docker Compose).</td></tr>
-<tr><td><code>Cluster.Strategy.Gossip</code></td><td><code>{ port?, multicastAddr?, secret?, broadcastOnly?, pollingInterval? }</code></td><td>LAN / VPC auto-discovery via UDP gossip heartbeats with optional shared-secret authentication.</td></tr>
-<tr><td><code>Cluster.Strategy.Dns</code></td><td><code>{ query, nodeBasename, pollingInterval? }</code></td><td>Kubernetes headless services, Fly.io (<code>&lt;app&gt;.internal</code>), Nomad, and ECS DNS service discovery.</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Strategy</th><th>Options</th><th>When to use</th></tr></thead><tbody><tr><td><code>Cluster.Strategy.LocalEpmd</code></td><td><code>{ prefix?, pollingInterval? }</code></td><td>Local development on one machine.</td></tr>
+<tr><td><code>Cluster.Strategy.Epmd</code></td><td><code>{ hosts: string[], pollingInterval? }</code></td><td>Known static list of node addresses.</td></tr>
+<tr><td><code>Cluster.Strategy.Gossip</code></td><td><code>{ port?, multicastAddr?, secret?, broadcastOnly?, pollingInterval? }</code></td><td>LAN or VPC discovery using UDP gossip.</td></tr>
+<tr><td><code>Cluster.Strategy.Dns</code></td><td><code>{ query, nodeBasename, pollingInterval? }</code></td><td>Kubernetes headless services, Fly.io, or DNS-based service discovery.</td></tr></tbody></table></div>
 
-<h3 id="production-kubernetes-fly-io-udp-gossip-examples">Production Kubernetes / Fly.io &amp; UDP Gossip Examples<a class="heading-anchor" href="#production-kubernetes-fly-io-udp-gossip-examples" aria-label="Link to Production Kubernetes / Fly.io &amp; UDP Gossip Examples">#</a></h3>
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/strategies.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<h3 id="dns-and-gossip-examples">DNS and Gossip examples<a class="heading-anchor" href="#dns-and-gossip-examples" aria-label="Link to DNS and Gossip examples">#</a></h3>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
 
-<span class="tok-comment">// Kubernetes headless service or Fly.io private DNS</span>
-<span class="tok-kw">const</span> k8sTopology = <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">Dns</span>({
-  query: <span class="tok-str">&quot;my-app-headless.default.svc.cluster.local&quot;</span>,
-  nodeBasename: <span class="tok-str">&quot;my_app&quot;</span>,
+<span class="tok-comment">// Kubernetes headless service or Fly.io internal DNS</span>
+<span class="tok-kw">const</span> dns = <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">Dns</span>({
+  query: <span class="tok-str">&quot;my-app.internal&quot;</span>,
+  nodeBasename: <span class="tok-str">&quot;app&quot;</span>,
   pollingInterval: <span class="tok-num">5000</span>,
 });
 
-<span class="tok-comment">// UDP Gossip with shared secret</span>
-<span class="tok-kw">const</span> gossipTopology = <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">Gossip</span>({
+<span class="tok-comment">// UDP gossip with a shared secret</span>
+<span class="tok-kw">const</span> gossip = <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">Gossip</span>({
   port: <span class="tok-num">45892</span>,
-  multicastAddr: <span class="tok-str">&quot;230.1.1.251&quot;</span>,
-  secret: process.env.<span class="tok-type">CLUSTER_SECRET</span> ?? <span class="tok-str">&quot;dev-gossip-secret&quot;</span>,
-  pollingInterval: <span class="tok-num">2000</span>,
-});
+  secret: process.env.<span class="tok-type">GOSSIP_SECRET</span> ?? <span class="tok-str">&quot;dev-secret&quot;</span>,
+});</code></pre></div>
 
-<span class="tok-comment">// Static EPMD hosts</span>
-<span class="tok-kw">const</span> staticTopology = <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">Epmd</span>({
-  hosts: [<span class="tok-str">&quot;app@10.0.1.10&quot;</span>, <span class="tok-str">&quot;app@10.0.1.11&quot;</span>, <span class="tok-str">&quot;app@10.0.1.12&quot;</span>],
-});</code></pre>
-</div>
-
-<h2 id="cross-node-genserver-calls-global-services">Cross-Node GenServer Calls &amp; Global Services<a class="heading-anchor" href="#cross-node-genserver-calls-global-services" aria-label="Link to Cross-Node GenServer Calls &amp; Global Services">#</a></h2>
+<h2 id="global-servers-and-distributed-process-groups">Global servers and distributed process groups<a class="heading-anchor" href="#global-servers-and-distributed-process-groups" aria-label="Link to Global servers and distributed process groups">#</a></h2>
 <p>
-  Once nodes are connected, calling a <code>GenServer</code> on a remote machine is identical to calling a
-  local one — pass <code>{ name, node }</code> or register a cluster-wide singleton with
-  <code>{ global: "..." }</code>:
+  If you start a server with <code>{ global: "billing" }</code>, OTP registers it across the entire
+  cluster. Any node can then call it without knowing which machine hosts it:
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/remote_calls.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span>, <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
 
-<span class="tok-comment">// Call a named GenServer running on a specific remote node</span>
-<span class="tok-kw">for</span> (<span class="tok-kw">const</span> peer <span class="tok-kw">of</span> <span class="tok-type">Cluster</span>.<span class="tok-fn">nodes</span>()) {
-  <span class="tok-kw">const</span> remoteCount = <span class="tok-type">GenServer</span>.<span class="tok-fn">call</span>(
-    { name: <span class="tok-str">&quot;counter&quot;</span>, node: peer },
-    { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span>, by: <span class="tok-num">1</span> },
-    <span class="tok-num">5000</span>
-  );
-  console.<span class="tok-fn">log</span>(<span class="tok-str">`Counter on ${peer}:`</span>, remoteCount);
-}
+<span class="tok-kw">const</span> res = <span class="tok-type">Cluster</span>.<span class="tok-fn">callGlobal</span>(<span class="tok-str">&quot;billing&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;status&quot;</span> });
+<span class="tok-type">Cluster</span>.<span class="tok-fn">castGlobal</span>(<span class="tok-str">&quot;billing&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;refresh&quot;</span> });</code></pre></div>
 
-<span class="tok-comment">// Or call a globally registered cluster singleton from ANY node</span>
-<span class="tok-type">GenServer</span>.<span class="tok-fn">startLink</span>(<span class="tok-type">Counter</span>, <span class="tok-num">0</span>, { global: <span class="tok-str">&quot;global_counter&quot;</span> });
-<span class="tok-kw">const</span> total = <span class="tok-type">Cluster</span>.callGlobal&lt;<span class="tok-kw">number</span>&gt;(<span class="tok-str">&quot;global_counter&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;get&quot;</span> });
-<span class="tok-type">Cluster</span>.<span class="tok-fn">castGlobal</span>(<span class="tok-str">&quot;global_counter&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;add&quot;</span>, by: <span class="tok-num">5</span> });</code></pre>
-</div>
-
-<h2 id="distributed-process-groups-pg">Distributed Process Groups (pg)<a class="heading-anchor" href="#distributed-process-groups-pg" aria-label="Link to Distributed Process Groups (pg)">#</a></h2>
 <p>
-  Need cluster-wide PubSub, worker pools, or presence tracking without Redis or Kafka?
-  <code>Cluster</code> exposes Erlang/OTP 29's built-in <code>pg</code> (process groups), which automatically
-  synchronizes membership across every connected node and removes crashed processes immediately:
+  For cluster-wide pubsub or worker pools, use OTP's built-in process groups (<code>pg</code>).
+  Membership syncs across all connected nodes and cleans up automatically when a process or node exits:
 </p>
 
-<div class="code-block">
-  <div class="code-header">
-    <div class="code-header-left">
-      <span class="code-lang">TypeScript</span>
-      <span class="code-filename">src/pg_pubsub.ts</span>
-    </div>
-    <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
-  </div>
-  <pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span>, <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span>, <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
 
-<span class="tok-kw">class</span> <span class="tok-type">EventListener</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-kw">string</span>[]&gt; {
+<span class="tok-kw">class</span> <span class="tok-type">Listener</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-kw">null</span>&gt; {
   <span class="tok-fn">init</span>() {
-    <span class="tok-comment">// Join the cluster-wide &quot;order_events&quot; process group</span>
-    <span class="tok-type">Cluster</span>.<span class="tok-fn">pgJoin</span>(<span class="tok-str">&quot;order_events&quot;</span>);
-    <span class="tok-kw">return</span> { ok: [] };
+    <span class="tok-type">Cluster</span>.<span class="tok-fn">pgJoin</span>(<span class="tok-str">&quot;orders&quot;</span>);
+    <span class="tok-kw">return</span> { ok: <span class="tok-kw">null</span> };
   }
 
-  <span class="tok-fn">handleInfo</span>(msg: { event: <span class="tok-kw">string</span>; orderId: <span class="tok-kw">number</span> }, events: <span class="tok-kw">string</span>[]) {
-    console.<span class="tok-fn">log</span>(<span class="tok-str">`[${Cluster.self()}] Order event:`</span>, msg);
-    <span class="tok-kw">return</span> { noreply: [...events, <span class="tok-str">`${msg.event}:${msg.orderId}`</span>] };
+  <span class="tok-fn">handleInfo</span>(event: <span class="tok-kw">unknown</span>, state: <span class="tok-kw">null</span>) {
+    console.<span class="tok-fn">log</span>(<span class="tok-str">`[${Cluster.self()}] received:`</span>, event);
+    <span class="tok-kw">return</span> { noreply: state };
   }
 }
 
-<span class="tok-kw">const</span> listener = <span class="tok-type">GenServer</span>.<span class="tok-fn">startLink</span>(<span class="tok-type">EventListener</span>);
+<span class="tok-type">GenServer</span>.<span class="tok-fn">startLink</span>(<span class="tok-type">Listener</span>);
 
-<span class="tok-comment">// Inspect cluster-wide vs local members</span>
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Cluster members:&quot;</span>, <span class="tok-type">Cluster</span>.<span class="tok-fn">pgMembers</span>(<span class="tok-str">&quot;order_events&quot;</span>).length);
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Local members:&quot;</span>, <span class="tok-type">Cluster</span>.<span class="tok-fn">pgLocalMembers</span>(<span class="tok-str">&quot;order_events&quot;</span>).length);
+<span class="tok-comment">// Broadcast to every member in &quot;orders&quot; across all connected nodes</span>
+<span class="tok-type">Cluster</span>.<span class="tok-fn">pgBroadcast</span>(<span class="tok-str">&quot;orders&quot;</span>, { orderId: <span class="tok-num">1042</span>, paid: <span class="tok-kw">true</span> });</code></pre></div>
 
-<span class="tok-comment">// Broadcast an event to EVERY member across EVERY node in the cluster!</span>
-<span class="tok-type">Cluster</span>.<span class="tok-fn">pgBroadcast</span>(<span class="tok-str">&quot;order_events&quot;</span>, { event: <span class="tok-str">&quot;order.paid&quot;</span>, orderId: <span class="tok-num">9001</span> });
+<div class="admonition note"><div class="admonition-title">Note</div><p>You can inspect connected peers with <code>Cluster.nodes()</code>, subscribe to disconnects with <code>Cluster.onNodeDown(cb)</code>, or invoke a remote module function directly with <code>Cluster.rpc(node, mod, fun, args)</code>.</p></div>
 
-<span class="tok-comment">// Leave cleanly when done</span>
-<span class="tok-type">Cluster</span>.<span class="tok-fn">pgLeave</span>(<span class="tok-str">&quot;order_events&quot;</span>, listener);</code></pre>
-</div>
-
-<div class="callout note">
-  <div class="callout-title">Direct Erlang RPC</div>
-  <p>You can also execute any Erlang or compiled module function on a remote node with <code>Cluster.rpc(peerNode, "erlang", "node", [])</code>, or manually connect/disconnect peers with <code>Cluster.connect(node)</code> and <code>Cluster.disconnect(node)</code>.</p>
-</div>
+<p>
+  Now that we can run distributed nodes, let's look at bundling an application and upgrading running code
+  without restarting the node.
+</p>
 
 
-          <nav class="pager" aria-label="Chapter navigation">
-      <a class="pager-link prev" href="ets-and-registry.html"><span class="pager-dir">← Previous</span><span class="pager-title">ETS &amp; Process Registry</span></a>
-      <a class="pager-link next" href="hot-code-reloading.html"><span class="pager-dir">Next →</span><span class="pager-title">Bundling &amp; Hot Upgrades</span></a>
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="ets-and-registry.html">&larr; ETS and Registry</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="hot-code-reloading.html">Bundling and Hot Upgrades &rarr;</a></div>
     </nav>
 
-          <footer class="site-footer">
-            <span>tsbeam — TypeScript &amp; Node.js compiled to Erlang/OTP 29 BEAM bytecode</span>
-            <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
-          </footer>
-        </main>
-
-        <aside class="toc" aria-label="On this page">
-      <div class="toc-title">On This Page</div>
-      <ul class="toc-list">
-        <li class="toc-item toc-h2"><a class="toc-link" href="#starting-distributed-beam-nodes">Starting Distributed BEAM Nodes</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#libcluster-style-automatic-clustering">libcluster-Style Automatic Clustering</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#built-in-discovery-strategies">Built-in Discovery Strategies</a></li>
-<li class="toc-item toc-h3"><a class="toc-link" href="#production-kubernetes-fly-io-udp-gossip-examples">Production Kubernetes / Fly.io &amp; UDP Gossip Examples</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#cross-node-genserver-calls-global-services">Cross-Node GenServer Calls &amp; Global Services</a></li>
-<li class="toc-item toc-h2"><a class="toc-link" href="#distributed-process-groups-pg">Distributed Process Groups (pg)</a></li>
-      </ul>
-    </aside>
-      </div>
+        <footer class="site-footer">
+          <span>tsbeam v0.1.0</span>
+          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+        </footer>
+      </main>
     </div>
   </div>
 

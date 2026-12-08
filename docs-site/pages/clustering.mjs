@@ -1,181 +1,174 @@
-import { codeBlock, callout, h2, h3, table } from "../lib/render.mjs";
+import { codeBlock, admonition, h2, h3, table } from "../lib/render.mjs";
 
 export default {
   slug: "clustering",
-  title: "Distributed Erlang & Cluster",
-  group: "Distributed & Production",
+  title: "Clustering",
+  group: "Getting Started",
   description:
-    "Automatically discover and mesh BEAM nodes with libcluster-style Cluster strategies (LocalEpmd, Epmd, Gossip, Dns), cross-node GenServer calls, global servers, and OTP pg process groups.",
-  lead:
-    "Distribution is built into the BEAM VM itself. <code>tsbeam</code> provides a first-class <code>libcluster</code>-inspired <code>Cluster</code> module that automatically discovers peer nodes, monitors topology changes, and lets you call <code>GenServer</code>s or broadcast across process groups seamlessly across machines.",
+    "Connect multiple BEAM nodes with Cluster discovery strategies, call remote GenServers, and broadcast with distributed process groups.",
   body: `
-${h2("Starting Distributed BEAM Nodes")}
 <p>
-  To participate in a BEAM cluster, start each instance with a node name (<code>--sname</code> for short
-  local names or <code>--name</code> for FQDN/IP long names) and a shared secret <code>--cookie</code>:
+  BEAM nodes can connect to each other over a network using Distributed Erlang. Once connected, processes
+  on one node can send messages to processes on another node, call remote <code>GenServer</code>s, and
+  join cluster-wide process groups.
+</p>
+
+${h2("Starting two named nodes")}
+<p>
+  To run a distributed node, pass <code>--sname</code> (short name for local networks) or
+  <code>--name</code> (fully qualified host or IP) together with a shared <code>--cookie</code>:
 </p>
 
 ${codeBlock(
-`# Ensure the Erlang Port Mapper Daemon is running (usually started automatically)
-epmd -daemon
+`# Terminal 1
+tsbeam run --sname node_a --cookie my_secret src/node.ts
 
-# Terminal 1 — Node A
-tsbeam run --sname app_a --cookie my_cluster_secret src/node.ts
-
-# Terminal 2 — Node B
-tsbeam run --sname app_b --cookie my_cluster_secret src/node.ts`,
+# Terminal 2
+tsbeam run --sname node_b --cookie my_secret src/node.ts`,
   "bash"
 )}
 
-${h2("libcluster-Style Automatic Clustering")}
 <p>
-  Instead of manually pinging every peer, add <code>Cluster.childSpec</code> to your application's
-  <code>Supervisor</code> with one or more discovery strategies:
+  Nodes with different cookies cannot connect to each other. <code>tsbeam</code> starts <code>epmd</code>
+  automatically when you pass <code>--sname</code> or <code>--name</code>.
+</p>
+
+${h2("Automatic discovery with Cluster")}
+<p>
+  Rather than connecting nodes manually, add <code>Cluster.childSpec</code> to your supervisor with a
+  discovery strategy. On a single machine during development, <code>Cluster.Strategy.LocalEpmd</code>
+  queries the local EPMD daemon and connects to sibling nodes matching a prefix:
 </p>
 
 ${codeBlock(
-`import { Cluster, GenServer, Supervisor } from "tsbeam";
+`import { Cluster, GenServer, Supervisor, Process } from "tsbeam";
+
+class Counter implements GenServer<number, { type: "inc" }> {
+  init() {
+    return { ok: 0 };
+  }
+
+  handleCall(_msg: { type: "inc" }, _from: unknown, n: number) {
+    return { reply: n + 1, state: n + 1 };
+  }
+}
 
 Supervisor.startLink({
   strategy: "one_for_one",
   children: [
     Cluster.childSpec({
       topologies: {
-        // Zero-config local dev: auto-discovers all sibling nodes whose name starts with "app_"
-        local: Cluster.Strategy.LocalEpmd({ prefix: "app_", pollingInterval: 1000 }),
+        local: Cluster.Strategy.LocalEpmd({ prefix: "node_", pollingInterval: 1000 }),
       },
     }),
-    GenServer.childSpec(Counter, 0, { name: "counter" }),
+    GenServer.childSpec(Counter, undefined, { name: "counter" }),
   ],
 });
 
-// React whenever nodes join or leave the cluster
-const unsubUp = Cluster.onNodeUp((node) => {
-  console.log(\`[+] Node joined: \${node} (peers: \${Cluster.nodes().join(", ")})\`);
+Cluster.onNodeUp((peer) => {
+  console.log("Connected to:", peer);
+  const reply = GenServer.call({ name: "counter", node: peer }, { type: "inc" });
+  console.log("Remote counter on", peer, "is now", reply);
 });
 
-const unsubDown = Cluster.onNodeDown((node) => {
-  console.log(\`[-] Node left: \${node}\`);
-});
-
-console.log("Self node:", Cluster.self(), "Distributed?", Cluster.isDistributed());`,
-  "ts",
-  "src/cluster_node.ts"
+console.log("Running as:", Cluster.self());
+Process.sleep(60_000);`,
+  "ts"
 )}
 
-${h2("Built-in Discovery Strategies")}
+<p>When both terminals are running, each node prints:</p>
+
+${codeBlock(
+`Running as: node_b@myhost
+Connected to: node_a@myhost
+Remote counter on node_a@myhost is now 1`,
+  "text"
+)}
+
+${h2("Discovery strategies")}
 <p>
-  <code>Cluster.Strategy</code> ships with four production-ready strategies built on OTP <code>net_adm</code>,
-  <code>gen_udp</code>, and <code>inet_res</code>:
+  <code>Cluster.Strategy</code> provides four strategies depending on where your nodes run:
 </p>
 
 ${table(
-  ["Strategy", "Options", "Best Environment"],
+  ["Strategy", "Options", "When to use"],
   [
-    ["<code>Cluster.Strategy.LocalEpmd</code>", "<code>{ prefix?, pollingInterval? }</code>", "Zero-config local development — queries local EPMD via <code>net_adm:names()</code> and connects to all matching sibling nodes."],
-    ["<code>Cluster.Strategy.Epmd</code>", "<code>{ hosts: string[], pollingInterval? }</code>", "Static node lists (bare metal, VMs, Docker Compose)."],
-    ["<code>Cluster.Strategy.Gossip</code>", "<code>{ port?, multicastAddr?, secret?, broadcastOnly?, pollingInterval? }</code>", "LAN / VPC auto-discovery via UDP gossip heartbeats with optional shared-secret authentication."],
-    ["<code>Cluster.Strategy.Dns</code>", "<code>{ query, nodeBasename, pollingInterval? }</code>", "Kubernetes headless services, Fly.io (<code>&lt;app&gt;.internal</code>), Nomad, and ECS DNS service discovery."],
+    ["<code>Cluster.Strategy.LocalEpmd</code>", "<code>{ prefix?, pollingInterval? }</code>", "Local development on one machine."],
+    ["<code>Cluster.Strategy.Epmd</code>", "<code>{ hosts: string[], pollingInterval? }</code>", "Known static list of node addresses."],
+    ["<code>Cluster.Strategy.Gossip</code>", "<code>{ port?, multicastAddr?, secret?, broadcastOnly?, pollingInterval? }</code>", "LAN or VPC discovery using UDP gossip."],
+    ["<code>Cluster.Strategy.Dns</code>", "<code>{ query, nodeBasename, pollingInterval? }</code>", "Kubernetes headless services, Fly.io, or DNS-based service discovery."],
   ]
 )}
 
-${h3("Production Kubernetes / Fly.io & UDP Gossip Examples")}
+${h3("DNS and Gossip examples")}
 ${codeBlock(
 `import { Cluster } from "tsbeam";
 
-// Kubernetes headless service or Fly.io private DNS
-const k8sTopology = Cluster.Strategy.Dns({
-  query: "my-app-headless.default.svc.cluster.local",
-  nodeBasename: "my_app",
+// Kubernetes headless service or Fly.io internal DNS
+const dns = Cluster.Strategy.Dns({
+  query: "my-app.internal",
+  nodeBasename: "app",
   pollingInterval: 5000,
 });
 
-// UDP Gossip with shared secret
-const gossipTopology = Cluster.Strategy.Gossip({
+// UDP gossip with a shared secret
+const gossip = Cluster.Strategy.Gossip({
   port: 45892,
-  multicastAddr: "230.1.1.251",
-  secret: process.env.CLUSTER_SECRET ?? "dev-gossip-secret",
-  pollingInterval: 2000,
-});
-
-// Static EPMD hosts
-const staticTopology = Cluster.Strategy.Epmd({
-  hosts: ["app@10.0.1.10", "app@10.0.1.11", "app@10.0.1.12"],
+  secret: process.env.GOSSIP_SECRET ?? "dev-secret",
 });`,
-  "ts",
-  "src/strategies.ts"
+  "ts"
 )}
 
-${h2("Cross-Node GenServer Calls & Global Services")}
+${h2("Global servers and distributed process groups")}
 <p>
-  Once nodes are connected, calling a <code>GenServer</code> on a remote machine is identical to calling a
-  local one — pass <code>{ name, node }</code> or register a cluster-wide singleton with
-  <code>{ global: "..." }</code>:
+  If you start a server with <code>{ global: "billing" }</code>, OTP registers it across the entire
+  cluster. Any node can then call it without knowing which machine hosts it:
+</p>
+
+${codeBlock(
+`import { Cluster } from "tsbeam";
+
+const res = Cluster.callGlobal("billing", { type: "status" });
+Cluster.castGlobal("billing", { type: "refresh" });`,
+  "ts"
+)}
+
+<p>
+  For cluster-wide pubsub or worker pools, use OTP's built-in process groups (<code>pg</code>).
+  Membership syncs across all connected nodes and cleans up automatically when a process or node exits:
 </p>
 
 ${codeBlock(
 `import { Cluster, GenServer } from "tsbeam";
 
-// Call a named GenServer running on a specific remote node
-for (const peer of Cluster.nodes()) {
-  const remoteCount = GenServer.call(
-    { name: "counter", node: peer },
-    { type: "inc", by: 1 },
-    5000
-  );
-  console.log(\`Counter on \${peer}:\`, remoteCount);
-}
-
-// Or call a globally registered cluster singleton from ANY node
-GenServer.startLink(Counter, 0, { global: "global_counter" });
-const total = Cluster.callGlobal<number>("global_counter", { type: "get" });
-Cluster.castGlobal("global_counter", { type: "add", by: 5 });`,
-  "ts",
-  "src/remote_calls.ts"
-)}
-
-${h2("Distributed Process Groups (pg)")}
-<p>
-  Need cluster-wide PubSub, worker pools, or presence tracking without Redis or Kafka?
-  <code>Cluster</code> exposes Erlang/OTP 29's built-in <code>pg</code> (process groups), which automatically
-  synchronizes membership across every connected node and removes crashed processes immediately:
-</p>
-
-${codeBlock(
-`import { Cluster, GenServer } from "tsbeam";
-
-class EventListener implements GenServer<string[]> {
+class Listener implements GenServer<null> {
   init() {
-    // Join the cluster-wide "order_events" process group
-    Cluster.pgJoin("order_events");
-    return { ok: [] };
+    Cluster.pgJoin("orders");
+    return { ok: null };
   }
 
-  handleInfo(msg: { event: string; orderId: number }, events: string[]) {
-    console.log(\`[\${Cluster.self()}] Order event:\`, msg);
-    return { noreply: [...events, \`\${msg.event}:\${msg.orderId}\`] };
+  handleInfo(event: unknown, state: null) {
+    console.log(\`[\${Cluster.self()}] received:\`, event);
+    return { noreply: state };
   }
 }
 
-const listener = GenServer.startLink(EventListener);
+GenServer.startLink(Listener);
 
-// Inspect cluster-wide vs local members
-console.log("Cluster members:", Cluster.pgMembers("order_events").length);
-console.log("Local members:", Cluster.pgLocalMembers("order_events").length);
-
-// Broadcast an event to EVERY member across EVERY node in the cluster!
-Cluster.pgBroadcast("order_events", { event: "order.paid", orderId: 9001 });
-
-// Leave cleanly when done
-Cluster.pgLeave("order_events", listener);`,
-  "ts",
-  "src/pg_pubsub.ts"
+// Broadcast to every member in "orders" across all connected nodes
+Cluster.pgBroadcast("orders", { orderId: 1042, paid: true });`,
+  "ts"
 )}
 
-${callout(
+${admonition(
   "note",
-  "Direct Erlang RPC",
-  `<p>You can also execute any Erlang or compiled module function on a remote node with <code>Cluster.rpc(peerNode, "erlang", "node", [])</code>, or manually connect/disconnect peers with <code>Cluster.connect(node)</code> and <code>Cluster.disconnect(node)</code>.</p>`
+  "Note",
+  `<p>You can inspect connected peers with <code>Cluster.nodes()</code>, subscribe to disconnects with <code>Cluster.onNodeDown(cb)</code>, or invoke a remote module function directly with <code>Cluster.rpc(node, mod, fun, args)</code>.</p>`
 )}
+
+<p>
+  Now that we can run distributed nodes, let's look at bundling an application and upgrading running code
+  without restarting the node.
+</p>
 `,
 };

@@ -25,6 +25,20 @@ const EXPECTED_CHAPTERS = [
 
 const ALL_EXPECTED_HTML = ["index.html", ...EXPECTED_CHAPTERS];
 
+const BANNED_PHRASES = [
+  "blazing-fast",
+  "supercharge",
+  "unlock",
+  "seamless",
+  "production-grade",
+  "comprehensive",
+  "first-class",
+  "effortlessly",
+  "under the hood",
+  "out of the box",
+  "cutting-edge",
+];
+
 const errors = [];
 function fail(msg) {
   errors.push(msg);
@@ -56,6 +70,14 @@ for (const file of ALL_EXPECTED_HTML) {
     fail(`${file}: missing non-empty <title>`);
   }
 
+  // Check for banned buzzwords in rendered prose
+  const low = content.toLowerCase();
+  for (const phrase of BANNED_PHRASES) {
+    if (low.includes(phrase)) {
+      fail(`${file}: contains banned hype phrase "${phrase}"`);
+    }
+  }
+
   // Collect all id="..." attributes in this file
   const ids = new Set();
   for (const m of content.matchAll(/\bid="([^"]+)"/g)) {
@@ -64,7 +86,7 @@ for (const file of ALL_EXPECTED_HTML) {
   idsByFile.set(file, ids);
 }
 
-// 2. Verify every internal href and src resolves (including #fragment anchors!)
+// 2. Verify every internal href and src resolves (including #fragment anchors)
 let checkedLinks = 0;
 for (const [file, content] of htmlByFile.entries()) {
   for (const m of content.matchAll(/\b(?:href|src)="([^"]+)"/g)) {
@@ -185,5 +207,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `DOCS VERIFICATION PASSED: ${ALL_EXPECTED_HTML.length} HTML pages, ${checkedLinks} internal links/anchors verified (0 broken), ${EXPECTED_CHAPTERS.length}/12 chapters indexed in search-index.json, 0 legacy references, pages.yml valid.`
+  `DOCS VERIFICATION PASSED: ${ALL_EXPECTED_HTML.length} HTML pages, ${checkedLinks} internal links/anchors verified (0 broken), ${EXPECTED_CHAPTERS.length}/12 chapters indexed in search-index.json, 0 legacy references, 0 hype buzzwords, pages.yml valid.`
 );
