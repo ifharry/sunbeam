@@ -62,6 +62,7 @@
 %% Classes
 -export([
     create_class/3,
+    create_ctor/3,
     define_method/4,
     define_accessor/5
 ]).
@@ -1405,6 +1406,14 @@ set_private(Obj, BrandBin, FieldBin, Val) ->
 %%====================================================================
 
 create_class(NameBin, CtorFn, SuperClass) ->
+    create_class_internal(NameBin, CtorFn, SuperClass, class).
+
+%% ES5-style constructor function with prototype/static inheritance (callable with or without `new`,
+%% e.g. Node.js EventEmitter, Stream, Readable, Writable, Transform via `Stream.call(this)`).
+create_ctor(NameBin, CtorFn, SuperClass) ->
+    create_class_internal(NameBin, CtorFn, SuperClass, regular).
+
+create_class_internal(NameBin, CtorFn, SuperClass, Kind) ->
     SuperProto = case SuperClass of
         null -> null;
         undefined -> default_proto(object);
@@ -1439,7 +1448,7 @@ create_class(NameBin, CtorFn, SuperClass) ->
         call => {class, CtorFn, SuperClass},
         name => NameBin,
         arity => Arity,
-        kind => class,
+        kind => Kind,
         props => Props,
         order => [<<"length">>, <<"name">>, <<"prototype">>],
         proto => FnProto,
