@@ -94,25 +94,24 @@
 
 <h2 id="installation">Installation<a class="heading-anchor" href="#installation" aria-label="Link to Installation">#</a></h2>
 <p>
-  To build and run <code>tsbeam</code>, you need:
+  On macOS and Linux, the quickest way to install <code>tsbeam</code> is with Homebrew (this also
+  installs Erlang/OTP automatically):
 </p>
-<ul>
-  <li>Rust (<code>cargo</code> and <code>rustc</code>)</li>
-  <li>Erlang/OTP 29 (<code>erl</code> and <code>erlc</code> in your <code>PATH</code>)</li>
-  <li>A C compiler (<code>cc</code> or <code>gcc</code>) for the optional native NIF library</li>
-  <li><code>npm</code> if you plan to install packages from the npm registry</li>
-</ul>
 
-<p>Clone the repository and compile the workspace:</p>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>brew install ifharry/tap/tsbeam
+<span class="tok-kw">tsbeam</span> <span class="tok-atom">--version</span></code></pre></div>
+
+<p>
+  To build from source instead, you need Rust (<code>cargo</code> and <code>rustc</code>),
+  Erlang/OTP 29 (<code>erl</code> and <code>erlc</code> in your <code>PATH</code>), and a C compiler
+  for the optional native NIF library:
+</p>
 
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">git</span> clone https://github.com/ifharry/tsbeam.git
 <span class="tok-kw">cd</span> tsbeam
 <span class="tok-kw">cargo</span> build <span class="tok-atom">--release</span> <span class="tok-atom">--workspace</span>
-<span class="tok-kw">bash</span> runtime/nif/build_nif.sh</code></pre></div>
-
-<p>Add the compiled binary to your <code>PATH</code> and check that it runs:</p>
-
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">export</span> PATH=<span class="tok-str">&quot;$PWD/target/release:$PATH&quot;</span>
+<span class="tok-kw">bash</span> runtime/nif/build_nif.sh
+<span class="tok-kw">export</span> PATH=<span class="tok-str">&quot;$PWD/target/release:$PATH&quot;</span>
 <span class="tok-kw">tsbeam</span> <span class="tok-atom">--help</span></code></pre></div>
 
 <div class="admonition note"><div class="admonition-title">Note</div><p>The native NIF library (<code>tsbeam_nif.so</code>) accelerates filesystem, buffer, crypto, zlib, and SQLite operations. If you skip building it, those modules still work through their Erlang implementations.</p></div>

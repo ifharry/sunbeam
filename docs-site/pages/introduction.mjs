@@ -20,29 +20,28 @@ export default {
 
 ${h2("Installation")}
 <p>
-  To build and run <code>tsbeam</code>, you need:
+  On macOS and Linux, the quickest way to install <code>tsbeam</code> is with Homebrew (this also
+  installs Erlang/OTP automatically):
 </p>
-<ul>
-  <li>Rust (<code>cargo</code> and <code>rustc</code>)</li>
-  <li>Erlang/OTP 29 (<code>erl</code> and <code>erlc</code> in your <code>PATH</code>)</li>
-  <li>A C compiler (<code>cc</code> or <code>gcc</code>) for the optional native NIF library</li>
-  <li><code>npm</code> if you plan to install packages from the npm registry</li>
-</ul>
 
-<p>Clone the repository and compile the workspace:</p>
+${codeBlock(
+`brew install ifharry/tap/tsbeam
+tsbeam --version`,
+  "bash"
+)}
+
+<p>
+  To build from source instead, you need Rust (<code>cargo</code> and <code>rustc</code>),
+  Erlang/OTP 29 (<code>erl</code> and <code>erlc</code> in your <code>PATH</code>), and a C compiler
+  for the optional native NIF library:
+</p>
 
 ${codeBlock(
 `git clone https://github.com/ifharry/tsbeam.git
 cd tsbeam
 cargo build --release --workspace
-bash runtime/nif/build_nif.sh`,
-  "bash"
-)}
-
-<p>Add the compiled binary to your <code>PATH</code> and check that it runs:</p>
-
-${codeBlock(
-`export PATH="$PWD/target/release:$PATH"
+bash runtime/nif/build_nif.sh
+export PATH="$PWD/target/release:$PATH"
 tsbeam --help`,
   "bash"
 )}
