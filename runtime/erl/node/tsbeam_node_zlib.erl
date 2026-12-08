@@ -267,18 +267,68 @@ clamp(V, Min, _Max) when V < Min -> Min;
 clamp(V, _Min, Max) when V > Max -> Max;
 clamp(V, _Min, _Max) -> V.
 
+run_zlib_op(gzip, Bin, #{mem_level := 8, strategy := default, window_bits := undefined, level := Lvl} = Opts) ->
+    case ?H:nif_loaded() of
+        true -> unwrap_nif_zlib(tsbeam_nif:zlib_gzip(Bin, nif_level(Lvl)));
+        false -> do_deflate(Bin, 16 + default_wbits(Opts, 15), Opts)
+    end;
 run_zlib_op(gzip, Bin, Opts) ->
     do_deflate(Bin, 16 + default_wbits(Opts, 15), Opts);
+run_zlib_op(deflate, Bin, #{mem_level := 8, strategy := default, window_bits := undefined, level := Lvl} = Opts) ->
+    case ?H:nif_loaded() of
+        true -> unwrap_nif_zlib(tsbeam_nif:zlib_deflate(Bin, nif_level(Lvl)));
+        false -> do_deflate(Bin, default_wbits(Opts, 15), Opts)
+    end;
 run_zlib_op(deflate, Bin, Opts) ->
     do_deflate(Bin, default_wbits(Opts, 15), Opts);
+run_zlib_op(deflate_raw, Bin, #{mem_level := 8, strategy := default, window_bits := undefined, level := Lvl} = Opts) ->
+    case ?H:nif_loaded() of
+        true -> unwrap_nif_zlib(tsbeam_nif:zlib_deflate_raw(Bin, nif_level(Lvl)));
+        false -> do_deflate(Bin, -default_wbits(Opts, 15), Opts)
+    end;
 run_zlib_op(deflate_raw, Bin, Opts) ->
     do_deflate(Bin, -default_wbits(Opts, 15), Opts);
+run_zlib_op(gunzip, <<>>, _Opts) ->
+    <<>>;
+run_zlib_op(gunzip, Bin, #{window_bits := undefined} = Opts) ->
+    case ?H:nif_loaded() of
+        true -> unwrap_nif_zlib(tsbeam_nif:zlib_gunzip(Bin));
+        false -> do_inflate(Bin, 16 + default_wbits(Opts, 15))
+    end;
 run_zlib_op(gunzip, Bin, Opts) ->
     do_inflate(Bin, 16 + default_wbits(Opts, 15));
+run_zlib_op(inflate, <<>>, _Opts) ->
+    <<>>;
+run_zlib_op(inflate, Bin, #{window_bits := undefined} = Opts) ->
+    case ?H:nif_loaded() of
+        true -> unwrap_nif_zlib(tsbeam_nif:zlib_inflate(Bin));
+        false -> do_inflate(Bin, default_wbits(Opts, 15))
+    end;
 run_zlib_op(inflate, Bin, Opts) ->
     do_inflate(Bin, default_wbits(Opts, 15));
+run_zlib_op(inflate_raw, <<>>, _Opts) ->
+    <<>>;
+run_zlib_op(inflate_raw, Bin, #{window_bits := undefined} = Opts) ->
+    case ?H:nif_loaded() of
+        true -> unwrap_nif_zlib(tsbeam_nif:zlib_inflate_raw(Bin));
+        false -> do_inflate(Bin, -default_wbits(Opts, 15))
+    end;
 run_zlib_op(inflate_raw, Bin, Opts) ->
     do_inflate(Bin, -default_wbits(Opts, 15));
+run_zlib_op(unzip, <<>>, _Opts) ->
+    <<>>;
+run_zlib_op(unzip, Bin, #{window_bits := undefined} = Opts) ->
+    case ?H:nif_loaded() of
+        true -> unwrap_nif_zlib(tsbeam_nif:zlib_unzip(Bin));
+        false ->
+            case Bin of
+                <<16#1f, 16#8b, _/binary>> -> do_inflate(Bin, 16 + default_wbits(Opts, 15));
+                _ ->
+                    try do_inflate(Bin, default_wbits(Opts, 15))
+                    catch _:_ -> do_inflate(Bin, 32 + 15)
+                    end
+            end
+    end;
 run_zlib_op(unzip, <<16#1f, 16#8b, _/binary>> = Bin, Opts) ->
     do_inflate(Bin, 16 + default_wbits(Opts, 15));
 run_zlib_op(unzip, Bin, Opts) ->
@@ -298,6 +348,13 @@ run_zlib_op(zstd_decompress, Bin, _Opts) ->
     try iolist_to_binary(zstd:decompress(Bin))
     catch _:Reason -> tsbeam_rt:throw_js(make_zlib_error(Reason))
     end.
+
+nif_level(default) -> -1;
+nif_level(none) -> 0;
+nif_level(L) when is_integer(L) -> L.
+
+unwrap_nif_zlib({ok, Bin}) -> Bin;
+unwrap_nif_zlib({error, Reason}) -> tsbeam_rt:throw_js(make_zlib_error(Reason)).
 
 default_wbits(#{window_bits := undefined}, Default) -> Default;
 default_wbits(#{window_bits := W}, _Default) when W >= 8, W =< 15 -> W;

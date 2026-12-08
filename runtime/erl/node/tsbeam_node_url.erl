@@ -594,6 +594,19 @@ parse_url_map(Other) ->
     parse_url_map(?H:to_bin(Other)).
 
 parse_url_map_safe(RawBin) ->
+    case ?H:nif_loaded() of
+        true ->
+            case tsbeam_nif:url_parse_fast(RawBin) of
+                Map when is_map(Map) ->
+                    {ok, Map};
+                error ->
+                    parse_url_map_safe_erl(RawBin)
+            end;
+        false ->
+            parse_url_map_safe_erl(RawBin)
+    end.
+
+parse_url_map_safe_erl(RawBin) ->
     Trimmed = strip_ctrl_and_trim(RawBin),
     case extract_scheme(Trimmed) of
         {ok, SchemeLower, AfterScheme} ->

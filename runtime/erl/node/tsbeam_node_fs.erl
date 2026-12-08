@@ -574,7 +574,11 @@ parse_mode(_) -> 8#666.
 do_read_file(PathVal, Opts) ->
     PathBin = to_path_bin(PathVal),
     Enc = opt_encoding(Opts),
-    case prim_file:read_file(PathBin) of
+    ReadRes = case ?H:nif_loaded() of
+        true -> tsbeam_nif:fs_read_file(PathBin);
+        false -> prim_file:read_file(PathBin)
+    end,
+    case ReadRes of
         {ok, Bin} ->
             case Enc of
                 undefined -> ?H:from_bytes(Bin);
@@ -617,9 +621,15 @@ open_write_replace(PathBin, Modes, Bytes) ->
         false ->
             case lists:member(append, Modes) of
                 true ->
-                    file:write_file(PathBin, Bytes, [append]);
+                    case ?H:nif_loaded() of
+                        true -> tsbeam_nif:fs_append_file(PathBin, Bytes);
+                        false -> file:write_file(PathBin, Bytes, [append])
+                    end;
                 false ->
-                    prim_file:write_file(PathBin, Bytes)
+                    case ?H:nif_loaded() of
+                        true -> tsbeam_nif:fs_write_file(PathBin, Bytes);
+                        false -> prim_file:write_file(PathBin, Bytes)
+                    end
             end
     end.
 
@@ -630,7 +640,11 @@ do_append_file(PathVal, Data, Opts) ->
         E -> E
     end,
     Bytes = ?H:to_bytes(Data, Enc),
-    case file:write_file(PathBin, Bytes, [append]) of
+    Res = case ?H:nif_loaded() of
+        true -> tsbeam_nif:fs_append_file(PathBin, Bytes);
+        false -> file:write_file(PathBin, Bytes, [append])
+    end,
+    case Res of
         ok ->
             case opt_mode(Opts) of
                 undefined -> ok;
@@ -647,9 +661,13 @@ do_exists(PathVal) ->
         false ->
             try
                 PathBin = to_path_bin(PathVal),
-                case prim_file:read_file_info(PathBin, [{time, posix}]) of
-                    {ok, _} -> true;
-                    _ -> false
+                case ?H:nif_loaded() of
+                    true -> tsbeam_nif:fs_exists(PathBin);
+                    false ->
+                        case prim_file:read_file_info(PathBin, [{time, posix}]) of
+                            {ok, _} -> true;
+                            _ -> false
+                        end
                 end
             catch
                 _:_ -> false
@@ -659,19 +677,60 @@ do_exists(PathVal) ->
 do_stat(PathVal, Opts, IsLstat) ->
     PathBin = to_path_bin(PathVal),
     ThrowIfNoEntry = opt_bool(Opts, <<"throwIfNoEntry">>, true),
-    Res = case IsLstat of
-        true -> prim_file:read_link_info(PathBin, [{time, posix}]);
-        false -> prim_file:read_file_info(PathBin, [{time, posix}])
-    end,
-    case Res of
-        {ok, FI} ->
-            make_stats(FI);
-        {error, enoent} when not ThrowIfNoEntry ->
-            undefined;
-        {error, Reason} ->
-            Syscall = case IsLstat of true -> <<"lstat">>; false -> <<"stat">> end,
-            ?H:throw_posix(Reason, Syscall, PathBin)
+    case ?H:nif_loaded() of
+        true ->
+            NifRes = case IsLstat of
+                true -> tsbeam_nif:fs_lstat_full(PathBin);
+                false -> tsbeam_nif:fs_stat_full(PathBin)
+            end,
+            case NifRes of
+                {ok, StatTuple} ->
+                    make_stats_from_nif(StatTuple);
+                {error, enoent} when not ThrowIfNoEntry ->
+                    undefined;
+                {error, Reason} ->
+                    Syscall = case IsLstat of true -> <<"lstat">>; false -> <<"stat">> end,
+                    ?H:throw_posix(Reason, Syscall, PathBin)
+            end;
+        false ->
+            Res = case IsLstat of
+                true -> prim_file:read_link_info(PathBin, [{time, posix}]);
+                false -> prim_file:read_file_info(PathBin, [{time, posix}])
+            end,
+            case Res of
+                {ok, FI} ->
+                    make_stats(FI);
+                {error, enoent} when not ThrowIfNoEntry ->
+                    undefined;
+                {error, Reason} ->
+                    Syscall = case IsLstat of true -> <<"lstat">>; false -> <<"stat">> end,
+                    ?H:throw_posix(Reason, Syscall, PathBin)
+            end
     end.
+
+make_stats_from_nif({_Type, Size, Mode, Uid, Gid, AtimeMs, MtimeMs, CtimeMs, BirthMs, Dev, Ino, Nlink, Rdev, Blksize, Blocks}) ->
+    Obj = ?H:new_obj([
+        {<<"dev">>, Dev},
+        {<<"mode">>, Mode},
+        {<<"nlink">>, Nlink},
+        {<<"uid">>, Uid},
+        {<<"gid">>, Gid},
+        {<<"rdev">>, Rdev},
+        {<<"blksize">>, Blksize},
+        {<<"ino">>, Ino},
+        {<<"size">>, Size},
+        {<<"blocks">>, Blocks},
+        {<<"atimeMs">>, AtimeMs},
+        {<<"mtimeMs">>, MtimeMs},
+        {<<"ctimeMs">>, CtimeMs},
+        {<<"birthtimeMs">>, BirthMs}
+    ]),
+    StatsProto = ?H:get(stats_ctor(), <<"prototype">>),
+    case ?H:is_nullish(StatsProto) of
+        false -> tsbeam_js:set_proto(Obj, StatsProto);
+        true -> ok
+    end,
+    Obj.
 
 make_stats(#file_info{
     size = Size,
@@ -806,17 +865,29 @@ maybe_chmod(PathStr, Mode) -> _ = file:change_mode(PathStr, Mode), ok.
 
 do_readdir(PathVal, Opts) ->
     PathBin = to_path_bin(PathVal),
-    PathStr = to_path_str(PathBin),
     WithFileTypes = opt_bool(Opts, <<"withFileTypes">>, false),
     Recursive = opt_bool(Opts, <<"recursive">>, false),
     Enc = opt_encoding(Opts),
-    case file:list_dir(PathStr) of
-        {ok, Names} ->
-            Sorted = lists:sort(Names),
-            Items = collect_readdir_entries(PathBin, <<>>, Sorted, WithFileTypes, Recursive, Enc),
-            ?H:list_to_arr(Items);
-        {error, Reason} ->
-            ?H:throw_posix(Reason, <<"scandir">>, PathBin)
+    case not WithFileTypes andalso not Recursive andalso
+         (Enc =:= undefined orelse Enc =:= <<"utf8">> orelse Enc =:= <<"utf-8">>) andalso
+         ?H:nif_loaded() of
+        true ->
+            case tsbeam_nif:fs_readdir(PathBin) of
+                {ok, NameBins} ->
+                    ?H:list_to_arr(lists:sort(NameBins));
+                {error, Reason} ->
+                    ?H:throw_posix(Reason, <<"scandir">>, PathBin)
+            end;
+        false ->
+            PathStr = to_path_str(PathBin),
+            case file:list_dir(PathStr) of
+                {ok, Names} ->
+                    Sorted = lists:sort(Names),
+                    Items = collect_readdir_entries(PathBin, <<>>, Sorted, WithFileTypes, Recursive, Enc),
+                    ?H:list_to_arr(Items);
+                {error, Reason} ->
+                    ?H:throw_posix(Reason, <<"scandir">>, PathBin)
+            end
     end.
 
 collect_readdir_entries(_BasePath, _RelPrefix, [], _WithTypes, _Rec, _Enc) ->

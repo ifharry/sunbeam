@@ -192,8 +192,24 @@ oneshot_hash(_This, Args) ->
     OutputEnc = ?H:arg(Args, 2, <<"hex">>),
     AlgAtom = parse_hash_alg(AlgVal),
     Bin = data_to_bytes(Data, <<"utf8">>),
-    DigestBin = crypto:hash(AlgAtom, Bin),
+    DigestBin = fast_hash_bin(AlgAtom, Bin),
     format_output(DigestBin, OutputEnc).
+
+fast_hash_bin(sha256, Bin) ->
+    case ?H:nif_loaded() of
+        true -> tsbeam_nif:crypto_sha256(Bin);
+        false -> crypto:hash(sha256, Bin)
+    end;
+fast_hash_bin(AlgAtom, Bin) ->
+    case ?H:nif_loaded() of
+        true ->
+            case tsbeam_nif:crypto_hash(AlgAtom, Bin) of
+                {ok, D} -> D;
+                {error, _} -> crypto:hash(AlgAtom, Bin)
+            end;
+        false ->
+            crypto:hash(AlgAtom, Bin)
+    end.
 
 %%====================================================================
 %% HMAC
@@ -670,11 +686,21 @@ cipher_do_final(State = #{is_aead := false, ctx := Ctx}) ->
     {Out, State};
 cipher_do_final(State = #{is_aead := true, encrypt := true, alg := Alg, key := Key, iv := Iv, aad := Aad, tag_len := TagLen, aead_data := Acc, ctr_ctx := CtrCtx}) ->
     AllPlain = iolist_to_binary(lists:reverse(Acc)),
-    {FullCt, Tag} = try
-        crypto:crypto_one_time_aead(Alg, Key, Iv, AllPlain, Aad, TagLen, true)
-    catch
-        error:Reason ->
-            ?H:throw_error(<<"Error">>, iolist_to_binary(io_lib:format("AEAD encrypt error: ~p", [Reason])))
+    {FullCt, Tag} = case ?H:nif_loaded() andalso is_aes_gcm(Alg) of
+        true ->
+            case tsbeam_nif:crypto_aes_gcm_enc(Key, Iv, AllPlain, Aad, TagLen) of
+                {ok, CtBin, TagBin} ->
+                    {CtBin, TagBin};
+                {error, Reason} ->
+                    ?H:throw_error(<<"Error">>, iolist_to_binary(io_lib:format("AEAD encrypt error: ~p", [Reason])))
+            end;
+        false ->
+            try
+                crypto:crypto_one_time_aead(Alg, Key, Iv, AllPlain, Aad, TagLen, true)
+            catch
+                error:Reason ->
+                    ?H:throw_error(<<"Error">>, iolist_to_binary(io_lib:format("AEAD encrypt error: ~p", [Reason])))
+            end
     end,
     Out = case CtrCtx of
         undefined ->
@@ -692,7 +718,16 @@ cipher_do_final(State = #{is_aead := true, encrypt := false, alg := Alg, key := 
             ?H:throw_error(<<"Error">>, <<"Unsupported state or unable to authenticate data">>);
         TagBin when is_binary(TagBin) ->
             AllCt = iolist_to_binary(lists:reverse(Acc)),
-            case crypto:crypto_one_time_aead(Alg, Key, Iv, AllCt, Aad, TagBin, false) of
+            DecRes = case ?H:nif_loaded() andalso is_aes_gcm(Alg) of
+                true ->
+                    case tsbeam_nif:crypto_aes_gcm_dec(Key, Iv, AllCt, Aad, TagBin, byte_size(TagBin)) of
+                        {ok, PtBin} -> PtBin;
+                        {error, _} -> error
+                    end;
+                false ->
+                    crypto:crypto_one_time_aead(Alg, Key, Iv, AllCt, Aad, TagBin, false)
+            end,
+            case DecRes of
                 error ->
                     ?H:throw_error(<<"Error">>, <<"Unsupported state or unable to authenticate data">>);
                 FullPlain when is_binary(FullPlain) ->
@@ -708,6 +743,11 @@ cipher_do_final(State = #{is_aead := true, encrypt := false, alg := Alg, key := 
                     {Out, State}
             end
     end.
+
+is_aes_gcm(aes_128_gcm) -> true;
+is_aes_gcm(aes_192_gcm) -> true;
+is_aes_gcm(aes_256_gcm) -> true;
+is_aes_gcm(_) -> false.
 
 aead_stream_ctr_spec(aes_128_gcm, Iv) when byte_size(Iv) =:= 12 ->
     {ok, aes_128_ctr, <<Iv/binary, 2:32/big>>};
@@ -798,8 +838,19 @@ pbkdf2_sync(_This, Args) ->
         Iters < 1 -> ?H:throw_range_error(<<"iterations must be >= 1">>);
         KeyLen < 0 -> ?H:throw_range_error(<<"keylen must be >= 0">>);
         true ->
-            DK = crypto:pbkdf2_hmac(Digest, Pass, Salt, Iters, KeyLen),
+            DK = fast_pbkdf2(Digest, Pass, Salt, Iters, KeyLen),
             ?H:from_bytes(DK)
+    end.
+
+fast_pbkdf2(Digest, Pass, Salt, Iters, KeyLen) ->
+    case ?H:nif_loaded() of
+        true ->
+            case tsbeam_nif:crypto_pbkdf2(Digest, Pass, Salt, Iters, KeyLen) of
+                {ok, DK} -> DK;
+                {error, _} -> crypto:pbkdf2_hmac(Digest, Pass, Salt, Iters, KeyLen)
+            end;
+        false ->
+            crypto:pbkdf2_hmac(Digest, Pass, Salt, Iters, KeyLen)
     end.
 
 pbkdf2_async(_This, Args) ->
@@ -814,7 +865,7 @@ pbkdf2_async(_This, Args) ->
     spawn(fun() ->
         Res = try
             Digest = parse_hash_alg(DigestVal),
-            {ok, crypto:pbkdf2_hmac(Digest, Pass, Salt, Iters, KeyLen)}
+            {ok, fast_pbkdf2(Digest, Pass, Salt, Iters, KeyLen)}
         catch
             throw:{ts_throw, JsErr} -> {err, JsErr};
             _:Reason -> {err, ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))}

@@ -222,7 +222,10 @@ install_buffer_statics(Ctor) ->
                 from_binary(<<>>);
             _ ->
                 Bins = validate_concat_items(List, 0, []),
-                Joined = iolist_to_binary(Bins),
+                Joined = case ?H:nif_loaded() of
+                    true -> tsbeam_nif:buf_concat(Bins);
+                    false -> iolist_to_binary(Bins)
+                end,
                 Final = case TotalLenOpt of
                     undefined -> Joined;
                     T ->
@@ -421,7 +424,10 @@ install_buffer_methods(Ctor) ->
         Bin = get_bytes(This),
         case byte_size(Bin) rem 2 of
             0 ->
-                Swapped = <<<<B, A>> || <<A:8, B:8>> <= Bin>>,
+                Swapped = case ?H:nif_loaded() of
+                    true -> tsbeam_nif:buf_swap16(Bin);
+                    false -> <<<<B, A>> || <<A:8, B:8>> <= Bin>>
+                end,
                 set_bytes(This, Swapped),
                 This;
             _ ->
@@ -432,7 +438,10 @@ install_buffer_methods(Ctor) ->
         Bin = get_bytes(This),
         case byte_size(Bin) rem 4 of
             0 ->
-                Swapped = <<<<D, C, B, A>> || <<A:8, B:8, C:8, D:8>> <= Bin>>,
+                Swapped = case ?H:nif_loaded() of
+                    true -> tsbeam_nif:buf_swap32(Bin);
+                    false -> <<<<D, C, B, A>> || <<A:8, B:8, C:8, D:8>> <= Bin>>
+                end,
                 set_bytes(This, Swapped),
                 This;
             _ ->
@@ -443,7 +452,10 @@ install_buffer_methods(Ctor) ->
         Bin = get_bytes(This),
         case byte_size(Bin) rem 8 of
             0 ->
-                Swapped = <<<<H, G, F, E, D, C, B, A>> || <<A:8, B:8, C:8, D:8, E:8, F:8, G:8, H:8>> <= Bin>>,
+                Swapped = case ?H:nif_loaded() of
+                    true -> tsbeam_nif:buf_swap64(Bin);
+                    false -> <<<<H, G, F, E, D, C, B, A>> || <<A:8, B:8, C:8, D:8, E:8, F:8, G:8, H:8>> <= Bin>>
+                end,
                 set_bytes(This, Swapped),
                 This;
             _ ->
@@ -979,9 +991,16 @@ normalize_slice_idx(Val, _Default, Len) ->
         true -> Idx
     end.
 
-compare_bins(A, B) when A =:= B -> 0;
-compare_bins(A, B) when A < B -> -1;
-compare_bins(_, _) -> 1.
+compare_bins(A, B) ->
+    case ?H:nif_loaded() of
+        true -> tsbeam_nif:buf_compare(A, B);
+        false ->
+            if
+                A =:= B -> 0;
+                A < B -> -1;
+                true -> 1
+            end
+    end.
 
 parse_write_args(Args, BinLen) ->
     Arg1 = ?H:arg(Args, 1),
@@ -1026,11 +1045,15 @@ fill_binary(Bin, Val, Off, End, Enc) ->
         _ -> <<0:8>>
     end,
     Span = End - Off,
-    Chunk = case byte_size(FillBytes) of
-        0 -> <<0:(Span * 8)>>;
-        FLen ->
-            Reps = (Span + FLen - 1) div FLen,
-            binary:part(binary:copy(FillBytes, Reps), 0, Span)
+    Chunk = case ?H:nif_loaded() of
+        true -> tsbeam_nif:buf_fill(Span, FillBytes);
+        false ->
+            case byte_size(FillBytes) of
+                0 -> <<0:(Span * 8)>>;
+                FLen ->
+                    Reps = (Span + FLen - 1) div FLen,
+                    binary:part(binary:copy(FillBytes, Reps), 0, Span)
+            end
     end,
     patch_bin(Bin, Off, Chunk).
 
@@ -1064,27 +1087,36 @@ do_index_of(Bin, Args, Dir) ->
             if
                 Start + NLen > Len -> -1;
                 true ->
-                    case binary:match(Bin, Needle, [{scope, {Start, Len - Start}}]) of
-                        {Pos, _} -> Pos;
-                        nomatch -> -1
+                    case ?H:nif_loaded() of
+                        true -> tsbeam_nif:buf_index_of(Bin, Needle, Start);
+                        false ->
+                            case binary:match(Bin, Needle, [{scope, {Start, Len - Start}}]) of
+                                {Pos, _} -> Pos;
+                                nomatch -> -1
+                            end
                     end
             end;
         {last, _} ->
-            EndIdx = case ByteOffOpt of
-                undefined -> Len;
+            StartOff = case ByteOffOpt of
+                undefined -> Len - NLen;
                 _ ->
                     Idx = ?H:to_int(ByteOffOpt, Len),
-                    I2 = if Idx < 0 -> Len + Idx; true -> Idx end,
-                    min(Len, I2 + NLen)
+                    if Idx < 0 -> Len + Idx; true -> Idx end
             end,
             if
-                EndIdx < NLen -> -1;
+                StartOff < 0 orelse NLen > Len -> -1;
                 true ->
-                    case binary:matches(Bin, Needle, [{scope, {0, EndIdx}}]) of
-                        [] -> -1;
-                        Matches ->
-                            {Pos, _} = lists:last(Matches),
-                            Pos
+                    case ?H:nif_loaded() of
+                        true ->
+                            tsbeam_nif:buf_last_index_of(Bin, Needle, StartOff);
+                        false ->
+                            EndIdx = min(Len, StartOff + NLen),
+                            case binary:matches(Bin, Needle, [{scope, {0, EndIdx}}]) of
+                                [] -> -1;
+                                Matches ->
+                                    {Pos, _} = lists:last(Matches),
+                                    Pos
+                            end
                     end
             end
     end.

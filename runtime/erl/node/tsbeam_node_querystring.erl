@@ -106,32 +106,51 @@ parse_qs(Str, Sep, Eq, Opts) ->
                 false -> undefined
             end
     end,
-    RawParts = binary:split(Str, Sep, [global]),
-    Parts = case MaxKeys of
-        N2 when is_integer(N2), N2 > 0 -> lists:sublist(RawParts, N2);
-        unlimited -> RawParts;
-        _ -> RawParts
-    end,
     ResObj = new_null_proto_obj(),
-    {ValMap, RevOrder} = lists:foldl(fun
-        (<<>>, Acc) ->
-            Acc;
-        (Part, {MapAcc, OrdAcc}) ->
-            {RawK, RawV} = case binary:split(Part, Eq) of
-                [K0, V0] -> {K0, V0};
-                [K0] -> {K0, <<>>}
+    {ValMap, RevOrder} = case DecodeFn =:= undefined andalso ?H:nif_loaded() of
+        true ->
+            MaxKeysInt = case MaxKeys of
+                N2 when is_integer(N2), N2 > 0 -> N2;
+                _ -> 0
             end,
-            K = apply_decode(RawK, DecodeFn),
-            V = apply_decode(RawV, DecodeFn),
-            case maps:find(K, MapAcc) of
-                error ->
-                    {MapAcc#{K => {single, V}}, [K | OrdAcc]};
-                {ok, {single, First}} ->
-                    {MapAcc#{K => {multi, [V, First]}}, OrdAcc};
-                {ok, {multi, RevVals}} ->
-                    {MapAcc#{K => {multi, [V | RevVals]}}, OrdAcc}
-            end
-    end, {#{}, []}, Parts),
+            NifPairs = tsbeam_nif:qs_parse(Str, Sep, Eq, MaxKeysInt),
+            lists:foldl(fun({K, V}, {MapAcc, OrdAcc}) ->
+                case maps:find(K, MapAcc) of
+                    error ->
+                        {MapAcc#{K => {single, V}}, [K | OrdAcc]};
+                    {ok, {single, First}} ->
+                        {MapAcc#{K => {multi, [V, First]}}, OrdAcc};
+                    {ok, {multi, RevVals}} ->
+                        {MapAcc#{K => {multi, [V | RevVals]}}, OrdAcc}
+                end
+            end, {#{}, []}, NifPairs);
+        false ->
+            RawParts = binary:split(Str, Sep, [global]),
+            Parts = case MaxKeys of
+                N2 when is_integer(N2), N2 > 0 -> lists:sublist(RawParts, N2);
+                unlimited -> RawParts;
+                _ -> RawParts
+            end,
+            lists:foldl(fun
+                (<<>>, Acc) ->
+                    Acc;
+                (Part, {MapAcc, OrdAcc}) ->
+                    {RawK, RawV} = case binary:split(Part, Eq) of
+                        [K0, V0] -> {K0, V0};
+                        [K0] -> {K0, <<>>}
+                    end,
+                    K = apply_decode(RawK, DecodeFn),
+                    V = apply_decode(RawV, DecodeFn),
+                    case maps:find(K, MapAcc) of
+                        error ->
+                            {MapAcc#{K => {single, V}}, [K | OrdAcc]};
+                        {ok, {single, First}} ->
+                            {MapAcc#{K => {multi, [V, First]}}, OrdAcc};
+                        {ok, {multi, RevVals}} ->
+                            {MapAcc#{K => {multi, [V | RevVals]}}, OrdAcc}
+                    end
+            end, {#{}, []}, Parts)
+    end,
     Order = lists:reverse(RevOrder),
     Props = maps:map(fun
         (_K, {single, V}) -> {v, V};
@@ -198,7 +217,15 @@ apply_encode(Bin, Fn) ->
 %%====================================================================
 
 escape_bin(Bin) when is_binary(Bin) ->
-    escape_loop(Bin, <<>>).
+    case ?H:nif_loaded() of
+        true ->
+            case tsbeam_nif:qs_escape(Bin) of
+                Out when is_binary(Out) -> Out;
+                error -> escape_loop(Bin, <<>>)
+            end;
+        false ->
+            escape_loop(Bin, <<>>)
+    end.
 
 escape_loop(<<>>, Acc) -> Acc;
 escape_loop(<<C, Rest/binary>>, Acc) when
@@ -269,10 +296,15 @@ hex_nibble(N) when N < 10 -> $0 + N;
 hex_nibble(N) -> $A + N - 10.
 
 unescape_bin(Bin) when is_binary(Bin) ->
-    Decoded = unescape_loop(Bin, <<>>),
-    case unicode:characters_to_binary(Decoded, utf8, utf8) of
-        Valid when is_binary(Valid) -> Valid;
-        _ -> Decoded
+    case ?H:nif_loaded() of
+        true ->
+            tsbeam_nif:qs_unescape(Bin, true);
+        false ->
+            Decoded = unescape_loop(Bin, <<>>),
+            case unicode:characters_to_binary(Decoded, utf8, utf8) of
+                Valid when is_binary(Valid) -> Valid;
+                _ -> Decoded
+            end
     end.
 
 unescape_loop(<<>>, Acc) -> Acc;

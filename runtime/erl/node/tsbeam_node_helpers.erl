@@ -576,12 +576,22 @@ encode_bytes(StrBin, Encoding) when is_binary(StrBin) ->
                 _ -> StrBin
             end;
         <<"hex">> ->
-            decode_hex(StrBin);
+            case nif_loaded() of
+                true -> tsbeam_nif:buf_hex_decode(StrBin);
+                false -> decode_hex(StrBin)
+            end;
         <<"base64">> ->
-            decode_base64_lenient(StrBin);
+            case nif_loaded() of
+                true -> tsbeam_nif:buf_b64_decode(StrBin, false);
+                false -> decode_base64_lenient(StrBin)
+            end;
         <<"base64url">> ->
-            B64 = binary:replace(binary:replace(StrBin, <<"-">>, <<"+">>, [global]), <<"_">>, <<"/">>, [global]),
-            decode_base64_lenient(B64);
+            case nif_loaded() of
+                true -> tsbeam_nif:buf_b64_decode(StrBin, true);
+                false ->
+                    B64 = binary:replace(binary:replace(StrBin, <<"-">>, <<"+">>, [global]), <<"_">>, <<"/">>, [global]),
+                    decode_base64_lenient(B64)
+            end;
         <<"utf16le">> ->
             case unicode:characters_to_binary(StrBin, utf8, {utf16, little}) of
                 Res when is_binary(Res) -> Res;
@@ -594,23 +604,37 @@ encode_bytes(StrBin, Encoding) when is_binary(StrBin) ->
 decode_bytes(Bin, Encoding) when is_binary(Bin) ->
     case normalize_encoding(Encoding) of
         <<"utf8">> ->
-            case unicode:characters_to_binary(Bin, utf8, utf8) of
-                Res when is_binary(Res) -> Res;
-                _ -> utf8_lossy(Bin)
+            case nif_loaded() of
+                true -> tsbeam_nif:utf8_valid_replace(Bin);
+                false ->
+                    case unicode:characters_to_binary(Bin, utf8, utf8) of
+                        Res when is_binary(Res) -> Res;
+                        _ -> utf8_lossy(Bin)
+                    end
             end;
         <<"latin1">> ->
             unicode:characters_to_binary(binary_to_list(Bin), latin1, utf8);
         <<"ascii">> ->
             <<<<(B band 16#7f):8>> || <<B:8>> <= Bin>>;
         <<"hex">> ->
-            string:lowercase(binary:encode_hex(Bin));
+            case nif_loaded() of
+                true -> tsbeam_nif:buf_hex_encode(Bin);
+                false -> string:lowercase(binary:encode_hex(Bin))
+            end;
         <<"base64">> ->
-            base64:encode(Bin);
+            case nif_loaded() of
+                true -> tsbeam_nif:buf_b64_encode(Bin, false);
+                false -> base64:encode(Bin)
+            end;
         <<"base64url">> ->
-            B64 = base64:encode(Bin),
-            B1 = binary:replace(B64, <<"+">>, <<"-">>, [global]),
-            B2 = binary:replace(B1, <<"/">>, <<"_">>, [global]),
-            binary:replace(B2, <<"=">>, <<>>, [global]);
+            case nif_loaded() of
+                true -> tsbeam_nif:buf_b64_encode(Bin, true);
+                false ->
+                    B64 = base64:encode(Bin),
+                    B1 = binary:replace(B64, <<"+">>, <<"-">>, [global]),
+                    B2 = binary:replace(B1, <<"/">>, <<"_">>, [global]),
+                    binary:replace(B2, <<"=">>, <<>>, [global])
+            end;
         <<"utf16le">> ->
             EvenLen = (byte_size(Bin) div 2) * 2,
             <<EvenBin:EvenLen/binary, _/binary>> = Bin,

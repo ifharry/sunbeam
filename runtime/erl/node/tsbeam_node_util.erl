@@ -1144,6 +1144,25 @@ normalize_td_encoding(Label) ->
             ?H:throw_range_error(<<"The \"", Label/binary, "\" encoding is not supported">>)
     end.
 
+decode_td_bytes(Bin, <<"utf-8">>, false, IgnoreBOM, false, This) ->
+    Bin1 = case IgnoreBOM of
+        false ->
+            case Bin of
+                <<16#EF, 16#BB, 16#BF, StripRest/binary>> -> StripRest;
+                _ -> Bin
+            end;
+        true -> Bin
+    end,
+    ?H:obj_state_put(td_pending, This, <<>>),
+    case ?H:nif_loaded() of
+        true ->
+            tsbeam_nif:utf8_valid_replace(Bin1);
+        false ->
+            case unicode:characters_to_binary(Bin1, utf8, utf8) of
+                Valid when is_binary(Valid) -> Valid;
+                _ -> ?H:decode_bytes(Bin1, <<"utf8">>)
+            end
+    end;
 decode_td_bytes(Bin, <<"utf-8">>, Fatal, IgnoreBOM, Stream, This) ->
     Bin1 = case IgnoreBOM of
         false ->
@@ -1407,7 +1426,11 @@ util_strip_vt(_This, Args) ->
     Str = ?H:arg(Args, 0),
     case is_binary(Str) of
         false -> ?H:throw_type_error(<<"The \"str\" argument must be of type string">>);
-        true -> strip_ansi(Str, <<>>)
+        true ->
+            case ?H:nif_loaded() of
+                true -> tsbeam_nif:strip_vt(Str);
+                false -> strip_ansi(Str, <<>>)
+            end
     end.
 
 strip_ansi(<<>>, Acc) -> Acc;

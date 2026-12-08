@@ -182,28 +182,38 @@ posix_is_absolute(_) -> false.
 posix_normalize(<<>>) ->
     <<".">>;
 posix_normalize(Path) ->
-    IsAbs = posix_is_absolute(Path),
-    HasTrailing = byte_size(Path) > 0 andalso binary:last(Path) =:= $/,
-    Parts = binary:split(Path, <<"/">>, [global]),
-    Resolved = resolve_segments(Parts, not IsAbs, []),
-    Joined = join_bins(Resolved, <<"/">>),
-    case {IsAbs, Joined, HasTrailing} of
-        {true, <<>>, _} -> <<"/">>;
-        {true, _, true} -> <<"/", Joined/binary, "/">>;
-        {true, _, false} -> <<"/", Joined/binary>>;
-        {false, <<>>, true} -> <<"./">>;
-        {false, <<>>, false} -> <<".">>;
-        {false, _, true} -> <<Joined/binary, "/">>;
-        {false, _, false} -> Joined
+    case ?H:nif_loaded() of
+        true ->
+            tsbeam_nif:path_posix_normalize(Path);
+        false ->
+            IsAbs = posix_is_absolute(Path),
+            HasTrailing = byte_size(Path) > 0 andalso binary:last(Path) =:= $/,
+            Parts = binary:split(Path, <<"/">>, [global]),
+            Resolved = resolve_segments(Parts, not IsAbs, []),
+            Joined = join_bins(Resolved, <<"/">>),
+            case {IsAbs, Joined, HasTrailing} of
+                {true, <<>>, _} -> <<"/">>;
+                {true, _, true} -> <<"/", Joined/binary, "/">>;
+                {true, _, false} -> <<"/", Joined/binary>>;
+                {false, <<>>, true} -> <<"./">>;
+                {false, <<>>, false} -> <<".">>;
+                {false, _, true} -> <<Joined/binary, "/">>;
+                {false, _, false} -> Joined
+            end
     end.
 
 posix_join([]) ->
     <<".">>;
 posix_join(Parts) ->
-    NonEmpty = [P || P <- Parts, P =/= <<>>],
-    case NonEmpty of
-        [] -> <<".">>;
-        _ -> posix_normalize(join_bins(NonEmpty, <<"/">>))
+    case ?H:nif_loaded() of
+        true ->
+            tsbeam_nif:path_posix_join(Parts);
+        false ->
+            NonEmpty = [P || P <- Parts, P =/= <<>>],
+            case NonEmpty of
+                [] -> <<".">>;
+                _ -> posix_normalize(join_bins(NonEmpty, <<"/">>))
+            end
     end.
 
 posix_resolve(Parts) ->
@@ -254,18 +264,23 @@ posix_relative(From, To) ->
 posix_dirname(<<>>) ->
     <<".">>;
 posix_dirname(Path) ->
-    HasRoot = binary:at(Path, 0) =:= $/,
-    End = find_dirname_end_posix(Path, byte_size(Path) - 1, true),
-    if
-        End =:= -1 ->
-            case HasRoot of
-                true -> <<"/">>;
-                false -> <<".">>
-            end;
-        HasRoot andalso End =:= 1 ->
-            <<"//">>;
+    case ?H:nif_loaded() of
         true ->
-            binary:part(Path, 0, End)
+            tsbeam_nif:path_posix_dirname(Path);
+        false ->
+            HasRoot = binary:at(Path, 0) =:= $/,
+            End = find_dirname_end_posix(Path, byte_size(Path) - 1, true),
+            if
+                End =:= -1 ->
+                    case HasRoot of
+                        true -> <<"/">>;
+                        false -> <<".">>
+                    end;
+                HasRoot andalso End =:= 1 ->
+                    <<"//">>;
+                true ->
+                    binary:part(Path, 0, End)
+            end
     end.
 
 find_dirname_end_posix(_Path, Idx, _MatchedSlash) when Idx < 1 ->
@@ -289,22 +304,32 @@ posix_basename(<<>>, _Ext) ->
 posix_basename(Path, Ext) when is_binary(Ext), byte_size(Ext) > 0, Ext =:= Path ->
     <<>>;
 posix_basename(Path, Ext) ->
-    Trimmed = strip_trailing_slashes(Path),
-    Base = case Trimmed of
-        <<>> -> <<>>;
-        _ ->
-            case last_index_of(Trimmed, $/) of
-                nomatch -> Trimmed;
-                Idx ->
-                    Start = Idx + 1,
-                    binary:part(Trimmed, Start, byte_size(Trimmed) - Start)
-            end
-    end,
-    strip_ext(Base, Ext).
+    case ?H:nif_loaded() of
+        true ->
+            tsbeam_nif:path_posix_basename(Path, Ext);
+        false ->
+            Trimmed = strip_trailing_slashes(Path),
+            Base = case Trimmed of
+                <<>> -> <<>>;
+                _ ->
+                    case last_index_of(Trimmed, $/) of
+                        nomatch -> Trimmed;
+                        Idx ->
+                            Start = Idx + 1,
+                            binary:part(Trimmed, Start, byte_size(Trimmed) - Start)
+                    end
+            end,
+            strip_ext(Base, Ext)
+    end.
 
 posix_extname(Path) ->
-    Base = posix_basename(Path, undefined),
-    extract_extname(Base).
+    case ?H:nif_loaded() of
+        true ->
+            tsbeam_nif:path_posix_extname(Path);
+        false ->
+            Base = posix_basename(Path, undefined),
+            extract_extname(Base)
+    end.
 
 posix_parse(<<>>) ->
     #{root => <<>>, dir => <<>>, base => <<>>, ext => <<>>, name => <<>>};
