@@ -1,0 +1,1774 @@
+%%%-------------------------------------------------------------------
+%%% @doc Node.js `net`, `dgram`, `dns`, `dns/promises`, and `tls`
+%%% modules backed by real Erlang/OTP `gen_tcp`, `gen_udp`, `inet`,
+%%% `inet_res`, and `ssl`.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(tsbeam_node_net).
+
+-export([
+    net_exports/0,
+    dgram_exports/0,
+    dns_exports/0,
+    dns_promises_exports/0,
+    tls_exports/0
+]).
+
+-define(H, tsbeam_node_helpers).
+-define(EV, tsbeam_node_events).
+
+%%====================================================================
+%% 1. `net` Module (gen_tcp)
+%%====================================================================
+
+net_exports() ->
+    ServerCtor = net_server_ctor(),
+    SocketCtor = net_socket_ctor(),
+    CreateServerFn = ?H:fn(fun(_This, Args) ->
+        ?H:construct(ServerCtor, Args)
+    end, <<"createServer">>, 2),
+    ConnectFn = ?H:fn(fun(_This, Args) ->
+        Sock = ?H:construct(SocketCtor, []),
+        ?H:call_method(Sock, <<"connect">>, Args),
+        Sock
+    end, <<"connect">>, 3),
+    ?H:make_module([
+        {<<"Server">>, ServerCtor},
+        {<<"Socket">>, SocketCtor},
+        {<<"createServer">>, CreateServerFn},
+        {<<"createConnection">>, ConnectFn},
+        {<<"connect">>, ConnectFn},
+        {<<"isIP">>, ?H:fn(fun net_is_ip/2, <<"isIP">>, 1)},
+        {<<"isIPv4">>, ?H:fn(fun net_is_ipv4/2, <<"isIPv4">>, 1)},
+        {<<"isIPv6">>, ?H:fn(fun net_is_ipv6/2, <<"isIPv6">>, 1)}
+    ]).
+
+net_is_ip(_This, Args) ->
+    Val = ?H:arg(Args, 0),
+    case is_binary(Val) of
+        false -> 0;
+        true ->
+            Str = binary_to_list(Val),
+            case inet:parse_ipv4strict_address(Str) of
+                {ok, _} -> 4;
+                {error, _} ->
+                    case inet:parse_ipv6strict_address(Str) of
+                        {ok, _} -> 6;
+                        {error, _} -> 0
+                    end
+            end
+    end.
+
+net_is_ipv4(This, Args) ->
+    net_is_ip(This, Args) =:= 4.
+
+net_is_ipv6(This, Args) ->
+    net_is_ip(This, Args) =:= 6.
+
+%%--------------------------------------------------------------------
+%% net.Server
+%%--------------------------------------------------------------------
+
+net_server_ctor() ->
+    case ?H:state_get(ctor_net_server) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"Server">>, fun(This, Args) ->
+                ?EV:init_emitter(This),
+                A0 = ?H:arg(Args, 0),
+                A1 = ?H:arg(Args, 1),
+                ConnListener = case ?H:is_callable(A0) of
+                    true -> A0;
+                    false ->
+                        case ?H:is_callable(A1) of
+                            true -> A1;
+                            false -> undefined
+                        end
+                end,
+                HandleId = {net_server, erlang:unique_integer([positive])},
+                ?H:obj_state_put(net_server, This, #{
+                    handle_id => HandleId,
+                    lsock => undefined,
+                    acceptor => undefined,
+                    listening => false,
+                    refed => false,
+                    address => null,
+                    connections => 0
+                }),
+                ?H:set(This, <<"listening">>, false),
+                case ConnListener of
+                    undefined -> ok;
+                    Fn -> ?EV:add_listener(This, <<"connection">>, Fn)
+                end,
+                This
+            end, EE),
+            ?H:method(Ctor, <<"listen">>, fun net_server_listen/2),
+            ?H:method(Ctor, <<"close">>, fun net_server_close/2),
+            ?H:method(Ctor, <<"address">>, fun net_server_address/2),
+            ?H:method(Ctor, <<"ref">>, fun net_server_ref/2),
+            ?H:method(Ctor, <<"unref">>, fun net_server_unref/2),
+            ?H:method(Ctor, <<"getConnections">>, fun(This, Args) ->
+                Cb = ?H:arg(Args, 0),
+                St = ?H:obj_state_get(net_server, This, #{}),
+                Cnt = maps:get(connections, St, 0),
+                case ?H:is_callable(Cb) of
+                    true -> ?H:next_tick(fun() -> ?H:call(Cb, undefined, [null, Cnt]) end);
+                    false -> ok
+                end,
+                This
+            end),
+            ?H:state_put(ctor_net_server, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+net_server_listen(This, Args) ->
+    {Port, Host, Backlog, Cb} = parse_listen_args(Args),
+    case ?H:is_callable(Cb) of
+        true -> ?H:call_method(This, <<"once">>, [<<"listening">>, Cb]);
+        false -> ok
+    end,
+    St = ?H:obj_state_get(net_server, This),
+    HandleId = maps:get(handle_id, St),
+    BaseOpts = [binary, {packet, raw}, {active, false}, {reuseaddr, true}, {exit_on_close, false}, {backlog, Backlog}],
+    ListenOpts = case parse_bind_ip(Host) of
+        undefined -> BaseOpts;
+        {ipv4, Ip} -> [{ip, Ip}, inet | BaseOpts];
+        {ipv6, Ip} -> [{ip, Ip}, inet6 | BaseOpts]
+    end,
+    case gen_tcp:listen(Port, ListenOpts) of
+        {ok, LSock} ->
+            {ok, {BoundIp, BoundPort}} = inet:sockname(LSock),
+            AddrObj = make_address_obj(BoundIp, BoundPort),
+            Acceptor = spawn(fun() ->
+                tcp_accept_loop(LSock, This, false)
+            end),
+            ?H:event_loop_ref(HandleId),
+            ?H:obj_state_put(net_server, This, St#{
+                lsock => LSock,
+                acceptor => Acceptor,
+                listening => true,
+                refed => true,
+                address => AddrObj
+            }),
+            ?H:set(This, <<"listening">>, true),
+            ?H:post_callback(fun() ->
+                ?EV:emit(This, <<"listening">>, [])
+            end),
+            This;
+        {error, Reason} ->
+            Err = ?H:make_sys_error(?H:posix_code(Reason), <<"listen">>, undefined, ?H:posix_message(Reason)),
+            ?H:post_callback(fun() ->
+                ?EV:emit(This, <<"error">>, [Err])
+            end),
+            This
+    end.
+
+net_server_close(This, Args) ->
+    Cb = ?H:arg(Args, 0),
+    case ?H:is_callable(Cb) of
+        true -> ?H:call_method(This, <<"once">>, [<<"close">>, Cb]);
+        false -> ok
+    end,
+    St = ?H:obj_state_get(net_server, This, #{}),
+    IsTls = maps:get(is_tls, St, false),
+    case maps:get(lsock, St, undefined) of
+        undefined -> ok;
+        LSock ->
+            try
+                case IsTls of
+                    true -> ssl:close(LSock);
+                    false -> gen_tcp:close(LSock)
+                end
+            catch _:_ -> ok
+            end
+    end,
+    case maps:get(refed, St, false) of
+        true -> ?H:event_loop_unref(maps:get(handle_id, St));
+        false -> ok
+    end,
+    ?H:obj_state_put(net_server, This, St#{
+        lsock => undefined,
+        listening => false,
+        refed => false,
+        address => null
+    }),
+    ?H:set(This, <<"listening">>, false),
+    ?H:post_callback(fun() ->
+        ?EV:emit(This, <<"close">>, [])
+    end),
+    This.
+
+net_server_address(This, _Args) ->
+    St = ?H:obj_state_get(net_server, This, #{}),
+    maps:get(address, St, null).
+
+net_server_ref(This, _Args) ->
+    St = ?H:obj_state_get(net_server, This, #{}),
+    case {maps:get(listening, St, false), maps:get(refed, St, false)} of
+        {true, false} ->
+            ?H:event_loop_ref(maps:get(handle_id, St)),
+            ?H:obj_state_put(net_server, This, St#{refed => true});
+        _ ->
+            ok
+    end,
+    This.
+
+net_server_unref(This, _Args) ->
+    St = ?H:obj_state_get(net_server, This, #{}),
+    case maps:get(refed, St, false) of
+        true ->
+            ?H:event_loop_unref(maps:get(handle_id, St)),
+            ?H:obj_state_put(net_server, This, St#{refed => false});
+        false ->
+            ok
+    end,
+    This.
+
+tcp_accept_loop(LSock, ServerObj, IsTls) ->
+    case gen_tcp:accept(LSock) of
+        {ok, CSock} ->
+            ReaderPid = spawn(fun() ->
+                tcp_reader_wait_start(CSock, gen_tcp)
+            end),
+            case gen_tcp:controlling_process(CSock, ReaderPid) of
+                ok ->
+                    ?H:post_callback(fun() ->
+                        SockObj = wrap_accepted_socket(CSock, gen_tcp, ReaderPid, ServerObj),
+                        ?EV:emit(ServerObj, <<"connection">>, [SockObj]),
+                        ReaderPid ! {start_reading, SockObj}
+                    end);
+                {error, _} ->
+                    ReaderPid ! stop,
+                    try gen_tcp:close(CSock) catch _:_ -> ok end
+            end,
+            tcp_accept_loop(LSock, ServerObj, IsTls);
+        {error, closed} ->
+            ok;
+        {error, _Reason} ->
+            ok
+    end.
+
+%%--------------------------------------------------------------------
+%% net.Socket
+%%--------------------------------------------------------------------
+
+net_socket_ctor() ->
+    case ?H:state_get(ctor_net_socket) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"Socket">>, fun(This, _Args) ->
+                init_socket_obj(This, gen_tcp)
+            end, EE),
+            attach_socket_methods(Ctor),
+            ?H:state_put(ctor_net_socket, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+init_socket_obj(This, Transport) ->
+    ?EV:init_emitter(This),
+    HandleId = {net_socket, erlang:unique_integer([positive])},
+    ?H:obj_state_put(net_socket, This, #{
+        handle_id => HandleId,
+        transport => Transport,
+        sock => undefined,
+        reader => undefined,
+        encoding => undefined,
+        pending_writes => [],
+        pending_end => false,
+        pending_end_cb => undefined,
+        refed => false,
+        destroyed => false,
+        paused => false,
+        bytes_read => 0,
+        bytes_written => 0,
+        server => undefined
+    }),
+    ?H:set(This, <<"readyState">>, <<"closed">>),
+    ?H:set(This, <<"connecting">>, false),
+    ?H:set(This, <<"destroyed">>, false),
+    ?H:set(This, <<"writableEnded">>, false),
+    ?H:set(This, <<"readableEnded">>, false),
+    ?H:set(This, <<"bytesRead">>, 0),
+    ?H:set(This, <<"bytesWritten">>, 0),
+    ?H:set(This, <<"remoteAddress">>, undefined),
+    ?H:set(This, <<"remotePort">>, undefined),
+    ?H:set(This, <<"remoteFamily">>, undefined),
+    ?H:set(This, <<"localAddress">>, undefined),
+    ?H:set(This, <<"localPort">>, undefined),
+    This.
+
+attach_socket_methods(Ctor) ->
+    ?H:method(Ctor, <<"connect">>, fun net_socket_connect/2),
+    ?H:method(Ctor, <<"write">>, fun net_socket_write/2),
+    ?H:method(Ctor, <<"end">>, fun net_socket_end/2),
+    ?H:method(Ctor, <<"destroy">>, fun net_socket_destroy/2),
+    ?H:method(Ctor, <<"setEncoding">>, fun(This, Args) ->
+        Enc = ?H:arg(Args, 0),
+        St = ?H:obj_state_get(net_socket, This),
+        EncVal = case ?H:is_nullish(Enc) of true -> undefined; false -> ?H:to_bin(Enc) end,
+        ?H:obj_state_put(net_socket, This, St#{encoding => EncVal}),
+        This
+    end),
+    ?H:method(Ctor, <<"pause">>, fun(This, _Args) ->
+        St = ?H:obj_state_get(net_socket, This),
+        ?H:obj_state_put(net_socket, This, St#{paused => true}),
+        case maps:get(reader, St, undefined) of
+            Pid when is_pid(Pid) -> Pid ! pause;
+            _ -> ok
+        end,
+        This
+    end),
+    ?H:method(Ctor, <<"resume">>, fun(This, _Args) ->
+        St = ?H:obj_state_get(net_socket, This),
+        ?H:obj_state_put(net_socket, This, St#{paused => false}),
+        case maps:get(reader, St, undefined) of
+            Pid when is_pid(Pid) -> Pid ! resume;
+            _ -> ok
+        end,
+        This
+    end),
+    ?H:method(Ctor, <<"setNoDelay">>, fun(This, Args) ->
+        NoDelay = ?H:to_bool(?H:arg(Args, 0, true)),
+        St = ?H:obj_state_get(net_socket, This, #{}),
+        set_sock_opt(maps:get(transport, St, gen_tcp), maps:get(sock, St, undefined), {nodelay, NoDelay}),
+        This
+    end),
+    ?H:method(Ctor, <<"setKeepAlive">>, fun(This, Args) ->
+        Enable = ?H:to_bool(?H:arg(Args, 0, false)),
+        St = ?H:obj_state_get(net_socket, This, #{}),
+        set_sock_opt(maps:get(transport, St, gen_tcp), maps:get(sock, St, undefined), {keepalive, Enable}),
+        This
+    end),
+    ?H:method(Ctor, <<"setTimeout">>, fun(This, Args) ->
+        Ms = ?H:to_int(?H:arg(Args, 0), 0),
+        Cb = ?H:arg(Args, 1),
+        case ?H:is_callable(Cb) of
+            true -> ?H:call_method(This, <<"once">>, [<<"timeout">>, Cb]);
+            false -> ok
+        end,
+        St = ?H:obj_state_get(net_socket, This, #{}),
+        case maps:get(reader, St, undefined) of
+            Pid when is_pid(Pid) -> Pid ! {set_timeout, Ms};
+            _ -> ok
+        end,
+        This
+    end),
+    ?H:method(Ctor, <<"ref">>, fun(This, _Args) ->
+        St = ?H:obj_state_get(net_socket, This, #{}),
+        case {maps:get(destroyed, St, false), maps:get(refed, St, false)} of
+            {false, false} ->
+                ?H:event_loop_ref(maps:get(handle_id, St)),
+                ?H:obj_state_put(net_socket, This, St#{refed => true});
+            _ -> ok
+        end,
+        This
+    end),
+    ?H:method(Ctor, <<"unref">>, fun(This, _Args) ->
+        St = ?H:obj_state_get(net_socket, This, #{}),
+        case maps:get(refed, St, false) of
+            true ->
+                ?H:event_loop_unref(maps:get(handle_id, St)),
+                ?H:obj_state_put(net_socket, This, St#{refed => false});
+            false -> ok
+        end,
+        This
+    end),
+    ?H:method(Ctor, <<"address">>, fun(This, _Args) ->
+        St = ?H:obj_state_get(net_socket, This, #{}),
+        case get_sockname(maps:get(transport, St, gen_tcp), maps:get(sock, St, undefined)) of
+            {ok, {Ip, Port}} -> make_address_obj(Ip, Port);
+            _ -> ?H:new_obj([])
+        end
+    end),
+    ?H:method(Ctor, <<"pipe">>, fun(This, Args) ->
+        Dest = ?H:arg(Args, 0),
+        ?EV:add_listener(This, <<"data">>, ?H:fn(fun(_, A) ->
+            ?H:call_method(Dest, <<"write">>, [?H:arg(A, 0)]),
+            undefined
+        end, <<"pipeData">>, 1)),
+        ?EV:add_listener(This, <<"end">>, ?H:fn(fun(_, _) ->
+            ?H:call_method(Dest, <<"end">>, []),
+            undefined
+        end, <<"pipeEnd">>, 0)),
+        Dest
+    end),
+    ok.
+
+wrap_accepted_socket(CSock, Transport, ReaderPid, ServerObj) ->
+    Ctor = case Transport of
+        ssl -> tls_socket_ctor();
+        _ -> net_socket_ctor()
+    end,
+    SockObj = ?H:construct(Ctor, []),
+    St = ?H:obj_state_get(net_socket, SockObj),
+    HandleId = maps:get(handle_id, St),
+    ?H:event_loop_ref(HandleId),
+    ?H:obj_state_put(net_socket, SockObj, St#{
+        transport => Transport,
+        sock => CSock,
+        reader => ReaderPid,
+        refed => true,
+        server => ServerObj
+    }),
+    update_socket_addresses(SockObj, Transport, CSock),
+    ?H:set(SockObj, <<"readyState">>, <<"open">>),
+    ?H:set(SockObj, <<"connecting">>, false),
+    case ServerObj of
+        undefined -> ok;
+        _ ->
+            SrvSt = ?H:obj_state_get(net_server, ServerObj, #{}),
+            ?H:obj_state_put(net_server, ServerObj, SrvSt#{
+                connections => maps:get(connections, SrvSt, 0) + 1
+            })
+    end,
+    SockObj.
+
+net_socket_connect(This, Args) ->
+    {Port, Host, Cb} = parse_connect_args(Args),
+    case ?H:is_callable(Cb) of
+        true -> ?H:call_method(This, <<"once">>, [<<"connect">>, Cb]);
+        false -> ok
+    end,
+    St = ?H:obj_state_get(net_socket, This),
+    HandleId = maps:get(handle_id, St),
+    ?H:event_loop_ref(HandleId),
+    ?H:obj_state_put(net_socket, This, St#{refed => true}),
+    ?H:set(This, <<"readyState">>, <<"opening">>),
+    ?H:set(This, <<"connecting">>, true),
+    HostStr = ?H:to_str(Host),
+    spawn(fun() ->
+        case gen_tcp:connect(HostStr, Port, [binary, {packet, raw}, {active, false}, {exit_on_close, false}], 10000) of
+            {ok, Sock} ->
+                ReaderPid = self(),
+                ?H:post_callback(fun() ->
+                    CurSt = ?H:obj_state_get(net_socket, This),
+                    case maps:get(destroyed, CurSt, false) of
+                        true ->
+                            try gen_tcp:close(Sock) catch _:_ -> ok end,
+                            ReaderPid ! stop;
+                        false ->
+                            ?H:obj_state_put(net_socket, This, CurSt#{
+                                sock => Sock,
+                                reader => ReaderPid
+                            }),
+                            update_socket_addresses(This, gen_tcp, Sock),
+                            ?H:set(This, <<"readyState">>, <<"open">>),
+                            ?H:set(This, <<"connecting">>, false),
+                            flush_pending_writes(This),
+                            ?EV:emit(This, <<"connect">>, []),
+                            ?EV:emit(This, <<"ready">>, []),
+                            ReaderPid ! {start_reading, This}
+                    end
+                end),
+                tcp_reader_wait_start(Sock, gen_tcp);
+            {error, Reason} ->
+                Err = ?H:make_sys_error(?H:posix_code(Reason), <<"connect">>, undefined, ?H:posix_message(Reason)),
+                ?H:post_callback(fun() ->
+                    CurSt = ?H:obj_state_get(net_socket, This),
+                    maybe_unref_socket(This, CurSt),
+                    ?H:set(This, <<"readyState">>, <<"closed">>),
+                    ?H:set(This, <<"connecting">>, false),
+                    ?EV:emit(This, <<"error">>, [Err]),
+                    ?EV:emit(This, <<"close">>, [true])
+                end)
+        end
+    end),
+    This.
+
+net_socket_write(This, Args) ->
+    Data = ?H:arg(Args, 0, <<>>),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    {Enc, Cb} = case ?H:is_callable(A1) of
+        true -> {<<"utf8">>, A1};
+        false ->
+            E = case ?H:is_nullish(A1) of true -> <<"utf8">>; false -> ?H:to_bin(A1) end,
+            {E, A2}
+    end,
+    Bin = case is_binary(Data) of
+        true -> ?H:encode_bytes(Data, Enc);
+        false -> ?H:to_bytes(Data, Enc)
+    end,
+    St = ?H:obj_state_get(net_socket, This),
+    case maps:get(destroyed, St, false) of
+        true ->
+            false;
+        false ->
+            case maps:get(sock, St, undefined) of
+                undefined ->
+                    %% Still connecting: buffer writes
+                    PW = maps:get(pending_writes, St, []),
+                    ?H:obj_state_put(net_socket, This, St#{pending_writes => PW ++ [{Bin, Cb}]}),
+                    true;
+                Sock ->
+                    do_sock_send(This, maps:get(transport, St, gen_tcp), Sock, Bin, Cb)
+            end
+    end.
+
+net_socket_end(This, Args) ->
+    {DataOpt, Enc, Cb} = parse_end_args(Args),
+    case DataOpt of
+        undefined -> ok;
+        Data -> _ = net_socket_write(This, [Data, Enc])
+    end,
+    ?H:set(This, <<"writableEnded">>, true),
+    St = ?H:obj_state_get(net_socket, This),
+    case maps:get(sock, St, undefined) of
+        undefined ->
+            ?H:obj_state_put(net_socket, This, St#{pending_end => true, pending_end_cb => Cb});
+        Sock ->
+            Transport = maps:get(transport, St, gen_tcp),
+            try Transport:shutdown(Sock, write) catch _:_ -> ok end,
+            ?H:post_callback(fun() ->
+                ?EV:emit(This, <<"finish">>, []),
+                case ?H:is_callable(Cb) of
+                    true -> ?H:call(Cb, This, []);
+                    false -> ok
+                end
+            end)
+    end,
+    This.
+
+net_socket_destroy(This, Args) ->
+    Err = ?H:arg(Args, 0),
+    St = ?H:obj_state_get(net_socket, This, #{}),
+    case maps:get(destroyed, St, false) of
+        true ->
+            This;
+        false ->
+            Transport = maps:get(transport, St, gen_tcp),
+            case maps:get(sock, St, undefined) of
+                undefined -> ok;
+                Sock -> try Transport:close(Sock) catch _:_ -> ok end
+            end,
+            case maps:get(reader, St, undefined) of
+                Pid when is_pid(Pid) -> Pid ! stop;
+                _ -> ok
+            end,
+            maybe_unref_socket(This, St#{destroyed => true, sock => undefined}),
+            ?H:set(This, <<"destroyed">>, true),
+            ?H:set(This, <<"readyState">>, <<"closed">>),
+            ?H:set(This, <<"connecting">>, false),
+            HasErr = not ?H:is_nullish(Err),
+            ?H:post_callback(fun() ->
+                case HasErr of
+                    true -> ?EV:emit(This, <<"error">>, [Err]);
+                    false -> ok
+                end,
+                ?EV:emit(This, <<"close">>, [HasErr])
+            end),
+            This
+    end.
+
+flush_pending_writes(This) ->
+    St = ?H:obj_state_get(net_socket, This),
+    Transport = maps:get(transport, St, gen_tcp),
+    Sock = maps:get(sock, St),
+    PW = maps:get(pending_writes, St, []),
+    PEnd = maps:get(pending_end, St, false),
+    PEndCb = maps:get(pending_end_cb, St, undefined),
+    ?H:obj_state_put(net_socket, This, St#{pending_writes => [], pending_end => false, pending_end_cb => undefined}),
+    lists:foreach(fun({Bin, Cb}) ->
+        do_sock_send(This, Transport, Sock, Bin, Cb)
+    end, PW),
+    case PEnd of
+        true ->
+            try Transport:shutdown(Sock, write) catch _:_ -> ok end,
+            ?EV:emit(This, <<"finish">>, []),
+            case ?H:is_callable(PEndCb) of
+                true -> ?H:call(PEndCb, This, []);
+                false -> ok
+            end;
+        false ->
+            ok
+    end.
+
+do_sock_send(This, Transport, Sock, Bin, Cb) ->
+    case Transport:send(Sock, Bin) of
+        ok ->
+            CurSt = ?H:obj_state_get(net_socket, This),
+            BW = maps:get(bytes_written, CurSt, 0) + byte_size(Bin),
+            ?H:obj_state_put(net_socket, This, CurSt#{bytes_written => BW}),
+            ?H:set(This, <<"bytesWritten">>, BW),
+            case ?H:is_callable(Cb) of
+                true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                false -> ok
+            end,
+            true;
+        {error, Reason} ->
+            Err = ?H:make_sys_error(?H:posix_code(Reason), <<"write">>, undefined, ?H:posix_message(Reason)),
+            ?H:post_callback(fun() ->
+                case ?H:is_callable(Cb) of
+                    true -> ?H:call(Cb, This, [Err]);
+                    false -> ok
+                end,
+                ?EV:emit(This, <<"error">>, [Err])
+            end),
+            false
+    end.
+
+tcp_reader_wait_start(Sock, Transport) ->
+    receive
+        {start_reading, SockObj} ->
+            set_sock_active_once(Transport, Sock),
+            tcp_reader_loop(Sock, Transport, SockObj, false, infinity);
+        stop ->
+            ok
+    end.
+
+tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout) ->
+    receive
+        {tcp, Sock, Data} ->
+            deliver_socket_data(SockObj, Data),
+            case Paused of
+                false -> set_sock_active_once(Transport, Sock);
+                true -> ok
+            end,
+            tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout);
+        {ssl, Sock, Data} ->
+            deliver_socket_data(SockObj, Data),
+            case Paused of
+                false -> set_sock_active_once(Transport, Sock);
+                true -> ok
+            end,
+            tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout);
+        {tcp_closed, Sock} ->
+            deliver_socket_end(SockObj, false, undefined);
+        {ssl_closed, Sock} ->
+            deliver_socket_end(SockObj, false, undefined);
+        {tcp_error, Sock, Reason} ->
+            deliver_socket_end(SockObj, true, Reason);
+        {ssl_error, Sock, Reason} ->
+            deliver_socket_end(SockObj, true, Reason);
+        pause ->
+            tcp_reader_loop(Sock, Transport, SockObj, true, Timeout);
+        resume ->
+            set_sock_active_once(Transport, Sock),
+            tcp_reader_loop(Sock, Transport, SockObj, false, Timeout);
+        {set_timeout, Ms} ->
+            NewT = case Ms > 0 of true -> Ms; false -> infinity end,
+            tcp_reader_loop(Sock, Transport, SockObj, Paused, NewT);
+        stop ->
+            ok
+    after Timeout ->
+        ?H:post_callback(fun() ->
+            ?EV:emit(SockObj, <<"timeout">>, [])
+        end),
+        tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout)
+    end.
+
+deliver_socket_data(SockObj, Data) ->
+    ?H:post_callback(fun() ->
+        St = ?H:obj_state_get(net_socket, SockObj, #{}),
+        case maps:get(destroyed, St, false) of
+            true -> ok;
+            false ->
+                BR = maps:get(bytes_read, St, 0) + byte_size(Data),
+                ?H:obj_state_put(net_socket, SockObj, St#{bytes_read => BR}),
+                ?H:set(SockObj, <<"bytesRead">>, BR),
+                Payload = case maps:get(encoding, St, undefined) of
+                    undefined -> ?H:from_bytes(Data);
+                    Enc -> ?H:decode_bytes(Data, Enc)
+                end,
+                ?EV:emit(SockObj, <<"data">>, [Payload])
+        end
+    end).
+
+deliver_socket_end(SockObj, HadErr, Reason) ->
+    ?H:post_callback(fun() ->
+        St = ?H:obj_state_get(net_socket, SockObj, #{}),
+        case maps:get(destroyed, St, false) of
+            true -> ok;
+            false ->
+                Transport = maps:get(transport, St, gen_tcp),
+                case maps:get(sock, St, undefined) of
+                    undefined -> ok;
+                    S -> try Transport:close(S) catch _:_ -> ok end
+                end,
+                maybe_unref_socket(SockObj, St#{destroyed => true, sock => undefined}),
+                ?H:set(SockObj, <<"readableEnded">>, true),
+                ?H:set(SockObj, <<"readyState">>, <<"closed">>),
+                ?H:set(SockObj, <<"destroyed">>, true),
+                case HadErr of
+                    true ->
+                        Err = ?H:make_sys_error(?H:posix_code(Reason), <<"read">>, undefined, ?H:posix_message(Reason)),
+                        ?EV:emit(SockObj, <<"error">>, [Err]);
+                    false ->
+                        ?EV:emit(SockObj, <<"end">>, [])
+                end,
+                ?EV:emit(SockObj, <<"close">>, [HadErr])
+        end
+    end).
+
+maybe_unref_socket(SockObj, St) ->
+    case maps:get(refed, St, false) of
+        true -> ?H:event_loop_unref(maps:get(handle_id, St));
+        false -> ok
+    end,
+    case maps:get(server, St, undefined) of
+        undefined -> ok;
+        ServerObj ->
+            SrvSt = ?H:obj_state_get(net_server, ServerObj, #{}),
+            C = max(0, maps:get(connections, SrvSt, 1) - 1),
+            ?H:obj_state_put(net_server, ServerObj, SrvSt#{connections => C})
+    end,
+    ?H:obj_state_put(net_socket, SockObj, St#{refed => false, server => undefined}).
+
+set_sock_active_once(gen_tcp, Sock) ->
+    try inet:setopts(Sock, [{active, once}]) catch _:_ -> ok end;
+set_sock_active_once(ssl, Sock) ->
+    try ssl:setopts(Sock, [{active, once}]) catch _:_ -> ok end.
+
+set_sock_opt(_, undefined, _) -> ok;
+set_sock_opt(gen_tcp, Sock, Opt) ->
+    try inet:setopts(Sock, [Opt]) catch _:_ -> ok end;
+set_sock_opt(ssl, Sock, Opt) ->
+    try ssl:setopts(Sock, [Opt]) catch _:_ -> ok end.
+
+get_sockname(_, undefined) -> {error, closed};
+get_sockname(gen_tcp, Sock) -> inet:sockname(Sock);
+get_sockname(ssl, Sock) -> ssl:sockname(Sock).
+
+get_peername(_, undefined) -> {error, closed};
+get_peername(gen_tcp, Sock) -> inet:peername(Sock);
+get_peername(ssl, Sock) -> ssl:peername(Sock).
+
+update_socket_addresses(SockObj, Transport, Sock) ->
+    case get_peername(Transport, Sock) of
+        {ok, {PeerIp, PeerPort}} ->
+            ?H:set(SockObj, <<"remoteAddress">>, format_ip(PeerIp)),
+            ?H:set(SockObj, <<"remotePort">>, PeerPort),
+            ?H:set(SockObj, <<"remoteFamily">>, ip_family(PeerIp));
+        _ -> ok
+    end,
+    case get_sockname(Transport, Sock) of
+        {ok, {LocIp, LocPort}} ->
+            ?H:set(SockObj, <<"localAddress">>, format_ip(LocIp)),
+            ?H:set(SockObj, <<"localPort">>, LocPort);
+        _ -> ok
+    end.
+
+%%====================================================================
+%% 2. `dgram` Module (gen_udp)
+%%====================================================================
+
+dgram_exports() ->
+    UdpCtor = dgram_socket_ctor(),
+    CreateSocketFn = ?H:fn(fun(_This, Args) ->
+        ?H:construct(UdpCtor, Args)
+    end, <<"createSocket">>, 2),
+    ?H:make_module([
+        {<<"Socket">>, UdpCtor},
+        {<<"createSocket">>, CreateSocketFn}
+    ]).
+
+dgram_socket_ctor() ->
+    case ?H:state_get(ctor_dgram_socket) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"Socket">>, fun(This, Args) ->
+                ?EV:init_emitter(This),
+                A0 = ?H:arg(Args, 0, <<"udp4">>),
+                Cb = ?H:arg(Args, 1),
+                {Family, ReuseAddr} = case is_binary(A0) of
+                    true -> {parse_udp_family(A0), false};
+                    false ->
+                        T = ?H:get(A0, <<"type">>, <<"udp4">>),
+                        R = ?H:to_bool(?H:get(A0, <<"reuseAddr">>, false)),
+                        {parse_udp_family(T), R}
+                end,
+                HandleId = {dgram_socket, erlang:unique_integer([positive])},
+                ?H:obj_state_put(dgram_socket, This, #{
+                    handle_id => HandleId,
+                    family => Family,
+                    reuse_addr => ReuseAddr,
+                    sock => undefined,
+                    receiver => undefined,
+                    bound => false,
+                    refed => false
+                }),
+                case ?H:is_callable(Cb) of
+                    true -> ?EV:add_listener(This, <<"message">>, Cb);
+                    false -> ok
+                end,
+                This
+            end, EE),
+            ?H:method(Ctor, <<"bind">>, fun dgram_bind/2),
+            ?H:method(Ctor, <<"send">>, fun dgram_send/2),
+            ?H:method(Ctor, <<"close">>, fun dgram_close/2),
+            ?H:method(Ctor, <<"address">>, fun dgram_address/2),
+            ?H:method(Ctor, <<"setBroadcast">>, fun(This, Args) ->
+                Flag = ?H:to_bool(?H:arg(Args, 0, false)),
+                St = ?H:obj_state_get(dgram_socket, This, #{}),
+                case maps:get(sock, St, undefined) of
+                    undefined -> ok;
+                    S -> try inet:setopts(S, [{broadcast, Flag}]) catch _:_ -> ok end
+                end,
+                undefined
+            end),
+            ?H:method(Ctor, <<"ref">>, fun(This, _Args) ->
+                St = ?H:obj_state_get(dgram_socket, This, #{}),
+                case {maps:get(bound, St, false), maps:get(refed, St, false)} of
+                    {true, false} ->
+                        ?H:event_loop_ref(maps:get(handle_id, St)),
+                        ?H:obj_state_put(dgram_socket, This, St#{refed => true});
+                    _ -> ok
+                end,
+                This
+            end),
+            ?H:method(Ctor, <<"unref">>, fun(This, _Args) ->
+                St = ?H:obj_state_get(dgram_socket, This, #{}),
+                case maps:get(refed, St, false) of
+                    true ->
+                        ?H:event_loop_unref(maps:get(handle_id, St)),
+                        ?H:obj_state_put(dgram_socket, This, St#{refed => false});
+                    false -> ok
+                end,
+                This
+            end),
+            ?H:state_put(ctor_dgram_socket, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+parse_udp_family(<<"udp6">>) -> inet6;
+parse_udp_family(_) -> inet.
+
+dgram_bind(This, Args) ->
+    {Port, Host, _Backlog, Cb} = parse_listen_args(Args),
+    case ?H:is_callable(Cb) of
+        true -> ?H:call_method(This, <<"once">>, [<<"listening">>, Cb]);
+        false -> ok
+    end,
+    open_udp_socket(This, Port, Host, true),
+    This.
+
+open_udp_socket(This, Port, Host, EmitListening) ->
+    St = ?H:obj_state_get(dgram_socket, This),
+    Family = maps:get(family, St, inet),
+    Reuse = maps:get(reuse_addr, St, false),
+    BaseOpts = [binary, {active, true}, Family] ++ case Reuse of true -> [{reuseaddr, true}]; false -> [] end,
+    Opts = case parse_bind_ip(Host) of
+        undefined -> BaseOpts;
+        {_, Ip} -> [{ip, Ip} | BaseOpts]
+    end,
+    Parent = self(),
+    Ref = make_ref(),
+    ReceiverPid = spawn(fun() ->
+        case gen_udp:open(Port, Opts) of
+            {ok, Sock} ->
+                Parent ! {Ref, {ok, Sock}},
+                udp_recv_loop(Sock, This);
+            {error, Reason} ->
+                Parent ! {Ref, {error, Reason}}
+        end
+    end),
+    receive
+        {Ref, {ok, Sock}} ->
+            HandleId = maps:get(handle_id, St),
+            ?H:event_loop_ref(HandleId),
+            ?H:obj_state_put(dgram_socket, This, St#{
+                sock => Sock,
+                receiver => ReceiverPid,
+                bound => true,
+                refed => true
+            }),
+            case EmitListening of
+                true ->
+                    ?H:post_callback(fun() ->
+                        ?EV:emit(This, <<"listening">>, [])
+                    end);
+                false ->
+                    ok
+            end,
+            {ok, Sock};
+        {Ref, {error, Reason}} ->
+            Err = ?H:make_sys_error(?H:posix_code(Reason), <<"bind">>, undefined, ?H:posix_message(Reason)),
+            ?H:post_callback(fun() ->
+                ?EV:emit(This, <<"error">>, [Err])
+            end),
+            {error, Reason}
+    end.
+
+udp_recv_loop(Sock, UdpObj) ->
+    receive
+        {udp, Sock, Ip, InPort, Bin} ->
+            ?H:post_callback(fun() ->
+                MsgBuf = ?H:from_bytes(Bin),
+                RInfo = ?H:new_obj([
+                    {<<"address">>, format_ip(Ip)},
+                    {<<"family">>, ip_family(Ip)},
+                    {<<"port">>, InPort},
+                    {<<"size">>, byte_size(Bin)}
+                ]),
+                ?EV:emit(UdpObj, <<"message">>, [MsgBuf, RInfo])
+            end),
+            udp_recv_loop(Sock, UdpObj);
+        stop ->
+            try gen_udp:close(Sock) catch _:_ -> ok end,
+            ok
+    end.
+
+dgram_send(This, Args) ->
+    {PayloadBin, Port, AddrBin, Cb} = parse_udp_send_args(Args),
+    St = ?H:obj_state_get(dgram_socket, This),
+    SockRes = case maps:get(sock, St, undefined) of
+        undefined -> open_udp_socket(This, 0, undefined, false);
+        S -> {ok, S}
+    end,
+    case SockRes of
+        {ok, Sock} ->
+            Target = resolve_udp_target(AddrBin, maps:get(family, St, inet)),
+            case gen_udp:send(Sock, Target, Port, PayloadBin) of
+                ok ->
+                    case ?H:is_callable(Cb) of
+                        true ->
+                            ?H:post_callback(fun() ->
+                                ?H:call(Cb, undefined, [null, byte_size(PayloadBin)])
+                            end);
+                        false -> ok
+                    end;
+                {error, Reason} ->
+                    Err = ?H:make_sys_error(?H:posix_code(Reason), <<"send">>, undefined, ?H:posix_message(Reason)),
+                    ?H:post_callback(fun() ->
+                        case ?H:is_callable(Cb) of
+                            true -> ?H:call(Cb, undefined, [Err]);
+                            false -> ?EV:emit(This, <<"error">>, [Err])
+                        end
+                    end)
+            end;
+        {error, _} ->
+            ok
+    end,
+    undefined.
+
+dgram_close(This, Args) ->
+    Cb = ?H:arg(Args, 0),
+    case ?H:is_callable(Cb) of
+        true -> ?H:call_method(This, <<"once">>, [<<"close">>, Cb]);
+        false -> ok
+    end,
+    St = ?H:obj_state_get(dgram_socket, This, #{}),
+    case maps:get(receiver, St, undefined) of
+        Pid when is_pid(Pid) -> Pid ! stop;
+        _ ->
+            case maps:get(sock, St, undefined) of
+                undefined -> ok;
+                S -> try gen_udp:close(S) catch _:_ -> ok end
+            end
+    end,
+    case maps:get(refed, St, false) of
+        true -> ?H:event_loop_unref(maps:get(handle_id, St));
+        false -> ok
+    end,
+    ?H:obj_state_put(dgram_socket, This, St#{sock => undefined, receiver => undefined, bound => false, refed => false}),
+    ?H:post_callback(fun() ->
+        ?EV:emit(This, <<"close">>, [])
+    end),
+    This.
+
+dgram_address(This, _Args) ->
+    St = ?H:obj_state_get(dgram_socket, This, #{}),
+    case maps:get(sock, St, undefined) of
+        undefined ->
+            ?H:throw_error(<<"Error">>, <<"Not running">>);
+        Sock ->
+            {ok, {Ip, Port}} = inet:sockname(Sock),
+            make_address_obj(Ip, Port)
+    end.
+
+parse_udp_send_args(Args) ->
+    Msg = ?H:arg(Args, 0, <<>>),
+    RawBin = ?H:to_bytes(Msg),
+    %% Distinguish:
+    %%   send(msg, port, [addr], [cb])
+    %%   send(msg, offset, length, port, [addr], [cb])
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    A3 = ?H:arg(Args, 3),
+    A4 = ?H:arg(Args, 4),
+    A5 = ?H:arg(Args, 5),
+    case is_number(A1) andalso is_number(A2) andalso is_number(A3) of
+        true ->
+            Off = ?H:to_int(A1, 0),
+            Len = ?H:to_int(A2, byte_size(RawBin) - Off),
+            Port = ?H:to_int(A3, 0),
+            {Addr, Cb} = case ?H:is_callable(A4) of
+                true -> {<<"127.0.0.1">>, A4};
+                false ->
+                    Ad = case ?H:is_nullish(A4) of true -> <<"127.0.0.1">>; false -> ?H:to_bin(A4) end,
+                    {Ad, A5}
+            end,
+            Slice = binary:part(RawBin, Off, min(Len, max(0, byte_size(RawBin) - Off))),
+            {Slice, Port, Addr, Cb};
+        false ->
+            Port = ?H:to_int(A1, 0),
+            {Addr, Cb} = case ?H:is_callable(A2) of
+                true -> {<<"127.0.0.1">>, A2};
+                false ->
+                    Ad = case ?H:is_nullish(A2) of true -> <<"127.0.0.1">>; false -> ?H:to_bin(A2) end,
+                    {Ad, A3}
+            end,
+            {RawBin, Port, Addr, Cb}
+    end.
+
+resolve_udp_target(AddrBin, Family) ->
+    Str = binary_to_list(AddrBin),
+    case inet:parse_address(Str) of
+        {ok, Ip} -> Ip;
+        {error, _} ->
+            case inet:getaddr(Str, Family) of
+                {ok, Ip} -> Ip;
+                _ -> Str
+            end
+    end.
+
+%%====================================================================
+%% 3. `dns` & `dns/promises` Modules (inet / inet_res)
+%%====================================================================
+
+dns_exports() ->
+    Proms = dns_promises_exports(),
+    ?H:make_module([
+        {<<"lookup">>, ?H:fn(fun dns_lookup_cb/2, <<"lookup">>, 3)},
+        {<<"resolve">>, ?H:fn(fun dns_resolve_cb/2, <<"resolve">>, 3)},
+        {<<"resolve4">>, ?H:fn(fun dns_resolve4_cb/2, <<"resolve4">>, 3)},
+        {<<"resolve6">>, ?H:fn(fun dns_resolve6_cb/2, <<"resolve6">>, 3)},
+        {<<"resolveTxt">>, ?H:fn(fun dns_resolve_txt_cb/2, <<"resolveTxt">>, 2)},
+        {<<"resolveMx">>, ?H:fn(fun dns_resolve_mx_cb/2, <<"resolveMx">>, 2)},
+        {<<"resolveCname">>, ?H:fn(fun dns_resolve_cname_cb/2, <<"resolveCname">>, 2)},
+        {<<"resolveNs">>, ?H:fn(fun dns_resolve_ns_cb/2, <<"resolveNs">>, 2)},
+        {<<"reverse">>, ?H:fn(fun dns_reverse_cb/2, <<"reverse">>, 2)},
+        {<<"promises">>, Proms},
+        {<<"ADDRCONFIG">>, 32},
+        {<<"V4MAPPED">>, 8},
+        {<<"ALL">>, 16},
+        {<<"NODATA">>, <<"ENODATA">>},
+        {<<"NOTFOUND">>, <<"ENOTFOUND">>},
+        {<<"TIMEOUT">>, <<"ETIMEOUT">>}
+    ]).
+
+dns_promises_exports() ->
+    ?H:make_module([
+        {<<"lookup">>, ?H:fn(fun dns_lookup_promise/2, <<"lookup">>, 2)},
+        {<<"resolve">>, ?H:fn(fun dns_resolve_promise/2, <<"resolve">>, 2)},
+        {<<"resolve4">>, ?H:fn(fun dns_resolve4_promise/2, <<"resolve4">>, 2)},
+        {<<"resolve6">>, ?H:fn(fun dns_resolve6_promise/2, <<"resolve6">>, 2)},
+        {<<"resolveTxt">>, ?H:fn(fun dns_resolve_txt_promise/2, <<"resolveTxt">>, 1)},
+        {<<"resolveMx">>, ?H:fn(fun dns_resolve_mx_promise/2, <<"resolveMx">>, 1)},
+        {<<"resolveCname">>, ?H:fn(fun dns_resolve_cname_promise/2, <<"resolveCname">>, 1)},
+        {<<"resolveNs">>, ?H:fn(fun dns_resolve_ns_promise/2, <<"resolveNs">>, 1)},
+        {<<"reverse">>, ?H:fn(fun dns_reverse_promise/2, <<"reverse">>, 1)}
+    ]).
+
+dns_lookup_cb(_This, Args) ->
+    Host = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    {Opts, Cb} = case ?H:is_callable(A1) of
+        true -> {undefined, A1};
+        false -> {A1, A2}
+    end,
+    {Family, All} = parse_dns_lookup_opts(Opts),
+    run_dns_async(fun() -> do_dns_lookup(Host, Family, All) end, fun(Res) ->
+        case {Res, ?H:is_callable(Cb)} of
+            {{ok, {all, Items}}, true} ->
+                ?H:call(Cb, undefined, [null, items_to_lookup_arr(Items)]);
+            {{ok, {one, Addr, Fam}}, true} ->
+                ?H:call(Cb, undefined, [null, Addr, Fam]);
+            {{error, Err}, true} ->
+                ?H:call(Cb, undefined, [Err]);
+            _ -> ok
+        end
+    end),
+    undefined.
+
+dns_lookup_promise(_This, Args) ->
+    Host = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    Opts = ?H:arg(Args, 1),
+    {Family, All} = parse_dns_lookup_opts(Opts),
+    {Prom, Resolve, Reject} = ?H:make_deferred(),
+    run_dns_async(fun() -> do_dns_lookup(Host, Family, All) end, fun(Res) ->
+        case Res of
+            {ok, {all, Items}} -> Resolve(items_to_lookup_arr(Items));
+            {ok, {one, Addr, Fam}} -> Resolve(?H:new_obj([{<<"address">>, Addr}, {<<"family">>, Fam}]));
+            {error, Err} -> Reject(Err)
+        end
+    end),
+    Prom.
+
+dns_resolve_cb(_This, Args) ->
+    Host = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    {RrType, Cb} = case ?H:is_callable(A1) of
+        true -> {<<"A">>, A1};
+        false -> {string:uppercase(?H:to_bin(A1)), A2}
+    end,
+    dns_dispatch_cb(Host, RrType, Cb).
+
+dns_resolve_promise(_This, Args) ->
+    Host = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    RrType = string:uppercase(?H:to_bin(?H:arg(Args, 1, <<"A">>))),
+    dns_dispatch_promise(Host, RrType).
+
+dns_resolve4_cb(_This, Args) ->
+    Host = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    Cb = case ?H:is_callable(?H:arg(Args, 1)) of true -> ?H:arg(Args, 1); false -> ?H:arg(Args, 2) end,
+    dns_dispatch_cb(Host, <<"A">>, Cb).
+
+dns_resolve4_promise(_This, Args) ->
+    dns_dispatch_promise(?H:to_bin(?H:arg(Args, 0, <<>>)), <<"A">>).
+
+dns_resolve6_cb(_This, Args) ->
+    Host = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    Cb = case ?H:is_callable(?H:arg(Args, 1)) of true -> ?H:arg(Args, 1); false -> ?H:arg(Args, 2) end,
+    dns_dispatch_cb(Host, <<"AAAA">>, Cb).
+
+dns_resolve6_promise(_This, Args) ->
+    dns_dispatch_promise(?H:to_bin(?H:arg(Args, 0, <<>>)), <<"AAAA">>).
+
+dns_resolve_txt_cb(_This, Args) ->
+    dns_dispatch_cb(?H:to_bin(?H:arg(Args, 0, <<>>)), <<"TXT">>, ?H:arg(Args, 1)).
+
+dns_resolve_txt_promise(_This, Args) ->
+    dns_dispatch_promise(?H:to_bin(?H:arg(Args, 0, <<>>)), <<"TXT">>).
+
+dns_resolve_mx_cb(_This, Args) ->
+    dns_dispatch_cb(?H:to_bin(?H:arg(Args, 0, <<>>)), <<"MX">>, ?H:arg(Args, 1)).
+
+dns_resolve_mx_promise(_This, Args) ->
+    dns_dispatch_promise(?H:to_bin(?H:arg(Args, 0, <<>>)), <<"MX">>).
+
+dns_resolve_cname_cb(_This, Args) ->
+    dns_dispatch_cb(?H:to_bin(?H:arg(Args, 0, <<>>)), <<"CNAME">>, ?H:arg(Args, 1)).
+
+dns_resolve_cname_promise(_This, Args) ->
+    dns_dispatch_promise(?H:to_bin(?H:arg(Args, 0, <<>>)), <<"CNAME">>).
+
+dns_resolve_ns_cb(_This, Args) ->
+    dns_dispatch_cb(?H:to_bin(?H:arg(Args, 0, <<>>)), <<"NS">>, ?H:arg(Args, 1)).
+
+dns_resolve_ns_promise(_This, Args) ->
+    dns_dispatch_promise(?H:to_bin(?H:arg(Args, 0, <<>>)), <<"NS">>).
+
+dns_reverse_cb(_This, Args) ->
+    IpBin = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    Cb = ?H:arg(Args, 1),
+    run_dns_async(fun() -> do_dns_reverse(IpBin) end, fun(Res) ->
+        case {Res, ?H:is_callable(Cb)} of
+            {{ok, Names}, true} -> ?H:call(Cb, undefined, [null, ?H:list_to_arr(Names)]);
+            {{error, Err}, true} -> ?H:call(Cb, undefined, [Err]);
+            _ -> ok
+        end
+    end),
+    undefined.
+
+dns_reverse_promise(_This, Args) ->
+    IpBin = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    {Prom, Resolve, Reject} = ?H:make_deferred(),
+    run_dns_async(fun() -> do_dns_reverse(IpBin) end, fun(Res) ->
+        case Res of
+            {ok, Names} -> Resolve(?H:list_to_arr(Names));
+            {error, Err} -> Reject(Err)
+        end
+    end),
+    Prom.
+
+dns_dispatch_cb(Host, RrType, Cb) ->
+    run_dns_async(fun() -> do_dns_resolve(Host, RrType) end, fun(Res) ->
+        case {Res, ?H:is_callable(Cb)} of
+            {{ok, JsVal}, true} -> ?H:call(Cb, undefined, [null, JsVal]);
+            {{error, Err}, true} -> ?H:call(Cb, undefined, [Err]);
+            _ -> ok
+        end
+    end),
+    undefined.
+
+dns_dispatch_promise(Host, RrType) ->
+    {Prom, Resolve, Reject} = ?H:make_deferred(),
+    run_dns_async(fun() -> do_dns_resolve(Host, RrType) end, fun(Res) ->
+        case Res of
+            {ok, JsVal} -> Resolve(JsVal);
+            {error, Err} -> Reject(Err)
+        end
+    end),
+    Prom.
+
+run_dns_async(WorkFun, OnDone) ->
+    HandleId = {dns_op, erlang:unique_integer([positive])},
+    ?H:event_loop_ref(HandleId),
+    spawn(fun() ->
+        Res = try WorkFun()
+              catch _:R -> {error, ?H:make_sys_error(<<"ENOTFOUND">>, <<"getaddrinfo">>, undefined, ?H:posix_message(R))}
+              end,
+        ?H:post_callback(fun() ->
+            ?H:event_loop_unref(HandleId),
+            OnDone(Res)
+        end)
+    end).
+
+parse_dns_lookup_opts(Opts) ->
+    case ?H:is_nullish(Opts) of
+        true -> {0, false};
+        false when is_integer(Opts) -> {Opts, false};
+        false when is_float(Opts) -> {trunc(Opts), false};
+        false ->
+            Fam = ?H:to_int(?H:get(Opts, <<"family">>), 0),
+            All = ?H:to_bool(?H:get(Opts, <<"all">>, false)),
+            {Fam, All}
+    end.
+
+items_to_lookup_arr(Items) ->
+    ?H:list_to_arr([?H:new_obj([{<<"address">>, A}, {<<"family">>, F}]) || {A, F} <- Items]).
+
+do_dns_lookup(HostBin, Family, All) ->
+    HostStr = binary_to_list(HostBin),
+    Results = case Family of
+        4 ->
+            case inet:getaddrs(HostStr, inet) of
+                {ok, Ips} -> [{format_ip(Ip), 4} || Ip <- Ips];
+                {error, _} -> []
+            end;
+        6 ->
+            case inet:getaddrs(HostStr, inet6) of
+                {ok, Ips} -> [{format_ip(Ip), 6} || Ip <- Ips];
+                {error, _} -> []
+            end;
+        _ ->
+            V4 = case inet:getaddrs(HostStr, inet) of
+                {ok, Ips4} -> [{format_ip(Ip), 4} || Ip <- Ips4];
+                {error, _} -> []
+            end,
+            V6 = case inet:getaddrs(HostStr, inet6) of
+                {ok, Ips6} -> [{format_ip(Ip), 6} || Ip <- Ips6];
+                {error, _} -> []
+            end,
+            V4 ++ V6
+    end,
+    case Results of
+        [] ->
+            {error, ?H:make_sys_error(<<"ENOTFOUND">>, <<"getaddrinfo">>, HostBin, <<"host not found">>)};
+        [{Addr, Fam} | _] when All =:= false ->
+            {ok, {one, Addr, Fam}};
+        _ ->
+            {ok, {all, Results}}
+    end.
+
+do_dns_resolve(HostBin, <<"A">>) ->
+    HostStr = binary_to_list(HostBin),
+    case inet_res:lookup(HostStr, in, a) of
+        [] ->
+            case inet:getaddrs(HostStr, inet) of
+                {ok, Ips} -> {ok, ?H:list_to_arr([format_ip(Ip) || Ip <- Ips])};
+                {error, _} -> {error, dns_not_found(<<"queryA">>, HostBin)}
+            end;
+        Ips ->
+            {ok, ?H:list_to_arr([format_ip(Ip) || Ip <- Ips])}
+    end;
+do_dns_resolve(HostBin, <<"AAAA">>) ->
+    HostStr = binary_to_list(HostBin),
+    case inet_res:lookup(HostStr, in, aaaa) of
+        [] ->
+            case inet:getaddrs(HostStr, inet6) of
+                {ok, Ips} -> {ok, ?H:list_to_arr([format_ip(Ip) || Ip <- Ips])};
+                {error, _} -> {error, dns_not_found(<<"queryAaaa">>, HostBin)}
+            end;
+        Ips ->
+            {ok, ?H:list_to_arr([format_ip(Ip) || Ip <- Ips])}
+    end;
+do_dns_resolve(HostBin, <<"TXT">>) ->
+    case inet_res:lookup(binary_to_list(HostBin), in, txt) of
+        [] -> {error, dns_not_found(<<"queryTxt">>, HostBin)};
+        Records ->
+            JsRecs = [?H:list_to_arr([unicode:characters_to_binary(S, utf8) || S <- Chunks]) || Chunks <- Records],
+            {ok, ?H:list_to_arr(JsRecs)}
+    end;
+do_dns_resolve(HostBin, <<"MX">>) ->
+    case inet_res:lookup(binary_to_list(HostBin), in, mx) of
+        [] -> {error, dns_not_found(<<"queryMx">>, HostBin)};
+        Records ->
+            JsRecs = [?H:new_obj([
+                {<<"priority">>, Prio},
+                {<<"exchange">>, unicode:characters_to_binary(Exch, utf8)}
+            ]) || {Prio, Exch} <- Records],
+            {ok, ?H:list_to_arr(JsRecs)}
+    end;
+do_dns_resolve(HostBin, <<"CNAME">>) ->
+    case inet_res:lookup(binary_to_list(HostBin), in, cname) of
+        [] -> {error, dns_not_found(<<"queryCname">>, HostBin)};
+        Records ->
+            {ok, ?H:list_to_arr([unicode:characters_to_binary(R, utf8) || R <- Records])}
+    end;
+do_dns_resolve(HostBin, <<"NS">>) ->
+    case inet_res:lookup(binary_to_list(HostBin), in, ns) of
+        [] -> {error, dns_not_found(<<"queryNs">>, HostBin)};
+        Records ->
+            {ok, ?H:list_to_arr([unicode:characters_to_binary(R, utf8) || R <- Records])}
+    end;
+do_dns_resolve(HostBin, <<"PTR">>) ->
+    case inet_res:lookup(binary_to_list(HostBin), in, ptr) of
+        [] -> {error, dns_not_found(<<"queryPtr">>, HostBin)};
+        Records ->
+            {ok, ?H:list_to_arr([unicode:characters_to_binary(R, utf8) || R <- Records])}
+    end;
+do_dns_resolve(HostBin, Other) ->
+    {error, ?H:make_sys_error(<<"ENOTIMP">>, <<"query", Other/binary>>, HostBin, <<"unsupported rrtype">>)}.
+
+do_dns_reverse(IpBin) ->
+    case inet:parse_address(binary_to_list(IpBin)) of
+        {ok, IpTuple} ->
+            case inet:gethostbyaddr(IpTuple) of
+                {ok, {hostent, Name, Aliases, _, _, _}} ->
+                    Names = [unicode:characters_to_binary(N, utf8) || N <- [Name | Aliases]],
+                    {ok, Names};
+                {error, _} ->
+                    {error, dns_not_found(<<"getHostByAddr">>, IpBin)}
+            end;
+        {error, _} ->
+            {error, ?H:make_sys_error(<<"EINVAL">>, <<"getHostByAddr">>, IpBin, <<"invalid IP address">>)}
+    end.
+
+dns_not_found(Syscall, HostBin) ->
+    ?H:make_sys_error(<<"ENOTFOUND">>, Syscall, HostBin, <<"query failed">>).
+
+%%====================================================================
+%% 4. `tls` Module (OTP ssl)
+%%====================================================================
+
+tls_exports() ->
+    _ = application:ensure_all_started(ssl),
+    TlsSockCtor = tls_socket_ctor(),
+    TlsSrvCtor = tls_server_ctor(),
+    ?H:make_module([
+        {<<"TLSSocket">>, TlsSockCtor},
+        {<<"Server">>, TlsSrvCtor},
+        {<<"connect">>, ?H:fn(fun tls_connect/2, <<"connect">>, 4)},
+        {<<"createServer">>, ?H:fn(fun(_This, Args) ->
+            ?H:construct(TlsSrvCtor, Args)
+        end, <<"createServer">>, 2)},
+        {<<"DEFAULT_MIN_VERSION">>, <<"TLSv1.2">>},
+        {<<"DEFAULT_MAX_VERSION">>, <<"TLSv1.3">>},
+        {<<"DEFAULT_ECDH_CURVE">>, <<"auto">>}
+    ]).
+
+tls_socket_ctor() ->
+    case ?H:state_get(ctor_tls_socket) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"TLSSocket">>, fun(This, _Args) ->
+                init_socket_obj(This, ssl),
+                ?H:set(This, <<"encrypted">>, true),
+                ?H:set(This, <<"authorized">>, true),
+                This
+            end, EE),
+            attach_socket_methods(Ctor),
+            ?H:method(Ctor, <<"getProtocol">>, fun(This, _Args) ->
+                St = ?H:obj_state_get(net_socket, This, #{}),
+                case maps:get(sock, St, undefined) of
+                    undefined -> null;
+                    Sock ->
+                        case ssl:connection_information(Sock, [protocol]) of
+                            {ok, [{protocol, 'tlsv1.3'}]} -> <<"TLSv1.3">>;
+                            {ok, [{protocol, 'tlsv1.2'}]} -> <<"TLSv1.2">>;
+                            {ok, [{protocol, P}]} -> atom_to_binary(P, utf8);
+                            _ -> <<"TLSv1.3">>
+                        end
+                end
+            end),
+            ?H:method(Ctor, <<"getPeerCertificate">>, fun(This, _Args) ->
+                St = ?H:obj_state_get(net_socket, This, #{}),
+                case maps:get(sock, St, undefined) of
+                    undefined -> ?H:new_obj([]);
+                    Sock ->
+                        case ssl:peercert(Sock) of
+                            {ok, DerCert} ->
+                                ?H:new_obj([{<<"raw">>, ?H:from_bytes(DerCert)}]);
+                            _ ->
+                                ?H:new_obj([])
+                        end
+                end
+            end),
+            ?H:state_put(ctor_tls_socket, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+tls_connect(_This, Args) ->
+    _ = application:ensure_all_started(ssl),
+    {Port, Host, Opts, Cb} = parse_tls_connect_args(Args),
+    SockObj = ?H:construct(tls_socket_ctor(), []),
+    case ?H:is_callable(Cb) of
+        true -> ?H:call_method(SockObj, <<"once">>, [<<"secureConnect">>, Cb]);
+        false -> ok
+    end,
+    St = ?H:obj_state_get(net_socket, SockObj),
+    HandleId = maps:get(handle_id, St),
+    ?H:event_loop_ref(HandleId),
+    ?H:obj_state_put(net_socket, SockObj, St#{refed => true}),
+    ?H:set(SockObj, <<"readyState">>, <<"opening">>),
+    ?H:set(SockObj, <<"connecting">>, true),
+    HostStr = ?H:to_str(Host),
+    SslOpts = build_tls_client_opts(HostStr, Opts),
+    spawn(fun() ->
+        case ssl:connect(HostStr, Port, SslOpts, 15000) of
+            {ok, SslSock} ->
+                ReaderPid = self(),
+                ?H:post_callback(fun() ->
+                    CurSt = ?H:obj_state_get(net_socket, SockObj),
+                    case maps:get(destroyed, CurSt, false) of
+                        true ->
+                            try ssl:close(SslSock) catch _:_ -> ok end,
+                            ReaderPid ! stop;
+                        false ->
+                            ?H:obj_state_put(net_socket, SockObj, CurSt#{
+                                sock => SslSock,
+                                reader => ReaderPid
+                            }),
+                            update_socket_addresses(SockObj, ssl, SslSock),
+                            ?H:set(SockObj, <<"readyState">>, <<"open">>),
+                            ?H:set(SockObj, <<"connecting">>, false),
+                            flush_pending_writes(SockObj),
+                            ?EV:emit(SockObj, <<"connect">>, []),
+                            ?EV:emit(SockObj, <<"secureConnect">>, []),
+                            ReaderPid ! {start_reading, SockObj}
+                    end
+                end),
+                tcp_reader_wait_start(SslSock, ssl);
+            {error, Reason} ->
+                Err = ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("TLS connect error: ~p", [Reason]))),
+                ?H:post_callback(fun() ->
+                    CurSt = ?H:obj_state_get(net_socket, SockObj),
+                    maybe_unref_socket(SockObj, CurSt),
+                    ?H:set(SockObj, <<"readyState">>, <<"closed">>),
+                    ?H:set(SockObj, <<"connecting">>, false),
+                    ?EV:emit(SockObj, <<"error">>, [Err]),
+                    ?EV:emit(SockObj, <<"close">>, [true])
+                end)
+        end
+    end),
+    SockObj.
+
+tls_server_ctor() ->
+    case ?H:state_get(ctor_tls_server) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"Server">>, fun(This, Args) ->
+                ?EV:init_emitter(This),
+                A0 = ?H:arg(Args, 0),
+                A1 = ?H:arg(Args, 1),
+                {Opts, Listener} = case ?H:is_callable(A0) of
+                    true -> {undefined, A0};
+                    false -> {A0, A1}
+                end,
+                HandleId = {tls_server, erlang:unique_integer([positive])},
+                ?H:obj_state_put(net_server, This, #{
+                    handle_id => HandleId,
+                    is_tls => true,
+                    lsock => undefined,
+                    listening => false,
+                    refed => false,
+                    address => null,
+                    connections => 0,
+                    tls_opts => Opts
+                }),
+                ?H:set(This, <<"listening">>, false),
+                case ?H:is_callable(Listener) of
+                    true -> ?EV:add_listener(This, <<"secureConnection">>, Listener);
+                    false -> ok
+                end,
+                This
+            end, EE),
+            ?H:method(Ctor, <<"listen">>, fun tls_server_listen/2),
+            ?H:method(Ctor, <<"close">>, fun net_server_close/2),
+            ?H:method(Ctor, <<"address">>, fun net_server_address/2),
+            ?H:method(Ctor, <<"ref">>, fun net_server_ref/2),
+            ?H:method(Ctor, <<"unref">>, fun net_server_unref/2),
+            ?H:state_put(ctor_tls_server, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+tls_server_listen(This, Args) ->
+    _ = application:ensure_all_started(ssl),
+    {Port, Host, Backlog, Cb} = parse_listen_args(Args),
+    case ?H:is_callable(Cb) of
+        true -> ?H:call_method(This, <<"once">>, [<<"listening">>, Cb]);
+        false -> ok
+    end,
+    St = ?H:obj_state_get(net_server, This),
+    HandleId = maps:get(handle_id, St),
+    TlsOpts = build_tls_server_opts(maps:get(tls_opts, St, undefined)),
+    BaseOpts = [binary, {packet, raw}, {active, false}, {reuseaddr, true}, {backlog, Backlog}] ++ TlsOpts,
+    ListenOpts = case parse_bind_ip(Host) of
+        undefined -> BaseOpts;
+        {ipv4, Ip} -> [{ip, Ip}, inet | BaseOpts];
+        {ipv6, Ip} -> [{ip, Ip}, inet6 | BaseOpts]
+    end,
+    case ssl:listen(Port, ListenOpts) of
+        {ok, LSock} ->
+            {ok, {BoundIp, BoundPort}} = ssl:sockname(LSock),
+            AddrObj = make_address_obj(BoundIp, BoundPort),
+            spawn(fun() -> tls_accept_loop(LSock, This) end),
+            ?H:event_loop_ref(HandleId),
+            ?H:obj_state_put(net_server, This, St#{
+                lsock => LSock,
+                listening => true,
+                refed => true,
+                address => AddrObj
+            }),
+            ?H:set(This, <<"listening">>, true),
+            ?H:post_callback(fun() -> ?EV:emit(This, <<"listening">>, []) end),
+            This;
+        {error, Reason} ->
+            Err = ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("TLS listen error: ~p", [Reason]))),
+            ?H:post_callback(fun() -> ?EV:emit(This, <<"error">>, [Err]) end),
+            This
+    end.
+
+tls_accept_loop(LSock, ServerObj) ->
+    case ssl:transport_accept(LSock) of
+        {ok, TLSSock} ->
+            spawn(fun() ->
+                case ssl:handshake(TLSSock, 10000) of
+                    {ok, ReadySock} ->
+                        ReaderPid = self(),
+                        ?H:post_callback(fun() ->
+                            SockObj = wrap_accepted_socket(ReadySock, ssl, ReaderPid, ServerObj),
+                            ?EV:emit(ServerObj, <<"secureConnection">>, [SockObj]),
+                            ?EV:emit(ServerObj, <<"connection">>, [SockObj]),
+                            ReaderPid ! {start_reading, SockObj}
+                        end),
+                        tcp_reader_wait_start(ReadySock, ssl);
+                    {error, Reason} ->
+                        try ssl:close(TLSSock) catch _:_ -> ok end,
+                        Err = ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("TLS handshake error: ~p", [Reason]))),
+                        ?H:post_callback(fun() -> ?EV:emit(ServerObj, <<"tlsClientError">>, [Err]) end)
+                end
+            end),
+            tls_accept_loop(LSock, ServerObj);
+        {error, closed} ->
+            ok;
+        {error, _} ->
+            ok
+    end.
+
+build_tls_client_opts(HostStr, Opts) ->
+    RejectUnauth = case ?H:is_nullish(Opts) of
+        true -> true;
+        false -> ?H:to_bool(?H:get(Opts, <<"rejectUnauthorized">>, true))
+    end,
+    ServerName = case ?H:is_nullish(Opts) of
+        true -> HostStr;
+        false ->
+            case ?H:get(Opts, <<"servername">>) of
+                undefined -> HostStr;
+                SN -> ?H:to_str(SN)
+            end
+    end,
+    VerifyOpts = case RejectUnauth of
+        false ->
+            [{verify, verify_none}];
+        true ->
+            CaOpts = try
+                [{cacerts, public_key:cacerts_get()}]
+            catch
+                _:_ -> []
+            end,
+            case CaOpts of
+                [] -> [{verify, verify_none}];
+                _ -> [{verify, verify_peer} | CaOpts]
+            end
+    end,
+    SniOpt = case inet:parse_address(ServerName) of
+        {ok, _} -> [{server_name_indication, disable}];
+        {error, _} -> [{server_name_indication, ServerName}]
+    end,
+    [binary, {packet, raw}, {active, false}] ++ VerifyOpts ++ SniOpt.
+
+build_tls_server_opts(Opts) ->
+    case ?H:is_nullish(Opts) of
+        true -> [];
+        false ->
+            CertOpt = case ?H:get(Opts, <<"cert">>) of
+                undefined -> [];
+                CertVal ->
+                    CertBin = ?H:to_bytes(CertVal),
+                    case [Der || {'Certificate', Der, _} <- public_key:pem_decode(CertBin)] of
+                        [First] -> [{cert, First}];
+                        [First | _] = Chain -> [{cert, First}, {cacerts, Chain}];
+                        [] -> []
+                    end
+            end,
+            KeyOpt = case ?H:get(Opts, <<"key">>) of
+                undefined -> [];
+                KeyVal ->
+                    KeyBin = ?H:to_bytes(KeyVal),
+                    case public_key:pem_decode(KeyBin) of
+                        [{KeyType, Der, _} | _] -> [{key, {KeyType, Der}}];
+                        [] -> []
+                    end
+            end,
+            CertOpt ++ KeyOpt
+    end.
+
+%%====================================================================
+%% Shared Parsing & Formatting Helpers
+%%====================================================================
+
+parse_listen_args(Args) ->
+    A0 = ?H:arg(Args, 0),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    A3 = ?H:arg(Args, 3),
+    case ?H:is_nullish(A0) of
+        true -> {0, undefined, 511, undefined};
+        false ->
+            case ?H:is_callable(A0) of
+                true -> {0, undefined, 511, A0};
+                false when is_integer(A0); is_float(A0) ->
+                    Port = ?H:to_int(A0, 0),
+                    case ?H:is_callable(A1) of
+                        true -> {Port, undefined, 511, A1};
+                        false ->
+                            {Host, Backlog, Cb} = case is_binary(A1) of
+                                true ->
+                                    case ?H:is_callable(A2) of
+                                        true -> {A1, 511, A2};
+                                        false ->
+                                            BL = ?H:to_int(A2, 511),
+                                            {A1, BL, A3}
+                                    end;
+                                false ->
+                                    BL = ?H:to_int(A1, 511),
+                                    C = case ?H:is_callable(A2) of true -> A2; false -> A3 end,
+                                    {undefined, BL, C}
+                            end,
+                            {Port, Host, Backlog, Cb}
+                    end;
+                false ->
+                    %% Options object
+                    Port = ?H:to_int(?H:get(A0, <<"port">>), 0),
+                    Host = case ?H:get(A0, <<"host">>) of
+                        undefined ->
+                            case ?H:get(A0, <<"address">>) of
+                                undefined -> undefined;
+                                Ad -> ?H:to_bin(Ad)
+                            end;
+                        H -> ?H:to_bin(H)
+                    end,
+                    Backlog = ?H:to_int(?H:get(A0, <<"backlog">>), 511),
+                    Cb = case ?H:is_callable(A1) of true -> A1; false -> undefined end,
+                    {Port, Host, Backlog, Cb}
+            end
+    end.
+
+parse_connect_args(Args) ->
+    A0 = ?H:arg(Args, 0),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    case is_integer(A0) orelse is_float(A0) of
+        true ->
+            Port = ?H:to_int(A0, 0),
+            case ?H:is_callable(A1) of
+                true -> {Port, <<"127.0.0.1">>, A1};
+                false ->
+                    Host = case ?H:is_nullish(A1) of true -> <<"127.0.0.1">>; false -> ?H:to_bin(A1) end,
+                    {Port, Host, A2}
+            end;
+        false ->
+            Port = ?H:to_int(?H:get(A0, <<"port">>), 0),
+            Host = case ?H:get(A0, <<"host">>) of
+                undefined -> <<"127.0.0.1">>;
+                H -> ?H:to_bin(H)
+            end,
+            Cb = case ?H:is_callable(A1) of true -> A1; false -> A2 end,
+            {Port, Host, Cb}
+    end.
+
+parse_tls_connect_args(Args) ->
+    A0 = ?H:arg(Args, 0),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    A3 = ?H:arg(Args, 3),
+    case is_integer(A0) orelse is_float(A0) of
+        true ->
+            Port = ?H:to_int(A0, 443),
+            case is_binary(A1) of
+                true ->
+                    case ?H:is_callable(A2) of
+                        true -> {Port, A1, undefined, A2};
+                        false -> {Port, A1, A2, A3}
+                    end;
+                false ->
+                    case ?H:is_callable(A1) of
+                        true -> {Port, <<"localhost">>, undefined, A1};
+                        false -> {Port, <<"localhost">>, A1, A2}
+                    end
+            end;
+        false ->
+            Port = ?H:to_int(?H:get(A0, <<"port">>), 443),
+            Host = ?H:to_bin(?H:get(A0, <<"host">>, <<"localhost">>)),
+            Cb = case ?H:is_callable(A1) of true -> A1; false -> A2 end,
+            {Port, Host, A0, Cb}
+    end.
+
+parse_end_args(Args) ->
+    A0 = ?H:arg(Args, 0),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    case ?H:is_nullish(A0) of
+        true -> {undefined, <<"utf8">>, undefined};
+        false ->
+            case ?H:is_callable(A0) of
+                true -> {undefined, <<"utf8">>, A0};
+                false ->
+                    case ?H:is_callable(A1) of
+                        true -> {A0, <<"utf8">>, A1};
+                        false ->
+                            Enc = case ?H:is_nullish(A1) of true -> <<"utf8">>; false -> ?H:to_bin(A1) end,
+                            {A0, Enc, A2}
+                    end
+            end
+    end.
+
+parse_bind_ip(undefined) -> undefined;
+parse_bind_ip(<<>>) -> undefined;
+parse_bind_ip(<<"localhost">>) -> {ipv4, {127, 0, 0, 1}};
+parse_bind_ip(<<"0.0.0.0">>) -> {ipv4, {0, 0, 0, 0}};
+parse_bind_ip(<<"::">>) -> {ipv6, {0, 0, 0, 0, 0, 0, 0, 0}};
+parse_bind_ip(HostBin) when is_binary(HostBin) ->
+    Str = binary_to_list(HostBin),
+    case inet:parse_ipv4strict_address(Str) of
+        {ok, Ip4} -> {ipv4, Ip4};
+        {error, _} ->
+            case inet:parse_ipv6strict_address(Str) of
+                {ok, Ip6} -> {ipv6, Ip6};
+                {error, _} ->
+                    case inet:getaddr(Str, inet) of
+                        {ok, Ip4} -> {ipv4, Ip4};
+                        _ -> undefined
+                    end
+            end
+    end.
+
+make_address_obj(Ip, Port) ->
+    ?H:new_obj([
+        {<<"port">>, Port},
+        {<<"family">>, ip_family(Ip)},
+        {<<"address">>, format_ip(Ip)}
+    ]).
+
+format_ip(Ip) ->
+    unicode:characters_to_binary(inet:ntoa(Ip), utf8).
+
+ip_family(Ip) when tuple_size(Ip) =:= 4 -> <<"IPv4">>;
+ip_family(Ip) when tuple_size(Ip) =:= 8 -> <<"IPv6">>;
+ip_family(_) -> <<"IPv4">>.

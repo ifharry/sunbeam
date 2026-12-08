@@ -1,0 +1,2192 @@
+%%%-------------------------------------------------------------------
+%%% @doc Node.js `http`, `https`, `http2`, and global Web Fetch API
+%%% (`Headers`, `Request`, `Response`, `FormData`, `fetch`) backed by
+%%% real Erlang/OTP `gen_tcp` and `ssl`.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(tsbeam_node_http).
+
+-export([
+    http_exports/0,
+    https_exports/0,
+    http2_exports/0,
+    headers_ctor/0,
+    request_ctor/0,
+    response_ctor/0,
+    form_data_ctor/0,
+    fetch_fn/0
+]).
+
+-define(H, tsbeam_node_helpers).
+-define(EV, tsbeam_node_events).
+-define(MAX_REDIRECTS, 20).
+
+%%====================================================================
+%% 1. Module Exports (`http`, `https`, `http2`)
+%%====================================================================
+
+http_exports() ->
+    ServerCtor = http_server_ctor(false),
+    InMsgCtor = incoming_message_ctor(),
+    SrvResCtor = server_response_ctor(),
+    CliReqCtor = client_request_ctor(),
+    AgentCtor = agent_ctor(),
+    GlobalAgent = ?H:construct(AgentCtor, []),
+    ?H:make_module([
+        {<<"Server">>, ServerCtor},
+        {<<"IncomingMessage">>, InMsgCtor},
+        {<<"ServerResponse">>, SrvResCtor},
+        {<<"ClientRequest">>, CliReqCtor},
+        {<<"Agent">>, AgentCtor},
+        {<<"globalAgent">>, GlobalAgent},
+        {<<"STATUS_CODES">>, status_codes_obj()},
+        {<<"METHODS">>, methods_arr()},
+        {<<"createServer">>, ?H:fn(fun(_This, Args) ->
+            ?H:construct(ServerCtor, Args)
+        end, <<"createServer">>, 2)},
+        {<<"request">>, ?H:fn(fun(_This, Args) ->
+            do_http_request(false, Args)
+        end, <<"request">>, 3)},
+        {<<"get">>, ?H:fn(fun(_This, Args) ->
+            Req = do_http_request(false, Args),
+            ?H:call_method(Req, <<"end">>, []),
+            Req
+        end, <<"get">>, 3)},
+        {<<"maxHeaderSize">>, 16384}
+    ]).
+
+https_exports() ->
+    _ = application:ensure_all_started(ssl),
+    ServerCtor = http_server_ctor(true),
+    AgentCtor = agent_ctor(),
+    GlobalAgent = ?H:construct(AgentCtor, []),
+    ?H:make_module([
+        {<<"Server">>, ServerCtor},
+        {<<"Agent">>, AgentCtor},
+        {<<"globalAgent">>, GlobalAgent},
+        {<<"createServer">>, ?H:fn(fun(_This, Args) ->
+            ?H:construct(ServerCtor, Args)
+        end, <<"createServer">>, 2)},
+        {<<"request">>, ?H:fn(fun(_This, Args) ->
+            do_http_request(true, Args)
+        end, <<"request">>, 3)},
+        {<<"get">>, ?H:fn(fun(_This, Args) ->
+            Req = do_http_request(true, Args),
+            ?H:call_method(Req, <<"end">>, []),
+            Req
+        end, <<"get">>, 3)}
+    ]).
+
+http2_exports() ->
+    Consts = ?H:new_obj([
+        {<<"HTTP2_HEADER_STATUS">>, <<":status">>},
+        {<<"HTTP2_HEADER_METHOD">>, <<":method">>},
+        {<<"HTTP2_HEADER_AUTHORITY">>, <<":authority">>},
+        {<<"HTTP2_HEADER_SCHEME">>, <<":scheme">>},
+        {<<"HTTP2_HEADER_PATH">>, <<":path">>},
+        {<<"HTTP2_HEADER_CONTENT_TYPE">>, <<"content-type">>},
+        {<<"HTTP2_HEADER_CONTENT_LENGTH">>, <<"content-length">>},
+        {<<"HTTP_STATUS_OK">>, 200},
+        {<<"HTTP_STATUS_CREATED">>, 201},
+        {<<"HTTP_STATUS_NO_CONTENT">>, 204},
+        {<<"HTTP_STATUS_BAD_REQUEST">>, 400},
+        {<<"HTTP_STATUS_NOT_FOUND">>, 404},
+        {<<"HTTP_STATUS_INTERNAL_SERVER_ERROR">>, 500},
+        {<<"NGHTTP2_NO_ERROR">>, 0},
+        {<<"NGHTTP2_PROTOCOL_ERROR">>, 1},
+        {<<"NGHTTP2_INTERNAL_ERROR">>, 2},
+        {<<"NGHTTP2_CANCEL">>, 8}
+    ]),
+    ?H:make_module([
+        {<<"constants">>, Consts},
+        {<<"createServer">>, ?H:fn(fun(_This, Args) ->
+            ?H:construct(http_server_ctor(false), Args)
+        end, <<"createServer">>, 2)},
+        {<<"createSecureServer">>, ?H:fn(fun(_This, Args) ->
+            ?H:construct(http_server_ctor(true), Args)
+        end, <<"createSecureServer">>, 2)},
+        {<<"connect">>, ?H:fn(fun(_This, Args) ->
+            Authority = ?H:to_bin(?H:arg(Args, 0, <<"http://localhost">>)),
+            Sess = ?H:new_obj([{<<"destroyed">>, false}, {<<"closed">>, false}]),
+            ?EV:attach_emitter_methods(Sess),
+            ?H:set(Sess, <<"request">>, ?H:fn(fun(_S, RArgs) ->
+                Hdrs = ?H:arg(RArgs, 0),
+                Path = case ?H:is_nullish(Hdrs) of
+                    true -> <<"/">>;
+                    false -> ?H:to_bin(?H:get(Hdrs, <<":path">>, <<"/">>))
+                end,
+                Method = case ?H:is_nullish(Hdrs) of
+                    true -> <<"GET">>;
+                    false -> ?H:to_bin(?H:get(Hdrs, <<":method">>, <<"GET">>))
+                end,
+                Url = <<Authority/binary, Path/binary>>,
+                Opts = ?H:new_obj([{<<"method">>, Method}]),
+                do_http_request(false, [Url, Opts])
+            end, <<"request">>, 2)),
+            ?H:set(Sess, <<"close">>, ?H:fn(fun(S, CArgs) ->
+                ?H:set(S, <<"closed">>, true),
+                Cb = ?H:arg(CArgs, 0),
+                case ?H:is_callable(Cb) of
+                    true -> ?H:next_tick(fun() -> ?H:call(Cb, S, []) end);
+                    false -> ok
+                end,
+                ?EV:emit(S, <<"close">>, []),
+                undefined
+            end, <<"close">>, 1)),
+            ?H:set(Sess, <<"destroy">>, ?H:fn(fun(S, _) ->
+                ?H:set(S, <<"destroyed">>, true),
+                ?H:set(S, <<"closed">>, true),
+                ?EV:emit(S, <<"close">>, []),
+                undefined
+            end, <<"destroy">>, 1)),
+            ?H:next_tick(fun() -> ?EV:emit(Sess, <<"connect">>, [Sess]) end),
+            Sess
+        end, <<"connect">>, 3)},
+        {<<"getDefaultSettings">>, ?H:fn(fun(_, _) ->
+            ?H:new_obj([
+                {<<"headerTableSize">>, 4096},
+                {<<"enablePush">>, true},
+                {<<"initialWindowSize">>, 65535},
+                {<<"maxFrameSize">>, 16384},
+                {<<"maxConcurrentStreams">>, 100}
+            ])
+        end, <<"getDefaultSettings">>, 0)}
+    ]).
+
+agent_ctor() ->
+    case ?H:state_get(ctor_http_agent) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Agent">>, fun(This, Args) ->
+                Opts = ?H:arg(Args, 0),
+                KeepAlive = case ?H:is_nullish(Opts) of
+                    true -> false;
+                    false -> ?H:to_bool(?H:get(Opts, <<"keepAlive">>, false))
+                end,
+                MaxSockets = case ?H:is_nullish(Opts) of
+                    true -> 256;
+                    false -> ?H:to_int(?H:get(Opts, <<"maxSockets">>), 256)
+                end,
+                ?H:set(This, <<"keepAlive">>, KeepAlive),
+                ?H:set(This, <<"maxSockets">>, MaxSockets),
+                ?H:set(This, <<"sockets">>, ?H:new_obj([])),
+                ?H:set(This, <<"freeSockets">>, ?H:new_obj([])),
+                ?H:set(This, <<"requests">>, ?H:new_obj([])),
+                This
+            end, undefined),
+            ?H:method(Ctor, <<"destroy">>, fun(_This, _Args) -> undefined end),
+            ?H:state_put(ctor_http_agent, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+%%====================================================================
+%% 2. HTTP / HTTPS Server
+%%====================================================================
+
+http_server_ctor(IsTls) ->
+    Key = case IsTls of true -> ctor_https_server; false -> ctor_http_server end,
+    case ?H:state_get(Key) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"Server">>, fun(This, Args) ->
+                ?EV:init_emitter(This),
+                A0 = ?H:arg(Args, 0),
+                A1 = ?H:arg(Args, 1),
+                {Opts, ReqListener} = case ?H:is_callable(A0) of
+                    true -> {undefined, A0};
+                    false ->
+                        L = case ?H:is_callable(A1) of true -> A1; false -> undefined end,
+                        {A0, L}
+                end,
+                HandleId = {http_server, erlang:unique_integer([positive])},
+                ?H:obj_state_put(http_server, This, #{
+                    handle_id => HandleId,
+                    is_tls => IsTls,
+                    tls_opts => Opts,
+                    lsock => undefined,
+                    listening => false,
+                    refed => false,
+                    address => null
+                }),
+                ?H:set(This, <<"listening">>, false),
+                ?H:set(This, <<"timeout">>, 0),
+                ?H:set(This, <<"keepAliveTimeout">>, 5000),
+                case ReqListener of
+                    undefined -> ok;
+                    Fn -> ?EV:add_listener(This, <<"request">>, Fn)
+                end,
+                This
+            end, EE),
+            ?H:method(Ctor, <<"listen">>, fun http_server_listen/2),
+            ?H:method(Ctor, <<"close">>, fun http_server_close/2),
+            ?H:method(Ctor, <<"closeAllConnections">>, fun(_This, _Args) -> undefined end),
+            ?H:method(Ctor, <<"address">>, fun(This, _Args) ->
+                St = ?H:obj_state_get(http_server, This, #{}),
+                maps:get(address, St, null)
+            end),
+            ?H:method(Ctor, <<"ref">>, fun(This, _Args) ->
+                St = ?H:obj_state_get(http_server, This, #{}),
+                case {maps:get(listening, St, false), maps:get(refed, St, false)} of
+                    {true, false} ->
+                        ?H:event_loop_ref(maps:get(handle_id, St)),
+                        ?H:obj_state_put(http_server, This, St#{refed => true});
+                    _ -> ok
+                end,
+                This
+            end),
+            ?H:method(Ctor, <<"unref">>, fun(This, _Args) ->
+                St = ?H:obj_state_get(http_server, This, #{}),
+                case maps:get(refed, St, false) of
+                    true ->
+                        ?H:event_loop_unref(maps:get(handle_id, St)),
+                        ?H:obj_state_put(http_server, This, St#{refed => false});
+                    false -> ok
+                end,
+                This
+            end),
+            ?H:method(Ctor, <<"setTimeout">>, fun(This, Args) ->
+                Ms = ?H:to_int(?H:arg(Args, 0), 0),
+                Cb = ?H:arg(Args, 1),
+                ?H:set(This, <<"timeout">>, Ms),
+                case ?H:is_callable(Cb) of
+                    true -> ?EV:add_listener(This, <<"timeout">>, Cb);
+                    false -> ok
+                end,
+                This
+            end),
+            ?H:state_put(Key, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+http_server_listen(This, Args) ->
+    {Port, Host, Backlog, Cb} = parse_listen_args(Args),
+    case ?H:is_callable(Cb) of
+        true -> ?H:call_method(This, <<"once">>, [<<"listening">>, Cb]);
+        false -> ok
+    end,
+    St = ?H:obj_state_get(http_server, This),
+    IsTls = maps:get(is_tls, St, false),
+    HandleId = maps:get(handle_id, St),
+    BaseOpts = [binary, {packet, raw}, {active, false}, {reuseaddr, true}, {exit_on_close, false}, {backlog, Backlog}],
+    IpOpts = case parse_bind_ip(Host) of
+        undefined -> BaseOpts;
+        {ipv4, Ip} -> [{ip, Ip}, inet | BaseOpts];
+        {ipv6, Ip} -> [{ip, Ip}, inet6 | BaseOpts]
+    end,
+    ListenRes = case IsTls of
+        false ->
+            gen_tcp:listen(Port, IpOpts);
+        true ->
+            _ = application:ensure_all_started(ssl),
+            TlsOpts = build_tls_server_opts(maps:get(tls_opts, St, undefined)),
+            ssl:listen(Port, IpOpts ++ TlsOpts)
+    end,
+    case ListenRes of
+        {ok, LSock} ->
+            {ok, {BoundIp, BoundPort}} = case IsTls of
+                false -> inet:sockname(LSock);
+                true -> ssl:sockname(LSock)
+            end,
+            AddrObj = make_address_obj(BoundIp, BoundPort),
+            spawn(fun() -> http_accept_loop(LSock, This, IsTls) end),
+            ?H:event_loop_ref(HandleId),
+            ?H:obj_state_put(http_server, This, St#{
+                lsock => LSock,
+                listening => true,
+                refed => true,
+                address => AddrObj
+            }),
+            ?H:set(This, <<"listening">>, true),
+            ?H:post_callback(fun() -> ?EV:emit(This, <<"listening">>, []) end),
+            This;
+        {error, Reason} ->
+            Err = ?H:make_sys_error(?H:posix_code(Reason), <<"listen">>, undefined, ?H:posix_message(Reason)),
+            ?H:post_callback(fun() -> ?EV:emit(This, <<"error">>, [Err]) end),
+            This
+    end.
+
+http_server_close(This, Args) ->
+    Cb = ?H:arg(Args, 0),
+    case ?H:is_callable(Cb) of
+        true -> ?H:call_method(This, <<"once">>, [<<"close">>, Cb]);
+        false -> ok
+    end,
+    St = ?H:obj_state_get(http_server, This, #{}),
+    IsTls = maps:get(is_tls, St, false),
+    case maps:get(lsock, St, undefined) of
+        undefined -> ok;
+        LSock ->
+            try
+                case IsTls of
+                    false -> gen_tcp:close(LSock);
+                    true -> ssl:close(LSock)
+                end
+            catch _:_ -> ok
+            end
+    end,
+    case maps:get(refed, St, false) of
+        true -> ?H:event_loop_unref(maps:get(handle_id, St));
+        false -> ok
+    end,
+    ?H:obj_state_put(http_server, This, St#{
+        lsock => undefined,
+        listening => false,
+        refed => false,
+        address => null
+    }),
+    ?H:set(This, <<"listening">>, false),
+    ?H:post_callback(fun() -> ?EV:emit(This, <<"close">>, []) end),
+    This.
+
+http_accept_loop(LSock, ServerObj, false) ->
+    case gen_tcp:accept(LSock) of
+        {ok, CSock} ->
+            Worker = spawn(fun() ->
+                receive go -> handle_http_conn(CSock, gen_tcp, ServerObj) end
+            end),
+            case gen_tcp:controlling_process(CSock, Worker) of
+                ok -> Worker ! go;
+                {error, _} -> try gen_tcp:close(CSock) catch _:_ -> ok end
+            end,
+            http_accept_loop(LSock, ServerObj, false);
+        {error, _} ->
+            ok
+    end;
+http_accept_loop(LSock, ServerObj, true) ->
+    case ssl:transport_accept(LSock) of
+        {ok, CSock} ->
+            Worker = spawn(fun() ->
+                receive
+                    go ->
+                        case ssl:handshake(CSock, 10000) of
+                            {ok, ReadySock} ->
+                                handle_http_conn(ReadySock, ssl, ServerObj);
+                            {error, _} ->
+                                try ssl:close(CSock) catch _:_ -> ok end
+                        end
+                end
+            end),
+            case ssl:controlling_process(CSock, Worker) of
+                ok -> Worker ! go;
+                {error, _} -> try ssl:close(CSock) catch _:_ -> ok end
+            end,
+            http_accept_loop(LSock, ServerObj, true);
+        {error, _} ->
+            ok
+    end.
+
+handle_http_conn(Sock, Transport, ServerObj) ->
+    case read_http_request(Sock, Transport) of
+        {ok, #{method := Method, url := Url, version := Ver, headers := HdrPairs, body := BodyBin}} ->
+            ConnPid = self(),
+            ?H:post_callback(fun() ->
+                ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport),
+                ResObj = make_server_response(Sock, Transport, ConnPid),
+                ?EV:emit(ServerObj, <<"request">>, [ReqObj, ResObj]),
+                deliver_incoming_body(ReqObj, BodyBin)
+            end),
+            receive
+                {send_and_close, RawResp} ->
+                    try
+                        _ = Transport:send(Sock, RawResp),
+                        Transport:close(Sock)
+                    catch _:_ -> ok
+                    end;
+                close_conn ->
+                    try Transport:close(Sock) catch _:_ -> ok end
+            after 120000 ->
+                try Transport:close(Sock) catch _:_ -> ok end
+            end;
+        {error, _} ->
+            try Transport:close(Sock) catch _:_ -> ok end
+    end.
+
+%%====================================================================
+%% 3. IncomingMessage & ServerResponse
+%%====================================================================
+
+incoming_message_ctor() ->
+    case ?H:state_get(ctor_incoming_message) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"IncomingMessage">>, fun(This, _Args) ->
+                ?EV:init_emitter(This),
+                ?H:set(This, <<"httpVersion">>, <<"1.1">>),
+                ?H:set(This, <<"httpVersionMajor">>, 1),
+                ?H:set(This, <<"httpVersionMinor">>, 1),
+                ?H:set(This, <<"complete">>, false),
+                ?H:set(This, <<"headers">>, ?H:new_obj([])),
+                ?H:set(This, <<"rawHeaders">>, ?H:list_to_arr([])),
+                ?H:set(This, <<"url">>, <<>>),
+                ?H:set(This, <<"method">>, null),
+                ?H:set(This, <<"statusCode">>, null),
+                ?H:set(This, <<"statusMessage">>, null),
+                This
+            end, EE),
+            ?H:method(Ctor, <<"setEncoding">>, fun(This, Args) ->
+                Enc = ?H:arg(Args, 0),
+                EncVal = case ?H:is_nullish(Enc) of true -> undefined; false -> ?H:to_bin(Enc) end,
+                ?H:obj_state_put(im_encoding, This, EncVal),
+                This
+            end),
+            ?H:method(Ctor, <<"destroy">>, fun(This, _Args) ->
+                ?EV:emit(This, <<"close">>, []),
+                This
+            end),
+            ?H:method(Ctor, <<"resume">>, fun(This, _Args) -> This end),
+            ?H:method(Ctor, <<"pause">>, fun(This, _Args) -> This end),
+            ?H:method(Ctor, <<"pipe">>, fun(This, Args) ->
+                Dest = ?H:arg(Args, 0),
+                ?EV:add_listener(This, <<"data">>, ?H:fn(fun(_, A) ->
+                    ?H:call_method(Dest, <<"write">>, [?H:arg(A, 0)]),
+                    undefined
+                end, <<"imPipeData">>, 1)),
+                ?EV:add_listener(This, <<"end">>, ?H:fn(fun(_, _) ->
+                    ?H:call_method(Dest, <<"end">>, []),
+                    undefined
+                end, <<"imPipeEnd">>, 0)),
+                Dest
+            end),
+            ?H:state_put(ctor_incoming_message, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport) ->
+    Req = ?H:construct(incoming_message_ctor(), []),
+    ?H:set(Req, <<"method">>, Method),
+    ?H:set(Req, <<"url">>, Url),
+    ?H:set(Req, <<"httpVersion">>, Ver),
+    {HdrObj, RawArr} = build_node_headers(HdrPairs),
+    ?H:set(Req, <<"headers">>, HdrObj),
+    ?H:set(Req, <<"rawHeaders">>, RawArr),
+    PeerRes = try
+        case Transport of
+            gen_tcp -> inet:peername(Sock);
+            ssl -> ssl:peername(Sock)
+        end
+    catch _:_ -> error
+    end,
+    SockInfo = case PeerRes of
+        {ok, {PeerIp, PeerPort}} ->
+            ?H:new_obj([
+                {<<"remoteAddress">>, format_ip(PeerIp)},
+                {<<"remotePort">>, PeerPort}
+            ]);
+        _ ->
+            ?H:new_obj([])
+    end,
+    ?H:set(Req, <<"socket">>, SockInfo),
+    Req.
+
+make_incoming_message_res(StatusCode, StatusMsg, Ver, HdrPairs) ->
+    Res = ?H:construct(incoming_message_ctor(), []),
+    ?H:set(Res, <<"statusCode">>, StatusCode),
+    ?H:set(Res, <<"statusMessage">>, StatusMsg),
+    ?H:set(Res, <<"httpVersion">>, Ver),
+    {HdrObj, RawArr} = build_node_headers(HdrPairs),
+    ?H:set(Res, <<"headers">>, HdrObj),
+    ?H:set(Res, <<"rawHeaders">>, RawArr),
+    Res.
+
+deliver_incoming_body(MsgObj, BodyBin) ->
+    ?H:next_tick(fun() ->
+        case byte_size(BodyBin) > 0 of
+            true ->
+                Payload = case ?H:obj_state_get(im_encoding, MsgObj) of
+                    undefined -> ?H:from_bytes(BodyBin);
+                    Enc -> ?H:decode_bytes(BodyBin, Enc)
+                end,
+                ?EV:emit(MsgObj, <<"data">>, [Payload]);
+            false ->
+                ok
+        end,
+        ?H:set(MsgObj, <<"complete">>, true),
+        ?EV:emit(MsgObj, <<"end">>, []),
+        ?EV:emit(MsgObj, <<"close">>, [])
+    end).
+
+server_response_ctor() ->
+    case ?H:state_get(ctor_server_response) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"ServerResponse">>, fun(This, _Args) ->
+                ?EV:init_emitter(This),
+                ?H:set(This, <<"statusCode">>, 200),
+                ?H:set(This, <<"statusMessage">>, <<"OK">>),
+                ?H:set(This, <<"headersSent">>, false),
+                ?H:set(This, <<"writableEnded">>, false),
+                ?H:set(This, <<"finished">>, false),
+                ?H:obj_state_put(server_res, This, #{
+                    sock => undefined,
+                    transport => gen_tcp,
+                    conn_pid => undefined,
+                    headers => #{},
+                    chunks => [],
+                    ended => false
+                }),
+                This
+            end, EE),
+            ?H:method(Ctor, <<"setHeader">>, fun(This, Args) ->
+                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                Val = ?H:arg(Args, 1),
+                Lower = string:lowercase(Name),
+                St = ?H:obj_state_get(server_res, This),
+                Hdrs = maps:get(headers, St),
+                ?H:obj_state_put(server_res, This, St#{headers => Hdrs#{Lower => {Name, Val}}}),
+                This
+            end),
+            ?H:method(Ctor, <<"getHeader">>, fun(This, Args) ->
+                Lower = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                St = ?H:obj_state_get(server_res, This),
+                case maps:find(Lower, maps:get(headers, St)) of
+                    {ok, {_, Val}} -> Val;
+                    error -> undefined
+                end
+            end),
+            ?H:method(Ctor, <<"getHeaders">>, fun(This, _Args) ->
+                St = ?H:obj_state_get(server_res, This),
+                Pairs = [{K, V} || {K, {_, V}} <- maps:to_list(maps:get(headers, St))],
+                ?H:new_obj(Pairs)
+            end),
+            ?H:method(Ctor, <<"getHeaderNames">>, fun(This, _Args) ->
+                St = ?H:obj_state_get(server_res, This),
+                ?H:list_to_arr(maps:keys(maps:get(headers, St)))
+            end),
+            ?H:method(Ctor, <<"hasHeader">>, fun(This, Args) ->
+                Lower = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                St = ?H:obj_state_get(server_res, This),
+                maps:is_key(Lower, maps:get(headers, St))
+            end),
+            ?H:method(Ctor, <<"removeHeader">>, fun(This, Args) ->
+                Lower = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                St = ?H:obj_state_get(server_res, This),
+                Hdrs = maps:remove(Lower, maps:get(headers, St)),
+                ?H:obj_state_put(server_res, This, St#{headers => Hdrs}),
+                undefined
+            end),
+            ?H:method(Ctor, <<"writeHead">>, fun(This, Args) ->
+                Status = ?H:to_int(?H:arg(Args, 0), 200),
+                A1 = ?H:arg(Args, 1),
+                A2 = ?H:arg(Args, 2),
+                {StatusMsg, HdrsArg} = case is_binary(A1) of
+                    true -> {A1, A2};
+                    false -> {status_text_for(Status), A1}
+                end,
+                ?H:set(This, <<"statusCode">>, Status),
+                ?H:set(This, <<"statusMessage">>, StatusMsg),
+                case ?H:is_nullish(HdrsArg) of
+                    true -> ok;
+                    false ->
+                        St = ?H:obj_state_get(server_res, This),
+                        Hdrs0 = maps:get(headers, St),
+                        Hdrs1 = lists:foldl(fun({K, V}, Acc) ->
+                            Acc#{string:lowercase(K) => {K, V}}
+                        end, Hdrs0, ?H:obj_pairs(HdrsArg)),
+                        ?H:obj_state_put(server_res, This, St#{headers => Hdrs1})
+                end,
+                This
+            end),
+            ?H:method(Ctor, <<"write">>, fun(This, Args) ->
+                {ChunkBin, Cb} = parse_write_args(Args),
+                St = ?H:obj_state_get(server_res, This),
+                case maps:get(ended, St, false) of
+                    true -> false;
+                    false ->
+                        ?H:obj_state_put(server_res, This, St#{chunks => [ChunkBin | maps:get(chunks, St)]}),
+                        ?H:set(This, <<"headersSent">>, true),
+                        case ?H:is_callable(Cb) of
+                            true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                            false -> ok
+                        end,
+                        true
+                end
+            end),
+            ?H:method(Ctor, <<"end">>, fun(This, Args) ->
+                {DataOpt, Enc, Cb} = parse_end_args(Args),
+                St0 = ?H:obj_state_get(server_res, This),
+                case maps:get(ended, St0, false) of
+                    true ->
+                        This;
+                    false ->
+                        Chunks0 = maps:get(chunks, St0),
+                        Chunks1 = case DataOpt of
+                            undefined -> Chunks0;
+                            D ->
+                                B = case is_binary(D) of
+                                    true -> ?H:encode_bytes(D, Enc);
+                                    false -> ?H:to_bytes(D, Enc)
+                                end,
+                                [B | Chunks0]
+                        end,
+                        BodyBin = iolist_to_binary(lists:reverse(Chunks1)),
+                        StatusCode = ?H:to_int(?H:get(This, <<"statusCode">>), 200),
+                        StatusMsg0 = ?H:get(This, <<"statusMessage">>),
+                        StatusMsg = case is_binary(StatusMsg0) andalso byte_size(StatusMsg0) > 0 of
+                            true -> StatusMsg0;
+                            false -> status_text_for(StatusCode)
+                        end,
+                        HdrsMap = maps:get(headers, St0),
+                        RawResp = encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin),
+                        ConnPid = maps:get(conn_pid, St0, undefined),
+                        case ConnPid of
+                            Pid when is_pid(Pid) ->
+                                Pid ! {send_and_close, RawResp};
+                            _ ->
+                                Sock = maps:get(sock, St0),
+                                Transport = maps:get(transport, St0),
+                                case Sock of
+                                    undefined -> ok;
+                                    _ ->
+                                        try
+                                            _ = Transport:send(Sock, RawResp),
+                                            Transport:close(Sock)
+                                        catch _:_ -> ok
+                                        end
+                                end
+                        end,
+                        ?H:obj_state_put(server_res, This, St0#{ended => true, chunks => []}),
+                        ?H:set(This, <<"headersSent">>, true),
+                        ?H:set(This, <<"writableEnded">>, true),
+                        ?H:set(This, <<"finished">>, true),
+                        ?H:next_tick(fun() ->
+                            case ?H:is_callable(Cb) of
+                                true -> ?H:call(Cb, This, []);
+                                false -> ok
+                            end,
+                            ?EV:emit(This, <<"finish">>, []),
+                            ?EV:emit(This, <<"close">>, [])
+                        end),
+                        This
+                end
+            end),
+            ?H:method(Ctor, <<"flushHeaders">>, fun(This, _Args) ->
+                ?H:set(This, <<"headersSent">>, true),
+                undefined
+            end),
+            ?H:state_put(ctor_server_response, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+make_server_response(Sock, Transport, ConnPid) ->
+    Res = ?H:construct(server_response_ctor(), []),
+    St = ?H:obj_state_get(server_res, Res),
+    ?H:obj_state_put(server_res, Res, St#{sock => Sock, transport => Transport, conn_pid => ConnPid}),
+    Res.
+
+encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin) ->
+    StatusLine = [<<"HTTP/1.1 ">>, integer_to_binary(StatusCode), <<" ">>, StatusMsg, <<"\r\n">>],
+    HdrLines0 = lists:flatmap(fun({_Lower, {OrigName, Val}}) ->
+        format_header_lines(OrigName, Val)
+    end, maps:to_list(HdrsMap)),
+    CLHeader = case maps:is_key(<<"content-length">>, HdrsMap) orelse maps:is_key(<<"transfer-encoding">>, HdrsMap) of
+        true -> [];
+        false -> [[<<"Content-Length: ">>, integer_to_binary(byte_size(BodyBin)), <<"\r\n">>]]
+    end,
+    ConnHeader = case maps:is_key(<<"connection">>, HdrsMap) of
+        true -> [];
+        false -> [<<"Connection: close\r\n">>]
+    end,
+    iolist_to_binary([StatusLine, HdrLines0, CLHeader, ConnHeader, <<"\r\n">>, BodyBin]).
+
+format_header_lines(Name, {ts_arr, _} = Arr) ->
+    [[Name, <<": ">>, ?H:to_bin(V), <<"\r\n">>] || V <- ?H:arr_to_list(Arr)];
+format_header_lines(Name, Val) ->
+    [[Name, <<": ">>, ?H:to_bin(Val), <<"\r\n">>]].
+
+%%====================================================================
+%% 4. HTTP / HTTPS Client (`ClientRequest`, `http.request`, `http.get`)
+%%====================================================================
+
+client_request_ctor() ->
+    case ?H:state_get(ctor_client_request) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"ClientRequest">>, fun(This, _Args) ->
+                ?EV:init_emitter(This),
+                ?H:set(This, <<"writableEnded">>, false),
+                ?H:set(This, <<"aborted">>, false),
+                ?H:set(This, <<"destroyed">>, false),
+                This
+            end, EE),
+            ?H:method(Ctor, <<"setHeader">>, fun(This, Args) ->
+                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                Val = ?H:arg(Args, 1),
+                St = ?H:obj_state_get(client_req, This),
+                Hdrs = maps:get(headers, St),
+                ?H:obj_state_put(client_req, This, St#{headers => Hdrs#{string:lowercase(Name) => {Name, Val}}}),
+                This
+            end),
+            ?H:method(Ctor, <<"getHeader">>, fun(This, Args) ->
+                Lower = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                St = ?H:obj_state_get(client_req, This),
+                case maps:find(Lower, maps:get(headers, St)) of
+                    {ok, {_, V}} -> V;
+                    error -> undefined
+                end
+            end),
+            ?H:method(Ctor, <<"removeHeader">>, fun(This, Args) ->
+                Lower = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                St = ?H:obj_state_get(client_req, This),
+                ?H:obj_state_put(client_req, This, St#{headers => maps:remove(Lower, maps:get(headers, St))}),
+                undefined
+            end),
+            ?H:method(Ctor, <<"write">>, fun(This, Args) ->
+                {ChunkBin, Cb} = parse_write_args(Args),
+                St = ?H:obj_state_get(client_req, This),
+                ?H:obj_state_put(client_req, This, St#{chunks => [ChunkBin | maps:get(chunks, St)]}),
+                case ?H:is_callable(Cb) of
+                    true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                    false -> ok
+                end,
+                true
+            end),
+            ?H:method(Ctor, <<"end">>, fun(This, Args) ->
+                {DataOpt, Enc, Cb} = parse_end_args(Args),
+                St0 = ?H:obj_state_get(client_req, This),
+                case maps:get(sent, St0, false) of
+                    true ->
+                        This;
+                    false ->
+                        Chunks0 = maps:get(chunks, St0),
+                        Chunks1 = case DataOpt of
+                            undefined -> Chunks0;
+                            D ->
+                                B = case is_binary(D) of
+                                    true -> ?H:encode_bytes(D, Enc);
+                                    false -> ?H:to_bytes(D, Enc)
+                                end,
+                                [B | Chunks0]
+                        end,
+                        BodyBin = iolist_to_binary(lists:reverse(Chunks1)),
+                        ?H:obj_state_put(client_req, This, St0#{sent => true, chunks => []}),
+                        ?H:set(This, <<"writableEnded">>, true),
+                        case ?H:is_callable(Cb) of
+                            true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                            false -> ok
+                        end,
+                        execute_client_request(This, St0, BodyBin),
+                        This
+                end
+            end),
+            ?H:method(Ctor, <<"abort">>, fun(This, _Args) ->
+                ?H:set(This, <<"aborted">>, true),
+                ?H:set(This, <<"destroyed">>, true),
+                ?EV:emit(This, <<"abort">>, []),
+                ?EV:emit(This, <<"close">>, []),
+                undefined
+            end),
+            ?H:method(Ctor, <<"destroy">>, fun(This, Args) ->
+                Err = ?H:arg(Args, 0),
+                ?H:set(This, <<"destroyed">>, true),
+                case ?H:is_nullish(Err) of
+                    false -> ?EV:emit(This, <<"error">>, [Err]);
+                    true -> ok
+                end,
+                ?EV:emit(This, <<"close">>, []),
+                This
+            end),
+            ?H:method(Ctor, <<"setTimeout">>, fun(This, Args) ->
+                Ms = ?H:to_int(?H:arg(Args, 0), 30000),
+                Cb = ?H:arg(Args, 1),
+                St = ?H:obj_state_get(client_req, This),
+                ?H:obj_state_put(client_req, This, St#{timeout => Ms}),
+                case ?H:is_callable(Cb) of
+                    true -> ?H:call_method(This, <<"once">>, [<<"timeout">>, Cb]);
+                    false -> ok
+                end,
+                This
+            end),
+            ?H:state_put(ctor_client_request, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+do_http_request(DefaultTls, Args) ->
+    {ReqSpec, Cb} = parse_request_args(DefaultTls, Args),
+    ReqObj = ?H:construct(client_request_ctor(), []),
+    ?H:obj_state_put(client_req, ReqObj, ReqSpec#{
+        chunks => [],
+        sent => false
+    }),
+    case ?H:is_callable(Cb) of
+        true -> ?H:call_method(ReqObj, <<"once">>, [<<"response">>, Cb]);
+        false -> ok
+    end,
+    ReqObj.
+
+execute_client_request(ReqObj, ReqSpec, BodyBin) ->
+    HandleId = {http_client_req, erlang:unique_integer([positive])},
+    ?H:event_loop_ref(HandleId),
+    spawn(fun() ->
+        Res = perform_raw_http_request(ReqSpec#{body => BodyBin}),
+        ?H:post_callback(fun() ->
+            ?H:event_loop_unref(HandleId),
+            case ?H:get(ReqObj, <<"destroyed">>, false) of
+                true -> ok;
+                false ->
+                    case Res of
+                        {ok, #{status := Status, status_text := StatusText, version := Ver, headers := HdrPairs, body := RespBody}} ->
+                            ResMsg = make_incoming_message_res(Status, StatusText, Ver, HdrPairs),
+                            ?EV:emit(ReqObj, <<"response">>, [ResMsg]),
+                            deliver_incoming_body(ResMsg, RespBody);
+                        {error, Reason} ->
+                            Err = ?H:make_sys_error(?H:posix_code(Reason), <<"connect">>, undefined, ?H:posix_message(Reason)),
+                            ?EV:emit(ReqObj, <<"error">>, [Err]),
+                            ?EV:emit(ReqObj, <<"close">>, [])
+                    end
+            end
+        end)
+    end).
+
+perform_raw_http_request(Spec) ->
+    IsTls = maps:get(is_tls, Spec, false),
+    Host = maps:get(hostname, Spec, <<"127.0.0.1">>),
+    Port = maps:get(port, Spec, case IsTls of true -> 443; false -> 80 end),
+    Path = maps:get(path, Spec, <<"/">>),
+    Method = string:uppercase(maps:get(method, Spec, <<"GET">>)),
+    HdrsMap = maps:get(headers, Spec, #{}),
+    BodyBin = maps:get(body, Spec, <<>>),
+    Timeout = maps:get(timeout, Spec, 30000),
+    RejectUnauth = maps:get(reject_unauth, Spec, true),
+    HostStr = binary_to_list(Host),
+    ConnRes = case IsTls of
+        false ->
+            gen_tcp:connect(HostStr, Port, [binary, {packet, raw}, {active, false}, {exit_on_close, false}], Timeout);
+        true ->
+            _ = application:ensure_all_started(ssl),
+            SslOpts = build_tls_client_opts(HostStr, RejectUnauth),
+            ssl:connect(HostStr, Port, SslOpts, Timeout)
+    end,
+    case ConnRes of
+        {ok, Sock} ->
+            Transport = case IsTls of true -> ssl; false -> gen_tcp end,
+            try
+                RawReq = encode_http_request(Method, Path, Host, Port, IsTls, HdrsMap, BodyBin),
+                case Transport:send(Sock, RawReq) of
+                    ok ->
+                        read_http_response(Sock, Transport, Method =:= <<"HEAD">>, Timeout);
+                    {error, Reason} ->
+                        {error, Reason}
+                end
+            after
+                try Transport:close(Sock) catch _:_ -> ok end
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+encode_http_request(Method, Path, Host, Port, IsTls, HdrsMap, BodyBin) ->
+    ReqLine = [Method, <<" ">>, Path, <<" HTTP/1.1\r\n">>],
+    HostHdr = case maps:is_key(<<"host">>, HdrsMap) of
+        true -> [];
+        false ->
+            DefaultPort = case IsTls of true -> 443; false -> 80 end,
+            HostVal = case Port =:= DefaultPort of
+                true -> Host;
+                false -> <<Host/binary, ":", (integer_to_binary(Port))/binary>>
+            end,
+            [[<<"Host: ">>, HostVal, <<"\r\n">>]]
+    end,
+    ConnHdr = case maps:is_key(<<"connection">>, HdrsMap) of
+        true -> [];
+        false -> [<<"Connection: close\r\n">>]
+    end,
+    CLHdr = case maps:is_key(<<"content-length">>, HdrsMap) orelse maps:is_key(<<"transfer-encoding">>, HdrsMap) of
+        true -> [];
+        false ->
+            case byte_size(BodyBin) > 0 orelse lists:member(Method, [<<"POST">>, <<"PUT">>, <<"PATCH">>]) of
+                true -> [[<<"Content-Length: ">>, integer_to_binary(byte_size(BodyBin)), <<"\r\n">>]];
+                false -> []
+            end
+    end,
+    CustomHdrs = lists:flatmap(fun({_Lower, {OrigName, Val}}) ->
+        format_header_lines(OrigName, Val)
+    end, maps:to_list(HdrsMap)),
+    iolist_to_binary([ReqLine, HostHdr, ConnHdr, CLHdr, CustomHdrs, <<"\r\n">>, BodyBin]).
+
+%%====================================================================
+%% 5. HTTP/1.1 Wire Parser (Requests, Responses, Chunked Encoding)
+%%====================================================================
+
+read_http_request(Sock, Transport) ->
+    case read_until_header_end(Sock, Transport, <<>>, 30000) of
+        {ok, HeaderBin, RestBin} ->
+            case parse_request_head(HeaderBin) of
+                {ok, Method, Url, Ver, HdrPairs} ->
+                    case read_http_body(Sock, Transport, HdrPairs, RestBin, false, true, 30000) of
+                        {ok, BodyBin} ->
+                            {ok, #{
+                                method => Method,
+                                url => Url,
+                                version => Ver,
+                                headers => HdrPairs,
+                                body => BodyBin
+                            }};
+                        {error, R} -> {error, R}
+                    end;
+                {error, R} -> {error, R}
+            end;
+        {error, R} -> {error, R}
+    end.
+
+read_http_response(Sock, Transport, IsHead, Timeout) ->
+    case read_until_header_end(Sock, Transport, <<>>, Timeout) of
+        {ok, HeaderBin, RestBin} ->
+            case parse_response_head(HeaderBin) of
+                {ok, Ver, StatusCode, StatusText, HdrPairs} ->
+                    NoBody = IsHead orelse StatusCode =:= 204 orelse StatusCode =:= 304 orelse (StatusCode >= 100 andalso StatusCode < 200),
+                    case read_http_body(Sock, Transport, HdrPairs, RestBin, NoBody, false, Timeout) of
+                        {ok, BodyBin} ->
+                            {ok, #{
+                                version => Ver,
+                                status => StatusCode,
+                                status_text => StatusText,
+                                headers => HdrPairs,
+                                body => BodyBin
+                            }};
+                        {error, R} -> {error, R}
+                    end;
+                {error, R} -> {error, R}
+            end;
+        {error, R} -> {error, R}
+    end.
+
+read_until_header_end(Sock, Transport, Acc, Timeout) ->
+    case binary:match(Acc, <<"\r\n\r\n">>) of
+        {Pos, 4} ->
+            HeaderPart = binary:part(Acc, 0, Pos),
+            RestPart = binary:part(Acc, Pos + 4, byte_size(Acc) - Pos - 4),
+            {ok, HeaderPart, RestPart};
+        nomatch ->
+            case Transport:recv(Sock, 0, Timeout) of
+                {ok, Chunk} ->
+                    read_until_header_end(Sock, Transport, <<Acc/binary, Chunk/binary>>, Timeout);
+                {error, Reason} ->
+                    {error, Reason}
+            end
+    end.
+
+parse_request_head(HeaderBin) ->
+    case binary:split(HeaderBin, <<"\r\n">>, [global]) of
+        [ReqLine | HdrLines] ->
+            case binary:split(ReqLine, <<" ">>, [global]) of
+                [Method, Target, <<"HTTP/", Ver/binary>>] ->
+                    {ok, Method, Target, Ver, parse_header_lines(HdrLines)};
+                [Method, Target | _] ->
+                    {ok, Method, Target, <<"1.1">>, parse_header_lines(HdrLines)};
+                _ ->
+                    {error, invalid_request_line}
+            end;
+        _ ->
+            {error, empty_request}
+    end.
+
+parse_response_head(HeaderBin) ->
+    case binary:split(HeaderBin, <<"\r\n">>, [global]) of
+        [StatusLine | HdrLines] ->
+            case binary:split(StatusLine, <<" ">>) of
+                [<<"HTTP/", Ver/binary>>, Rest] ->
+                    {StatusCode, StatusText} = case binary:split(Rest, <<" ">>) of
+                        [CodeBin, TextBin] -> {parse_int_safe(CodeBin, 200), TextBin};
+                        [CodeBin] ->
+                            C = parse_int_safe(CodeBin, 200),
+                            {C, status_text_for(C)}
+                    end,
+                    {ok, Ver, StatusCode, StatusText, parse_header_lines(HdrLines)};
+                _ ->
+                    {error, invalid_status_line}
+            end;
+        _ ->
+            {error, empty_response}
+    end.
+
+parse_header_lines(Lines) ->
+    lists:filtermap(fun(Line) ->
+        case binary:split(Line, <<":">>) of
+            [Name, Val] ->
+                {true, {string:trim(Name), string:trim(Val)}};
+            _ ->
+                false
+        end
+    end, Lines).
+
+read_http_body(_Sock, _Transport, _HdrPairs, _RestBin, true, _IsReq, _Timeout) ->
+    {ok, <<>>};
+read_http_body(Sock, Transport, HdrPairs, RestBin, false, IsReq, Timeout) ->
+    TE = find_header_ci(<<"transfer-encoding">>, HdrPairs),
+    CL = find_header_ci(<<"content-length">>, HdrPairs),
+    case TE =/= undefined andalso binary:match(string:lowercase(TE), <<"chunked">>) =/= nomatch of
+        true ->
+            read_chunked_body(Sock, Transport, RestBin, [], Timeout);
+        false ->
+            case CL of
+                undefined ->
+                    case IsReq of
+                        true -> {ok, RestBin};
+                        false -> read_until_eof(Sock, Transport, [RestBin], Timeout)
+                    end;
+                CLBin ->
+                    Len = parse_int_safe(string:trim(CLBin), 0),
+                    read_exact_len(Sock, Transport, RestBin, Len, Timeout)
+            end
+    end.
+
+read_exact_len(_Sock, _Transport, Buf, Len, _Timeout) when byte_size(Buf) >= Len ->
+    {ok, binary:part(Buf, 0, Len)};
+read_exact_len(Sock, Transport, Buf, Len, Timeout) ->
+    case Transport:recv(Sock, 0, Timeout) of
+        {ok, Chunk} ->
+            read_exact_len(Sock, Transport, <<Buf/binary, Chunk/binary>>, Len, Timeout);
+        {error, closed} ->
+            {ok, Buf};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+read_until_eof(Sock, Transport, Acc, Timeout) ->
+    case Transport:recv(Sock, 0, Timeout) of
+        {ok, Chunk} ->
+            read_until_eof(Sock, Transport, [Chunk | Acc], Timeout);
+        {error, closed} ->
+            {ok, iolist_to_binary(lists:reverse(Acc))};
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+read_chunked_body(Sock, Transport, Buf, Acc, Timeout) ->
+    case binary:match(Buf, <<"\r\n">>) of
+        {Pos, 2} ->
+            SizeLine = binary:part(Buf, 0, Pos),
+            AfterLine = binary:part(Buf, Pos + 2, byte_size(Buf) - Pos - 2),
+            HexPart = case binary:split(SizeLine, <<";">>) of
+                [H | _] -> string:trim(H);
+                _ -> string:trim(SizeLine)
+            end,
+            ChunkLen = try binary_to_integer(HexPart, 16) catch _:_ -> 0 end,
+            case ChunkLen of
+                0 ->
+                    {ok, iolist_to_binary(lists:reverse(Acc))};
+                N ->
+                    Need = N + 2,
+                    case read_at_least(Sock, Transport, AfterLine, Need, Timeout) of
+                        {ok, FullBuf} ->
+                            ChunkData = binary:part(FullBuf, 0, N),
+                            Remaining = binary:part(FullBuf, Need, byte_size(FullBuf) - Need),
+                            read_chunked_body(Sock, Transport, Remaining, [ChunkData | Acc], Timeout);
+                        {error, R} ->
+                            {error, R}
+                    end
+            end;
+        nomatch ->
+            case Transport:recv(Sock, 0, Timeout) of
+                {ok, More} ->
+                    read_chunked_body(Sock, Transport, <<Buf/binary, More/binary>>, Acc, Timeout);
+                {error, closed} ->
+                    {ok, iolist_to_binary(lists:reverse(Acc))};
+                {error, R} ->
+                    {error, R}
+            end
+    end.
+
+read_at_least(_Sock, _Transport, Buf, Need, _Timeout) when byte_size(Buf) >= Need ->
+    {ok, Buf};
+read_at_least(Sock, Transport, Buf, Need, Timeout) ->
+    case Transport:recv(Sock, 0, Timeout) of
+        {ok, More} ->
+            read_at_least(Sock, Transport, <<Buf/binary, More/binary>>, Need, Timeout);
+        {error, R} ->
+            {error, R}
+    end.
+
+find_header_ci(_LowerName, []) ->
+    undefined;
+find_header_ci(LowerName, [{K, V} | Rest]) ->
+    case string:lowercase(K) =:= LowerName of
+        true -> V;
+        false -> find_header_ci(LowerName, Rest)
+    end.
+
+build_node_headers(HdrPairs) ->
+    RawList = lists:flatmap(fun({K, V}) -> [K, V] end, HdrPairs),
+    HdrMap = lists:foldl(fun({K, V}, Acc) ->
+        LK = string:lowercase(K),
+        case maps:find(LK, Acc) of
+            error ->
+                case LK of
+                    <<"set-cookie">> -> Acc#{LK => [V]};
+                    _ -> Acc#{LK => V}
+                end;
+            {ok, Existing} ->
+                case LK of
+                    <<"set-cookie">> -> Acc#{LK => Existing ++ [V]};
+                    _ -> Acc#{LK => <<Existing/binary, ", ", V/binary>>}
+                end
+        end
+    end, #{}, HdrPairs),
+    Pairs = maps:fold(fun(K, V, Acc) ->
+        JsV = case is_list(V) of
+            true -> ?H:list_to_arr(V);
+            false -> V
+        end,
+        [{K, JsV} | Acc]
+    end, [], HdrMap),
+    {?H:new_obj(Pairs), ?H:list_to_arr(RawList)}.
+
+%%====================================================================
+%% 6. Web Fetch API: Headers, FormData, Request, Response, fetch
+%%====================================================================
+
+headers_ctor() ->
+    case ?H:state_get(ctor_web_headers) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Headers">>, fun(This, Args) ->
+                Init = ?H:arg(Args, 0),
+                ?H:obj_state_put(web_headers, This, []),
+                init_headers_from(This, Init),
+                This
+            end, undefined),
+            ?H:method(Ctor, <<"append">>, fun(This, Args) ->
+                Name = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                Val = string:trim(?H:to_bin(?H:arg(Args, 1, <<>>))),
+                Entries = ?H:obj_state_get(web_headers, This, []),
+                ?H:obj_state_put(web_headers, This, Entries ++ [{Name, Val}]),
+                undefined
+            end),
+            ?H:method(Ctor, <<"set">>, fun(This, Args) ->
+                Name = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                Val = string:trim(?H:to_bin(?H:arg(Args, 1, <<>>))),
+                Entries = ?H:obj_state_get(web_headers, This, []),
+                Filtered = [E || {K, _} = E <- Entries, K =/= Name],
+                ?H:obj_state_put(web_headers, This, Filtered ++ [{Name, Val}]),
+                undefined
+            end),
+            ?H:method(Ctor, <<"delete">>, fun(This, Args) ->
+                Name = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                Entries = ?H:obj_state_get(web_headers, This, []),
+                ?H:obj_state_put(web_headers, This, [E || {K, _} = E <- Entries, K =/= Name]),
+                undefined
+            end),
+            ?H:method(Ctor, <<"get">>, fun(This, Args) ->
+                Name = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                Entries = ?H:obj_state_get(web_headers, This, []),
+                case [V || {K, V} <- Entries, K =:= Name] of
+                    [] -> null;
+                    Vals -> join_bins(Vals, <<", ">>)
+                end
+            end),
+            ?H:method(Ctor, <<"getSetCookie">>, fun(This, _Args) ->
+                Entries = ?H:obj_state_get(web_headers, This, []),
+                ?H:list_to_arr([V || {<<"set-cookie">>, V} <- Entries])
+            end),
+            ?H:method(Ctor, <<"has">>, fun(This, Args) ->
+                Name = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                Entries = ?H:obj_state_get(web_headers, This, []),
+                lists:any(fun({K, _}) -> K =:= Name end, Entries)
+            end),
+            ?H:method(Ctor, <<"forEach">>, fun(This, Args) ->
+                Cb = ?H:arg(Args, 0),
+                ThisArg = ?H:arg(Args, 1, This),
+                lists:foreach(fun({K, V}) ->
+                    ?H:call(Cb, ThisArg, [V, K, This])
+                end, combined_header_entries(This)),
+                undefined
+            end),
+            EntriesFn = fun(This, _Args) ->
+                List = [?H:list_to_arr([K, V]) || {K, V} <- combined_header_entries(This)],
+                make_js_iterator(List)
+            end,
+            ?H:method(Ctor, <<"entries">>, EntriesFn),
+            ?H:method(Ctor, {ts_sym, iterator, <<"Symbol.iterator">>}, EntriesFn),
+            ?H:method(Ctor, <<"keys">>, fun(This, _Args) ->
+                List = [K || {K, _} <- combined_header_entries(This)],
+                make_js_iterator(List)
+            end),
+            ?H:method(Ctor, <<"values">>, fun(This, _Args) ->
+                List = [V || {_, V} <- combined_header_entries(This)],
+                make_js_iterator(List)
+            end),
+            ?H:state_put(ctor_web_headers, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+init_headers_from(_HdrsObj, undefined) -> ok;
+init_headers_from(_HdrsObj, null) -> ok;
+init_headers_from(HdrsObj, Init) ->
+    case ?H:obj_state_get(web_headers, Init) of
+        Entries when is_list(Entries) ->
+            ?H:obj_state_put(web_headers, HdrsObj, Entries);
+        undefined ->
+            case Init of
+                {ts_arr, _} ->
+                    Pairs = lists:filtermap(fun(Pair) ->
+                        case ?H:arr_to_list(Pair) of
+                            [K, V | _] -> {true, {string:lowercase(?H:to_bin(K)), string:trim(?H:to_bin(V))}};
+                            _ -> false
+                        end
+                    end, ?H:arr_to_list(Init)),
+                    ?H:obj_state_put(web_headers, HdrsObj, Pairs);
+                _ ->
+                    Pairs = [{string:lowercase(K), string:trim(?H:to_bin(V))} || {K, V} <- ?H:obj_pairs(Init)],
+                    ?H:obj_state_put(web_headers, HdrsObj, Pairs)
+            end
+    end.
+
+combined_header_entries(HdrsObj) ->
+    Entries = ?H:obj_state_get(web_headers, HdrsObj, []),
+    {Order, Map} = lists:foldl(fun({K, V}, {Ord, M}) ->
+        case maps:find(K, M) of
+            error -> {Ord ++ [K], M#{K => [V]}};
+            {ok, Vs} -> {Ord, M#{K => Vs ++ [V]}}
+        end
+    end, {[], #{}}, Entries),
+    lists:sort([{K, join_bins(maps:get(K, Map), <<", ">>)} || K <- Order]).
+
+%%--------------------------------------------------------------------
+%% FormData
+%%--------------------------------------------------------------------
+
+form_data_ctor() ->
+    case ?H:state_get(ctor_web_form_data) of
+        undefined ->
+            Ctor = ?H:ctor(<<"FormData">>, fun(This, _Args) ->
+                ?H:obj_state_put(web_form_data, This, []),
+                This
+            end, undefined),
+            ?H:method(Ctor, <<"append">>, fun(This, Args) ->
+                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                Val = ?H:arg(Args, 1, <<>>),
+                NormVal = normalize_form_val(Val),
+                Entries = ?H:obj_state_get(web_form_data, This, []),
+                ?H:obj_state_put(web_form_data, This, Entries ++ [{Name, NormVal}]),
+                undefined
+            end),
+            ?H:method(Ctor, <<"set">>, fun(This, Args) ->
+                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                Val = normalize_form_val(?H:arg(Args, 1, <<>>)),
+                Entries = ?H:obj_state_get(web_form_data, This, []),
+                Filtered = [E || {K, _} = E <- Entries, K =/= Name],
+                ?H:obj_state_put(web_form_data, This, Filtered ++ [{Name, Val}]),
+                undefined
+            end),
+            ?H:method(Ctor, <<"delete">>, fun(This, Args) ->
+                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                Entries = ?H:obj_state_get(web_form_data, This, []),
+                ?H:obj_state_put(web_form_data, This, [E || {K, _} = E <- Entries, K =/= Name]),
+                undefined
+            end),
+            ?H:method(Ctor, <<"get">>, fun(This, Args) ->
+                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                Entries = ?H:obj_state_get(web_form_data, This, []),
+                case [V || {K, V} <- Entries, K =:= Name] of
+                    [First | _] -> First;
+                    [] -> null
+                end
+            end),
+            ?H:method(Ctor, <<"getAll">>, fun(This, Args) ->
+                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                Entries = ?H:obj_state_get(web_form_data, This, []),
+                ?H:list_to_arr([V || {K, V} <- Entries, K =:= Name])
+            end),
+            ?H:method(Ctor, <<"has">>, fun(This, Args) ->
+                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                Entries = ?H:obj_state_get(web_form_data, This, []),
+                lists:any(fun({K, _}) -> K =:= Name end, Entries)
+            end),
+            ?H:method(Ctor, <<"forEach">>, fun(This, Args) ->
+                Cb = ?H:arg(Args, 0),
+                ThisArg = ?H:arg(Args, 1, This),
+                Entries = ?H:obj_state_get(web_form_data, This, []),
+                lists:foreach(fun({K, V}) ->
+                    ?H:call(Cb, ThisArg, [V, K, This])
+                end, Entries),
+                undefined
+            end),
+            EntriesFn = fun(This, _Args) ->
+                Entries = ?H:obj_state_get(web_form_data, This, []),
+                make_js_iterator([?H:list_to_arr([K, V]) || {K, V} <- Entries])
+            end,
+            ?H:method(Ctor, <<"entries">>, EntriesFn),
+            ?H:method(Ctor, {ts_sym, iterator, <<"Symbol.iterator">>}, EntriesFn),
+            ?H:method(Ctor, <<"keys">>, fun(This, _Args) ->
+                Entries = ?H:obj_state_get(web_form_data, This, []),
+                make_js_iterator([K || {K, _} <- Entries])
+            end),
+            ?H:method(Ctor, <<"values">>, fun(This, _Args) ->
+                Entries = ?H:obj_state_get(web_form_data, This, []),
+                make_js_iterator([V || {_, V} <- Entries])
+            end),
+            ?H:state_put(ctor_web_form_data, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+normalize_form_val({ts_obj, _} = Obj) ->
+    %% Keep Blob/File objects intact; stringify others
+    case ?H:is_callable(?H:get(Obj, <<"arrayBuffer">>)) of
+        true -> Obj;
+        false -> ?H:to_bin(Obj)
+    end;
+normalize_form_val(Val) ->
+    ?H:to_bin(Val).
+
+%%--------------------------------------------------------------------
+%% Request
+%%--------------------------------------------------------------------
+
+request_ctor() ->
+    case ?H:state_get(ctor_web_request) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Request">>, fun(This, Args) ->
+                Input = ?H:arg(Args, 0),
+                Init = ?H:arg(Args, 1),
+                {BaseUrl, BaseMethod, BaseHdrs, BaseBody, BaseRedir, BaseSig} = extract_request_base(Input),
+                Method = case ?H:is_nullish(Init) of
+                    true -> BaseMethod;
+                    false ->
+                        case ?H:get(Init, <<"method">>) of
+                            undefined -> BaseMethod;
+                            M -> string:uppercase(?H:to_bin(M))
+                        end
+                end,
+                HdrsObj = case ?H:is_nullish(Init) of
+                    true -> ?H:construct(headers_ctor(), [BaseHdrs]);
+                    false ->
+                        case ?H:get(Init, <<"headers">>) of
+                            undefined -> ?H:construct(headers_ctor(), [BaseHdrs]);
+                            HInit -> ?H:construct(headers_ctor(), [HInit])
+                        end
+                end,
+                BodyVal = case ?H:is_nullish(Init) of
+                    true -> BaseBody;
+                    false ->
+                        case ?H:get(Init, <<"body">>) of
+                            undefined -> BaseBody;
+                            B -> B
+                        end
+                end,
+                {BodyBin, AutoCT} = encode_fetch_body(BodyVal),
+                case AutoCT of
+                    undefined -> ok;
+                    CT ->
+                        case ?H:call_method(HdrsObj, <<"has">>, [<<"content-type">>]) of
+                            false -> ?H:call_method(HdrsObj, <<"set">>, [<<"content-type">>, CT]);
+                            true -> ok
+                        end
+                end,
+                Redirect = case ?H:is_nullish(Init) of
+                    true -> BaseRedir;
+                    false -> ?H:to_bin(?H:get(Init, <<"redirect">>, BaseRedir))
+                end,
+                Signal = case ?H:is_nullish(Init) of
+                    true -> BaseSig;
+                    false -> ?H:get(Init, <<"signal">>, BaseSig)
+                end,
+                ?H:set(This, <<"url">>, BaseUrl),
+                ?H:set(This, <<"method">>, Method),
+                ?H:set(This, <<"headers">>, HdrsObj),
+                ?H:set(This, <<"body">>, case BodyBin of <<>> -> null; _ -> ?H:from_bytes(BodyBin) end),
+                ?H:set(This, <<"bodyUsed">>, false),
+                ?H:set(This, <<"redirect">>, Redirect),
+                ?H:set(This, <<"signal">>, Signal),
+                ?H:obj_state_put(web_body, This, BodyBin),
+                This
+            end, undefined),
+            attach_body_mixin_methods(Ctor),
+            ?H:method(Ctor, <<"clone">>, fun(This, _Args) ->
+                BodyBin = ?H:obj_state_get(web_body, This, <<>>),
+                CloneInit = ?H:new_obj([
+                    {<<"method">>, ?H:get(This, <<"method">>)},
+                    {<<"headers">>, ?H:get(This, <<"headers">>)},
+                    {<<"body">>, case BodyBin of <<>> -> undefined; _ -> ?H:from_bytes(BodyBin) end},
+                    {<<"redirect">>, ?H:get(This, <<"redirect">>)},
+                    {<<"signal">>, ?H:get(This, <<"signal">>)}
+                ]),
+                ?H:construct(Ctor, [?H:get(This, <<"url">>), CloneInit])
+            end),
+            ?H:state_put(ctor_web_request, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+extract_request_base(Input) ->
+    case ?H:obj_state_get(web_body, Input) of
+        BodyBin when is_binary(BodyBin) ->
+            {
+                ?H:to_bin(?H:get(Input, <<"url">>, <<>>)),
+                ?H:to_bin(?H:get(Input, <<"method">>, <<"GET">>)),
+                ?H:get(Input, <<"headers">>),
+                case BodyBin of <<>> -> undefined; _ -> ?H:from_bytes(BodyBin) end,
+                ?H:to_bin(?H:get(Input, <<"redirect">>, <<"follow">>)),
+                ?H:get(Input, <<"signal">>, undefined)
+            };
+        undefined ->
+            UrlBin = case Input of
+                {ts_obj, _} ->
+                    case ?H:get(Input, <<"href">>) of
+                        undefined ->
+                            case ?H:get(Input, <<"url">>) of
+                                undefined -> ?H:to_bin(Input);
+                                U -> ?H:to_bin(U)
+                            end;
+                        Href -> ?H:to_bin(Href)
+                    end;
+                _ ->
+                    ?H:to_bin(Input)
+            end,
+            {UrlBin, <<"GET">>, undefined, undefined, <<"follow">>, undefined}
+    end.
+
+%%--------------------------------------------------------------------
+%% Response
+%%--------------------------------------------------------------------
+
+response_ctor() ->
+    case ?H:state_get(ctor_web_response) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Response">>, fun(This, Args) ->
+                BodyArg = ?H:arg(Args, 0),
+                Init = ?H:arg(Args, 1),
+                Status = case ?H:is_nullish(Init) of
+                    true -> 200;
+                    false -> ?H:to_int(?H:get(Init, <<"status">>), 200)
+                end,
+                StatusText = case ?H:is_nullish(Init) of
+                    true -> status_text_for(Status);
+                    false ->
+                        case ?H:get(Init, <<"statusText">>) of
+                            undefined -> status_text_for(Status);
+                            ST -> ?H:to_bin(ST)
+                        end
+                end,
+                HdrsInit = case ?H:is_nullish(Init) of
+                    true -> undefined;
+                    false -> ?H:get(Init, <<"headers">>)
+                end,
+                HdrsObj = ?H:construct(headers_ctor(), [HdrsInit]),
+                {BodyBin, AutoCT} = encode_fetch_body(BodyArg),
+                case AutoCT of
+                    undefined -> ok;
+                    CT ->
+                        case ?H:call_method(HdrsObj, <<"has">>, [<<"content-type">>]) of
+                            false -> ?H:call_method(HdrsObj, <<"set">>, [<<"content-type">>, CT]);
+                            true -> ok
+                        end
+                end,
+                ?H:set(This, <<"status">>, Status),
+                ?H:set(This, <<"statusText">>, StatusText),
+                ?H:set(This, <<"ok">>, Status >= 200 andalso Status < 300),
+                ?H:set(This, <<"headers">>, HdrsObj),
+                ?H:set(This, <<"url">>, <<>>),
+                ?H:set(This, <<"redirected">>, false),
+                ?H:set(This, <<"type">>, <<"default">>),
+                ?H:set(This, <<"body">>, case ?H:is_nullish(BodyArg) of true -> null; false -> ?H:from_bytes(BodyBin) end),
+                ?H:set(This, <<"bodyUsed">>, false),
+                ?H:obj_state_put(web_body, This, BodyBin),
+                This
+            end, undefined),
+            attach_body_mixin_methods(Ctor),
+            ?H:method(Ctor, <<"clone">>, fun(This, _Args) ->
+                BodyBin = ?H:obj_state_get(web_body, This, <<>>),
+                Init = ?H:new_obj([
+                    {<<"status">>, ?H:get(This, <<"status">>)},
+                    {<<"statusText">>, ?H:get(This, <<"statusText">>)},
+                    {<<"headers">>, ?H:get(This, <<"headers">>)}
+                ]),
+                Cloned = ?H:construct(Ctor, [?H:from_bytes(BodyBin), Init]),
+                ?H:set(Cloned, <<"url">>, ?H:get(This, <<"url">>)),
+                ?H:set(Cloned, <<"redirected">>, ?H:get(This, <<"redirected">>)),
+                Cloned
+            end),
+            ?H:static_method(Ctor, <<"json">>, fun(_Self, Args) ->
+                Data = ?H:arg(Args, 0),
+                Init = ?H:arg(Args, 1),
+                JsonObj = tsbeam_rt:get_global(<<"JSON">>),
+                JsonStr = ?H:call_method(JsonObj, <<"stringify">>, [Data]),
+                Status = case ?H:is_nullish(Init) of true -> 200; false -> ?H:to_int(?H:get(Init, <<"status">>), 200) end,
+                StatusText = case ?H:is_nullish(Init) of true -> status_text_for(Status); false -> ?H:to_bin(?H:get(Init, <<"statusText">>, status_text_for(Status))) end,
+                Hdrs = ?H:construct(headers_ctor(), [case ?H:is_nullish(Init) of true -> undefined; false -> ?H:get(Init, <<"headers">>) end]),
+                case ?H:call_method(Hdrs, <<"has">>, [<<"content-type">>]) of
+                    false -> ?H:call_method(Hdrs, <<"set">>, [<<"content-type">>, <<"application/json">>]);
+                    true -> ok
+                end,
+                ?H:construct(Ctor, [JsonStr, ?H:new_obj([
+                    {<<"status">>, Status},
+                    {<<"statusText">>, StatusText},
+                    {<<"headers">>, Hdrs}
+                ])])
+            end),
+            ?H:static_method(Ctor, <<"redirect">>, fun(_Self, Args) ->
+                Url = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                Status = ?H:to_int(?H:arg(Args, 1), 302),
+                Hdrs = ?H:construct(headers_ctor(), [?H:new_obj([{<<"location">>, Url}])]),
+                ?H:construct(Ctor, [null, ?H:new_obj([{<<"status">>, Status}, {<<"headers">>, Hdrs}])])
+            end),
+            ?H:static_method(Ctor, <<"error">>, fun(_Self, _Args) ->
+                R = ?H:construct(Ctor, [null, ?H:new_obj([{<<"status">>, 0}, {<<"statusText">>, <<>>}])]),
+                ?H:set(R, <<"type">>, <<"error">>),
+                ?H:set(R, <<"ok">>, false),
+                R
+            end),
+            ?H:state_put(ctor_web_response, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+attach_body_mixin_methods(Ctor) ->
+    ?H:method(Ctor, <<"text">>, fun(This, _Args) ->
+        BodyBin = consume_web_body(This),
+        ?H:resolved_promise(?H:decode_bytes(BodyBin, <<"utf8">>))
+    end),
+    ?H:method(Ctor, <<"json">>, fun(This, _Args) ->
+        BodyBin = consume_web_body(This),
+        Str = ?H:decode_bytes(BodyBin, <<"utf8">>),
+        try
+            JsonObj = tsbeam_rt:get_global(<<"JSON">>),
+            Parsed = ?H:call_method(JsonObj, <<"parse">>, [Str]),
+            ?H:resolved_promise(Parsed)
+        catch
+            throw:{ts_throw, E} -> ?H:rejected_promise(E);
+            _:R -> ?H:rejected_promise(?H:make_error(<<"SyntaxError">>, iolist_to_binary(io_lib:format("~p", [R]))))
+        end
+    end),
+    ?H:method(Ctor, <<"arrayBuffer">>, fun(This, _Args) ->
+        BodyBin = consume_web_body(This),
+        ?H:resolved_promise(binary_to_array_buffer(BodyBin))
+    end),
+    ?H:method(Ctor, <<"bytes">>, fun(This, _Args) ->
+        BodyBin = consume_web_body(This),
+        ?H:resolved_promise(binary_to_uint8array(BodyBin))
+    end),
+    ?H:method(Ctor, <<"blob">>, fun(This, _Args) ->
+        BodyBin = consume_web_body(This),
+        Hdrs = ?H:get(This, <<"headers">>),
+        CT = case ?H:is_nullish(Hdrs) of
+            true -> <<>>;
+            false ->
+                case ?H:call_method(Hdrs, <<"get">>, [<<"content-type">>]) of
+                    null -> <<>>;
+                    V -> ?H:to_bin(V)
+                end
+        end,
+        BlobCtor = tsbeam_node_buffer:blob_ctor(),
+        Blob = ?H:construct(BlobCtor, [?H:list_to_arr([?H:from_bytes(BodyBin)]), ?H:new_obj([{<<"type">>, CT}])]),
+        ?H:resolved_promise(Blob)
+    end),
+    ok.
+
+consume_web_body(This) ->
+    ?H:set(This, <<"bodyUsed">>, true),
+    ?H:obj_state_get(web_body, This, <<>>).
+
+%%--------------------------------------------------------------------
+%% fetch(input, init?)
+%%--------------------------------------------------------------------
+
+fetch_fn() ->
+    ?H:fn(fun(_This, Args) ->
+        Input = ?H:arg(Args, 0),
+        Init = ?H:arg(Args, 1),
+        {Prom, Resolve, Reject} = ?H:make_deferred(),
+        try
+            ReqObj = ?H:construct(request_ctor(), [Input, Init]),
+            Signal = ?H:get(ReqObj, <<"signal">>),
+            case is_signal_aborted(Signal) of
+                true ->
+                    Reject(make_abort_error(Signal));
+                false ->
+                    Url = ?H:to_bin(?H:get(ReqObj, <<"url">>)),
+                    Method = ?H:to_bin(?H:get(ReqObj, <<"method">>)),
+                    HdrsObj = ?H:get(ReqObj, <<"headers">>),
+                    HdrsMap = headers_obj_to_req_map(HdrsObj),
+                    BodyBin = ?H:obj_state_get(web_body, ReqObj, <<>>),
+                    RedirectMode = ?H:to_bin(?H:get(ReqObj, <<"redirect">>, <<"follow">>)),
+                    HandleId = {web_fetch, erlang:unique_integer([positive])},
+                    ?H:event_loop_ref(HandleId),
+                    spawn(fun() ->
+                        Res = do_fetch_with_redirects(Url, Method, HdrsMap, BodyBin, RedirectMode, 0, false),
+                        ?H:post_callback(fun() ->
+                            ?H:event_loop_unref(HandleId),
+                            case is_signal_aborted(Signal) of
+                                true ->
+                                    Reject(make_abort_error(Signal));
+                                false ->
+                                    case Res of
+                                        {ok, #{status := Status, status_text := StatusText, headers := HdrPairs, body := RespBody, url := FinalUrl, redirected := Redirected}} ->
+                                            DecodedBody = maybe_decompress_body(HdrPairs, RespBody),
+                                            RespHdrs = ?H:construct(headers_ctor(), []),
+                                            ?H:obj_state_put(web_headers, RespHdrs, [{string:lowercase(K), V} || {K, V} <- HdrPairs]),
+                                            RespInit = ?H:new_obj([
+                                                {<<"status">>, Status},
+                                                {<<"statusText">>, StatusText},
+                                                {<<"headers">>, RespHdrs}
+                                            ]),
+                                            RespObj = ?H:construct(response_ctor(), [?H:from_bytes(DecodedBody), RespInit]),
+                                            ?H:set(RespObj, <<"url">>, FinalUrl),
+                                            ?H:set(RespObj, <<"redirected">>, Redirected),
+                                            ?H:set(RespObj, <<"type">>, <<"basic">>),
+                                            Resolve(RespObj);
+                                        {error, JsErr = {ts_err, _}} ->
+                                            Reject(JsErr);
+                                        {error, Reason} ->
+                                            Msg = iolist_to_binary(io_lib:format("fetch failed: ~p", [Reason])),
+                                            Reject(?H:make_error(<<"TypeError">>, Msg))
+                                    end
+                            end
+                        end)
+                    end)
+            end
+        catch
+            throw:{ts_throw, Err} -> Reject(Err);
+            _:R -> Reject(?H:make_error(<<"TypeError">>, iolist_to_binary(io_lib:format("fetch failed: ~p", [R]))))
+        end,
+        Prom
+    end, <<"fetch">>, 2).
+
+do_fetch_with_redirects(_Url, _Method, _Hdrs, _Body, _Mode, Count, _Redir) when Count > ?MAX_REDIRECTS ->
+    {error, ?H:make_error(<<"TypeError">>, <<"fetch failed: redirect count exceeded">>)};
+do_fetch_with_redirects(Url, Method, HdrsMap, BodyBin, RedirectMode, Count, Redirected) ->
+    UrlMap = tsbeam_node_url:parse_url_map(Url),
+    Proto = maps:get(protocol, UrlMap, <<"http:">>),
+    IsTls = Proto =:= <<"https:">>,
+    Hostname = strip_brackets(maps:get(hostname, UrlMap, <<"127.0.0.1">>)),
+    Port = case maps:get(port, UrlMap, <<>>) of
+        <<>> -> case IsTls of true -> 443; false -> 80 end;
+        PBin -> binary_to_integer(PBin)
+    end,
+    Pathname = case maps:get(pathname, UrlMap, <<"/">>) of
+        <<>> -> <<"/">>;
+        P -> P
+    end,
+    Search = maps:get(search, UrlMap, <<>>),
+    Path = <<Pathname/binary, Search/binary>>,
+    Spec = #{
+        is_tls => IsTls,
+        hostname => Hostname,
+        port => Port,
+        path => Path,
+        method => Method,
+        headers => HdrsMap,
+        body => BodyBin,
+        timeout => 30000,
+        reject_unauth => true
+    },
+    case perform_raw_http_request(Spec) of
+        {ok, Resp = #{status := Status, headers := HdrPairs}} ->
+            IsRedirect = lists:member(Status, [301, 302, 303, 307, 308]),
+            Loc = find_header_ci(<<"location">>, HdrPairs),
+            case {IsRedirect, Loc, RedirectMode} of
+                {true, LocBin, <<"error">>} when is_binary(LocBin) ->
+                    {error, ?H:make_error(<<"TypeError">>, <<"fetch failed: unexpected redirect">>)};
+                {true, LocBin, <<"follow">>} when is_binary(LocBin) ->
+                    NextUrl = resolve_redirect_url(UrlMap, LocBin),
+                    {NextMethod, NextBody, NextHdrs} = case Status of
+                        S when S =:= 303 orelse ((S =:= 301 orelse S =:= 302) andalso Method =:= <<"POST">>) ->
+                            {<<"GET">>, <<>>, maps:remove(<<"content-length">>, maps:remove(<<"content-type">>, HdrsMap))};
+                        _ ->
+                            {Method, BodyBin, HdrsMap}
+                    end,
+                    do_fetch_with_redirects(NextUrl, NextMethod, maps:remove(<<"host">>, NextHdrs), NextBody, RedirectMode, Count + 1, true);
+                _ ->
+                    {ok, Resp#{url => Url, redirected => Redirected}}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+resolve_redirect_url(BaseMap, LocBin) ->
+    case binary:match(LocBin, <<"://">>) of
+        {_, _} ->
+            LocBin;
+        nomatch ->
+            Proto = maps:get(protocol, BaseMap, <<"http:">>),
+            Host = maps:get(host, BaseMap, maps:get(hostname, BaseMap, <<"localhost">>)),
+            case LocBin of
+                <<"//", _/binary>> ->
+                    <<Proto/binary, LocBin/binary>>;
+                <<"/", _/binary>> ->
+                    <<Proto/binary, "//", Host/binary, LocBin/binary>>;
+                _ ->
+                    <<Proto/binary, "//", Host/binary, "/", LocBin/binary>>
+            end
+    end.
+
+maybe_decompress_body(HdrPairs, BodyBin) ->
+    case find_header_ci(<<"content-encoding">>, HdrPairs) of
+        undefined ->
+            BodyBin;
+        Enc ->
+            case string:lowercase(string:trim(Enc)) of
+                <<"gzip">> ->
+                    try zlib:gunzip(BodyBin) catch _:_ -> BodyBin end;
+                <<"deflate">> ->
+                    try zlib:uncompress(BodyBin) catch _:_ -> BodyBin end;
+                _ ->
+                    BodyBin
+            end
+    end.
+
+is_signal_aborted(Signal) ->
+    case ?H:is_nullish(Signal) of
+        true -> false;
+        false -> ?H:to_bool(?H:get(Signal, <<"aborted">>, false))
+    end.
+
+make_abort_error(Signal) ->
+    case ?H:get(Signal, <<"reason">>) of
+        undefined -> ?H:make_error(<<"AbortError">>, <<"The operation was aborted">>);
+        Reason -> Reason
+    end.
+
+encode_fetch_body(undefined) -> {<<>>, undefined};
+encode_fetch_body(null) -> {<<>>, undefined};
+encode_fetch_body(Bin) when is_binary(Bin) -> {Bin, <<"text/plain;charset=UTF-8">>};
+encode_fetch_body(Val) ->
+    case ?H:obj_state_get(web_form_data, Val) of
+        Entries when is_list(Entries) ->
+            Boundary = <<"----tsbeamFormBoundary", (integer_to_binary(erlang:unique_integer([positive])))/binary>>,
+            Parts = lists:map(fun({K, V}) ->
+                VBin = ?H:to_bytes(V),
+                [<<"--">>, Boundary, <<"\r\nContent-Disposition: form-data; name=\"">>, K, <<"\"\r\n\r\n">>, VBin, <<"\r\n">>]
+            end, Entries),
+            Body = iolist_to_binary([Parts, <<"--">>, Boundary, <<"--\r\n">>]),
+            {Body, <<"multipart/form-data; boundary=", Boundary/binary>>};
+        undefined ->
+            {?H:to_bytes(Val), undefined}
+    end.
+
+headers_obj_to_req_map(HdrsObj) ->
+    lists:foldl(fun({K, V}, Acc) ->
+        Acc#{string:lowercase(K) => {K, V}}
+    end, #{}, combined_header_entries(HdrsObj)).
+
+%%====================================================================
+%% 7. Argument Parsers & Shared Helpers
+%%====================================================================
+
+parse_request_args(DefaultTls, Args) ->
+    A0 = ?H:arg(Args, 0),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    {UrlOpt, OptsObj, Cb} = case is_binary(A0) of
+        true ->
+            case ?H:is_callable(A1) of
+                true -> {A0, undefined, A1};
+                false -> {A0, A1, A2}
+            end;
+        false ->
+            case ?H:is_nullish(A0) of
+                true -> {undefined, undefined, A1};
+                false ->
+                    case ?H:get(A0, <<"href">>) of
+                        Href when is_binary(Href) ->
+                            case ?H:is_callable(A1) of
+                                true -> {Href, undefined, A1};
+                                false -> {Href, A1, A2}
+                            end;
+                        _ ->
+                            {undefined, A0, case ?H:is_callable(A1) of true -> A1; false -> A2 end}
+                    end
+            end
+    end,
+    Base = case UrlOpt of
+        undefined ->
+            #{
+                is_tls => DefaultTls,
+                hostname => <<"localhost">>,
+                port => case DefaultTls of true -> 443; false -> 80 end,
+                path => <<"/">>,
+                method => <<"GET">>,
+                headers => #{},
+                timeout => 30000,
+                reject_unauth => true
+            };
+        UrlBin ->
+            U = tsbeam_node_url:parse_url_map(UrlBin),
+            Proto = maps:get(protocol, U, case DefaultTls of true -> <<"https:">>; false -> <<"http:">> end),
+            IsTls = Proto =:= <<"https:">>,
+            Host = strip_brackets(maps:get(hostname, U, <<"localhost">>)),
+            Port = case maps:get(port, U, <<>>) of
+                <<>> -> case IsTls of true -> 443; false -> 80 end;
+                PBin -> binary_to_integer(PBin)
+            end,
+            PName = case maps:get(pathname, U, <<"/">>) of <<>> -> <<"/">>; P -> P end,
+            Srch = maps:get(search, U, <<>>),
+            #{
+                is_tls => IsTls,
+                hostname => Host,
+                port => Port,
+                path => <<PName/binary, Srch/binary>>,
+                method => <<"GET">>,
+                headers => #{},
+                timeout => 30000,
+                reject_unauth => true
+            }
+    end,
+    FinalSpec = merge_req_opts(Base, OptsObj),
+    {FinalSpec, Cb}.
+
+merge_req_opts(Base, Opts) ->
+    case ?H:is_nullish(Opts) of
+        true -> Base;
+        false ->
+            IsTls = case ?H:get(Opts, <<"protocol">>) of
+                undefined -> maps:get(is_tls, Base);
+                Proto -> string:lowercase(?H:to_bin(Proto)) =:= <<"https:">>
+            end,
+            Hostname = case ?H:get(Opts, <<"hostname">>) of
+                undefined ->
+                    case ?H:get(Opts, <<"host">>) of
+                        undefined -> maps:get(hostname, Base);
+                        H ->
+                            case binary:split(?H:to_bin(H), <<":">>) of
+                                [HPart, _] -> HPart;
+                                _ -> ?H:to_bin(H)
+                            end
+                    end;
+                HN -> ?H:to_bin(HN)
+            end,
+            Port = case ?H:get(Opts, <<"port">>) of
+                undefined ->
+                    case ?H:get(Opts, <<"protocol">>) of
+                        undefined -> maps:get(port, Base);
+                        _ -> case IsTls of true -> 443; false -> 80 end
+                    end;
+                PVal -> ?H:to_int(PVal, maps:get(port, Base))
+            end,
+            Path = case ?H:get(Opts, <<"path">>) of
+                undefined -> maps:get(path, Base);
+                Pa -> ?H:to_bin(Pa)
+            end,
+            Method = case ?H:get(Opts, <<"method">>) of
+                undefined -> maps:get(method, Base);
+                M -> string:uppercase(?H:to_bin(M))
+            end,
+            Timeout = case ?H:get(Opts, <<"timeout">>) of
+                undefined -> maps:get(timeout, Base);
+                T -> ?H:to_int(T, 30000)
+            end,
+            RejectUnauth = case ?H:get(Opts, <<"rejectUnauthorized">>) of
+                undefined -> maps:get(reject_unauth, Base);
+                RU -> ?H:to_bool(RU)
+            end,
+            Hdrs0 = maps:get(headers, Base),
+            Hdrs1 = case ?H:get(Opts, <<"headers">>) of
+                undefined -> Hdrs0;
+                HArg ->
+                    lists:foldl(fun({K, V}, Acc) ->
+                        Acc#{string:lowercase(K) => {K, V}}
+                    end, Hdrs0, ?H:obj_pairs(HArg))
+            end,
+            Base#{
+                is_tls => IsTls,
+                hostname => Hostname,
+                port => Port,
+                path => Path,
+                method => Method,
+                headers => Hdrs1,
+                timeout => Timeout,
+                reject_unauth => RejectUnauth
+            }
+    end.
+
+parse_listen_args(Args) ->
+    A0 = ?H:arg(Args, 0),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    A3 = ?H:arg(Args, 3),
+    case ?H:is_nullish(A0) of
+        true -> {0, undefined, 511, undefined};
+        false ->
+            case ?H:is_callable(A0) of
+                true -> {0, undefined, 511, A0};
+                false when is_integer(A0); is_float(A0) ->
+                    Port = ?H:to_int(A0, 0),
+                    case ?H:is_callable(A1) of
+                        true -> {Port, undefined, 511, A1};
+                        false ->
+                            case is_binary(A1) of
+                                true ->
+                                    case ?H:is_callable(A2) of
+                                        true -> {Port, A1, 511, A2};
+                                        false -> {Port, A1, ?H:to_int(A2, 511), A3}
+                                    end;
+                                false ->
+                                    {Port, undefined, ?H:to_int(A1, 511), case ?H:is_callable(A2) of true -> A2; false -> A3 end}
+                            end
+                    end;
+                false ->
+                    Port = ?H:to_int(?H:get(A0, <<"port">>), 0),
+                    Host = case ?H:get(A0, <<"host">>) of
+                        undefined -> undefined;
+                        H -> ?H:to_bin(H)
+                    end,
+                    Backlog = ?H:to_int(?H:get(A0, <<"backlog">>), 511),
+                    Cb = case ?H:is_callable(A1) of true -> A1; false -> undefined end,
+                    {Port, Host, Backlog, Cb}
+            end
+    end.
+
+parse_write_args(Args) ->
+    Data = ?H:arg(Args, 0, <<>>),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    {Enc, Cb} = case ?H:is_callable(A1) of
+        true -> {<<"utf8">>, A1};
+        false ->
+            E = case ?H:is_nullish(A1) of true -> <<"utf8">>; false -> ?H:to_bin(A1) end,
+            {E, A2}
+    end,
+    Bin = case is_binary(Data) of
+        true -> ?H:encode_bytes(Data, Enc);
+        false -> ?H:to_bytes(Data, Enc)
+    end,
+    {Bin, Cb}.
+
+parse_end_args(Args) ->
+    A0 = ?H:arg(Args, 0),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    case ?H:is_nullish(A0) of
+        true -> {undefined, <<"utf8">>, undefined};
+        false ->
+            case ?H:is_callable(A0) of
+                true -> {undefined, <<"utf8">>, A0};
+                false ->
+                    case ?H:is_callable(A1) of
+                        true -> {A0, <<"utf8">>, A1};
+                        false ->
+                            Enc = case ?H:is_nullish(A1) of true -> <<"utf8">>; false -> ?H:to_bin(A1) end,
+                            {A0, Enc, A2}
+                    end
+            end
+    end.
+
+parse_bind_ip(undefined) -> undefined;
+parse_bind_ip(<<>>) -> undefined;
+parse_bind_ip(<<"localhost">>) -> {ipv4, {127, 0, 0, 1}};
+parse_bind_ip(<<"0.0.0.0">>) -> {ipv4, {0, 0, 0, 0}};
+parse_bind_ip(<<"::">>) -> {ipv6, {0, 0, 0, 0, 0, 0, 0, 0}};
+parse_bind_ip(HostBin) when is_binary(HostBin) ->
+    Str = binary_to_list(HostBin),
+    case inet:parse_ipv4strict_address(Str) of
+        {ok, Ip4} -> {ipv4, Ip4};
+        {error, _} ->
+            case inet:parse_ipv6strict_address(Str) of
+                {ok, Ip6} -> {ipv6, Ip6};
+                {error, _} -> undefined
+            end
+    end.
+
+build_tls_client_opts(HostStr, RejectUnauth) ->
+    VerifyOpts = case RejectUnauth of
+        false -> [{verify, verify_none}];
+        true ->
+            try [{verify, verify_peer}, {cacerts, public_key:cacerts_get()}]
+            catch _:_ -> [{verify, verify_none}]
+            end
+    end,
+    SniOpt = case inet:parse_address(HostStr) of
+        {ok, _} -> [{server_name_indication, disable}];
+        {error, _} -> [{server_name_indication, HostStr}]
+    end,
+    [binary, {packet, raw}, {active, false}] ++ VerifyOpts ++ SniOpt.
+
+build_tls_server_opts(Opts) ->
+    case ?H:is_nullish(Opts) of
+        true -> [];
+        false ->
+            CertOpt = case ?H:get(Opts, <<"cert">>) of
+                undefined -> [];
+                CertVal ->
+                    case [Der || {'Certificate', Der, _} <- public_key:pem_decode(?H:to_bytes(CertVal))] of
+                        [First] -> [{cert, First}];
+                        [First | _] = Chain -> [{cert, First}, {cacerts, Chain}];
+                        [] -> []
+                    end
+            end,
+            KeyOpt = case ?H:get(Opts, <<"key">>) of
+                undefined -> [];
+                KeyVal ->
+                    case public_key:pem_decode(?H:to_bytes(KeyVal)) of
+                        [{KeyType, Der, _} | _] -> [{key, {KeyType, Der}}];
+                        [] -> []
+                    end
+            end,
+            CertOpt ++ KeyOpt
+    end.
+
+make_js_iterator(List) ->
+    Ref = ?H:state_new(List),
+    Iter = ?H:new_obj([]),
+    ?H:set(Iter, <<"next">>, ?H:fn(fun(_, _) ->
+        case ?H:state_get(Ref, []) of
+            [H | T] ->
+                ?H:state_put(Ref, T),
+                ?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]);
+            [] ->
+                ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}])
+        end
+    end, <<"next">>, 0)),
+    ?H:set(Iter, {ts_sym, iterator, <<"Symbol.iterator">>}, ?H:fn(fun(Self, _) -> Self end, <<"iterator">>, 0)),
+    Iter.
+
+binary_to_uint8array(Bin) when is_binary(Bin) ->
+    Uint8Ctor = tsbeam_rt:get_global(<<"Uint8Array">>),
+    case ?H:is_nullish(Uint8Ctor) of
+        false ->
+            TA = ?H:construct(Uint8Ctor, [byte_size(Bin)]),
+            write_bin_to_ta(TA, 0, Bin),
+            TA;
+        true ->
+            ?H:from_bytes(Bin)
+    end.
+
+binary_to_array_buffer(Bin) when is_binary(Bin) ->
+    TA = binary_to_uint8array(Bin),
+    case ?H:get(TA, <<"buffer">>) of
+        undefined -> TA;
+        AB -> AB
+    end.
+
+write_bin_to_ta(_TA, _Idx, <<>>) -> ok;
+write_bin_to_ta(TA, Idx, <<B:8, Rest/binary>>) ->
+    ?H:set(TA, Idx, B),
+    write_bin_to_ta(TA, Idx + 1, Rest).
+
+make_address_obj(Ip, Port) ->
+    ?H:new_obj([
+        {<<"port">>, Port},
+        {<<"family">>, case tuple_size(Ip) of 8 -> <<"IPv6">>; _ -> <<"IPv4">> end},
+        {<<"address">>, format_ip(Ip)}
+    ]).
+
+format_ip(Ip) ->
+    unicode:characters_to_binary(inet:ntoa(Ip), utf8).
+
+strip_brackets(<<"[", Rest/binary>> = Orig) ->
+    case byte_size(Rest) > 0 andalso binary:last(Rest) =:= $] of
+        true -> binary:part(Rest, 0, byte_size(Rest) - 1);
+        false -> Orig
+    end;
+strip_brackets(Bin) ->
+    Bin.
+
+join_bins([], _Sep) -> <<>>;
+join_bins([Single], _Sep) -> Single;
+join_bins([H | T], Sep) ->
+    iolist_to_binary([H | [[Sep, X] || X <- T]]).
+
+parse_int_safe(Bin, Default) ->
+    try binary_to_integer(string:trim(Bin))
+    catch _:_ -> Default
+    end.
+
+%%====================================================================
+%% 8. Standard HTTP Constants (METHODS & STATUS_CODES)
+%%====================================================================
+
+methods_arr() ->
+    ?H:list_to_arr([
+        <<"ACL">>, <<"BIND">>, <<"CHECKOUT">>, <<"CONNECT">>, <<"COPY">>,
+        <<"DELETE">>, <<"GET">>, <<"HEAD">>, <<"LINK">>, <<"LOCK">>,
+        <<"M-SEARCH">>, <<"MERGE">>, <<"MKACTIVITY">>, <<"MKCALENDAR">>,
+        <<"MKCOL">>, <<"MOVE">>, <<"NOTIFY">>, <<"OPTIONS">>, <<"PATCH">>,
+        <<"POST">>, <<"PROPFIND">>, <<"PROPPATCH">>, <<"PURGE">>, <<"PUT">>,
+        <<"REBIND">>, <<"REPORT">>, <<"SEARCH">>, <<"SOURCE">>, <<"SUBSCRIBE">>,
+        <<"TRACE">>, <<"UNBIND">>, <<"UNLINK">>, <<"UNLOCK">>, <<"UNSUBSCRIBE">>
+    ]).
+
+status_codes_obj() ->
+    ?H:new_obj([
+        {<<"100">>, <<"Continue">>},
+        {<<"101">>, <<"Switching Protocols">>},
+        {<<"102">>, <<"Processing">>},
+        {<<"103">>, <<"Early Hints">>},
+        {<<"200">>, <<"OK">>},
+        {<<"201">>, <<"Created">>},
+        {<<"202">>, <<"Accepted">>},
+        {<<"203">>, <<"Non-Authoritative Information">>},
+        {<<"204">>, <<"No Content">>},
+        {<<"205">>, <<"Reset Content">>},
+        {<<"206">>, <<"Partial Content">>},
+        {<<"300">>, <<"Multiple Choices">>},
+        {<<"301">>, <<"Moved Permanently">>},
+        {<<"302">>, <<"Found">>},
+        {<<"303">>, <<"See Other">>},
+        {<<"304">>, <<"Not Modified">>},
+        {<<"307">>, <<"Temporary Redirect">>},
+        {<<"308">>, <<"Permanent Redirect">>},
+        {<<"400">>, <<"Bad Request">>},
+        {<<"401">>, <<"Unauthorized">>},
+        {<<"402">>, <<"Payment Required">>},
+        {<<"403">>, <<"Forbidden">>},
+        {<<"404">>, <<"Not Found">>},
+        {<<"405">>, <<"Method Not Allowed">>},
+        {<<"406">>, <<"Not Acceptable">>},
+        {<<"408">>, <<"Request Timeout">>},
+        {<<"409">>, <<"Conflict">>},
+        {<<"410">>, <<"Gone">>},
+        {<<"411">>, <<"Length Required">>},
+        {<<"412">>, <<"Precondition Failed">>},
+        {<<"413">>, <<"Payload Too Large">>},
+        {<<"414">>, <<"URI Too Long">>},
+        {<<"415">>, <<"Unsupported Media Type">>},
+        {<<"416">>, <<"Range Not Satisfiable">>},
+        {<<"418">>, <<"I'm a Teapot">>},
+        {<<"422">>, <<"Unprocessable Entity">>},
+        {<<"426">>, <<"Upgrade Required">>},
+        {<<"429">>, <<"Too Many Requests">>},
+        {<<"431">>, <<"Request Header Fields Too Large">>},
+        {<<"451">>, <<"Unavailable For Legal Reasons">>},
+        {<<"500">>, <<"Internal Server Error">>},
+        {<<"501">>, <<"Not Implemented">>},
+        {<<"502">>, <<"Bad Gateway">>},
+        {<<"503">>, <<"Service Unavailable">>},
+        {<<"504">>, <<"Gateway Timeout">>},
+        {<<"505">>, <<"HTTP Version Not Supported">>}
+    ]).
+
+status_text_for(100) -> <<"Continue">>;
+status_text_for(101) -> <<"Switching Protocols">>;
+status_text_for(200) -> <<"OK">>;
+status_text_for(201) -> <<"Created">>;
+status_text_for(202) -> <<"Accepted">>;
+status_text_for(204) -> <<"No Content">>;
+status_text_for(206) -> <<"Partial Content">>;
+status_text_for(301) -> <<"Moved Permanently">>;
+status_text_for(302) -> <<"Found">>;
+status_text_for(303) -> <<"See Other">>;
+status_text_for(304) -> <<"Not Modified">>;
+status_text_for(307) -> <<"Temporary Redirect">>;
+status_text_for(308) -> <<"Permanent Redirect">>;
+status_text_for(400) -> <<"Bad Request">>;
+status_text_for(401) -> <<"Unauthorized">>;
+status_text_for(403) -> <<"Forbidden">>;
+status_text_for(404) -> <<"Not Found">>;
+status_text_for(405) -> <<"Method Not Allowed">>;
+status_text_for(408) -> <<"Request Timeout">>;
+status_text_for(409) -> <<"Conflict">>;
+status_text_for(410) -> <<"Gone">>;
+status_text_for(413) -> <<"Payload Too Large">>;
+status_text_for(415) -> <<"Unsupported Media Type">>;
+status_text_for(422) -> <<"Unprocessable Entity">>;
+status_text_for(429) -> <<"Too Many Requests">>;
+status_text_for(500) -> <<"Internal Server Error">>;
+status_text_for(501) -> <<"Not Implemented">>;
+status_text_for(502) -> <<"Bad Gateway">>;
+status_text_for(503) -> <<"Service Unavailable">>;
+status_text_for(504) -> <<"Gateway Timeout">>;
+status_text_for(_) -> <<"Unknown">>.

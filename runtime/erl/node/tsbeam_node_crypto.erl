@@ -1,0 +1,1429 @@
+%%%-------------------------------------------------------------------
+%%% @doc Node.js `crypto` module + WebCrypto (`globalThis.crypto`)
+%%% backed by real Erlang/OTP 29 `crypto` and `public_key`.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(tsbeam_node_crypto).
+
+-export([
+    exports/0,
+    webcrypto_object/0
+]).
+
+-define(H, tsbeam_node_helpers).
+
+%%====================================================================
+%% Module Exports
+%%====================================================================
+
+exports() ->
+    WebCrypto = webcrypto_object(),
+    Constants = crypto_constants(),
+    ?H:make_module([
+        {<<"createHash">>, ?H:fn(fun create_hash/2, <<"createHash">>, 1)},
+        {<<"hash">>, ?H:fn(fun oneshot_hash/2, <<"hash">>, 3)},
+        {<<"createHmac">>, ?H:fn(fun create_hmac/2, <<"createHmac">>, 2)},
+        {<<"randomBytes">>, ?H:fn(fun random_bytes/2, <<"randomBytes">>, 2)},
+        {<<"randomFillSync">>, ?H:fn(fun random_fill_sync/2, <<"randomFillSync">>, 3)},
+        {<<"randomFill">>, ?H:fn(fun random_fill_async/2, <<"randomFill">>, 4)},
+        {<<"randomUUID">>, ?H:fn(fun random_uuid/2, <<"randomUUID">>, 0)},
+        {<<"randomInt">>, ?H:fn(fun random_int/2, <<"randomInt">>, 3)},
+        {<<"getRandomValues">>, ?H:fn(fun get_random_values/2, <<"getRandomValues">>, 1)},
+        {<<"createCipheriv">>, ?H:fn(fun create_cipheriv/2, <<"createCipheriv">>, 4)},
+        {<<"createDecipheriv">>, ?H:fn(fun create_decipheriv/2, <<"createDecipheriv">>, 4)},
+        {<<"pbkdf2Sync">>, ?H:fn(fun pbkdf2_sync/2, <<"pbkdf2Sync">>, 5)},
+        {<<"pbkdf2">>, ?H:fn(fun pbkdf2_async/2, <<"pbkdf2">>, 6)},
+        {<<"scryptSync">>, ?H:fn(fun scrypt_sync/2, <<"scryptSync">>, 4)},
+        {<<"scrypt">>, ?H:fn(fun scrypt_async/2, <<"scrypt">>, 5)},
+        {<<"generateKeyPairSync">>, ?H:fn(fun generate_key_pair_sync/2, <<"generateKeyPairSync">>, 2)},
+        {<<"generateKeyPair">>, ?H:fn(fun generate_key_pair_async/2, <<"generateKeyPair">>, 3)},
+        {<<"createPublicKey">>, ?H:fn(fun create_public_key/2, <<"createPublicKey">>, 1)},
+        {<<"createPrivateKey">>, ?H:fn(fun create_private_key/2, <<"createPrivateKey">>, 1)},
+        {<<"createSecretKey">>, ?H:fn(fun create_secret_key/2, <<"createSecretKey">>, 2)},
+        {<<"sign">>, ?H:fn(fun crypto_sign/2, <<"sign">>, 3)},
+        {<<"verify">>, ?H:fn(fun crypto_verify/2, <<"verify">>, 4)},
+        {<<"createSign">>, ?H:fn(fun create_sign/2, <<"createSign">>, 1)},
+        {<<"createVerify">>, ?H:fn(fun create_verify/2, <<"createVerify">>, 1)},
+        {<<"timingSafeEqual">>, ?H:fn(fun timing_safe_equal/2, <<"timingSafeEqual">>, 2)},
+        {<<"getHashes">>, ?H:fn(fun get_hashes/2, <<"getHashes">>, 0)},
+        {<<"getCiphers">>, ?H:fn(fun get_ciphers/2, <<"getCiphers">>, 0)},
+        {<<"constants">>, Constants},
+        {<<"webcrypto">>, WebCrypto},
+        {<<"subtle">>, ?H:get(WebCrypto, <<"subtle">>)}
+    ]).
+
+webcrypto_object() ->
+    Subtle = ?H:new_obj([
+        {<<"digest">>, ?H:fn(fun subtle_digest/2, <<"digest">>, 2)},
+        {<<"importKey">>, ?H:fn(fun subtle_import_key/2, <<"importKey">>, 5)},
+        {<<"sign">>, ?H:fn(fun subtle_sign/2, <<"sign">>, 3)},
+        {<<"verify">>, ?H:fn(fun subtle_verify/2, <<"verify">>, 4)}
+    ]),
+    ?H:new_obj([
+        {<<"subtle">>, Subtle},
+        {<<"getRandomValues">>, ?H:fn(fun get_random_values/2, <<"getRandomValues">>, 1)},
+        {<<"randomUUID">>, ?H:fn(fun random_uuid/2, <<"randomUUID">>, 0)}
+    ]).
+
+%%====================================================================
+%% Hash & One-Shot Hash
+%%====================================================================
+
+create_hash(_This, Args) ->
+    AlgVal = ?H:arg(Args, 0),
+    AlgAtom = parse_hash_alg(AlgVal),
+    Ctx = crypto:hash_init(AlgAtom),
+    make_hash_obj(AlgAtom, Ctx).
+
+make_hash_obj(AlgAtom, InitCtx) ->
+    Ref = ?H:state_new(#{alg => AlgAtom, ctx => InitCtx, finalized => false}),
+    Obj = ?H:new_obj([]),
+    ?H:set(Obj, <<"update">>, ?H:fn(fun(Self, UArgs) ->
+        Data = ?H:arg(UArgs, 0),
+        Enc = ?H:arg(UArgs, 1, <<"utf8">>),
+        State = ?H:state_get(Ref),
+        case maps:get(finalized, State) of
+            true ->
+                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+            false ->
+                Bin = data_to_bytes(Data, Enc),
+                NewCtx = crypto:hash_update(maps:get(ctx, State), Bin),
+                ?H:state_put(Ref, State#{ctx => NewCtx}),
+                Self
+        end
+    end, <<"update">>, 2)),
+    ?H:set(Obj, <<"digest">>, ?H:fn(fun(_Self, DArgs) ->
+        Enc = ?H:arg(DArgs, 0),
+        State = ?H:state_get(Ref),
+        case maps:get(finalized, State) of
+            true ->
+                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+            false ->
+                DigestBin = crypto:hash_final(maps:get(ctx, State)),
+                ?H:state_put(Ref, State#{finalized => true}),
+                format_output(DigestBin, Enc)
+        end
+    end, <<"digest">>, 1)),
+    ?H:set(Obj, <<"copy">>, ?H:fn(fun(_Self, _CArgs) ->
+        State = ?H:state_get(Ref),
+        case maps:get(finalized, State) of
+            true ->
+                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+            false ->
+                make_hash_obj(maps:get(alg, State), maps:get(ctx, State))
+        end
+    end, <<"copy">>, 0)),
+    Obj.
+
+oneshot_hash(_This, Args) ->
+    AlgVal = ?H:arg(Args, 0),
+    Data = ?H:arg(Args, 1),
+    OutputEnc = ?H:arg(Args, 2, <<"hex">>),
+    AlgAtom = parse_hash_alg(AlgVal),
+    Bin = data_to_bytes(Data, <<"utf8">>),
+    DigestBin = crypto:hash(AlgAtom, Bin),
+    format_output(DigestBin, OutputEnc).
+
+%%====================================================================
+%% HMAC
+%%====================================================================
+
+create_hmac(_This, Args) ->
+    AlgVal = ?H:arg(Args, 0),
+    KeyVal = ?H:arg(Args, 1),
+    AlgAtom = parse_hash_alg(AlgVal),
+    KeyBin = extract_secret_bytes(KeyVal),
+    Ctx = crypto:mac_init(hmac, AlgAtom, KeyBin),
+    Ref = ?H:state_new(#{ctx => Ctx, finalized => false}),
+    Obj = ?H:new_obj([]),
+    ?H:set(Obj, <<"update">>, ?H:fn(fun(Self, UArgs) ->
+        Data = ?H:arg(UArgs, 0),
+        Enc = ?H:arg(UArgs, 1, <<"utf8">>),
+        State = ?H:state_get(Ref),
+        case maps:get(finalized, State) of
+            true ->
+                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+            false ->
+                Bin = data_to_bytes(Data, Enc),
+                NewCtx = crypto:mac_update(maps:get(ctx, State), Bin),
+                ?H:state_put(Ref, State#{ctx => NewCtx}),
+                Self
+        end
+    end, <<"update">>, 2)),
+    ?H:set(Obj, <<"digest">>, ?H:fn(fun(_Self, DArgs) ->
+        Enc = ?H:arg(DArgs, 0),
+        State = ?H:state_get(Ref),
+        case maps:get(finalized, State) of
+            true ->
+                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+            false ->
+                MacBin = crypto:mac_final(maps:get(ctx, State)),
+                ?H:state_put(Ref, State#{finalized => true}),
+                format_output(MacBin, Enc)
+        end
+    end, <<"digest">>, 1)),
+    Obj.
+
+%%====================================================================
+%% Random
+%%====================================================================
+
+random_bytes(_This, Args) ->
+    SizeVal = ?H:arg(Args, 0),
+    Cb = ?H:arg(Args, 1),
+    Size = ?H:to_int(SizeVal, -1),
+    if
+        Size < 0 ->
+            ?H:throw_range_error(<<"The value of \"size\" is out of range. It must be >= 0">>);
+        true ->
+            Bin = crypto:strong_rand_bytes(Size),
+            Buf = ?H:from_bytes(Bin),
+            case ?H:is_callable(Cb) of
+                true ->
+                    ?H:post_callback(fun() ->
+                        ?H:call(Cb, undefined, [null, Buf])
+                    end),
+                    undefined;
+                false ->
+                    Buf
+            end
+    end.
+
+random_fill_sync(_This, Args) ->
+    Buf = ?H:arg(Args, 0),
+    OffsetArg = ?H:arg(Args, 1),
+    SizeArg = ?H:arg(Args, 2),
+    ByteLen = buffer_byte_length(Buf),
+    Offset = case ?H:is_nullish(OffsetArg) of
+        true -> 0;
+        false -> ?H:to_int(OffsetArg, 0)
+    end,
+    Size = case ?H:is_nullish(SizeArg) of
+        true -> max(0, ByteLen - Offset);
+        false -> ?H:to_int(SizeArg, max(0, ByteLen - Offset))
+    end,
+    if
+        Offset < 0 orelse Size < 0 orelse Offset + Size > ByteLen ->
+            ?H:throw_range_error(<<"Offset/size out of range in randomFillSync">>);
+        true ->
+            RandBin = crypto:strong_rand_bytes(Size),
+            write_bytes_into(Buf, Offset, RandBin),
+            Buf
+    end.
+
+random_fill_async(_This, Args) ->
+    Buf = ?H:arg(Args, 0),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    A3 = ?H:arg(Args, 3),
+    {Offset, Size, Cb} =
+        case ?H:is_callable(A1) of
+            true -> {undefined, undefined, A1};
+            false ->
+                case ?H:is_callable(A2) of
+                    true -> {A1, undefined, A2};
+                    false -> {A1, A2, A3}
+                end
+        end,
+    try
+        Filled = random_fill_sync(undefined, [Buf, Offset, Size]),
+        case ?H:is_callable(Cb) of
+            true ->
+                ?H:post_callback(fun() -> ?H:call(Cb, undefined, [null, Filled]) end),
+                undefined;
+            false ->
+                Filled
+        end
+    catch
+        throw:{ts_throw, Err} ->
+            case ?H:is_callable(Cb) of
+                true ->
+                    ?H:post_callback(fun() -> ?H:call(Cb, undefined, [Err]) end),
+                    undefined;
+                false ->
+                    tsbeam_rt:throw_js(Err)
+            end
+    end.
+
+random_uuid(_This, _Args) ->
+    <<A:32, B:16, _:4, C:12, _:2, D:14, E:48>> = crypto:strong_rand_bytes(16),
+    iolist_to_binary(io_lib:format(
+        "~8.16.0b-~4.16.0b-4~3.16.0b-~4.16.0b-~12.16.0b",
+        [A, B, C, (2 bsl 14) bor D, E]
+    )).
+
+random_int(_This, Args) ->
+    A0 = ?H:arg(Args, 0),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    {Min, Max, Cb} =
+        case ?H:is_nullish(A1) of
+            true -> {0, ?H:to_int(A0, 0), undefined};
+            false ->
+                case ?H:is_callable(A1) of
+                    true -> {0, ?H:to_int(A0, 0), A1};
+                    false ->
+                        case ?H:is_callable(A2) of
+                            true -> {?H:to_int(A0, 0), ?H:to_int(A1, 0), A2};
+                            false -> {?H:to_int(A0, 0), ?H:to_int(A1, 0), undefined}
+                        end
+                end
+        end,
+    if
+        Max =< Min ->
+            ?H:throw_range_error(<<"The value of \"max\" must be greater than \"min\"">>);
+        true ->
+            Val = uniform_random_int(Min, Max),
+            case ?H:is_callable(Cb) of
+                true ->
+                    ?H:post_callback(fun() -> ?H:call(Cb, undefined, [null, Val]) end),
+                    undefined;
+                false ->
+                    Val
+            end
+    end.
+
+uniform_random_int(Min, Max) ->
+    Range = Max - Min,
+    Bits = bit_length(Range - 1, 1),
+    ByteCount = max(1, (Bits + 7) div 8),
+    Mask = (1 bsl Bits) - 1,
+    Min + rejection_sample(Range, ByteCount, Mask).
+
+bit_length(0, Acc) -> Acc;
+bit_length(N, Acc) when N < 2 -> Acc;
+bit_length(N, Acc) -> bit_length(N bsr 1, Acc + 1).
+
+rejection_sample(Range, ByteCount, Mask) ->
+    Bytes = crypto:strong_rand_bytes(ByteCount),
+    Val = binary:decode_unsigned(Bytes, big) band Mask,
+    if
+        Val < Range -> Val;
+        true -> rejection_sample(Range, ByteCount, Mask)
+    end.
+
+get_random_values(_This, Args) ->
+    TypedArr = ?H:arg(Args, 0),
+    case ?H:is_nullish(TypedArr) of
+        true ->
+            ?H:throw_type_error(<<"Failed to execute 'getRandomValues': argument must be a TypedArray">>);
+        false ->
+            Bpe = case ?H:get(TypedArr, <<"BYTES_PER_ELEMENT">>) of
+                N when is_integer(N), N > 0 -> N;
+                _ -> 1
+            end,
+            Len = case ?H:get(TypedArr, <<"length">>) of
+                L when is_integer(L), L >= 0 -> L;
+                _ -> buffer_byte_length(TypedArr)
+            end,
+            TotalBytes = Len * Bpe,
+            if
+                TotalBytes > 65536 ->
+                    ?H:throw_error(<<"QuotaExceededError">>, <<"The ArrayBufferView's byte length exceeds 65536">>);
+                true ->
+                    RandBin = crypto:strong_rand_bytes(TotalBytes),
+                    case Bpe of
+                        1 ->
+                            write_bytes_into(TypedArr, 0, RandBin);
+                        _ ->
+                            write_elements_into(TypedArr, 0, Bpe, RandBin)
+                    end,
+                    TypedArr
+            end
+    end.
+
+%%====================================================================
+%% Ciphers & Deciphers (CBC, CTR, GCM, ChaCha20-Poly1305, etc.)
+%%====================================================================
+
+create_cipheriv(_This, Args) ->
+    make_cipher_obj(true, Args).
+
+create_decipheriv(_This, Args) ->
+    make_cipher_obj(false, Args).
+
+make_cipher_obj(Encrypt, Args) ->
+    AlgVal = ?H:arg(Args, 0),
+    KeyVal = ?H:arg(Args, 1),
+    IvVal = ?H:arg(Args, 2),
+    Opts = ?H:arg(Args, 3),
+    {CipherAtom, IsAead} = parse_cipher_alg(AlgVal),
+    KeyBin = extract_secret_bytes(KeyVal),
+    IvBin = case ?H:is_nullish(IvVal) of
+        true -> <<>>;
+        false -> ?H:to_bytes(IvVal)
+    end,
+    AuthTagLen = case ?H:is_nullish(Opts) of
+        true -> 16;
+        false -> ?H:to_int(?H:get(Opts, <<"authTagLength">>), 16)
+    end,
+    %% Validate key/IV lengths early for clear errors
+    validate_cipher_params(CipherAtom, KeyBin, IvBin),
+    InitState = #{
+        alg => CipherAtom,
+        is_aead => IsAead,
+        encrypt => Encrypt,
+        key => KeyBin,
+        iv => IvBin,
+        auto_padding => true,
+        ctx => undefined,
+        ctr_ctx => undefined,
+        aead_data => [],
+        aad => <<>>,
+        tag => undefined,
+        tag_len => AuthTagLen,
+        finalized => false
+    },
+    Ref = ?H:state_new(InitState),
+    Obj = ?H:new_obj([]),
+    ?H:set(Obj, <<"update">>, ?H:fn(fun(_Self, UArgs) ->
+        Data = ?H:arg(UArgs, 0),
+        InEnc = ?H:arg(UArgs, 1),
+        OutEnc = ?H:arg(UArgs, 2),
+        InBin = case ?H:is_nullish(InEnc) of
+            true -> data_to_bytes(Data, <<"utf8">>);
+            false -> data_to_bytes(Data, InEnc)
+        end,
+        State = ?H:state_get(Ref),
+        case maps:get(finalized, State) of
+            true ->
+                ?H:throw_error(<<"Error">>, <<"Cipher already finalized">>);
+            false ->
+                {OutBin, NewState} = cipher_do_update(State, InBin),
+                ?H:state_put(Ref, NewState),
+                format_output(OutBin, OutEnc)
+        end
+    end, <<"update">>, 3)),
+    ?H:set(Obj, <<"final">>, ?H:fn(fun(_Self, FArgs) ->
+        OutEnc = ?H:arg(FArgs, 0),
+        State = ?H:state_get(Ref),
+        case maps:get(finalized, State) of
+            true ->
+                ?H:throw_error(<<"Error">>, <<"Cipher already finalized">>);
+            false ->
+                {OutBin, NewState} = cipher_do_final(State),
+                ?H:state_put(Ref, NewState#{finalized => true}),
+                format_output(OutBin, OutEnc)
+        end
+    end, <<"final">>, 1)),
+    ?H:set(Obj, <<"setAutoPadding">>, ?H:fn(fun(Self, PArgs) ->
+        Bool = ?H:to_bool(?H:arg(PArgs, 0, true)),
+        State = ?H:state_get(Ref),
+        ?H:state_put(Ref, State#{auto_padding => Bool}),
+        Self
+    end, <<"setAutoPadding">>, 1)),
+    ?H:set(Obj, <<"setAAD">>, ?H:fn(fun(Self, AArgs) ->
+        AadBin = ?H:to_bytes(?H:arg(AArgs, 0)),
+        State = ?H:state_get(Ref),
+        OldAad = maps:get(aad, State),
+        ?H:state_put(Ref, State#{aad => <<OldAad/binary, AadBin/binary>>}),
+        Self
+    end, <<"setAAD">>, 2)),
+    ?H:set(Obj, <<"getAuthTag">>, ?H:fn(fun(_Self, _GArgs) ->
+        State = ?H:state_get(Ref),
+        case {maps:get(is_aead, State), maps:get(encrypt, State), maps:get(tag, State)} of
+            {true, true, TagBin} when is_binary(TagBin) ->
+                ?H:from_bytes(TagBin);
+            _ ->
+                ?H:throw_error(<<"Error">>, <<"Invalid state for getAuthTag">>)
+        end
+    end, <<"getAuthTag">>, 0)),
+    ?H:set(Obj, <<"setAuthTag">>, ?H:fn(fun(Self, TArgs) ->
+        TagVal = ?H:arg(TArgs, 0),
+        Enc = ?H:arg(TArgs, 1),
+        TagBin = case ?H:is_nullish(Enc) of
+            true -> data_to_bytes(TagVal, <<"utf8">>);
+            false -> data_to_bytes(TagVal, Enc)
+        end,
+        State = ?H:state_get(Ref),
+        ?H:state_put(Ref, State#{tag => TagBin}),
+        Self
+    end, <<"setAuthTag">>, 2)),
+    Obj.
+
+cipher_do_update(State = #{is_aead := false, ctx := undefined, alg := Alg, key := Key, iv := Iv, encrypt := Enc, auto_padding := AutoPad}, InBin) ->
+    Opts = case is_block_cipher(Alg) of
+        true ->
+            PadOpt = case AutoPad of true -> pkcs_padding; false -> none end,
+            [{encrypt, Enc}, {padding, PadOpt}];
+        false ->
+            [{encrypt, Enc}]
+    end,
+    Ctx = case Iv of
+        <<>> -> crypto:crypto_init(Alg, Key, Opts);
+        _ -> crypto:crypto_init(Alg, Key, Iv, Opts)
+    end,
+    Out = crypto:crypto_update(Ctx, InBin),
+    {Out, State#{ctx => Ctx}};
+cipher_do_update(State = #{is_aead := false, ctx := Ctx}, InBin) ->
+    Out = crypto:crypto_update(Ctx, InBin),
+    {Out, State};
+cipher_do_update(State = #{is_aead := true, alg := Alg, key := Key, iv := Iv, encrypt := Enc, ctr_ctx := CtrCtx0, aead_data := Acc}, InBin) ->
+    NewAcc = [InBin | Acc],
+    case aead_stream_ctr_spec(Alg, Iv) of
+        {ok, CtrAlg, CtrIv} ->
+            CtrCtx = case CtrCtx0 of
+                undefined -> crypto:crypto_init(CtrAlg, Key, CtrIv, Enc);
+                Existing -> Existing
+            end,
+            Out = crypto:crypto_update(CtrCtx, InBin),
+            {Out, State#{ctr_ctx => CtrCtx, aead_data => NewAcc}};
+        none ->
+            %% Non-standard IV length for GCM/CCM: buffer until final()
+            {<<>>, State#{aead_data => NewAcc}}
+    end.
+
+cipher_do_final(State = #{is_aead := false, ctx := undefined, alg := Alg, key := Key, iv := Iv, encrypt := Enc, auto_padding := AutoPad}) ->
+    Opts = case is_block_cipher(Alg) of
+        true ->
+            PadOpt = case AutoPad of true -> pkcs_padding; false -> none end,
+            [{encrypt, Enc}, {padding, PadOpt}];
+        false ->
+            [{encrypt, Enc}]
+    end,
+    Ctx = case Iv of
+        <<>> -> crypto:crypto_init(Alg, Key, Opts);
+        _ -> crypto:crypto_init(Alg, Key, Iv, Opts)
+    end,
+    Out = try crypto:crypto_final(Ctx)
+          catch error:Reason -> ?H:throw_error(<<"Error">>, iolist_to_binary(io_lib:format("Cipher final error: ~p", [Reason])))
+          end,
+    {Out, State#{ctx => Ctx}};
+cipher_do_final(State = #{is_aead := false, ctx := Ctx}) ->
+    Out = try crypto:crypto_final(Ctx)
+          catch error:Reason -> ?H:throw_error(<<"Error">>, iolist_to_binary(io_lib:format("Cipher final error: ~p", [Reason])))
+          end,
+    {Out, State};
+cipher_do_final(State = #{is_aead := true, encrypt := true, alg := Alg, key := Key, iv := Iv, aad := Aad, tag_len := TagLen, aead_data := Acc, ctr_ctx := CtrCtx}) ->
+    AllPlain = iolist_to_binary(lists:reverse(Acc)),
+    {FullCt, Tag} = try
+        crypto:crypto_one_time_aead(Alg, Key, Iv, AllPlain, Aad, TagLen, true)
+    catch
+        error:Reason ->
+            ?H:throw_error(<<"Error">>, iolist_to_binary(io_lib:format("AEAD encrypt error: ~p", [Reason])))
+    end,
+    Out = case CtrCtx of
+        undefined ->
+            case aead_stream_ctr_spec(Alg, Iv) of
+                {ok, _, _} -> <<>>;
+                none -> FullCt
+            end;
+        _ ->
+            <<>>
+    end,
+    {Out, State#{tag => Tag}};
+cipher_do_final(State = #{is_aead := true, encrypt := false, alg := Alg, key := Key, iv := Iv, aad := Aad, tag := Tag, aead_data := Acc, ctr_ctx := CtrCtx}) ->
+    case Tag of
+        undefined ->
+            ?H:throw_error(<<"Error">>, <<"Unsupported state or unable to authenticate data">>);
+        TagBin when is_binary(TagBin) ->
+            AllCt = iolist_to_binary(lists:reverse(Acc)),
+            case crypto:crypto_one_time_aead(Alg, Key, Iv, AllCt, Aad, TagBin, false) of
+                error ->
+                    ?H:throw_error(<<"Error">>, <<"Unsupported state or unable to authenticate data">>);
+                FullPlain when is_binary(FullPlain) ->
+                    Out = case CtrCtx of
+                        undefined ->
+                            case aead_stream_ctr_spec(Alg, Iv) of
+                                {ok, _, _} -> <<>>;
+                                none -> FullPlain
+                            end;
+                        _ ->
+                            <<>>
+                    end,
+                    {Out, State}
+            end
+    end.
+
+aead_stream_ctr_spec(aes_128_gcm, Iv) when byte_size(Iv) =:= 12 ->
+    {ok, aes_128_ctr, <<Iv/binary, 2:32/big>>};
+aead_stream_ctr_spec(aes_192_gcm, Iv) when byte_size(Iv) =:= 12 ->
+    {ok, aes_192_ctr, <<Iv/binary, 2:32/big>>};
+aead_stream_ctr_spec(aes_256_gcm, Iv) when byte_size(Iv) =:= 12 ->
+    {ok, aes_256_ctr, <<Iv/binary, 2:32/big>>};
+aead_stream_ctr_spec(chacha20_poly1305, Iv) when byte_size(Iv) =:= 12 ->
+    {ok, chacha20, <<1:32/little, Iv/binary>>};
+aead_stream_ctr_spec(_, _) ->
+    none.
+
+is_block_cipher(aes_128_cbc) -> true;
+is_block_cipher(aes_192_cbc) -> true;
+is_block_cipher(aes_256_cbc) -> true;
+is_block_cipher(aes_128_ecb) -> true;
+is_block_cipher(aes_192_ecb) -> true;
+is_block_cipher(aes_256_ecb) -> true;
+is_block_cipher(des_cbc) -> true;
+is_block_cipher(des_ecb) -> true;
+is_block_cipher(des_ede3_cbc) -> true;
+is_block_cipher(_) -> false.
+
+validate_cipher_params(Alg, KeyBin, IvBin) ->
+    ExpectedKey = cipher_key_len(Alg),
+    if
+        ExpectedKey > 0 andalso byte_size(KeyBin) =/= ExpectedKey ->
+            ?H:throw_range_error(<<"Invalid key length">>);
+        true -> ok
+    end,
+    case cipher_iv_check(Alg, byte_size(IvBin)) of
+        ok -> ok;
+        error -> ?H:throw_range_error(<<"Invalid initialization vector">>)
+    end.
+
+cipher_key_len(aes_128_cbc) -> 16;
+cipher_key_len(aes_128_ctr) -> 16;
+cipher_key_len(aes_128_gcm) -> 16;
+cipher_key_len(aes_128_ccm) -> 16;
+cipher_key_len(aes_128_ecb) -> 16;
+cipher_key_len(aes_128_ofb) -> 16;
+cipher_key_len(aes_128_cfb128) -> 16;
+cipher_key_len(aes_192_cbc) -> 24;
+cipher_key_len(aes_192_ctr) -> 24;
+cipher_key_len(aes_192_gcm) -> 24;
+cipher_key_len(aes_192_ccm) -> 24;
+cipher_key_len(aes_192_ecb) -> 24;
+cipher_key_len(aes_192_ofb) -> 24;
+cipher_key_len(aes_192_cfb128) -> 24;
+cipher_key_len(aes_256_cbc) -> 32;
+cipher_key_len(aes_256_ctr) -> 32;
+cipher_key_len(aes_256_gcm) -> 32;
+cipher_key_len(aes_256_ccm) -> 32;
+cipher_key_len(aes_256_ecb) -> 32;
+cipher_key_len(aes_256_ofb) -> 32;
+cipher_key_len(aes_256_cfb128) -> 32;
+cipher_key_len(chacha20_poly1305) -> 32;
+cipher_key_len(chacha20) -> 32;
+cipher_key_len(_) -> 0.
+
+cipher_iv_check(aes_128_ecb, 0) -> ok;
+cipher_iv_check(aes_192_ecb, 0) -> ok;
+cipher_iv_check(aes_256_ecb, 0) -> ok;
+cipher_iv_check(aes_128_gcm, N) when N > 0 -> ok;
+cipher_iv_check(aes_192_gcm, N) when N > 0 -> ok;
+cipher_iv_check(aes_256_gcm, N) when N > 0 -> ok;
+cipher_iv_check(chacha20_poly1305, 12) -> ok;
+cipher_iv_check(aes_128_cbc, 16) -> ok;
+cipher_iv_check(aes_192_cbc, 16) -> ok;
+cipher_iv_check(aes_256_cbc, 16) -> ok;
+cipher_iv_check(aes_128_ctr, 16) -> ok;
+cipher_iv_check(aes_192_ctr, 16) -> ok;
+cipher_iv_check(aes_256_ctr, 16) -> ok;
+cipher_iv_check(_, N) when N >= 0 -> ok;
+cipher_iv_check(_, _) -> error.
+
+%%====================================================================
+%% PBKDF2 & Scrypt
+%%====================================================================
+
+pbkdf2_sync(_This, Args) ->
+    Pass = ?H:to_bytes(?H:arg(Args, 0)),
+    Salt = ?H:to_bytes(?H:arg(Args, 1)),
+    Iters = ?H:to_int(?H:arg(Args, 2), 0),
+    KeyLen = ?H:to_int(?H:arg(Args, 3), 0),
+    Digest = parse_hash_alg(?H:arg(Args, 4, <<"sha1">>)),
+    if
+        Iters < 1 -> ?H:throw_range_error(<<"iterations must be >= 1">>);
+        KeyLen < 0 -> ?H:throw_range_error(<<"keylen must be >= 0">>);
+        true ->
+            DK = crypto:pbkdf2_hmac(Digest, Pass, Salt, Iters, KeyLen),
+            ?H:from_bytes(DK)
+    end.
+
+pbkdf2_async(_This, Args) ->
+    Pass = ?H:to_bytes(?H:arg(Args, 0)),
+    Salt = ?H:to_bytes(?H:arg(Args, 1)),
+    Iters = ?H:to_int(?H:arg(Args, 2), 0),
+    KeyLen = ?H:to_int(?H:arg(Args, 3), 0),
+    DigestVal = ?H:arg(Args, 4, <<"sha1">>),
+    Cb = ?H:arg(Args, 5),
+    HandleId = {pbkdf2, erlang:unique_integer([positive])},
+    ?H:event_loop_ref(HandleId),
+    spawn(fun() ->
+        Res = try
+            Digest = parse_hash_alg(DigestVal),
+            {ok, crypto:pbkdf2_hmac(Digest, Pass, Salt, Iters, KeyLen)}
+        catch
+            throw:{ts_throw, JsErr} -> {err, JsErr};
+            _:Reason -> {err, ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))}
+        end,
+        ?H:post_callback(fun() ->
+            ?H:event_loop_unref(HandleId),
+            case {Res, ?H:is_callable(Cb)} of
+                {{ok, DK}, true} -> ?H:call(Cb, undefined, [null, ?H:from_bytes(DK)]);
+                {{err, E}, true} -> ?H:call(Cb, undefined, [E]);
+                _ -> ok
+            end
+        end)
+    end),
+    undefined.
+
+scrypt_sync(_This, Args) ->
+    Pass = ?H:to_bytes(?H:arg(Args, 0)),
+    Salt = ?H:to_bytes(?H:arg(Args, 1)),
+    KeyLen = ?H:to_int(?H:arg(Args, 2), 0),
+    Opts = ?H:arg(Args, 3),
+    {N, R, P} = parse_scrypt_opts(Opts),
+    if
+        KeyLen < 0 -> ?H:throw_range_error(<<"keylen must be >= 0">>);
+        true ->
+            DK = scrypt_derive(Pass, Salt, N, R, P, KeyLen),
+            ?H:from_bytes(DK)
+    end.
+
+scrypt_async(_This, Args) ->
+    Pass = ?H:to_bytes(?H:arg(Args, 0)),
+    Salt = ?H:to_bytes(?H:arg(Args, 1)),
+    KeyLen = ?H:to_int(?H:arg(Args, 2), 0),
+    A3 = ?H:arg(Args, 3),
+    A4 = ?H:arg(Args, 4),
+    {Opts, Cb} = case ?H:is_callable(A3) of
+        true -> {undefined, A3};
+        false -> {A3, A4}
+    end,
+    {N, R, P} = parse_scrypt_opts(Opts),
+    HandleId = {scrypt, erlang:unique_integer([positive])},
+    ?H:event_loop_ref(HandleId),
+    spawn(fun() ->
+        Res = try
+            {ok, scrypt_derive(Pass, Salt, N, R, P, KeyLen)}
+        catch
+            throw:{ts_throw, JsErr} -> {err, JsErr};
+            _:Reason -> {err, ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))}
+        end,
+        ?H:post_callback(fun() ->
+            ?H:event_loop_unref(HandleId),
+            case {Res, ?H:is_callable(Cb)} of
+                {{ok, DK}, true} -> ?H:call(Cb, undefined, [null, ?H:from_bytes(DK)]);
+                {{err, E}, true} -> ?H:call(Cb, undefined, [E]);
+                _ -> ok
+            end
+        end)
+    end),
+    undefined.
+
+parse_scrypt_opts(Opts) ->
+    case ?H:is_nullish(Opts) of
+        true -> {16384, 8, 1};
+        false ->
+            N0 = case ?H:get(Opts, <<"N">>) of
+                undefined -> ?H:get(Opts, <<"cost">>, 16384);
+                V -> V
+            end,
+            R0 = case ?H:get(Opts, <<"r">>) of
+                undefined -> ?H:get(Opts, <<"blockSize">>, 8);
+                V1 -> V1
+            end,
+            P0 = case ?H:get(Opts, <<"p">>) of
+                undefined -> ?H:get(Opts, <<"parallelization">>, 1);
+                V2 -> V2
+            end,
+            {?H:to_int(N0, 16384), ?H:to_int(R0, 8), ?H:to_int(P0, 1)}
+    end.
+
+%% RFC 7914 scrypt using OTP crypto:pbkdf2_hmac + Salsa20/8
+scrypt_derive(Pass, Salt, N, R, P, DkLen) ->
+    BlockSize = 128 * R,
+    B0 = crypto:pbkdf2_hmac(sha256, Pass, Salt, 1, P * BlockSize),
+    MixedBlocks = scrypt_mix_blocks(B0, BlockSize, N, R, []),
+    MixedSalt = iolist_to_binary(MixedBlocks),
+    crypto:pbkdf2_hmac(sha256, Pass, MixedSalt, 1, DkLen).
+
+scrypt_mix_blocks(<<>>, _BlockSize, _N, _R, Acc) ->
+    lists:reverse(Acc);
+scrypt_mix_blocks(Bin, BlockSize, N, R, Acc) ->
+    <<Block:BlockSize/binary, Rest/binary>> = Bin,
+    Mixed = scrypt_romix(Block, N, R),
+    scrypt_mix_blocks(Rest, BlockSize, N, R, [Mixed | Acc]).
+
+scrypt_romix(Block, N, R) ->
+    {X1, VMap} = romix_fill(0, N, R, Block, #{}),
+    romix_lookup(0, N, R, X1, VMap).
+
+romix_fill(I, N, _R, X, VMap) when I >= N ->
+    {X, VMap};
+romix_fill(I, N, R, X, VMap) ->
+    XNext = scrypt_blockmix(X, R),
+    romix_fill(I + 1, N, R, XNext, VMap#{I => X}).
+
+romix_lookup(I, N, _R, X, _VMap) when I >= N ->
+    X;
+romix_lookup(I, N, R, X, VMap) ->
+    J = integerify(X, R) band (N - 1),
+    VJ = maps:get(J, VMap),
+    Xored = crypto:exor(X, VJ),
+    XNext = scrypt_blockmix(Xored, R),
+    romix_lookup(I + 1, N, R, XNext, VMap).
+
+integerify(X, R) ->
+    Offset = (2 * R - 1) * 64,
+    <<_:Offset/binary, J:64/little-unsigned-integer, _/binary>> = X,
+    J.
+
+scrypt_blockmix(B, R) ->
+    LastOffset = (2 * R - 1) * 64,
+    <<_:LastOffset/binary, X0:64/binary>> = B,
+    blockmix_loop(B, 0, X0, [], []).
+
+blockmix_loop(<<>>, _Idx, _X, Evens, Odds) ->
+    iolist_to_binary([lists:reverse(Evens), lists:reverse(Odds)]);
+blockmix_loop(<<Chunk:64/binary, Rest/binary>>, Idx, X, Evens, Odds) ->
+    T = crypto:exor(X, Chunk),
+    X1 = salsa20_8(T),
+    case Idx band 1 of
+        0 -> blockmix_loop(Rest, Idx + 1, X1, [X1 | Evens], Odds);
+        1 -> blockmix_loop(Rest, Idx + 1, X1, Evens, [X1 | Odds])
+    end.
+
+-define(U32(X), ((X) band 16#ffffffff)).
+-define(ROTL(V, N), (((V bsl N) bor (V bsr (32 - N))) band 16#ffffffff)).
+
+salsa20_8(<<
+    X0:32/little, X1:32/little, X2:32/little, X3:32/little,
+    X4:32/little, X5:32/little, X6:32/little, X7:32/little,
+    X8:32/little, X9:32/little, X10:32/little, X11:32/little,
+    X12:32/little, X13:32/little, X14:32/little, X15:32/little
+>>) ->
+    {Y0, Y1, Y2, Y3, Y4, Y5, Y6, Y7, Y8, Y9, Y10, Y11, Y12, Y13, Y14, Y15} =
+        salsa_rounds(4, X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15),
+    <<
+        ?U32(X0 + Y0):32/little, ?U32(X1 + Y1):32/little,
+        ?U32(X2 + Y2):32/little, ?U32(X3 + Y3):32/little,
+        ?U32(X4 + Y4):32/little, ?U32(X5 + Y5):32/little,
+        ?U32(X6 + Y6):32/little, ?U32(X7 + Y7):32/little,
+        ?U32(X8 + Y8):32/little, ?U32(X9 + Y9):32/little,
+        ?U32(X10 + Y10):32/little, ?U32(X11 + Y11):32/little,
+        ?U32(X12 + Y12):32/little, ?U32(X13 + Y13):32/little,
+        ?U32(X14 + Y14):32/little, ?U32(X15 + Y15):32/little
+    >>.
+
+salsa_rounds(0, X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15) ->
+    {X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15};
+salsa_rounds(K, X0, X1, X2, X3, X4, X5, X6, X7, X8, X9, X10, X11, X12, X13, X14, X15) ->
+    %% Column round
+    A4 = X4 bxor ?ROTL(?U32(X0 + X12), 7),
+    A8 = X8 bxor ?ROTL(?U32(A4 + X0), 9),
+    A12 = X12 bxor ?ROTL(?U32(A8 + A4), 13),
+    A0 = X0 bxor ?ROTL(?U32(A12 + A8), 18),
+
+    A9 = X9 bxor ?ROTL(?U32(X5 + X1), 7),
+    A13 = X13 bxor ?ROTL(?U32(A9 + X5), 9),
+    A1 = X1 bxor ?ROTL(?U32(A13 + A9), 13),
+    A5 = X5 bxor ?ROTL(?U32(A1 + A13), 18),
+
+    A14 = X14 bxor ?ROTL(?U32(X10 + X6), 7),
+    A2 = X2 bxor ?ROTL(?U32(A14 + X10), 9),
+    A6 = X6 bxor ?ROTL(?U32(A2 + A14), 13),
+    A10 = X10 bxor ?ROTL(?U32(A6 + A2), 18),
+
+    A3 = X3 bxor ?ROTL(?U32(X15 + X11), 7),
+    A7 = X7 bxor ?ROTL(?U32(A3 + X15), 9),
+    A11 = X11 bxor ?ROTL(?U32(A7 + A3), 13),
+    A15 = X15 bxor ?ROTL(?U32(A11 + A7), 18),
+
+    %% Row round
+    B1 = A1 bxor ?ROTL(?U32(A0 + A3), 7),
+    B2 = A2 bxor ?ROTL(?U32(B1 + A0), 9),
+    B3 = A3 bxor ?ROTL(?U32(B2 + B1), 13),
+    B0 = A0 bxor ?ROTL(?U32(B3 + B2), 18),
+
+    B6 = A6 bxor ?ROTL(?U32(A5 + A4), 7),
+    B7 = A7 bxor ?ROTL(?U32(B6 + A5), 9),
+    B4 = A4 bxor ?ROTL(?U32(B7 + B6), 13),
+    B5 = A5 bxor ?ROTL(?U32(B4 + B7), 18),
+
+    B11 = A11 bxor ?ROTL(?U32(A10 + A9), 7),
+    B8 = A8 bxor ?ROTL(?U32(B11 + A10), 9),
+    B9 = A9 bxor ?ROTL(?U32(B8 + B11), 13),
+    B10 = A10 bxor ?ROTL(?U32(B9 + B8), 18),
+
+    B12 = A12 bxor ?ROTL(?U32(A15 + A14), 7),
+    B13 = A13 bxor ?ROTL(?U32(B12 + A15), 9),
+    B14 = A14 bxor ?ROTL(?U32(B13 + B12), 13),
+    B15 = A15 bxor ?ROTL(?U32(B14 + B13), 18),
+
+    salsa_rounds(K - 1, B0, B1, B2, B3, B4, B5, B6, B7, B8, B9, B10, B11, B12, B13, B14, B15).
+
+%%====================================================================
+%% Key Pairs, KeyObjects, Sign & Verify
+%%====================================================================
+
+generate_key_pair_sync(_This, Args) ->
+    TypeBin = string:lowercase(?H:to_bin(?H:arg(Args, 0))),
+    Opts = ?H:arg(Args, 1),
+    {PubKeyTerm, PrivKeyTerm, AsymType} = generate_raw_keypair(TypeBin, Opts),
+    PubEnc = case ?H:is_nullish(Opts) of true -> undefined; false -> ?H:get(Opts, <<"publicKeyEncoding">>) end,
+    PrivEnc = case ?H:is_nullish(Opts) of true -> undefined; false -> ?H:get(Opts, <<"privateKeyEncoding">>) end,
+    PubOut = case ?H:is_nullish(PubEnc) of
+        true -> make_key_object(<<"public">>, AsymType, PubKeyTerm);
+        false -> export_key_term(<<"public">>, AsymType, PubKeyTerm, PubEnc)
+    end,
+    PrivOut = case ?H:is_nullish(PrivEnc) of
+        true -> make_key_object(<<"private">>, AsymType, PrivKeyTerm);
+        false -> export_key_term(<<"private">>, AsymType, PrivKeyTerm, PrivEnc)
+    end,
+    ?H:new_obj([
+        {<<"publicKey">>, PubOut},
+        {<<"privateKey">>, PrivOut}
+    ]).
+
+generate_key_pair_async(_This, Args) ->
+    TypeArg = ?H:arg(Args, 0),
+    A1 = ?H:arg(Args, 1),
+    A2 = ?H:arg(Args, 2),
+    {Opts, Cb} = case ?H:is_callable(A1) of
+        true -> {undefined, A1};
+        false -> {A1, A2}
+    end,
+    HandleId = {keygen, erlang:unique_integer([positive])},
+    ?H:event_loop_ref(HandleId),
+    spawn(fun() ->
+        Res = try
+            Pair = generate_key_pair_sync(undefined, [TypeArg, Opts]),
+            {ok, ?H:get(Pair, <<"publicKey">>), ?H:get(Pair, <<"privateKey">>)}
+        catch
+            throw:{ts_throw, E} -> {err, E};
+            _:R -> {err, ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [R])))}
+        end,
+        ?H:post_callback(fun() ->
+            ?H:event_loop_unref(HandleId),
+            case {Res, ?H:is_callable(Cb)} of
+                {{ok, Pub, Priv}, true} -> ?H:call(Cb, undefined, [null, Pub, Priv]);
+                {{err, Err}, true} -> ?H:call(Cb, undefined, [Err]);
+                _ -> ok
+            end
+        end)
+    end),
+    undefined.
+
+generate_raw_keypair(<<"rsa">>, Opts) ->
+    ModLen = case ?H:is_nullish(Opts) of
+        true -> 2048;
+        false -> ?H:to_int(?H:get(Opts, <<"modulusLength">>), 2048)
+    end,
+    PubExp = case ?H:is_nullish(Opts) of
+        true -> 65537;
+        false -> ?H:to_int(?H:get(Opts, <<"publicExponent">>), 65537)
+    end,
+    Priv = public_key:generate_key({rsa, ModLen, PubExp}),
+    Pub = {'RSAPublicKey', element(3, Priv), element(4, Priv)},
+    {Pub, Priv, <<"rsa">>};
+generate_raw_keypair(<<"ed25519">>, _Opts) ->
+    Priv = public_key:generate_key({namedCurve, ed25519}),
+    Pub = {{'ECPoint', element(5, Priv)}, element(4, Priv)},
+    {Pub, Priv, <<"ed25519">>};
+generate_raw_keypair(<<"ed448">>, _Opts) ->
+    Priv = public_key:generate_key({namedCurve, ed448}),
+    Pub = {{'ECPoint', element(5, Priv)}, element(4, Priv)},
+    {Pub, Priv, <<"ed448">>};
+generate_raw_keypair(<<"ec">>, Opts) ->
+    CurveBin = case ?H:is_nullish(Opts) of
+        true -> <<"prime256v1">>;
+        false -> ?H:to_bin(?H:get(Opts, <<"namedCurve">>, <<"prime256v1">>))
+    end,
+    CurveAtom = parse_curve(CurveBin),
+    Priv = public_key:generate_key({namedCurve, CurveAtom}),
+    Pub = {{'ECPoint', element(5, Priv)}, element(4, Priv)},
+    {Pub, Priv, <<"ec">>};
+generate_raw_keypair(Other, _Opts) ->
+    ?H:throw_error(<<"TypeError">>, <<"Unsupported key type: ", Other/binary>>).
+
+parse_curve(Bin) ->
+    case string:lowercase(Bin) of
+        <<"p-256">> -> secp256r1;
+        <<"prime256v1">> -> secp256r1;
+        <<"secp256r1">> -> secp256r1;
+        <<"p-384">> -> secp384r1;
+        <<"secp384r1">> -> secp384r1;
+        <<"p-521">> -> secp521r1;
+        <<"secp521r1">> -> secp521r1;
+        <<"secp256k1">> -> secp256k1;
+        <<"ed25519">> -> ed25519;
+        <<"ed448">> -> ed448;
+        Other ->
+            try binary_to_existing_atom(Other, utf8)
+            catch _:_ -> ?H:throw_error(<<"Error">>, <<"Unsupported namedCurve: ", Bin/binary>>)
+            end
+    end.
+
+make_key_object(KeyType, AsymType, RawTerm) ->
+    Obj = ?H:new_obj([
+        {<<"type">>, KeyType},
+        {<<"asymmetricKeyType">>, AsymType}
+    ]),
+    ?H:obj_state_put(crypto_key, Obj, {KeyType, AsymType, RawTerm}),
+    ?H:set(Obj, <<"export">>, ?H:fn(fun(_Self, EArgs) ->
+        Opts = ?H:arg(EArgs, 0),
+        case KeyType of
+            <<"secret">> ->
+                ?H:from_bytes(RawTerm);
+            _ ->
+                export_key_term(KeyType, AsymType, RawTerm, Opts)
+        end
+    end, <<"export">>, 1)),
+    Obj.
+
+export_key_term(KeyType, AsymType, RawTerm, Opts) ->
+    Format = case ?H:is_nullish(Opts) of
+        true -> <<"pem">>;
+        false -> string:lowercase(?H:to_bin(?H:get(Opts, <<"format">>, <<"pem">>)))
+    end,
+    DefaultType = case KeyType of
+        <<"public">> -> <<"spki">>;
+        <<"private">> -> <<"pkcs8">>
+    end,
+    EncType = case ?H:is_nullish(Opts) of
+        true -> DefaultType;
+        false -> string:lowercase(?H:to_bin(?H:get(Opts, <<"type">>, DefaultType)))
+    end,
+    Asn1Type = asn1_entry_type(KeyType, AsymType, EncType),
+    PemEntry = public_key:pem_entry_encode(Asn1Type, RawTerm),
+    case Format of
+        <<"der">> ->
+            {_TypeTag, DerBin, _CipherInfo} = PemEntry,
+            ?H:from_bytes(DerBin);
+        _ ->
+            public_key:pem_encode([PemEntry])
+    end.
+
+asn1_entry_type(<<"public">>, <<"rsa">>, <<"pkcs1">>) -> 'RSAPublicKey';
+asn1_entry_type(<<"public">>, _, _) -> 'SubjectPublicKeyInfo';
+asn1_entry_type(<<"private">>, <<"rsa">>, <<"pkcs1">>) -> 'RSAPrivateKey';
+asn1_entry_type(<<"private">>, <<"ec">>, <<"sec1">>) -> 'ECPrivateKey';
+asn1_entry_type(<<"private">>, _, _) -> 'PrivateKeyInfo'.
+
+create_public_key(_This, Args) ->
+    KeyVal = ?H:arg(Args, 0),
+    RawTerm = decode_key_input(KeyVal, public),
+    AsymType = infer_asym_type(RawTerm),
+    make_key_object(<<"public">>, AsymType, RawTerm).
+
+create_private_key(_This, Args) ->
+    KeyVal = ?H:arg(Args, 0),
+    RawTerm = decode_key_input(KeyVal, private),
+    AsymType = infer_asym_type(RawTerm),
+    make_key_object(<<"private">>, AsymType, RawTerm).
+
+create_secret_key(_This, Args) ->
+    KeyVal = ?H:arg(Args, 0),
+    Enc = ?H:arg(Args, 1),
+    Bin = case ?H:is_nullish(Enc) of
+        true -> ?H:to_bytes(KeyVal);
+        false -> data_to_bytes(KeyVal, Enc)
+    end,
+    make_key_object(<<"secret">>, undefined, Bin).
+
+infer_asym_type({'RSAPublicKey', _, _}) -> <<"rsa">>;
+infer_asym_type(T) when is_tuple(T), element(1, T) =:= 'RSAPrivateKey' -> <<"rsa">>;
+infer_asym_type({{'ECPoint', _}, {namedCurve, {1, 3, 101, 112}}}) -> <<"ed25519">>;
+infer_asym_type({{'ECPoint', _}, {namedCurve, {1, 3, 101, 113}}}) -> <<"ed448">>;
+infer_asym_type({{'ECPoint', _}, _}) -> <<"ec">>;
+infer_asym_type(T) when is_tuple(T), element(1, T) =:= 'ECPrivateKey' ->
+    case element(4, T) of
+        {namedCurve, {1, 3, 101, 112}} -> <<"ed25519">>;
+        {namedCurve, {1, 3, 101, 113}} -> <<"ed448">>;
+        _ -> <<"ec">>
+    end;
+infer_asym_type(_) -> <<"unknown">>.
+
+decode_key_input(KeyVal, Role) ->
+    case ?H:obj_state_get(crypto_key, KeyVal) of
+        {_, _, RawTerm} ->
+            maybe_extract_pub(RawTerm, Role);
+        undefined ->
+            case KeyVal of
+                {ts_obj, _} ->
+                    case ?H:is_buffer(KeyVal) of
+                        true -> decode_pem_or_der(?H:to_bytes(KeyVal), Role);
+                        false ->
+                            Inner = ?H:get(KeyVal, <<"key">>),
+                            decode_key_input(Inner, Role)
+                    end;
+                _ ->
+                    decode_pem_or_der(?H:to_bytes(KeyVal), Role)
+            end
+    end.
+
+decode_pem_or_der(Bin, Role) when is_binary(Bin) ->
+    case public_key:pem_decode(Bin) of
+        [Entry | _] ->
+            Term = public_key:pem_entry_decode(Entry),
+            maybe_extract_pub(Term, Role);
+        [] ->
+            ?H:throw_error(<<"Error">>, <<"Unable to decode PEM key">>)
+    end.
+
+maybe_extract_pub(T, public) when is_tuple(T), element(1, T) =:= 'RSAPrivateKey' ->
+    {'RSAPublicKey', element(3, T), element(4, T)};
+maybe_extract_pub(T, public) when is_tuple(T), element(1, T) =:= 'ECPrivateKey' ->
+    {{'ECPoint', element(5, T)}, element(4, T)};
+maybe_extract_pub(T, _Role) ->
+    T.
+
+crypto_sign(_This, Args) ->
+    AlgVal = ?H:arg(Args, 0),
+    Data = ?H:to_bytes(?H:arg(Args, 1)),
+    KeyVal = ?H:arg(Args, 2),
+    KeyTerm = decode_key_input(KeyVal, private),
+    DigestAtom = case ?H:is_nullish(AlgVal) of
+        true -> none;
+        false -> parse_sign_digest(AlgVal)
+    end,
+    SigBin = try
+        public_key:sign(Data, DigestAtom, KeyTerm)
+    catch
+        error:Reason ->
+            ?H:throw_error(<<"Error">>, iolist_to_binary(io_lib:format("Sign failed: ~p", [Reason])))
+    end,
+    ?H:from_bytes(SigBin).
+
+crypto_verify(_This, Args) ->
+    AlgVal = ?H:arg(Args, 0),
+    Data = ?H:to_bytes(?H:arg(Args, 1)),
+    KeyVal = ?H:arg(Args, 2),
+    SigBin = ?H:to_bytes(?H:arg(Args, 3)),
+    KeyTerm = decode_key_input(KeyVal, public),
+    DigestAtom = case ?H:is_nullish(AlgVal) of
+        true -> none;
+        false -> parse_sign_digest(AlgVal)
+    end,
+    try
+        public_key:verify(Data, DigestAtom, SigBin, KeyTerm)
+    catch
+        _:_ -> false
+    end.
+
+create_sign(_This, Args) ->
+    AlgVal = ?H:arg(Args, 0),
+    Ref = ?H:state_new(#{alg => AlgVal, chunks => []}),
+    Obj = ?H:new_obj([]),
+    ?H:set(Obj, <<"update">>, ?H:fn(fun(Self, UArgs) ->
+        Data = data_to_bytes(?H:arg(UArgs, 0), ?H:arg(UArgs, 1, <<"utf8">>)),
+        St = ?H:state_get(Ref),
+        ?H:state_put(Ref, St#{chunks => [Data | maps:get(chunks, St)]}),
+        Self
+    end, <<"update">>, 2)),
+    ?H:set(Obj, <<"sign">>, ?H:fn(fun(_Self, SArgs) ->
+        KeyVal = ?H:arg(SArgs, 0),
+        OutEnc = ?H:arg(SArgs, 1),
+        St = ?H:state_get(Ref),
+        AllData = iolist_to_binary(lists:reverse(maps:get(chunks, St))),
+        SigBuf = crypto_sign(undefined, [maps:get(alg, St), ?H:from_bytes(AllData), KeyVal]),
+        case ?H:is_nullish(OutEnc) of
+            true -> SigBuf;
+            false -> format_output(?H:to_bytes(SigBuf), OutEnc)
+        end
+    end, <<"sign">>, 2)),
+    Obj.
+
+create_verify(_This, Args) ->
+    AlgVal = ?H:arg(Args, 0),
+    Ref = ?H:state_new(#{alg => AlgVal, chunks => []}),
+    Obj = ?H:new_obj([]),
+    ?H:set(Obj, <<"update">>, ?H:fn(fun(Self, UArgs) ->
+        Data = data_to_bytes(?H:arg(UArgs, 0), ?H:arg(UArgs, 1, <<"utf8">>)),
+        St = ?H:state_get(Ref),
+        ?H:state_put(Ref, St#{chunks => [Data | maps:get(chunks, St)]}),
+        Self
+    end, <<"update">>, 2)),
+    ?H:set(Obj, <<"verify">>, ?H:fn(fun(_Self, VArgs) ->
+        KeyVal = ?H:arg(VArgs, 0),
+        SigVal = ?H:arg(VArgs, 1),
+        SigEnc = ?H:arg(VArgs, 2),
+        SigBin = case ?H:is_nullish(SigEnc) of
+            true -> ?H:to_bytes(SigVal);
+            false -> data_to_bytes(SigVal, SigEnc)
+        end,
+        St = ?H:state_get(Ref),
+        AllData = iolist_to_binary(lists:reverse(maps:get(chunks, St))),
+        crypto_verify(undefined, [maps:get(alg, St), ?H:from_bytes(AllData), KeyVal, ?H:from_bytes(SigBin)])
+    end, <<"verify">>, 3)),
+    Obj.
+
+parse_sign_digest(AlgVal) ->
+    Lower = string:lowercase(?H:to_bin(AlgVal)),
+    case Lower of
+        <<"rsa-sha256">> -> sha256;
+        <<"rsa-sha512">> -> sha512;
+        <<"rsa-sha384">> -> sha384;
+        <<"rsa-sha1">> -> sha;
+        <<"rsa-md5">> -> md5;
+        <<"ecdsa-with-sha256">> -> sha256;
+        <<"ecdsa-with-sha384">> -> sha384;
+        <<"ecdsa-with-sha512">> -> sha512;
+        <<"none">> -> none;
+        _ -> parse_hash_alg(Lower)
+    end.
+
+%%====================================================================
+%% Timing-Safe Equal, Introspection & Constants
+%%====================================================================
+
+timing_safe_equal(_This, Args) ->
+    A = ?H:to_bytes(?H:arg(Args, 0)),
+    B = ?H:to_bytes(?H:arg(Args, 1)),
+    if
+        byte_size(A) =/= byte_size(B) ->
+            ?H:throw_range_error(<<"Input buffers must have the same byte length">>);
+        true ->
+            crypto:hash_equals(A, B)
+    end.
+
+get_hashes(_This, _Args) ->
+    ?H:list_to_arr([
+        <<"sha256">>, <<"sha512">>, <<"sha384">>, <<"sha224">>, <<"sha1">>,
+        <<"md5">>, <<"sha3-256">>, <<"sha3-512">>, <<"sha3-384">>, <<"sha3-224">>,
+        <<"blake2b512">>, <<"blake2s256">>, <<"ripemd160">>,
+        <<"sha512-256">>, <<"sha512-224">>
+    ]).
+
+get_ciphers(_This, _Args) ->
+    ?H:list_to_arr([
+        <<"aes-128-cbc">>, <<"aes-192-cbc">>, <<"aes-256-cbc">>,
+        <<"aes-128-ctr">>, <<"aes-192-ctr">>, <<"aes-256-ctr">>,
+        <<"aes-128-gcm">>, <<"aes-192-gcm">>, <<"aes-256-gcm">>,
+        <<"aes-128-ccm">>, <<"aes-192-ccm">>, <<"aes-256-ccm">>,
+        <<"aes-128-ecb">>, <<"aes-192-ecb">>, <<"aes-256-ecb">>,
+        <<"aes-128-ofb">>, <<"aes-192-ofb">>, <<"aes-256-ofb">>,
+        <<"aes-128-cfb">>, <<"aes-192-cfb">>, <<"aes-256-cfb">>,
+        <<"chacha20-poly1305">>, <<"chacha20">>
+    ]).
+
+crypto_constants() ->
+    ?H:new_obj([
+        {<<"RSA_PKCS1_PADDING">>, 1},
+        {<<"RSA_NO_PADDING">>, 3},
+        {<<"RSA_PKCS1_OAEP_PADDING">>, 4},
+        {<<"RSA_PKCS1_PSS_PADDING">>, 6},
+        {<<"RSA_PSS_SALTLEN_DIGEST">>, -1},
+        {<<"RSA_PSS_SALTLEN_MAX_SIGN">>, -2},
+        {<<"RSA_PSS_SALTLEN_AUTO">>, -2},
+        {<<"POINT_CONVERSION_COMPRESSED">>, 2},
+        {<<"POINT_CONVERSION_UNCOMPRESSED">>, 4},
+        {<<"POINT_CONVERSION_HYBRID">>, 6},
+        {<<"TLS1_VERSION">>, 769},
+        {<<"TLS1_1_VERSION">>, 770},
+        {<<"TLS1_2_VERSION">>, 771},
+        {<<"TLS1_3_VERSION">>, 772}
+    ]).
+
+%%====================================================================
+%% WebCrypto Subtle API
+%%====================================================================
+
+subtle_digest(_This, Args) ->
+    AlgArg = ?H:arg(Args, 0),
+    DataArg = ?H:arg(Args, 1),
+    try
+        AlgName = case is_binary(AlgArg) of
+            true -> AlgArg;
+            false -> ?H:to_bin(?H:get(AlgArg, <<"name">>))
+        end,
+        AlgAtom = parse_hash_alg(AlgName),
+        Bin = ?H:to_bytes(DataArg),
+        DigestBin = crypto:hash(AlgAtom, Bin),
+        ?H:resolved_promise(binary_to_array_buffer(DigestBin))
+    catch
+        throw:{ts_throw, E} -> ?H:rejected_promise(E);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [R]))))
+    end.
+
+subtle_import_key(_This, Args) ->
+    Format = ?H:to_bin(?H:arg(Args, 0)),
+    KeyData = ?H:arg(Args, 1),
+    Algorithm = ?H:arg(Args, 2),
+    Extractable = ?H:to_bool(?H:arg(Args, 3, false)),
+    Usages = ?H:arg(Args, 4),
+    try
+        KeyBin = case Format of
+            <<"raw">> -> ?H:to_bytes(KeyData);
+            _ -> ?H:to_bytes(KeyData)
+        end,
+        KeyObj = ?H:new_obj([
+            {<<"type">>, <<"secret">>},
+            {<<"extractable">>, Extractable},
+            {<<"algorithm">>, Algorithm},
+            {<<"usages">>, Usages}
+        ]),
+        ?H:obj_state_put(subtle_key, KeyObj, #{raw => KeyBin, alg => Algorithm}),
+        ?H:resolved_promise(KeyObj)
+    catch
+        throw:{ts_throw, E} -> ?H:rejected_promise(E);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [R]))))
+    end.
+
+subtle_sign(_This, Args) ->
+    _Alg = ?H:arg(Args, 0),
+    KeyObj = ?H:arg(Args, 1),
+    Data = ?H:to_bytes(?H:arg(Args, 2)),
+    try
+        #{raw := KeyBin, alg := KeyAlg} = ?H:obj_state_get(subtle_key, KeyObj),
+        HashAlg = extract_subtle_hash(KeyAlg),
+        Sig = crypto:mac(hmac, HashAlg, KeyBin, Data),
+        ?H:resolved_promise(binary_to_array_buffer(Sig))
+    catch
+        throw:{ts_throw, E} -> ?H:rejected_promise(E);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [R]))))
+    end.
+
+subtle_verify(_This, Args) ->
+    _Alg = ?H:arg(Args, 0),
+    KeyObj = ?H:arg(Args, 1),
+    Sig = ?H:to_bytes(?H:arg(Args, 2)),
+    Data = ?H:to_bytes(?H:arg(Args, 3)),
+    try
+        #{raw := KeyBin, alg := KeyAlg} = ?H:obj_state_get(subtle_key, KeyObj),
+        HashAlg = extract_subtle_hash(KeyAlg),
+        Expected = crypto:mac(hmac, HashAlg, KeyBin, Data),
+        Ok = byte_size(Sig) =:= byte_size(Expected) andalso crypto:hash_equals(Sig, Expected),
+        ?H:resolved_promise(Ok)
+    catch
+        throw:{ts_throw, E} -> ?H:rejected_promise(E);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [R]))))
+    end.
+
+extract_subtle_hash(AlgObj) ->
+    HashField = case is_binary(AlgObj) of
+        true -> <<"sha256">>;
+        false ->
+            H = ?H:get(AlgObj, <<"hash">>),
+            case is_binary(H) of
+                true -> H;
+                false -> ?H:get(H, <<"name">>, <<"sha256">>)
+            end
+    end,
+    parse_hash_alg(HashField).
+
+%%====================================================================
+%% Algorithm Parsing & Buffer Utilities
+%%====================================================================
+
+parse_hash_alg(AlgVal) ->
+    Lower = string:lowercase(?H:to_bin(AlgVal)),
+    case Lower of
+        <<"sha256">> -> sha256;
+        <<"sha-256">> -> sha256;
+        <<"sha512">> -> sha512;
+        <<"sha-512">> -> sha512;
+        <<"sha384">> -> sha384;
+        <<"sha-384">> -> sha384;
+        <<"sha224">> -> sha224;
+        <<"sha-224">> -> sha224;
+        <<"sha1">> -> sha;
+        <<"sha-1">> -> sha;
+        <<"sha">> -> sha;
+        <<"md5">> -> md5;
+        <<"md4">> -> md4;
+        <<"ripemd160">> -> ripemd160;
+        <<"sha3-256">> -> sha3_256;
+        <<"sha3_256">> -> sha3_256;
+        <<"sha3-512">> -> sha3_512;
+        <<"sha3_512">> -> sha3_512;
+        <<"sha3-384">> -> sha3_384;
+        <<"sha3_384">> -> sha3_384;
+        <<"sha3-224">> -> sha3_224;
+        <<"sha3_224">> -> sha3_224;
+        <<"blake2b512">> -> blake2b;
+        <<"blake2b">> -> blake2b;
+        <<"blake2s256">> -> blake2s;
+        <<"blake2s">> -> blake2s;
+        <<"sha512-256">> -> sha512_256;
+        <<"sha512-224">> -> sha512_224;
+        Other ->
+            ?H:throw_error(<<"Error">>, <<"Digest method not supported: ", Other/binary>>)
+    end.
+
+parse_cipher_alg(AlgVal) ->
+    Lower = string:lowercase(?H:to_bin(AlgVal)),
+    case Lower of
+        <<"aes-128-gcm">> -> {aes_128_gcm, true};
+        <<"aes-192-gcm">> -> {aes_192_gcm, true};
+        <<"aes-256-gcm">> -> {aes_256_gcm, true};
+        <<"aes-128-ccm">> -> {aes_128_ccm, true};
+        <<"aes-192-ccm">> -> {aes_192_ccm, true};
+        <<"aes-256-ccm">> -> {aes_256_ccm, true};
+        <<"chacha20-poly1305">> -> {chacha20_poly1305, true};
+        <<"aes-128-cbc">> -> {aes_128_cbc, false};
+        <<"aes-192-cbc">> -> {aes_192_cbc, false};
+        <<"aes-256-cbc">> -> {aes_256_cbc, false};
+        <<"aes-128-ctr">> -> {aes_128_ctr, false};
+        <<"aes-192-ctr">> -> {aes_192_ctr, false};
+        <<"aes-256-ctr">> -> {aes_256_ctr, false};
+        <<"aes-128-ecb">> -> {aes_128_ecb, false};
+        <<"aes-192-ecb">> -> {aes_192_ecb, false};
+        <<"aes-256-ecb">> -> {aes_256_ecb, false};
+        <<"aes-128-ofb">> -> {aes_128_ofb, false};
+        <<"aes-192-ofb">> -> {aes_192_ofb, false};
+        <<"aes-256-ofb">> -> {aes_256_ofb, false};
+        <<"aes-128-cfb">> -> {aes_128_cfb128, false};
+        <<"aes-192-cfb">> -> {aes_192_cfb128, false};
+        <<"aes-256-cfb">> -> {aes_256_cfb128, false};
+        <<"chacha20">> -> {chacha20, false};
+        <<"des-ede3-cbc">> -> {des_ede3_cbc, false};
+        Other ->
+            ?H:throw_error(<<"Error">>, <<"Unknown cipher: ", Other/binary>>)
+    end.
+
+data_to_bytes(Data, Enc) when is_binary(Data) ->
+    ?H:encode_bytes(Data, Enc);
+data_to_bytes(Data, Enc) ->
+    ?H:to_bytes(Data, Enc).
+
+extract_secret_bytes(KeyVal) ->
+    case ?H:obj_state_get(crypto_key, KeyVal) of
+        {<<"secret">>, _, Bin} when is_binary(Bin) -> Bin;
+        _ -> ?H:to_bytes(KeyVal)
+    end.
+
+format_output(Bin, Enc) ->
+    case ?H:is_nullish(Enc) of
+        true -> ?H:from_bytes(Bin);
+        false -> ?H:from_bytes(Bin, Enc)
+    end.
+
+buffer_byte_length(Buf) ->
+    case ?H:get(Buf, <<"byteLength">>) of
+        N when is_integer(N), N >= 0 -> N;
+        _ ->
+            case ?H:get(Buf, <<"length">>) of
+                L when is_integer(L), L >= 0 -> L;
+                _ -> byte_size(?H:to_bytes(Buf))
+            end
+    end.
+
+write_bytes_into(_Buf, _Offset, <<>>) ->
+    ok;
+write_bytes_into({ts_buf, _} = Buf, Offset, NewBin) ->
+    Orig = tsbeam_node_buffer:get_bytes(Buf),
+    Len = byte_size(NewBin),
+    Prefix = binary:part(Orig, 0, Offset),
+    SuffixStart = Offset + Len,
+    Suffix = binary:part(Orig, SuffixStart, byte_size(Orig) - SuffixStart),
+    tsbeam_node_buffer:set_bytes(Buf, <<Prefix/binary, NewBin/binary, Suffix/binary>>);
+write_bytes_into(Buf, Offset, <<B:8, Rest/binary>>) ->
+    ?H:set(Buf, Offset, B),
+    write_bytes_into(Buf, Offset + 1, Rest).
+
+write_elements_into(_Arr, _Idx, _Bpe, <<>>) ->
+    ok;
+write_elements_into(Arr, Idx, Bpe, Bin) ->
+    Bits = Bpe * 8,
+    <<Val:Bits/little-unsigned-integer, Rest/binary>> = Bin,
+    ?H:set(Arr, Idx, Val),
+    write_elements_into(Arr, Idx + 1, Bpe, Rest).
+
+binary_to_array_buffer(Bin) when is_binary(Bin) ->
+    Uint8Ctor = tsbeam_rt:get_global(<<"Uint8Array">>),
+    case ?H:is_nullish(Uint8Ctor) of
+        false ->
+            TA = ?H:construct(Uint8Ctor, [byte_size(Bin)]),
+            write_bytes_into(TA, 0, Bin),
+            case ?H:get(TA, <<"buffer">>) of
+                undefined -> TA;
+                AB -> AB
+            end;
+        true ->
+            Buf = ?H:from_bytes(Bin),
+            case ?H:get(Buf, <<"buffer">>) of
+                undefined -> Buf;
+                AB -> AB
+            end
+    end.
