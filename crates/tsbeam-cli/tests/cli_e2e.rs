@@ -292,7 +292,7 @@ fn test_cli_shorthand_init_pkg_script_and_bundle() {
     assert!(!starter_src.contains("otp:interop"));
     assert!(!starter_src.contains("tsbeam_gen_server"));
 
-    // Verify `tsbeam check` succeeds on the scaffolded project
+    // Verify `tsbeam check` AND direct execution succeed on the scaffolded project
     let check_init = Command::new(tsbeam_bin())
         .arg("check")
         .arg(&init_dir)
@@ -302,6 +302,21 @@ fn test_cli_shorthand_init_pkg_script_and_bundle() {
         check_init.status.success(),
         "check on init project failed: {}",
         String::from_utf8_lossy(&check_init.stderr)
+    );
+
+    let run_init = Command::new(tsbeam_bin())
+        .arg(init_dir.join("src/index.ts"))
+        .output()
+        .expect("run scaffolded project");
+    let run_init_out = String::from_utf8_lossy(&run_init.stdout);
+    let run_init_err = String::from_utf8_lossy(&run_init.stderr);
+    assert!(
+        run_init.status.success(),
+        "running scaffolded project failed!\nstdout: {run_init_out}\nstderr: {run_init_err}"
+    );
+    assert!(
+        run_init_out.contains("tsbeam GenServer counter: 5 -> 12 (current: 12)"),
+        "unexpected scaffolded output: {run_init_out}"
     );
 
     // 3. `tsbeam run <package.json script>`
@@ -410,6 +425,192 @@ console.log(`BUNDLE_OK node=${nodeName} args=${args.join(",")}`);
     assert!(
         reload_err.contains("unreachable node") || reload_err.contains("hot reload failed"),
         "unexpected reload error: {reload_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_cli_live_bundle_and_zero_downtime_hot_reload() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let dir = temp_dir("live_hot_reload");
+    let counter_path = dir.join("counter.ts");
+    let app_path = dir.join("app.ts");
+    let bundle_dir = dir.join("bundle");
+
+    // v1 stateful GenServer
+    std::fs::write(
+        &counter_path,
+        r#"
+import type { GenServer } from "tsbeam";
+
+export type State = { count: number; migrated: boolean };
+export type Call = { type: "inc"; by: number } | { type: "status" };
+
+export class HotCounter implements GenServer<State, Call> {
+  init(start: number) {
+    return { ok: { count: start, migrated: false } };
+  }
+  handleCall(msg: Call, _from: unknown, state: State) {
+    if (msg.type === "inc") {
+      const next = { ...state, count: state.count + msg.by };
+      return { reply: next.count, state: next };
+    }
+    return { reply: { version: "v1", count: state.count, migrated: state.migrated }, state };
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // Long-lived bundled node that mutates state to 42, announces READY, waits for hot reload to v2,
+    // verifies zero-downtime same PID + preserved state + v2 multiplier!
+    std::fs::write(
+        &app_path,
+        r#"
+import { GenServer, Process } from "tsbeam";
+import { HotCounter } from "./counter";
+
+const srv = GenServer.startLink(HotCounter, 10, { name: "hot_counter" });
+const beforePid = String(srv.pid);
+const c = srv.call({ type: "inc", by: 32 });
+const s1 = srv.call({ type: "status" });
+console.log(`READY pid=${beforePid} version=${s1.version} count=${c}`);
+
+let upgraded = false;
+for (let i = 0; i < 150; i++) {
+  Process.sleep(100);
+  const st = GenServer.call("hot_counter", { type: "status" });
+  if (st.version === "v2") {
+    const afterVal = GenServer.call("hot_counter", { type: "inc", by: 1 });
+    const afterRef = GenServer.whereis("hot_counter");
+    const afterPid = afterRef ? String(afterRef.pid) : "null";
+    console.log(
+      `UPGRADED same_pid=${beforePid === afterPid} version=${st.version} count=${afterVal} migrated=${st.migrated}`
+    );
+    upgraded = true;
+    break;
+  }
+}
+
+srv.stop();
+if (!upgraded) {
+  console.error("TIMEOUT waiting for v2 hot reload");
+  process.exit(2);
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Bundle v1 release
+    let bundle_out = Command::new(tsbeam_bin())
+        .arg("bundle")
+        .arg(&app_path)
+        .arg("-o")
+        .arg(&bundle_dir)
+        .arg("--name")
+        .arg("hotapp")
+        .arg("--version")
+        .arg("1.0.0")
+        .output()
+        .expect("bundle v1");
+    assert!(
+        bundle_out.status.success(),
+        "bundle v1 failed: {}",
+        String::from_utf8_lossy(&bundle_out.stderr)
+    );
+
+    // 2. Boot live bundled v1 node
+    let sname = format!("tsb_hot_{}", std::process::id());
+    let mut child = Command::new(bundle_dir.join("hotapp"))
+        .arg("--sname")
+        .arg(&sname)
+        .arg("--cookie")
+        .arg("hot_reload_cookie")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn bundled hotapp");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut ready_line = String::new();
+    let mut saw_ready = false;
+    while reader.read_line(&mut ready_line).unwrap_or(0) > 0 {
+        if ready_line.contains("READY ") && ready_line.contains("count=42") {
+            saw_ready = true;
+            break;
+        }
+        ready_line.clear();
+    }
+    assert!(saw_ready, "bundled node did not become ready: {ready_line}");
+
+    // 3. Edit counter.ts to v2 (with codeChange migration + 10x increment multiplier!)
+    std::fs::write(
+        &counter_path,
+        r#"
+import type { GenServer } from "tsbeam";
+
+export type State = { count: number; migrated: boolean };
+export type Call = { type: "inc"; by: number } | { type: "status" };
+
+export class HotCounter implements GenServer<State, Call> {
+  init(start: number) {
+    return { ok: { count: start, migrated: false } };
+  }
+  handleCall(msg: Call, _from: unknown, state: State) {
+    if (msg.type === "inc") {
+      const next = { ...state, count: state.count + msg.by * 10 };
+      return { reply: next.count, state: next };
+    }
+    return { reply: { version: "v2", count: state.count, migrated: state.migrated }, state };
+  }
+  codeChange(_oldVsn: unknown, state: State, _extra: unknown) {
+    return { ok: { ...state, migrated: true } };
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    // 4. Perform LIVE zero-downtime hot reload via `tsbeam reload`!
+    let reload = Command::new(tsbeam_bin())
+        .arg("reload")
+        .arg("--node")
+        .arg(&sname)
+        .arg("--cookie")
+        .arg("hot_reload_cookie")
+        .arg(&app_path)
+        .output()
+        .expect("run tsbeam reload");
+    let reload_stdout = String::from_utf8_lossy(&reload.stdout);
+    let reload_stderr = String::from_utf8_lossy(&reload.stderr);
+    assert!(
+        reload.status.success(),
+        "tsbeam reload failed!\nstdout: {reload_stdout}\nstderr: {reload_stderr}"
+    );
+    assert!(
+        reload_stdout.contains("1 live GenServer(s) upgraded"),
+        "expected 1 upgraded live GenServer!\nstdout: {reload_stdout}"
+    );
+
+    // 5. Read the upgraded live node's verification line & ensure clean exit 0
+    let mut rest_out = String::new();
+    let mut line = String::new();
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        rest_out.push_str(&line);
+        line.clear();
+    }
+    let status = child.wait().expect("wait for hotapp");
+    assert!(
+        status.success(),
+        "hotapp did not exit cleanly after reload! status={status}, out={rest_out}"
+    );
+    assert!(
+        rest_out.contains("UPGRADED same_pid=true version=v2 count=52 migrated=true"),
+        "expected zero-downtime same_pid + state migration + v2 logic!\nout: {rest_out}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

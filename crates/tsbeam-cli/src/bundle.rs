@@ -135,6 +135,8 @@ fn render_launcher_script(
     erl_bin_dir: Option<&Path>,
 ) -> String {
     let entry_atom = escape_erlang_atom(entry_module);
+    // Escape `$` and `\` for double-quoted bash `-eval "..."` (module atoms contain `$mod$`).
+    let entry_atom_bash = entry_atom.replace('\\', "\\\\").replace('$', "\\$");
     let fallback_path = erl_bin_dir
         .map(|d| format!("export PATH=\"$PATH:{}\"\n", d.display()))
         .unwrap_or_default();
@@ -219,7 +221,7 @@ fi
 
 exec erl -noshell +P 1048576 +SDio 32 "${{ERL_FLAGS[@]}}" \
   -pa "$DIR/ebin" -pa "$DIR/rt" \
-  -eval "tsbeam_rt:run_entry({entry_atom})" \
+  -eval "tsbeam_rt:run_entry({entry_atom_bash})" \
   -extra "$DIR/{app_name}" "${{APP_ARGS[@]}}"
 "#
     )
