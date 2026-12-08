@@ -1245,11 +1245,16 @@ do_dns_lookup(HostBin, Family, All) ->
                 {ok, Ips4} -> [{format_ip(Ip), 4} || Ip <- Ips4];
                 {error, _} -> []
             end,
-            V6 = case inet:getaddrs(HostStr, inet6) of
-                {ok, Ips6} -> [{format_ip(Ip), 6} || Ip <- Ips6];
-                {error, _} -> []
-            end,
-            V4 ++ V6
+            case {V4, All} of
+                {[_ | _], false} ->
+                    V4;
+                _ ->
+                    V6 = case inet:getaddrs(HostStr, inet6) of
+                        {ok, Ips6} -> [{format_ip(Ip), 6} || Ip <- Ips6];
+                        {error, _} -> []
+                    end,
+                    V4 ++ V6
+            end
     end,
     case Results of
         [] ->

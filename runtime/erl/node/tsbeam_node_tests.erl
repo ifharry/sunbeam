@@ -365,7 +365,36 @@ crypto_and_zlib_test() ->
     ?assertEqual(Orig, tsbeam_node_buffer:get_bytes(Inf)).
 
 %%====================================================================
-%% 10. Child Process
+%% 10. Timers & Timers/Promises
+%%====================================================================
+
+timers_test() ->
+    setup_rt(),
+    Timers = tsbeam_node_registry:import_node(<<"node:timers">>),
+    TimersP = tsbeam_node_registry:import_node(<<"node:timers/promises">>),
+    LogCell = tsbeam_rt:cell_new([]),
+    T1 = ?H:call_method(Timers, <<"setTimeout">>, [
+        ?H:fn(fun(_, _) -> tsbeam_rt:cell_set(LogCell, [timeout | tsbeam_rt:cell_get(LogCell)]), undefined end, <<"t1">>),
+        10
+    ]),
+    T2 = ?H:call_method(Timers, <<"setTimeout">>, [
+        ?H:fn(fun(_, _) -> tsbeam_rt:cell_set(LogCell, [cancelled | tsbeam_rt:cell_get(LogCell)]), undefined end, <<"t2">>),
+        5
+    ]),
+    ?H:call_method(Timers, <<"clearTimeout">>, [T2]),
+    ?H:call_method(Timers, <<"setImmediate">>, [
+        ?H:fn(fun(_, _) -> tsbeam_rt:cell_set(LogCell, [immediate | tsbeam_rt:cell_get(LogCell)]), undefined end, <<"imm">>)
+    ]),
+    _ = T1,
+    PVal = resolve_promise(?H:call_method(TimersP, <<"setTimeout">>, [15, <<"done-timer">>])),
+    ?assertEqual(<<"done-timer">>, PVal),
+    Log = lists:reverse(tsbeam_rt:cell_get(LogCell)),
+    ?assert(lists:member(immediate, Log)),
+    ?assert(lists:member(timeout, Log)),
+    ?assertNot(lists:member(cancelled, Log)).
+
+%%====================================================================
+%% 11. Child Process
 %%====================================================================
 
 child_process_test() ->
@@ -378,48 +407,104 @@ child_process_test() ->
     ?assertEqual(<<"spawn-ok">>, string:trim(?H:get(Res, <<"stdout">>))).
 
 %%====================================================================
-%% 11. Net (TCP), Dgram (UDP), DNS, HTTP & Fetch
+%% 12. Net (TCP), Dgram (UDP), DNS, HTTP & Fetch
 %%====================================================================
 
 net_and_http_test() ->
     setup_rt(),
     Net = tsbeam_node_registry:import_node(<<"node:net">>),
+    Dgram = tsbeam_node_registry:import_node(<<"node:dgram">>),
+    DnsP = tsbeam_node_registry:import_node(<<"node:dns/promises">>),
     Http = tsbeam_node_registry:import_node(<<"node:http">>),
 
     ?assertEqual(4, ?H:call_method(Net, <<"isIP">>, [<<"127.0.0.1">>])),
     ?assertEqual(6, ?H:call_method(Net, <<"isIP">>, [<<"::1">>])),
     ?assertEqual(0, ?H:call_method(Net, <<"isIP">>, [<<"not-an-ip">>])),
 
-    %% Real HTTP server + fetch()
-    Handler = ?H:fn(fun(_, A) ->
-        Req = ?H:arg(A, 0),
-        Res = ?H:arg(A, 1),
-        Url = ?H:get(Req, <<"url">>),
-        ?H:call_method(Res, <<"writeHead">>, [200, ?H:new_obj([{<<"content-type">>, <<"application/json">>}])]),
-        Body = <<"{\"path\":\"", Url/binary, "\",\"ok\":true}">>,
-        ?H:call_method(Res, <<"end">>, [Body]),
-        undefined
-    end, <<"handler">>),
-    Server = ?H:call_method(Http, <<"createServer">>, [Handler]),
-    {ListenProm, ResolveListen, _} = ?H:make_deferred(),
-    ?H:call_method(Server, <<"listen">>, [0, <<"127.0.0.1">>, ?H:fn(fun(_, _) -> ResolveListen(ok), undefined end, <<"onListen">>)]),
-    ok = resolve_promise(ListenProm),
-    Addr = ?H:call_method(Server, <<"address">>, []),
-    Port = ?H:get(Addr, <<"port">>),
-    ?assert(Port > 0),
+    %% DNS lookup
+    DnsRes = resolve_promise(?H:call_method(DnsP, <<"lookup">>, [<<"localhost">>])),
+    ?assert(is_binary(?H:get(DnsRes, <<"address">>))),
 
-    try
-        FetchFn = tsbeam_rt:get_global(<<"fetch">>),
-        PortBin = integer_to_binary(Port),
-        Resp = resolve_promise(?H:call(FetchFn, undefined, [<<"http://127.0.0.1:", PortBin/binary, "/hello">>])),
-        ?assertEqual(200, ?H:get(Resp, <<"status">>)),
-        ?assertEqual(true, ?H:get(Resp, <<"ok">>)),
-        Json = resolve_promise(?H:call_method(Resp, <<"json">>, [])),
-        ?assertEqual(<<"/hello">>, ?H:get(Json, <<"path">>)),
-        ?assertEqual(true, ?H:get(Json, <<"ok">>))
-    after
-        ?H:call_method(Server, <<"close">>, [])
-    end.
+    %% Real TCP Echo Server + Client inside async task so event loop drains cleanly
+    TcpEcho = resolve_promise(tsbeam_rt:async_spawn(fun() ->
+        TcpSrv = ?H:call_method(Net, <<"createServer">>, [?H:fn(fun(_, A) ->
+            Sock = ?H:arg(A, 0),
+            ?H:call_method(Sock, <<"on">>, [<<"data">>, ?H:fn(fun(_, DA) ->
+                Chunk = ?H:arg(DA, 0),
+                ?H:call_method(Sock, <<"end">>, [<<"echo:", (tsbeam_node_buffer:get_bytes(Chunk))/binary>>]),
+                undefined
+            end, <<"onData">>)]),
+            undefined
+        end, <<"onConn">>)]),
+        {LP, ResL, _} = ?H:make_deferred(),
+        ?H:call_method(TcpSrv, <<"listen">>, [0, <<"127.0.0.1">>, ?H:fn(fun(_, _) -> ResL(ok), undefined end, <<"l">>)]),
+        ok = tsbeam_rt:await(LP),
+        TcpPort = ?H:get(?H:call_method(TcpSrv, <<"address">>, []), <<"port">>),
+        {EchoP, ResEcho, _} = ?H:make_deferred(),
+        Client = ?H:call_method(Net, <<"createConnection">>, [?H:new_obj([{<<"port">>, TcpPort}, {<<"host">>, <<"127.0.0.1">>}])]),
+        ?H:call_method(Client, <<"on">>, [<<"data">>, ?H:fn(fun(_, DA) ->
+            ResEcho(tsbeam_node_buffer:get_bytes(?H:arg(DA, 0))),
+            undefined
+        end, <<"cData">>)]),
+        ?H:call_method(Client, <<"write">>, [<<"ping">>]),
+        Got = tsbeam_rt:await(EchoP),
+        ?H:call_method(Client, <<"destroy">>, []),
+        ?H:call_method(TcpSrv, <<"close">>, []),
+        Got
+    end)),
+    ?assertEqual(<<"echo:ping">>, TcpEcho),
+
+    %% Real UDP Socket send/receive
+    UdpMsg = resolve_promise(tsbeam_rt:async_spawn(fun() ->
+        S1 = ?H:call_method(Dgram, <<"createSocket">>, [<<"udp4">>]),
+        S2 = ?H:call_method(Dgram, <<"createSocket">>, [<<"udp4">>]),
+        {BindP, ResBind, _} = ?H:make_deferred(),
+        {MsgP, ResMsg, _} = ?H:make_deferred(),
+        ?H:call_method(S1, <<"on">>, [<<"message">>, ?H:fn(fun(_, MA) ->
+            ResMsg(tsbeam_node_buffer:get_bytes(?H:arg(MA, 0))),
+            undefined
+        end, <<"uMsg">>)]),
+        ?H:call_method(S1, <<"bind">>, [0, <<"127.0.0.1">>, ?H:fn(fun(_, _) -> ResBind(ok), undefined end, <<"b">>)]),
+        ok = tsbeam_rt:await(BindP),
+        UPort = ?H:get(?H:call_method(S1, <<"address">>, []), <<"port">>),
+        ?H:call_method(S2, <<"send">>, [<<"udp-hello">>, UPort, <<"127.0.0.1">>]),
+        Got = tsbeam_rt:await(MsgP),
+        ?H:call_method(S1, <<"close">>, []),
+        ?H:call_method(S2, <<"close">>, []),
+        Got
+    end)),
+    ?assertEqual(<<"udp-hello">>, UdpMsg),
+
+    %% Real HTTP server + fetch()
+    HttpJson = resolve_promise(tsbeam_rt:async_spawn(fun() ->
+        Handler = ?H:fn(fun(_, A) ->
+            Req = ?H:arg(A, 0),
+            Res = ?H:arg(A, 1),
+            Url = ?H:get(Req, <<"url">>),
+            ?H:call_method(Res, <<"writeHead">>, [200, ?H:new_obj([{<<"content-type">>, <<"application/json">>}])]),
+            Body = <<"{\"path\":\"", Url/binary, "\",\"ok\":true}">>,
+            ?H:call_method(Res, <<"end">>, [Body]),
+            undefined
+        end, <<"handler">>),
+        Server = ?H:call_method(Http, <<"createServer">>, [Handler]),
+        {ListenProm, ResolveListen, _} = ?H:make_deferred(),
+        ?H:call_method(Server, <<"listen">>, [0, <<"127.0.0.1">>, ?H:fn(fun(_, _) -> ResolveListen(ok), undefined end, <<"onListen">>)]),
+        ok = tsbeam_rt:await(ListenProm),
+        Addr = ?H:call_method(Server, <<"address">>, []),
+        Port = ?H:get(Addr, <<"port">>),
+        try
+            FetchFn = tsbeam_rt:get_global(<<"fetch">>),
+            PortBin = integer_to_binary(Port),
+            Resp = tsbeam_rt:await(?H:call(FetchFn, undefined, [<<"http://127.0.0.1:", PortBin/binary, "/hello">>])),
+            ?assertEqual(200, ?H:get(Resp, <<"status">>)),
+            ?assertEqual(true, ?H:get(Resp, <<"ok">>)),
+            tsbeam_rt:await(?H:call_method(Resp, <<"json">>, []))
+        after
+            ?H:call_method(Server, <<"close">>, [])
+        end
+    end)),
+    ?assertEqual(<<"/hello">>, ?H:get(HttpJson, <<"path">>)),
+    ?assertEqual(true, ?H:get(HttpJson, <<"ok">>)).
 
 %%====================================================================
 %% 12. Concurrency & Runtime Mods (AsyncLocalStorage, Perf, SQLite, StringDecoder)
@@ -490,3 +575,48 @@ concurrency_and_runtime_mods_test() ->
     Rows = ?H:arr_to_list(?H:call_method(AllStmt, <<"all">>, [])),
     ?assertEqual(2, length(Rows)),
     ?H:call_method(DB, <<"close">>, []).
+
+%%====================================================================
+%% 13. All Built-in Specifiers Load & Extended APIs (node:test, vm, http.get)
+%%====================================================================
+
+all_builtins_and_extended_test() ->
+    setup_rt(),
+    Mods = tsbeam_node_registry:builtin_modules(),
+    lists:foreach(fun(Spec) ->
+        M1 = tsbeam_node_registry:import_node(Spec),
+        M2 = tsbeam_node_registry:import_node(<<"node:", Spec/binary>>),
+        ?assertNotEqual(undefined, M1),
+        ?assertEqual(M1, M2)
+    end, Mods),
+
+    %% node:vm
+    Vm = tsbeam_node_registry:import_node(<<"node:vm">>),
+    Ctx = ?H:call_method(Vm, <<"createContext">>, [?H:new_obj([{<<"x">>, 20}])]),
+    ?assertEqual(true, ?H:call_method(Vm, <<"isContext">>, [Ctx])),
+    ?assertEqual(42, ?H:call_method(Vm, <<"runInContext">>, [<<"x * 2 + 2">>, Ctx])),
+
+    %% node:test + mock
+    TestMod = tsbeam_node_registry:import_node(<<"node:test">>),
+    Mock = ?H:get(TestMod, <<"mock">>),
+    Spy = ?H:call_method(Mock, <<"fn">>, [?H:fn(fun(_, A) -> ?H:arg(A, 0) * 3 end, <<"triple">>)]),
+    ?assertEqual(21, ?H:call(Spy, undefined, [7])),
+    MockInfo = ?H:get(Spy, <<"mock">>),
+    ?assertEqual(1, ?H:call_method(MockInfo, <<"callCount">>, [])),
+
+    %% node:module
+    ModMod = tsbeam_node_registry:import_node(<<"node:module">>),
+    ?assertEqual(true, ?H:call_method(ModMod, <<"isBuiltin">>, [<<"node:fs/promises">>])),
+    ?assertEqual(false, ?H:call_method(ModMod, <<"isBuiltin">>, [<<"left-pad">>])),
+    ?assert(length(?H:arr_to_list(?H:get(ModMod, <<"builtinModules">>))) >= 55),
+
+    %% Headers & FormData
+    HeadersCtor = tsbeam_rt:get_global(<<"Headers">>),
+    Hdrs = ?H:construct(HeadersCtor, [?H:new_obj([{<<"X-Custom">>, <<"hello">>}])]),
+    ?assertEqual(<<"hello">>, ?H:call_method(Hdrs, <<"get">>, [<<"x-custom">>])),
+    ?assertEqual(true, ?H:call_method(Hdrs, <<"has">>, [<<"X-CUSTOM">>])),
+
+    FDCtor = tsbeam_rt:get_global(<<"FormData">>),
+    FD = ?H:construct(FDCtor, []),
+    ?H:call_method(FD, <<"append">>, [<<"field">>, <<"val1">>]),
+    ?assertEqual(<<"val1">>, ?H:call_method(FD, <<"get">>, [<<"field">>])).
