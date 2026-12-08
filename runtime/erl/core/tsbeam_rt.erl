@@ -90,11 +90,14 @@
     gen_throw/2
 ]).
 
-%% Internal ETS state helpers
+%% Internal ETS state & AsyncLocalStorage propagation helpers
 -export([
     get_state/1,
     get_state/2,
-    put_state/2
+    put_state/2,
+    capture_als/0,
+    install_als/1,
+    with_als/2
 ]).
 
 %%====================================================================
@@ -197,6 +200,26 @@ get_state(Key, Default) ->
 put_state(Key, Val) ->
     ets:insert(tsbeam_state, {Key, Val}),
     ok.
+
+capture_als() ->
+    [{K, V} || {{tsbeam_als, _} = K, V} <- erlang:get()].
+
+install_als(AlsEntries) ->
+    lists:foreach(fun({K, V}) -> erlang:put(K, V) end, AlsEntries),
+    ok.
+
+with_als([], Fun) ->
+    Fun();
+with_als(AlsEntries, Fun) ->
+    Prev = capture_als(),
+    lists:foreach(fun({K, _}) -> erlang:erase(K) end, Prev),
+    install_als(AlsEntries),
+    try
+        Fun()
+    after
+        lists:foreach(fun({K, _}) -> erlang:erase(K) end, AlsEntries),
+        install_als(Prev)
+    end.
 
 run_entry(ModAtom) ->
     try
@@ -819,10 +842,12 @@ async_spawn(Thunk) when is_function(Thunk, 0) ->
     Promise = tsbeam_builtins:promise_new(),
     Caller = self(),
     Tag = make_ref(),
+    AlsEntries = capture_als(),
     Pid = spawn(fun() ->
         receive
             go -> ok
         end,
+        install_als(AlsEntries),
         put(tsbeam_async_caller, {Caller, Tag}),
         try
             Val = Thunk(),
@@ -915,7 +940,11 @@ async_gen_create(Thunk) when is_function(Thunk, 0) ->
     make_generator(Thunk, true).
 
 make_generator(Thunk, IsAsync) ->
-    Pid = spawn(fun() -> gen_proc_start(Thunk) end),
+    AlsEntries = capture_als(),
+    Pid = spawn(fun() ->
+        install_als(AlsEntries),
+        gen_proc_start(Thunk)
+    end),
     Ref = erlang:unique_integer([positive]),
     ProtoKey = case IsAsync of
         true -> async_generator;

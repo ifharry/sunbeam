@@ -75,16 +75,16 @@ reset() ->
 set_timeout(Fun, Ms) when is_function(Fun, 0) ->
     ensure_started(),
     Delay = normalize_delay(Ms),
-    gen_server:call(?MODULE, {set_timer, timeout, Fun, Delay}).
+    gen_server:call(?MODULE, {set_timer, timeout, wrap_als(Fun), Delay}).
 
 set_interval(Fun, Ms) when is_function(Fun, 0) ->
     ensure_started(),
     Delay = max(1, normalize_delay(Ms)),
-    gen_server:call(?MODULE, {set_timer, interval, Fun, Delay}).
+    gen_server:call(?MODULE, {set_timer, interval, wrap_als(Fun), Delay}).
 
 set_immediate(Fun) when is_function(Fun, 0) ->
     ensure_started(),
-    gen_server:call(?MODULE, {set_timer, immediate, Fun, 0}).
+    gen_server:call(?MODULE, {set_timer, immediate, wrap_als(Fun), 0}).
 
 clear_timer(TimerId) when is_integer(TimerId) ->
     ensure_started(),
@@ -106,15 +106,15 @@ unref_timer(_) ->
 
 queue_microtask(Fun) when is_function(Fun, 0) ->
     ensure_started(),
-    gen_server:call(?MODULE, {queue_microtask, Fun}).
+    gen_server:call(?MODULE, {queue_microtask, wrap_als(Fun)}).
 
 next_tick(Fun) when is_function(Fun, 0) ->
     ensure_started(),
-    gen_server:call(?MODULE, {next_tick, Fun}).
+    gen_server:call(?MODULE, {next_tick, wrap_als(Fun)}).
 
 post_callback(Fun) when is_function(Fun, 0) ->
     ensure_started(),
-    gen_server:call(?MODULE, {post_callback, Fun}).
+    gen_server:call(?MODULE, {post_callback, wrap_als(Fun)}).
 
 add_ref(HandleId) ->
     ensure_started(),
@@ -378,6 +378,12 @@ code_change(_OldVsn, State, _Extra) ->
 normalize_delay(Ms) when is_integer(Ms), Ms >= 0 -> Ms;
 normalize_delay(Ms) when is_float(Ms), Ms >= 0.0 -> trunc(Ms);
 normalize_delay(_) -> 0.
+
+wrap_als(Fun) ->
+    case tsbeam_rt:capture_als() of
+        [] -> Fun;
+        Als -> fun() -> tsbeam_rt:with_als(Als, Fun) end
+    end.
 
 is_active(#state{timers = Timers, handles = Handles, running_async = Running}) ->
     (map_size(Handles) > 0) orelse

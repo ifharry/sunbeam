@@ -223,9 +223,11 @@ trigger_reaction({waiter, Pid, WTag}, State, Val) ->
     tsbeam_event_loop:async_resumed(Pid),
     Pid ! {tsbeam_promise_settled, WTag, State, Val},
     ok;
-trigger_reaction({then, OnFulfilled, OnRejected, ChildPromise}, State, Val) ->
+trigger_reaction({then, OnFulfilled, OnRejected, ChildPromise, AlsCtx}, State, Val) ->
     tsbeam_event_loop:queue_microtask(fun() ->
-        run_then_reaction(State, Val, OnFulfilled, OnRejected, ChildPromise)
+        tsbeam_rt:with_als(AlsCtx, fun() ->
+            run_then_reaction(State, Val, OnFulfilled, OnRejected, ChildPromise)
+        end)
     end),
     ok.
 
@@ -308,7 +310,8 @@ promise_reject({ts_promise, Ref}, Reason) ->
 
 promise_then({ts_promise, Ref}, OnFulfilled, OnRejected) ->
     Child = promise_new(),
-    _ = promise_mgr_call({add_reaction, Ref, {then, OnFulfilled, OnRejected, Child}}),
+    AlsCtx = tsbeam_rt:capture_als(),
+    _ = promise_mgr_call({add_reaction, Ref, {then, OnFulfilled, OnRejected, Child, AlsCtx}}),
     Child.
 
 promise_await({ts_promise, Ref}) ->

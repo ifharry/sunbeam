@@ -570,3 +570,59 @@ iteration_and_misc_test() ->
     S2 = tsbeam_rt:call_method(SymCtor, <<"for">>, [<<"shared">>]),
     ?assertEqual(true, tsbeam_js:strict_eq(S1, S2)),
     ?assertEqual(<<"shared">>, tsbeam_rt:call_method(SymCtor, <<"keyFor">>, [S1])).
+
+%%====================================================================
+%% 11. AsyncLocalStorage Context Propagation Across Async/Timers/Then/Gen
+%%====================================================================
+
+als_propagation_test() ->
+    setup(),
+    Key = {tsbeam_als, test_als_id},
+    put(Key, <<"req-42">>),
+    try
+        AsyncRes = tsbeam_rt:cell_new(undefined),
+        TimerRes = tsbeam_rt:cell_new(undefined),
+        ThenRes = tsbeam_rt:cell_new(undefined),
+        MicroRes = tsbeam_rt:cell_new(undefined),
+
+        %% Inside async_spawn + await + timer
+        AsyncFn = tsbeam_rt:make_fn(fun(_, _) ->
+            P = tsbeam_builtins:promise_new(),
+            tsbeam_event_loop:set_timeout(fun() ->
+                tsbeam_rt:cell_set(TimerRes, get(Key)),
+                tsbeam_builtins:promise_resolve(P, ok)
+            end, 5),
+            _ = tsbeam_rt:await(P),
+            get(Key)
+        end, <<"alsAsync">>, 0, async),
+        P1 = tsbeam_rt:call(AsyncFn, undefined, []),
+        tsbeam_builtins:promise_then(
+            P1,
+            tsbeam_rt:make_fn(fun(_, [V | _]) ->
+                tsbeam_rt:cell_set(AsyncRes, V),
+                tsbeam_rt:cell_set(ThenRes, get(Key)),
+                undefined
+            end, <<>>, 1, arrow),
+            undefined
+        ),
+        tsbeam_event_loop:queue_microtask(fun() ->
+            tsbeam_rt:cell_set(MicroRes, get(Key))
+        end),
+
+        %% Generator propagation
+        GenFn = tsbeam_rt:make_fn(fun(_, _) -> tsbeam_rt:gen_yield(get(Key)) end, <<"alsGen">>, 0, generator),
+        G = tsbeam_rt:call(GenFn, undefined, []),
+        GR = tsbeam_rt:call_method(G, <<"next">>, []),
+        ?assertEqual(<<"req-42">>, tsbeam_js:get_prop(GR, <<"value">>)),
+
+        %% Erase on caller before draining to prove context was captured, not leaked
+        erase(Key),
+        tsbeam_event_loop:drain(),
+        ?assertEqual(<<"req-42">>, tsbeam_rt:cell_get(AsyncRes)),
+        ?assertEqual(<<"req-42">>, tsbeam_rt:cell_get(TimerRes)),
+        ?assertEqual(<<"req-42">>, tsbeam_rt:cell_get(ThenRes)),
+        ?assertEqual(<<"req-42">>, tsbeam_rt:cell_get(MicroRes)),
+        ?assertEqual(undefined, get(Key))
+    after
+        erase(Key)
+    end.
