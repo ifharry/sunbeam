@@ -24,6 +24,9 @@
     define_property/3,
     get_own_property_descriptor/2,
     array_push/2,
+    array_push_len/2,
+    array_pop/1,
+    array_replace_elems/2,
     array_push_spread/2,
     array_push_hole/1,
     array_to_list/1,
@@ -162,6 +165,26 @@ put_heap_new(Ref, Entry) ->
     ok.
 
 invalidate_proto_cache(Ref) ->
+    case Ref =< persistent_term:get({tsbeam_pt, max_proto_ref}, 0) of
+        true ->
+            case maps:is_key(Ref, persistent_term:get({tsbeam_pt, proto_snap_refs}, #{})) of
+                true -> atomics:put(persistent_term:get({tsbeam_pt, proto_dirty}), 1, 1);
+                false -> ok
+            end;
+        false -> ok
+    end,
+    case Ref =< persistent_term:get({tsbeam_pt, max_static_ref}, 0) of
+        true ->
+            case maps:is_key(Ref, persistent_term:get({tsbeam_pt, static_snap}, #{})) of
+                true -> atomics:put(persistent_term:get({tsbeam_pt, static_dirty}), 1, 1);
+                false -> ok
+            end;
+        false -> ok
+    end,
+    case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
+        true -> atomics:put(persistent_term:get({tsbeam_pt, global_dirty}), 1, 1);
+        false -> ok
+    end,
     case ets:member(tsbeam_cached_protos, Ref) of
         true ->
             ets:delete_all_objects(tsbeam_proto_cache),
@@ -170,6 +193,64 @@ invalidate_proto_cache(Ref) ->
         false ->
             ok
     end.
+
+invalidate_prop_write(Ref, Key) ->
+    case Ref =< persistent_term:get({tsbeam_pt, max_proto_ref}, 0) of
+        true ->
+            case maps:is_key(Ref, persistent_term:get({tsbeam_pt, proto_snap_refs}, #{})) of
+                true -> atomics:put(persistent_term:get({tsbeam_pt, proto_dirty}), 1, 1);
+                false -> ok
+            end;
+        false -> ok
+    end,
+    case Ref =< persistent_term:get({tsbeam_pt, max_static_ref}, 0) of
+        true ->
+            case maps:is_key(Ref, persistent_term:get({tsbeam_pt, static_snap}, #{})) of
+                true -> atomics:put(persistent_term:get({tsbeam_pt, static_dirty}), 1, 1);
+                false -> ok
+            end;
+        false -> ok
+    end,
+    case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
+        true ->
+            case maps:is_key(Key, persistent_term:get({tsbeam_pt, global_snap}, #{})) of
+                true -> atomics:put(persistent_term:get({tsbeam_pt, global_dirty}), 1, 1);
+                false -> ok
+            end;
+        false -> ok
+    end,
+    case ets:member(tsbeam_cached_protos, Ref) of
+        true ->
+            ets:delete_all_objects(tsbeam_proto_cache),
+            ets:delete_all_objects(tsbeam_cached_protos),
+            ok;
+        false ->
+            ok
+    end.
+
+mark_arr_slow(Ref) ->
+    ets:update_element(tsbeam_arr_len, Ref, {3, 1}),
+    ok.
+
+arr_get_len(Ref) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, Len, _Flags}] -> Len;
+        [] -> 0
+    end.
+
+arr_set_len(Ref, NewLen) ->
+    ets:update_element(tsbeam_arr_len, Ref, {2, NewLen}),
+    ok.
+
+arr_delete_range(Ref, From, To) when From >= To ->
+    _ = Ref,
+    ok;
+arr_delete_range(Ref, From, To) when (To - From) > 256 ->
+    ets:select_delete(tsbeam_arr_elems, [{{{Ref, '$1'}, '_'}, [{'>=', '$1', From}], [true]}]),
+    ok;
+arr_delete_range(Ref, From, To) ->
+    ets:delete(tsbeam_arr_elems, {Ref, From}),
+    arr_delete_range(Ref, From + 1, To).
 
 is_object_like({Tag, _Ref}) when
     Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
@@ -247,10 +328,9 @@ new_object_with_proto(Proto) ->
 
 new_array() ->
     Ref = alloc_ref(),
+    ets:insert(tsbeam_arr_len, {Ref, 0, 0}),
     Entry = #{
         type => arr,
-        elems => #{},
-        len => 0,
         props => #{},
         order => [],
         proto => default_proto(array),
@@ -263,11 +343,11 @@ new_array([]) ->
     new_array();
 new_array(Elems) when is_list(Elems) ->
     Ref = alloc_ref(),
-    {ElemMap, Len} = list_to_elem_map(Elems, 0, #{}),
+    {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
+    ets:insert(tsbeam_arr_elems, Rows),
+    ets:insert(tsbeam_arr_len, {Ref, Len, 0}),
     Entry = #{
         type => arr,
-        elems => ElemMap,
-        len => Len,
         props => #{},
         order => [],
         proto => default_proto(array),
@@ -276,9 +356,9 @@ new_array(Elems) when is_list(Elems) ->
     put_heap_new(Ref, Entry),
     {ts_arr, Ref}.
 
-list_to_elem_map([], Idx, Acc) -> {Acc, Idx};
-list_to_elem_map([H | T], Idx, Acc) ->
-    list_to_elem_map(T, Idx + 1, Acc#{Idx => H}).
+list_to_arr_rows([], _Ref, Idx, Acc) -> {Acc, Idx};
+list_to_arr_rows([H | T], Ref, Idx, Acc) ->
+    list_to_arr_rows(T, Ref, Idx + 1, [{{Ref, Idx}, H} | Acc]).
 
 new_regexp(PatternBin, FlagsBin) ->
     tsbeam_builtins:make_regexp(PatternBin, FlagsBin).
@@ -408,20 +488,22 @@ define_property(Obj, Key, DescMap) when is_map(DescMap) ->
         {ts_arr, _} ->
             case is_array_index(PropKey) of
                 {ok, Idx} ->
+                    Len = arr_get_len(Ref),
                     case FinalDesc of
                         {desc, #{value := Val, writable := true, enumerable := true, configurable := true}} ->
-                            Elems = maps:get(elems, Entry),
-                            Len = maps:get(len, Entry),
-                            put_heap(Ref, Entry#{elems => Elems#{Idx => Val}, len => max(Len, Idx + 1)}),
+                            ets:insert(tsbeam_arr_elems, {{Ref, Idx}, Val}),
+                            if Idx >= Len -> arr_set_len(Ref, Idx + 1); true -> ok end,
                             Obj;
                         _ ->
+                            mark_arr_slow(Ref),
                             NewOrder = if Exists -> Order; true -> Order ++ [PropKey] end,
-                            Elems = maps:remove(Idx, maps:get(elems, Entry)),
-                            Len = maps:get(len, Entry),
-                            put_heap(Ref, Entry#{elems => Elems, len => max(Len, Idx + 1), props => Props#{PropKey => FinalDesc}, order => NewOrder}),
+                            ets:delete(tsbeam_arr_elems, {Ref, Idx}),
+                            if Idx >= Len -> arr_set_len(Ref, Idx + 1); true -> ok end,
+                            put_heap(Ref, Entry#{props => Props#{PropKey => FinalDesc}, order => NewOrder}),
                             Obj
                     end;
                 false ->
+                    mark_arr_slow(Ref),
                     NewOrder = if Exists -> Order; true -> Order ++ [PropKey] end,
                     put_heap(Ref, Entry#{props => Props#{PropKey => FinalDesc}, order => NewOrder}),
                     Obj
@@ -482,14 +564,14 @@ get_own_property_descriptor(Obj, Key) ->
                 {ts_arr, _} ->
                     case PropKey of
                         <<"length">> ->
-                            desc_map_to_js(#{value => maps:get(len, Entry), writable => true, enumerable => false, configurable => false});
+                            desc_map_to_js(#{value => arr_get_len(Ref), writable => true, enumerable => false, configurable => false});
                         _ ->
                             case is_array_index(PropKey) of
                                 {ok, Idx} ->
-                                    case maps:find(Idx, maps:get(elems, Entry)) of
-                                        {ok, Val} ->
+                                    case ets:lookup(tsbeam_arr_elems, {Ref, Idx}) of
+                                        [{{Ref, Idx}, Val}] ->
                                             desc_map_to_js(#{value => Val, writable => true, enumerable => true, configurable => true});
-                                        error ->
+                                        [] ->
                                             lookup_own_desc(Entry, PropKey)
                                     end;
                                 false ->
@@ -507,33 +589,94 @@ lookup_own_desc(#{props := Props}, PropKey) ->
         error -> undefined
     end.
 
-array_push({ts_arr, Ref} = Arr, Val) ->
-    Entry = #{elems := Elems, len := Len} = get_heap(Ref),
-    put_heap(Ref, Entry#{elems => Elems#{Len => Val}, len => Len + 1}),
-    Arr.
+array_push({ts_arr, _Ref} = Arr, Val) ->
+    _ = array_push_len(Arr, Val),
+    Arr;
+array_push(Obj, Val) ->
+    Len = to_uint32(get_prop(Obj, <<"length">>)),
+    set_prop(Obj, Len, Val),
+    set_prop(Obj, <<"length">>, Len + 1),
+    Obj.
+
+array_push_len({ts_arr, Ref}, Val) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            NewLen = ets:update_counter(tsbeam_arr_len, Ref, {2, 1}),
+            ets:insert(tsbeam_arr_elems, {{Ref, NewLen - 1}, Val}),
+            NewLen;
+        [{Ref, Len, _Flags}] ->
+            _ = set_prop({ts_arr, Ref}, Len, Val),
+            arr_get_len(Ref);
+        [] ->
+            0
+    end;
+array_push_len(Obj, Val) ->
+    Len = to_uint32(get_prop(Obj, <<"length">>)),
+    set_prop(Obj, Len, Val),
+    NewLen = Len + 1,
+    set_prop(Obj, <<"length">>, NewLen),
+    NewLen.
+
+array_pop({ts_arr, Ref}) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, 0, _}] ->
+            undefined;
+        [{Ref, Len, Flags}] ->
+            LastIdx = Len - 1,
+            Val = case ets:take(tsbeam_arr_elems, {Ref, LastIdx}) of
+                [{{Ref, LastIdx}, V}] -> V;
+                [] -> undefined
+            end,
+            ets:insert(tsbeam_arr_len, {Ref, LastIdx, Flags}),
+            Val;
+        [] ->
+            undefined
+    end.
+
+array_replace_elems({ts_arr, Ref}, List) ->
+    OldLen = arr_get_len(Ref),
+    {Rows, NewLen} = list_to_arr_rows(List, Ref, 0, []),
+    case Rows of
+        [] -> ok;
+        _ -> ets:insert(tsbeam_arr_elems, Rows)
+    end,
+    arr_delete_range(Ref, NewLen, OldLen),
+    arr_set_len(Ref, NewLen),
+    ok.
 
 array_push_hole({ts_arr, Ref} = Arr) ->
-    Entry = #{len := Len} = get_heap(Ref),
-    put_heap(Ref, Entry#{len => Len + 1}),
+    _ = ets:update_counter(tsbeam_arr_len, Ref, {2, 1}),
     Arr.
 
 array_push_spread({ts_arr, Ref} = Arr, Iterable) ->
     Iter = get_iterator(Iterable),
     Elems = collect_iterator(Iter, []),
-    Entry = #{elems := EMap, len := Len} = get_heap(Ref),
-    {EMap2, Len2} = list_to_elem_map(Elems, Len, EMap),
-    put_heap(Ref, Entry#{elems => EMap2, len => Len2}),
+    Len = arr_get_len(Ref),
+    {Rows, Len2} = list_to_arr_rows(Elems, Ref, Len, []),
+    case Rows of
+        [] -> ok;
+        _ -> ets:insert(tsbeam_arr_elems, Rows)
+    end,
+    arr_set_len(Ref, Len2),
     Arr.
 
 array_to_list({ts_arr, Ref}) ->
-    #{elems := Elems, len := Len} = get_heap(Ref),
-    [maps:get(I, Elems, undefined) || I <- lists:seq(0, Len - 1)];
+    Len = arr_get_len(Ref),
+    arr_to_list_loop(Ref, Len - 1, []);
 array_to_list(L) when is_list(L) ->
     L.
 
+arr_to_list_loop(_Ref, I, Acc) when I < 0 ->
+    Acc;
+arr_to_list_loop(Ref, I, Acc) ->
+    Val = case ets:lookup(tsbeam_arr_elems, {Ref, I}) of
+        [{{Ref, I}, V}] -> V;
+        [] -> undefined
+    end,
+    arr_to_list_loop(Ref, I - 1, [Val | Acc]).
+
 array_len({ts_arr, Ref}) ->
-    #{len := Len} = get_heap(Ref),
-    Len.
+    arr_get_len(Ref).
 
 object_assign_spread(Target, undefined) -> Target;
 object_assign_spread(Target, null) -> Target;
@@ -597,30 +740,68 @@ collect_iterator(Iter, Acc) ->
 %%====================================================================
 
 get_prop({ts_obj, Ref} = Obj, Key) when is_binary(Key) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{props := Props} = Entry}] ->
-            case maps:find(Key, Props) of
-                {ok, {v, Val}} -> Val;
-                {ok, Desc} -> eval_desc_get(Desc, Obj);
-                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+    case Ref =< persistent_term:get({tsbeam_pt, max_static_ref}, 0) of
+        true ->
+            case atomics:get(persistent_term:get({tsbeam_pt, static_dirty}), 1) of
+                0 ->
+                    case maps:find(Ref, persistent_term:get({tsbeam_pt, static_snap})) of
+                        {ok, FlatProps} ->
+                            case maps:find(Key, FlatProps) of
+                                {ok, Val} -> Val;
+                                error -> get_obj_prop_ets(Obj, Ref, Key)
+                            end;
+                        error ->
+                            get_obj_prop_ets(Obj, Ref, Key)
+                    end;
+                _ ->
+                    get_obj_prop_ets(Obj, Ref, Key)
             end;
-        [] ->
-            undefined
+        false ->
+            get_obj_prop_ets(Obj, Ref, Key)
+    end;
+get_prop({ts_fn, Ref} = Fn, Key) when is_binary(Key) ->
+    case Ref =< persistent_term:get({tsbeam_pt, max_static_ref}, 0) of
+        true ->
+            case atomics:get(persistent_term:get({tsbeam_pt, static_dirty}), 1) of
+                0 ->
+                    case maps:find(Ref, persistent_term:get({tsbeam_pt, static_snap})) of
+                        {ok, FlatProps} ->
+                            case maps:find(Key, FlatProps) of
+                                {ok, Val} -> Val;
+                                error -> get_prop_with_receiver(Fn, Key, Fn)
+                            end;
+                        error ->
+                            get_prop_with_receiver(Fn, Key, Fn)
+                    end;
+                _ ->
+                    get_prop_with_receiver(Fn, Key, Fn)
+            end;
+        false ->
+            get_prop_with_receiver(Fn, Key, Fn)
     end;
 get_prop({ts_arr, Ref}, <<"length">>) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{len := Len}}] -> Len;
-        [] -> undefined
-    end;
+    arr_get_len(Ref);
 get_prop({ts_arr, Ref} = Arr, Idx) when is_integer(Idx), Idx >= 0 ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{elems := Elems} = Entry}] ->
-            case maps:find(Idx, Elems) of
-                {ok, Val} -> Val;
-                error -> lookup_props_then_proto(Entry, integer_to_binary(Idx), Arr)
-            end;
+    case ets:lookup(tsbeam_arr_elems, {Ref, Idx}) of
+        [{{Ref, Idx}, Val}] ->
+            Val;
         [] ->
-            undefined
+            case ets:lookup(tsbeam_arr_len, Ref) of
+                [{Ref, _Len, 0}] ->
+                    lookup_on_proto(default_proto(array), integer_to_binary(Idx), Arr);
+                _ ->
+                    case ets:lookup(tsbeam_heap, Ref) of
+                        [{Ref, Entry}] -> lookup_props_then_proto(Entry, integer_to_binary(Idx), Arr);
+                        [] -> undefined
+                    end
+            end
+    end;
+get_prop({ts_arr, Ref} = Arr, <<C, _/binary>> = Key) when C < $0 orelse C > $9 ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            lookup_on_proto(default_proto(array), Key, Arr);
+        _ ->
+            get_prop_with_receiver(Arr, Key, Arr)
     end;
 get_prop({ts_buf, Ref}, <<"length">>) ->
     case ets:lookup(tsbeam_heap, Ref) of
@@ -650,6 +831,18 @@ get_prop({ts_typed_arr, _} = TA, Idx) when is_integer(Idx), Idx >= 0 ->
     tsbeam_builtins:typed_array_get(TA, Idx);
 get_prop(Obj, Key) ->
     get_prop_with_receiver(Obj, Key, Obj).
+
+get_obj_prop_ets(Obj, Ref, Key) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{props := Props} = Entry}] ->
+            case maps:find(Key, Props) of
+                {ok, {v, Val}} -> Val;
+                {ok, Desc} -> eval_desc_get(Desc, Obj);
+                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+            end;
+        [] ->
+            undefined
+    end.
 
 get_prop_with_receiver(undefined, Key, _Recv) ->
     KStr = key_to_err_str(Key),
@@ -762,16 +955,16 @@ get_prop_with_receiver(_Opaque, Key, Recv) ->
     %% Native pid(), reference(), port()
     lookup_on_proto(default_proto(object), to_prop_key(Key), Recv).
 
-get_heap_prop({ts_arr, _}, _Ref, #{elems := Elems, len := Len} = Entry, PropKey, Recv) ->
+get_heap_prop({ts_arr, _}, Ref, Entry, PropKey, Recv) ->
     case PropKey of
         <<"length">> ->
-            Len;
+            arr_get_len(Ref);
         _ ->
             case is_array_index(PropKey) of
                 {ok, Idx} ->
-                    case maps:find(Idx, Elems) of
-                        {ok, Val} -> Val;
-                        error -> lookup_props_then_proto(Entry, PropKey, Recv)
+                    case ets:lookup(tsbeam_arr_elems, {Ref, Idx}) of
+                        [{{Ref, Idx}, Val}] -> Val;
+                        [] -> lookup_props_then_proto(Entry, PropKey, Recv)
                     end;
                 false ->
                     lookup_props_then_proto(Entry, PropKey, Recv)
@@ -874,6 +1067,31 @@ lookup_on_proto(null, _PropKey, _Recv) -> undefined;
 lookup_on_proto({ts_proxy, _} = Proxy, PropKey, Recv) ->
     get_prop_with_receiver(Proxy, PropKey, Recv);
 lookup_on_proto({Tag, ProtoRef} = Proto, PropKey, Recv) when Tag =:= ts_obj; Tag =:= ts_fn ->
+    %% 0-ETS persistent_term snapshot for built-in prototypes (guarded by 5ns atomics dirty flag)
+    case ProtoRef =< persistent_term:get({tsbeam_pt, max_proto_ref}, 0) of
+        true ->
+            case atomics:get(persistent_term:get({tsbeam_pt, proto_dirty}), 1) of
+                0 ->
+                    case maps:find(ProtoRef, persistent_term:get({tsbeam_pt, proto_snap})) of
+                        {ok, ChainMap} ->
+                            case maps:find(PropKey, ChainMap) of
+                                {ok, {v, Val}} -> Val;
+                                {ok, {get, Getter}} -> tsbeam_rt:call(Getter, Recv, []);
+                                error -> undefined
+                            end;
+                        error ->
+                            lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv)
+                    end;
+                _ ->
+                    lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv)
+            end;
+        false ->
+            lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv)
+    end;
+lookup_on_proto(Proto, PropKey, Recv) ->
+    get_prop_with_receiver(Proto, PropKey, Recv).
+
+lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv) ->
     %% O(1) flat prototype property cache (copies 3 words instead of 2,000-word prototype map!)
     case ets:lookup(tsbeam_proto_cache, {ProtoRef, PropKey}) of
         [{{ProtoRef, PropKey}, {v, Val}}] ->
@@ -884,9 +1102,7 @@ lookup_on_proto({Tag, ProtoRef} = Proto, PropKey, Recv) when Tag =:= ts_obj; Tag
             tsbeam_rt:call(Getter, Recv, []);
         [] ->
             resolve_and_cache_proto(ProtoRef, Proto, PropKey, Recv)
-    end;
-lookup_on_proto(Proto, PropKey, Recv) ->
-    get_prop_with_receiver(Proto, PropKey, Recv).
+    end.
 
 resolve_and_cache_proto(RootRef, RootProto, PropKey, Recv) ->
     case walk_proto_chain(RootProto, PropKey, []) of
@@ -957,7 +1173,7 @@ set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
         [{Ref, #{props := Props} = Entry}] ->
             case maps:find(Key, Props) of
                 {ok, {v, _}} ->
-                    invalidate_proto_cache(Ref),
+                    invalidate_prop_write(Ref, Key),
                     ets:insert(tsbeam_heap, {Ref, Entry#{props => Props#{Key => {v, Val}}}}),
                     Val;
                 _ ->
@@ -967,12 +1183,12 @@ set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
             Val
     end;
 set_prop({ts_arr, Ref}, Idx, Val) when is_integer(Idx), Idx >= 0, Idx < 4294967295 ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{elems := Elems, len := Len, extensible := true, props := Props} = Entry}] when map_size(Props) =:= 0 ->
-            NewLen = if Idx >= Len -> Idx + 1; true -> Len end,
-            ets:insert(tsbeam_heap, {Ref, Entry#{elems => Elems#{Idx => Val}, len => NewLen}}),
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, Len, 0}] ->
+            ets:insert(tsbeam_arr_elems, {{Ref, Idx}, Val}),
+            if Idx >= Len -> ets:insert(tsbeam_arr_len, {Ref, Idx + 1, 0}); true -> ok end,
             Val;
-        [{Ref, _Entry}] ->
+        [{Ref, _Len, _Flags}] ->
             set_prop_with_receiver({ts_arr, Ref}, Idx, Val, {ts_arr, Ref});
         [] ->
             Val
@@ -1005,34 +1221,45 @@ set_prop_with_receiver({ts_proxy, PRef}, Key, Val, Recv) ->
     end;
 set_prop_with_receiver({ts_arr, Ref} = Arr, Key, Val, Recv) ->
     PropKey = to_prop_key(Key),
-    Entry = #{elems := Elems, len := Len} = get_heap(Ref),
+    Len = arr_get_len(Ref),
+    Entry = get_heap(Ref),
     case PropKey of
         <<"length">> ->
-            NewLen = to_uint32(Val),
-            NewElems = if
-                NewLen < Len ->
-                    maps:filter(fun(K, _) -> K < NewLen end, Elems);
-                true ->
-                    Elems
-            end,
-            put_heap(Ref, Entry#{elems => NewElems, len => NewLen}),
-            Val;
+            case maps:get(frozen, Entry, false) of
+                true -> Val;
+                false ->
+                    NewLen = to_uint32(Val),
+                    if NewLen < Len -> arr_delete_range(Ref, NewLen, Len); true -> ok end,
+                    arr_set_len(Ref, NewLen),
+                    Val
+            end;
         _ ->
             case is_array_index(PropKey) of
                 {ok, Idx} ->
-                    case maps:get(extensible, Entry, true) of
-                        false ->
-                            case maps:is_key(Idx, Elems) of
-                                true ->
-                                    put_heap(Ref, Entry#{elems => Elems#{Idx => Val}}),
-                                    Val;
-                                false -> Val
-                            end;
+                    case maps:is_key(PropKey, maps:get(props, Entry)) of
                         true ->
-                            put_heap(Ref, Entry#{elems => Elems#{Idx => Val}, len => max(Len, Idx + 1)}),
-                            Val
+                            set_heap_prop(Arr, Ref, Entry, PropKey, Val, Recv);
+                        false ->
+                            case maps:get(frozen, Entry, false) of
+                                true -> Val;
+                                false ->
+                                    case maps:get(extensible, Entry, true) of
+                                        false ->
+                                            case ets:member(tsbeam_arr_elems, {Ref, Idx}) of
+                                                true ->
+                                                    ets:insert(tsbeam_arr_elems, {{Ref, Idx}, Val}),
+                                                    Val;
+                                                false -> Val
+                                            end;
+                                        true ->
+                                            ets:insert(tsbeam_arr_elems, {{Ref, Idx}, Val}),
+                                            if Idx >= Len -> arr_set_len(Ref, Idx + 1); true -> ok end,
+                                            Val
+                                    end
+                            end
                     end;
                 false ->
+                    mark_arr_slow(Ref),
                     set_heap_prop(Arr, Ref, Entry, PropKey, Val, Recv)
             end
     end;
@@ -1136,10 +1363,11 @@ set_heap_prop(Obj, Ref, #{props := Props, order := Order, extensible := Ext} = E
                                         true -> Order;
                                         false -> Order ++ [PropKey]
                                     end,
-                                    put_heap(Ref, Entry#{
+                                    invalidate_prop_write(Ref, PropKey),
+                                    ets:insert(tsbeam_heap, {Ref, Entry#{
                                         props => Props#{PropKey => {v, Val}},
                                         order => NewOrder
-                                    }),
+                                    }}),
                                     Val
                             end;
                         false ->
@@ -1223,16 +1451,30 @@ del_prop({ts_proxy, PRef}, Key) ->
     end;
 del_prop({ts_arr, Ref}, Key) ->
     PropKey = to_prop_key(Key),
-    Entry = #{elems := Elems} = get_heap(Ref),
     case PropKey of
         <<"length">> -> false;
         _ ->
             case is_array_index(PropKey) of
                 {ok, Idx} ->
-                    put_heap(Ref, Entry#{elems => maps:remove(Idx, Elems)}),
-                    true;
+                    case ets:lookup(tsbeam_arr_len, Ref) of
+                        [{Ref, _Len, 0}] ->
+                            ets:delete(tsbeam_arr_elems, {Ref, Idx}),
+                            true;
+                        _ ->
+                            Entry = get_heap(Ref),
+                            case maps:get(sealed, Entry, false) orelse maps:get(frozen, Entry, false) of
+                                true ->
+                                    case ets:member(tsbeam_arr_elems, {Ref, Idx}) of
+                                        true -> false;
+                                        false -> del_heap_prop(Ref, Entry, PropKey)
+                                    end;
+                                false ->
+                                    ets:delete(tsbeam_arr_elems, {Ref, Idx}),
+                                    del_heap_prop(Ref, Entry, PropKey)
+                            end
+                    end;
                 false ->
-                    del_heap_prop(Ref, Entry, PropKey)
+                    del_heap_prop(Ref, get_heap(Ref), PropKey)
             end
     end;
 del_prop({Tag, Ref}, Key) when
@@ -1298,13 +1540,20 @@ has_prop_chain(PropKey, Obj) ->
 
 has_own_prop({ts_arr, Ref}, Key) ->
     PropKey = to_prop_key(Key),
-    #{elems := Elems, props := Props} = get_heap(Ref),
     case PropKey of
         <<"length">> -> true;
         _ ->
             case is_array_index(PropKey) of
-                {ok, Idx} -> maps:is_key(Idx, Elems) orelse maps:is_key(PropKey, Props);
-                false -> maps:is_key(PropKey, Props)
+                {ok, Idx} ->
+                    case ets:member(tsbeam_arr_elems, {Ref, Idx}) of
+                        true -> true;
+                        false ->
+                            #{props := Props} = get_heap(Ref),
+                            maps:is_key(PropKey, Props)
+                    end;
+                false ->
+                    #{props := Props} = get_heap(Ref),
+                    maps:is_key(PropKey, Props)
             end
     end;
 has_own_prop({ts_typed_arr, Ref}, Key) ->
@@ -1398,6 +1647,7 @@ set_proto({Tag, Ref} = Obj, Proto) when
     Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
     Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
     Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
+    if Tag =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
     Entry = get_heap(Ref),
     put_heap(Ref, Entry#{proto => Proto}),
     Obj;
@@ -1418,8 +1668,8 @@ own_keys({ts_proxy, PRef}) ->
             end
     end;
 own_keys({ts_arr, Ref}) ->
-    #{elems := Elems, order := Order} = get_heap(Ref),
-    IdxKeys = [integer_to_binary(I) || I <- lists:sort(maps:keys(Elems))],
+    #{order := Order} = get_heap(Ref),
+    IdxKeys = arr_present_idx_keys(Ref, arr_get_len(Ref)),
     {StrKeys, SymKeys} = split_str_sym_keys(Order),
     IdxKeys ++ [<<"length">>] ++ StrKeys ++ SymKeys;
 own_keys({ts_typed_arr, Ref}) ->
@@ -1444,14 +1694,52 @@ own_keys(_) ->
 own_string_keys(Obj) ->
     [K || K <- own_keys(Obj), is_binary(K)].
 
-own_symbol_keys(Obj) ->
-    [K || K <- own_keys(Obj), is_tuple(K), element(1, K) =:= ts_sym].
+own_symbol_keys({ts_arr, Ref}) ->
+    #{order := Order} = get_heap(Ref),
+    filter_sym_keys(Order);
+own_symbol_keys({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
+    #{props := Props} = get_heap(Ref),
+    filter_sym_keys(maps:keys(Props));
+own_symbol_keys({Tag, Ref}) when
+    Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_buf;
+    Tag =:= ts_typed_arr; Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
+    #{order := Order} = get_heap(Ref),
+    filter_sym_keys(Order);
+own_symbol_keys({ts_proxy, _} = Proxy) ->
+    filter_sym_keys(own_keys(Proxy));
+own_symbol_keys(_) ->
+    [].
+
+filter_sym_keys([]) -> [];
+filter_sym_keys([{ts_sym, _, _} = S | T]) -> [S | filter_sym_keys(T)];
+filter_sym_keys([_ | T]) -> filter_sym_keys(T).
+
+arr_present_idx_keys(_Ref, 0) ->
+    [];
+arr_present_idx_keys(Ref, Len) when Len =< 512 ->
+    arr_present_idx_loop(Ref, Len - 1, []);
+arr_present_idx_keys(Ref, _Len) ->
+    Idxs = lists:sort(ets:select(tsbeam_arr_elems, [{{{Ref, '$1'}, '_'}, [], ['$1']}])),
+    [integer_to_binary(I) || I <- Idxs].
+
+arr_present_idx_loop(_Ref, I, Acc) when I < 0 ->
+    Acc;
+arr_present_idx_loop(Ref, I, Acc) ->
+    case ets:member(tsbeam_arr_elems, {Ref, I}) of
+        true -> arr_present_idx_loop(Ref, I - 1, [integer_to_binary(I) | Acc]);
+        false -> arr_present_idx_loop(Ref, I - 1, Acc)
+    end.
 
 own_enumerable_keys({ts_arr, Ref}) ->
-    #{elems := Elems, props := Props, order := Order} = get_heap(Ref),
-    IdxKeys = [integer_to_binary(I) || I <- lists:sort(maps:keys(Elems))],
-    Extra = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
-    IdxKeys ++ Extra;
+    IdxKeys = arr_present_idx_keys(Ref, arr_get_len(Ref)),
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            IdxKeys;
+        _ ->
+            #{props := Props, order := Order} = get_heap(Ref),
+            Extra = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
+            IdxKeys ++ Extra
+    end;
 own_enumerable_keys({ts_typed_arr, Ref}) ->
     #{length := Len, props := Props, order := Order} = get_heap(Ref),
     IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, Len - 1)],
@@ -1488,22 +1776,36 @@ is_desc_enumerable({v, _}) -> true;
 is_desc_enumerable({desc, M}) -> maps:get(enumerable, M, false).
 
 sort_js_own_keys(Keys) ->
-    {Idxs, Strs, Syms} = lists:foldr(
-        fun(K, {IAcc, SAcc, SymAcc}) ->
-            case K of
-                {ts_sym, _, _} -> {IAcc, SAcc, [K | SymAcc]};
-                B when is_binary(B) ->
-                    case is_array_index(B) of
-                        {ok, I} -> {[{I, B} | IAcc], SAcc, SymAcc};
-                        false -> {IAcc, [B | SAcc], SymAcc}
+    case keys_need_sort(Keys) of
+        false ->
+            Keys;
+        true ->
+            {Idxs, Strs, Syms} = lists:foldr(
+                fun(K, {IAcc, SAcc, SymAcc}) ->
+                    case K of
+                        {ts_sym, _, _} -> {IAcc, SAcc, [K | SymAcc]};
+                        B when is_binary(B) ->
+                            case is_array_index(B) of
+                                {ok, I} -> {[{I, B} | IAcc], SAcc, SymAcc};
+                                false -> {IAcc, [B | SAcc], SymAcc}
+                            end
                     end
-            end
-        end,
-        {[], [], []},
-        Keys
-    ),
-    SortedIdxs = [B || {_, B} <- lists:keysort(1, Idxs)],
-    SortedIdxs ++ Strs ++ Syms.
+                end,
+                {[], [], []},
+                Keys
+            ),
+            SortedIdxs = [B || {_, B} <- lists:keysort(1, Idxs)],
+            SortedIdxs ++ Strs ++ Syms
+    end.
+
+keys_need_sort([]) -> false;
+keys_need_sort([<<C, _/binary>> | _]) when C >= $0, C =< $9 -> true;
+keys_need_sort([{ts_sym, _, _} | T]) -> keys_has_bin(T);
+keys_need_sort([_ | T]) -> keys_need_sort(T).
+
+keys_has_bin([]) -> false;
+keys_has_bin([B | _]) when is_binary(B) -> true;
+keys_has_bin([_ | T]) -> keys_has_bin(T).
 
 split_str_sym_keys(Order) ->
     lists:partition(fun(K) -> is_binary(K) end, Order).
@@ -1513,6 +1815,7 @@ prevent_extensions(Obj) ->
         false -> Obj;
         true ->
             Ref = heap_ref(Obj),
+            if element(1, Obj) =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
             Entry = get_heap(Ref),
             put_heap(Ref, Entry#{extensible => false}),
             Obj
@@ -1523,6 +1826,7 @@ seal(Obj) ->
         false -> Obj;
         true ->
             Ref = heap_ref(Obj),
+            if element(1, Obj) =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
             Entry = #{props := Props} = get_heap(Ref),
             NewProps = maps:map(
                 fun(_K, Desc) ->
@@ -1531,7 +1835,7 @@ seal(Obj) ->
                 end,
                 Props
             ),
-            put_heap(Ref, Entry#{props => NewProps, extensible => false}),
+            put_heap(Ref, Entry#{props => NewProps, extensible => false, sealed => true}),
             Obj
     end.
 
@@ -1540,6 +1844,7 @@ freeze(Obj) ->
         false -> Obj;
         true ->
             Ref = heap_ref(Obj),
+            if element(1, Obj) =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
             Entry = #{props := Props} = get_heap(Ref),
             NewProps = maps:map(
                 fun(_K, Desc) ->
@@ -1553,7 +1858,7 @@ freeze(Obj) ->
                 end,
                 Props
             ),
-            put_heap(Ref, Entry#{props => NewProps, extensible => false}),
+            put_heap(Ref, Entry#{props => NewProps, extensible => false, frozen => true}),
             Obj
     end.
 

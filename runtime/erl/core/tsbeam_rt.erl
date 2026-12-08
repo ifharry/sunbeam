@@ -137,6 +137,7 @@ init() ->
                 _ ->
                     ok
             end,
+            snapshot_init_caches(GlobalObj),
             ets:insert(tsbeam_state, {initialized, true}),
             ok
     end.
@@ -151,6 +152,8 @@ reset() ->
     ets:delete_all_objects(tsbeam_fn_call),
     ets:delete_all_objects(tsbeam_proto_cache),
     ets:delete_all_objects(tsbeam_cached_protos),
+    ets:delete_all_objects(tsbeam_arr_elems),
+    ets:delete_all_objects(tsbeam_arr_len),
     lists:foreach(
         fun
             ({{tsbeam_pt, _} = K, _}) -> persistent_term:erase(K);
@@ -187,6 +190,8 @@ ets_owner_loop(Caller, Tag) ->
             _ = ets:new(tsbeam_fn_call, Opts),
             _ = ets:new(tsbeam_proto_cache, Opts),
             _ = ets:new(tsbeam_cached_protos, Opts),
+            _ = ets:new(tsbeam_arr_elems, Opts),
+            _ = ets:new(tsbeam_arr_len, Opts),
             Caller ! {ets_ready, Tag},
             ets_owner_wait()
     catch
@@ -212,7 +217,7 @@ ets_owner_wait() ->
         _ -> ets_owner_wait()
     end.
 
-get_state({proto, _} = Key) ->
+get_state({Tag, _} = Key) when Tag =:= proto; Tag =:= ctor ->
     case persistent_term:get({tsbeam_pt, Key}, undefined) of
         undefined ->
             case ets:lookup(tsbeam_state, Key) of
@@ -228,7 +233,7 @@ get_state(Key) ->
         [] -> undefined
     end.
 
-get_state({proto, _} = Key, Default) ->
+get_state({Tag, _} = Key, Default) when Tag =:= proto; Tag =:= ctor ->
     case persistent_term:get({tsbeam_pt, Key}, undefined) of
         undefined -> Default;
         Val -> Val
@@ -239,13 +244,136 @@ get_state(Key, Default) ->
         [] -> Default
     end.
 
-put_state({proto, _} = Key, Val) ->
+put_state({Tag, _} = Key, Val) when Tag =:= proto; Tag =:= ctor ->
     ets:insert(tsbeam_state, {Key, Val}),
     persistent_term:put({tsbeam_pt, Key}, Val),
     ok;
 put_state(Key, Val) ->
     ets:insert(tsbeam_state, {Key, Val}),
     ok.
+
+snapshot_init_caches({ts_obj, GlobalRef}) ->
+    %% 1. Snapshot plain globalThis data properties into persistent_term (guarded by 5ns atomics dirty flag)
+    GlobalSnap = case tsbeam_js:get_heap(GlobalRef) of
+        #{props := GProps} -> extract_plain_props(GProps);
+        _ -> #{}
+    end,
+    GlobalDirty = atomics:new(1, [{signed, false}]),
+    persistent_term:put({tsbeam_pt, global_ref}, GlobalRef),
+    persistent_term:put({tsbeam_pt, global_snap}, GlobalSnap),
+    persistent_term:put({tsbeam_pt, global_dirty}, GlobalDirty),
+
+    %% 2. Snapshot hot static namespaces/ctors (Math, JSON, Object, Array, Promise, Number, Buffer, ...)
+    StaticNames = [
+        <<"Math">>, <<"JSON">>, <<"Object">>, <<"Array">>, <<"Promise">>,
+        <<"Number">>, <<"String">>, <<"Boolean">>, <<"Symbol">>, <<"BigInt">>,
+        <<"Date">>, <<"RegExp">>, <<"Reflect">>, <<"Buffer">>, <<"console">>,
+        <<"performance">>
+    ],
+    StaticSnap = lists:foldl(
+        fun(Name, Acc) ->
+            case maps:find(Name, GlobalSnap) of
+                {ok, {Tag, Ref}} when Tag =:= ts_obj; Tag =:= ts_fn ->
+                    case tsbeam_js:get_heap(Ref) of
+                        #{props := Props} ->
+                            Flat = extract_plain_props(Props),
+                            Acc#{Ref => Flat};
+                        _ ->
+                            Acc
+                    end;
+                _ ->
+                    Acc
+            end
+        end,
+        #{},
+        StaticNames
+    ),
+    StaticDirty = atomics:new(1, [{signed, false}]),
+    MaxStaticRef = lists:max([0 | maps:keys(StaticSnap)]),
+    persistent_term:put({tsbeam_pt, static_snap}, StaticSnap),
+    persistent_term:put({tsbeam_pt, static_dirty}, StaticDirty),
+    persistent_term:put({tsbeam_pt, max_static_ref}, MaxStaticRef),
+
+    %% 3. Snapshot all built-in prototype chains into persistent_term (0 ETS lookups on method dispatch!)
+    ProtoEntries = ets:foldl(
+        fun
+            ({{proto, _}, {Tag, PRef}}, Acc) when Tag =:= ts_obj; Tag =:= ts_fn -> [PRef | Acc];
+            (_, Acc) -> Acc
+        end,
+        [],
+        tsbeam_state
+    ),
+    {ProtoSnap, ProtoRefs} = lists:foldl(
+        fun(PRef, {PSAcc, RefAcc}) ->
+            case build_proto_chain_snap(PRef, #{}, RefAcc) of
+                {ok, ChainMap, RefAcc1} -> {PSAcc#{PRef => ChainMap}, RefAcc1};
+                uncacheable -> {PSAcc, RefAcc}
+            end
+        end,
+        {#{}, #{}},
+        ProtoEntries
+    ),
+    ProtoDirty = atomics:new(1, [{signed, false}]),
+    MaxProtoRef = lists:max([0 | maps:keys(ProtoRefs)]),
+    persistent_term:put({tsbeam_pt, proto_snap}, ProtoSnap),
+    persistent_term:put({tsbeam_pt, proto_snap_refs}, ProtoRefs),
+    persistent_term:put({tsbeam_pt, proto_dirty}, ProtoDirty),
+    persistent_term:put({tsbeam_pt, max_proto_ref}, MaxProtoRef),
+
+    %% 4. Snapshot immutable CallSpec for all init-time built-in functions (0 ETS lookups on call/3!)
+    InitFnCalls = ets:foldl(
+        fun({FRef, Kind, CallSpec}, Acc) -> Acc#{FRef => {Kind, CallSpec}} end,
+        #{},
+        tsbeam_fn_call
+    ),
+    MaxInitFnRef = lists:max([0 | maps:keys(InitFnCalls)]),
+    persistent_term:put({tsbeam_pt, init_fn_calls}, InitFnCalls),
+    persistent_term:put({tsbeam_pt, max_init_fn_ref}, MaxInitFnRef),
+    ok.
+
+extract_plain_props(Props) ->
+    maps:fold(
+        fun
+            (K, {v, Val}, Acc) -> Acc#{K => Val};
+            (K, {desc, #{value := Val}}, Acc) -> Acc#{K => Val};
+            (_K, _GetterOrOther, Acc) -> Acc
+        end,
+        #{},
+        Props
+    ).
+
+build_proto_chain_snap(Ref, ChainMap, RefAcc) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{props := Props} = Entry ->
+            RefAcc1 = RefAcc#{Ref => true},
+            ChainMap1 = maps:fold(
+                fun(K, Desc, Acc) ->
+                    case maps:is_key(K, Acc) of
+                        true -> Acc;
+                        false ->
+                            case Desc of
+                                {v, V} -> Acc#{K => {v, V}};
+                                {desc, #{get := undefined}} -> Acc#{K => {v, undefined}};
+                                {desc, #{get := G}} -> Acc#{K => {get, G}};
+                                {desc, #{value := V}} -> Acc#{K => {v, V}};
+                                {desc, _} -> Acc#{K => {v, undefined}}
+                            end
+                    end
+                end,
+                ChainMap,
+                Props
+            ),
+            case maps:get(proto, Entry, undefined) of
+                undefined -> {ok, ChainMap1, RefAcc1};
+                null -> {ok, ChainMap1, RefAcc1};
+                {Tag, NextRef} when Tag =:= ts_obj; Tag =:= ts_fn ->
+                    build_proto_chain_snap(NextRef, ChainMap1, RefAcc1);
+                _ ->
+                    uncacheable
+            end;
+        _ ->
+            {ok, ChainMap, RefAcc}
+    end.
 
 register_fn_call(Ref, Kind, CallSpec) ->
     ets:insert(tsbeam_fn_call, {Ref, Kind, CallSpec}),
@@ -783,11 +911,41 @@ global_this() ->
     end.
 
 get_global(NameBin) when is_binary(NameBin) ->
-    Global = global_this(),
-    case tsbeam_js:has_prop(NameBin, Global) of
-        true ->
-            tsbeam_js:get_prop(Global, NameBin);
-        false ->
+    case persistent_term:get({tsbeam_pt, global_dirty}, undefined) of
+        undefined ->
+            get_global_slow(NameBin);
+        DirtyRef ->
+            case atomics:get(DirtyRef, 1) of
+                0 ->
+                    case maps:find(NameBin, persistent_term:get({tsbeam_pt, global_snap})) of
+                        {ok, Val} -> Val;
+                        error -> get_global_slow(NameBin)
+                    end;
+                _ ->
+                    get_global_slow(NameBin)
+            end
+    end.
+
+get_global_slow(NameBin) ->
+    {ts_obj, GlobalRef} = Global = global_this(),
+    case ets:lookup(tsbeam_heap, GlobalRef) of
+        [{GlobalRef, #{props := Props} = Entry}] ->
+            case maps:find(NameBin, Props) of
+                {ok, {v, Val}} -> Val;
+                {ok, {desc, #{value := Val}}} -> Val;
+                {ok, {desc, #{get := Getter}}} ->
+                    case Getter of
+                        undefined -> undefined;
+                        _ -> call(Getter, Global, [])
+                    end;
+                {ok, {desc, _}} -> undefined;
+                error ->
+                    case tsbeam_js:has_prop(NameBin, maps:get(proto, Entry, null)) of
+                        true -> tsbeam_js:get_prop(Global, NameBin);
+                        false -> throw_js(make_error(<<"ReferenceError">>, <<NameBin/binary, " is not defined">>))
+                    end
+            end;
+        [] ->
             throw_js(make_error(<<"ReferenceError">>, <<NameBin/binary, " is not defined">>))
     end.
 
@@ -867,43 +1025,17 @@ make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
     {ts_fn, Ref}.
 
 call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
-    case ets:lookup(tsbeam_fn_call, Ref) of
-        [{Ref, arrow, {fun2, BeamFun2}}] ->
-            BeamFun2(ThisVal, ArgsList);
-        [{Ref, method, {native, NativeFun}}] ->
-            case get(tsbeam_new_target) of
-                undefined -> NativeFun(ThisVal, ArgsList);
-                PrevNT ->
-                    erase(tsbeam_new_target),
-                    try NativeFun(ThisVal, ArgsList)
-                    after put(tsbeam_new_target, PrevNT)
-                    end
+    MaxInit = persistent_term:get({tsbeam_pt, max_init_fn_ref}, 0),
+    case Ref =< MaxInit of
+        true ->
+            case maps:find(Ref, persistent_term:get({tsbeam_pt, init_fn_calls})) of
+                {ok, {Kind, CallSpec}} ->
+                    dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+                error ->
+                    call_from_ets(Ref, ThisVal, ArgsList)
             end;
-        [{Ref, regular, {fun2, BeamFun2}}] ->
-            case get(tsbeam_new_target) of
-                undefined -> BeamFun2(ThisVal, ArgsList);
-                PrevNT ->
-                    erase(tsbeam_new_target),
-                    try BeamFun2(ThisVal, ArgsList)
-                    after put(tsbeam_new_target, PrevNT)
-                    end
-            end;
-        [{Ref, method, {fun2, BeamFun2}}] ->
-            case get(tsbeam_new_target) of
-                undefined -> BeamFun2(ThisVal, ArgsList);
-                PrevNT ->
-                    erase(tsbeam_new_target),
-                    try BeamFun2(ThisVal, ArgsList)
-                    after put(tsbeam_new_target, PrevNT)
-                    end
-            end;
-        [{Ref, Kind, CallSpec}] ->
-            invoke_entry(#{kind => Kind, call => CallSpec}, ThisVal, ArgsList, false);
-        [] ->
-            case ets:lookup(tsbeam_heap, Ref) of
-                [{Ref, Entry}] -> invoke_entry(Entry, ThisVal, ArgsList, false);
-                [] -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
-            end
+        false ->
+            call_from_ets(Ref, ThisVal, ArgsList)
     end;
 call({ts_proxy, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
     case ets:lookup(tsbeam_heap, Ref) of
@@ -923,6 +1055,69 @@ call(Fun, _ThisVal, ArgsList) when is_function(Fun), is_list(ArgsList) ->
 call(Other, _ThisVal, _ArgsList) ->
     TypeStr = tsbeam_js:typeof(Other),
     throw_js(make_error(<<"TypeError">>, <<TypeStr/binary, " is not a function">>)).
+
+call_from_ets(Ref, ThisVal, ArgsList) ->
+    case ets:lookup(tsbeam_fn_call, Ref) of
+        [{Ref, Kind, CallSpec}] ->
+            dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+        [] ->
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, Entry}] -> invoke_entry(Entry, ThisVal, ArgsList, false);
+                [] -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end.
+
+dispatch_fn_call(arrow, {fun2, BeamFun2}, ThisVal, ArgsList) ->
+    BeamFun2(ThisVal, ArgsList);
+dispatch_fn_call(arrow, {mfa, Mod, Fun, Env}, ThisVal, ArgsList) ->
+    Mod:Fun(ThisVal, ArgsList, Env);
+dispatch_fn_call(method, {native, NativeFun}, ThisVal, ArgsList) ->
+    case get(tsbeam_new_target) of
+        undefined -> NativeFun(ThisVal, ArgsList);
+        PrevNT ->
+            erase(tsbeam_new_target),
+            try NativeFun(ThisVal, ArgsList)
+            after put(tsbeam_new_target, PrevNT)
+            end
+    end;
+dispatch_fn_call(regular, {fun2, BeamFun2}, ThisVal, ArgsList) ->
+    case get(tsbeam_new_target) of
+        undefined -> BeamFun2(ThisVal, ArgsList);
+        PrevNT ->
+            erase(tsbeam_new_target),
+            try BeamFun2(ThisVal, ArgsList)
+            after put(tsbeam_new_target, PrevNT)
+            end
+    end;
+dispatch_fn_call(method, {fun2, BeamFun2}, ThisVal, ArgsList) ->
+    case get(tsbeam_new_target) of
+        undefined -> BeamFun2(ThisVal, ArgsList);
+        PrevNT ->
+            erase(tsbeam_new_target),
+            try BeamFun2(ThisVal, ArgsList)
+            after put(tsbeam_new_target, PrevNT)
+            end
+    end;
+dispatch_fn_call(regular, {mfa, Mod, Fun, Env}, ThisVal, ArgsList) ->
+    case get(tsbeam_new_target) of
+        undefined -> Mod:Fun(ThisVal, ArgsList, Env);
+        PrevNT ->
+            erase(tsbeam_new_target),
+            try Mod:Fun(ThisVal, ArgsList, Env)
+            after put(tsbeam_new_target, PrevNT)
+            end
+    end;
+dispatch_fn_call(method, {mfa, Mod, Fun, Env}, ThisVal, ArgsList) ->
+    case get(tsbeam_new_target) of
+        undefined -> Mod:Fun(ThisVal, ArgsList, Env);
+        PrevNT ->
+            erase(tsbeam_new_target),
+            try Mod:Fun(ThisVal, ArgsList, Env)
+            after put(tsbeam_new_target, PrevNT)
+            end
+    end;
+dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList) ->
+    invoke_entry(#{kind => Kind, call => CallSpec}, ThisVal, ArgsList, false).
 
 invoke_entry(#{kind := class}, _ThisVal, _ArgsList, false) ->
     throw_js(make_error(<<"TypeError">>, <<"Class constructor cannot be invoked without 'new'">>));

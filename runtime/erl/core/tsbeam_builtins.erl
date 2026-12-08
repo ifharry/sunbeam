@@ -259,6 +259,9 @@ trigger_reaction({waiter, Pid, WTag}, State, Val) ->
     tsbeam_event_loop:async_resumed(Pid),
     Pid ! {tsbeam_promise_settled, WTag, State, Val},
     ok;
+trigger_reaction({erl_cb, CbFun}, State, Val) ->
+    tsbeam_event_loop:queue_microtask(fun() -> CbFun(State, Val) end),
+    ok;
 trigger_reaction({then, OnFulfilled, OnRejected, ChildPromise, AlsCtx}, State, Val) ->
     tsbeam_event_loop:queue_microtask(fun() ->
         tsbeam_rt:with_als(AlsCtx, fun() ->
@@ -308,16 +311,26 @@ promise_new() ->
         proto => Proto,
         extensible => true
     },
-    tsbeam_js:put_heap(Ref, Entry),
+    tsbeam_js:put_heap_new(Ref, Entry),
     {ts_promise, Ref}.
+
+promise_attach_erl({ts_promise, Ref}, CbFun) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{state := State, value := Val}}] when State =/= pending ->
+            trigger_reaction({erl_cb, CbFun}, State, Val),
+            ok;
+        _ ->
+            _ = promise_mgr_call(Ref, {add_reaction, Ref, {erl_cb, CbFun}}),
+            ok
+    end.
 
 promise_resolve({ts_promise, Ref} = Self, {ts_promise, Ref}) ->
     promise_reject(Self, new_error(<<"TypeError">>, <<"Chaining cycle detected for promise">>));
-promise_resolve({ts_promise, _} = Self, {ts_promise, OtherRef} = Other) ->
-    _ = OtherRef,
-    ResFn = tsbeam_rt:make_native_fn(fun(_, Args) -> promise_resolve(Self, arg(Args, 0)), undefined end, <<>>, 1),
-    RejFn = tsbeam_rt:make_native_fn(fun(_, Args) -> promise_reject(Self, arg(Args, 0)), undefined end, <<>>, 1),
-    _ = promise_then(Other, ResFn, RejFn),
+promise_resolve({ts_promise, _} = Self, {ts_promise, _OtherRef} = Other) ->
+    promise_attach_erl(Other, fun
+        (fulfilled, V) -> promise_resolve(Self, V);
+        (rejected, R) -> promise_reject(Self, R)
+    end),
     ok;
 promise_resolve({ts_promise, Ref} = Self, Val) ->
     %% Check if Val is a custom thenable
@@ -506,7 +519,7 @@ promise_new_settled(State, Val) ->
         proto => Proto,
         extensible => true
     },
-    tsbeam_js:put_heap(Ref, Entry),
+    tsbeam_js:put_heap_new(Ref, Entry),
     {ts_promise, Ref}.
 
 promise_resolve_val({ts_promise, _} = P) -> P;
@@ -520,6 +533,18 @@ promise_resolve_val(Val) ->
             P
     end.
 
+alloc_sized_array(Len) ->
+    Ref = tsbeam_js:alloc_ref(),
+    ets:insert(tsbeam_arr_len, {Ref, Len, 0}),
+    tsbeam_js:put_heap_new(Ref, #{
+        type => arr,
+        props => #{},
+        order => [],
+        proto => tsbeam_rt:get_state({proto, array}, null),
+        extensible => true
+    }),
+    {ts_arr, Ref}.
+
 promise_all(Iterable) ->
     Items = collect_iterable(Iterable),
     Out = promise_new(),
@@ -529,26 +554,22 @@ promise_all(Iterable) ->
             promise_resolve(Out, tsbeam_js:new_array()),
             Out;
         _ ->
-            ResArr = tsbeam_js:new_array(lists:duplicate(Total, undefined)),
-            RemCell = tsbeam_rt:cell_new(Total),
+            {ts_arr, ResRef} = ResArr = alloc_sized_array(Total),
+            RemRef = atomics:new(1, [{signed, true}]),
+            atomics:put(RemRef, 1, Total),
             lists:foldl(
                 fun(Item, Idx) ->
                     P = promise_resolve_val(Item),
-                    OnOk = tsbeam_rt:make_native_fn(fun(_, A) ->
-                        tsbeam_js:set_prop(ResArr, Idx, arg(A, 0)),
-                        Rem = tsbeam_rt:cell_get(RemCell) - 1,
-                        tsbeam_rt:cell_set(RemCell, Rem),
-                        case Rem of
-                            0 -> promise_resolve(Out, ResArr);
-                            _ -> ok
-                        end,
-                        undefined
-                    end, <<>>, 1),
-                    OnErr = tsbeam_rt:make_native_fn(fun(_, A) ->
-                        promise_reject(Out, arg(A, 0)),
-                        undefined
-                    end, <<>>, 1),
-                    promise_then(P, OnOk, OnErr),
+                    promise_attach_erl(P, fun
+                        (fulfilled, Val) ->
+                            ets:insert(tsbeam_arr_elems, {{ResRef, Idx}, Val}),
+                            case atomics:sub_get(RemRef, 1, 1) of
+                                0 -> promise_resolve(Out, ResArr);
+                                _ -> ok
+                            end;
+                        (rejected, Reason) ->
+                            promise_reject(Out, Reason)
+                    end),
                     Idx + 1
                 end,
                 0,
@@ -563,9 +584,10 @@ promise_race(Iterable) ->
     lists:foreach(
         fun(Item) ->
             P = promise_resolve_val(Item),
-            OnOk = tsbeam_rt:make_native_fn(fun(_, A) -> promise_resolve(Out, arg(A, 0)), undefined end, <<>>, 1),
-            OnErr = tsbeam_rt:make_native_fn(fun(_, A) -> promise_reject(Out, arg(A, 0)), undefined end, <<>>, 1),
-            promise_then(P, OnOk, OnErr)
+            promise_attach_erl(P, fun
+                (fulfilled, Val) -> promise_resolve(Out, Val);
+                (rejected, Reason) -> promise_reject(Out, Reason)
+            end)
         end,
         Items
     ),
@@ -580,28 +602,28 @@ promise_all_settled(Iterable) ->
             promise_resolve(Out, tsbeam_js:new_array()),
             Out;
         _ ->
-            ResArr = tsbeam_js:new_array(lists:duplicate(Total, undefined)),
-            RemCell = tsbeam_rt:cell_new(Total),
+            {ts_arr, ResRef} = ResArr = alloc_sized_array(Total),
+            RemRef = atomics:new(1, [{signed, true}]),
+            atomics:put(RemRef, 1, Total),
             lists:foldl(
                 fun(Item, Idx) ->
                     P = promise_resolve_val(Item),
-                    OnOk = tsbeam_rt:make_native_fn(fun(_, A) ->
-                        Obj = tsbeam_js:new_object([{<<"status">>, <<"fulfilled">>}, {<<"value">>, arg(A, 0)}]),
-                        tsbeam_js:set_prop(ResArr, Idx, Obj),
-                        Rem = tsbeam_rt:cell_get(RemCell) - 1,
-                        tsbeam_rt:cell_set(RemCell, Rem),
-                        case Rem of 0 -> promise_resolve(Out, ResArr); _ -> ok end,
-                        undefined
-                    end, <<>>, 1),
-                    OnErr = tsbeam_rt:make_native_fn(fun(_, A) ->
-                        Obj = tsbeam_js:new_object([{<<"status">>, <<"rejected">>}, {<<"reason">>, arg(A, 0)}]),
-                        tsbeam_js:set_prop(ResArr, Idx, Obj),
-                        Rem = tsbeam_rt:cell_get(RemCell) - 1,
-                        tsbeam_rt:cell_set(RemCell, Rem),
-                        case Rem of 0 -> promise_resolve(Out, ResArr); _ -> ok end,
-                        undefined
-                    end, <<>>, 1),
-                    promise_then(P, OnOk, OnErr),
+                    promise_attach_erl(P, fun
+                        (fulfilled, Val) ->
+                            Obj = tsbeam_js:new_object([{<<"status">>, <<"fulfilled">>}, {<<"value">>, Val}]),
+                            ets:insert(tsbeam_arr_elems, {{ResRef, Idx}, Obj}),
+                            case atomics:sub_get(RemRef, 1, 1) of
+                                0 -> promise_resolve(Out, ResArr);
+                                _ -> ok
+                            end;
+                        (rejected, Reason) ->
+                            Obj = tsbeam_js:new_object([{<<"status">>, <<"rejected">>}, {<<"reason">>, Reason}]),
+                            ets:insert(tsbeam_arr_elems, {{ResRef, Idx}, Obj}),
+                            case atomics:sub_get(RemRef, 1, 1) of
+                                0 -> promise_resolve(Out, ResArr);
+                                _ -> ok
+                            end
+                    end),
                     Idx + 1
                 end,
                 0,
@@ -620,23 +642,22 @@ promise_any(Iterable) ->
             promise_reject(Out, Err),
             Out;
         _ ->
-            ErrsArr = tsbeam_js:new_array(lists:duplicate(Total, undefined)),
-            RemCell = tsbeam_rt:cell_new(Total),
+            {ts_arr, ErrsRef} = ErrsArr = alloc_sized_array(Total),
+            RemRef = atomics:new(1, [{signed, true}]),
+            atomics:put(RemRef, 1, Total),
             lists:foldl(
                 fun(Item, Idx) ->
                     P = promise_resolve_val(Item),
-                    OnOk = tsbeam_rt:make_native_fn(fun(_, A) -> promise_resolve(Out, arg(A, 0)), undefined end, <<>>, 1),
-                    OnErr = tsbeam_rt:make_native_fn(fun(_, A) ->
-                        tsbeam_js:set_prop(ErrsArr, Idx, arg(A, 0)),
-                        Rem = tsbeam_rt:cell_get(RemCell) - 1,
-                        tsbeam_rt:cell_set(RemCell, Rem),
-                        case Rem of
-                            0 -> promise_reject(Out, make_aggregate_error(ErrsArr, <<"All promises were rejected">>));
-                            _ -> ok
-                        end,
-                        undefined
-                    end, <<>>, 1),
-                    promise_then(P, OnOk, OnErr),
+                    promise_attach_erl(P, fun
+                        (fulfilled, Val) ->
+                            promise_resolve(Out, Val);
+                        (rejected, Reason) ->
+                            ets:insert(tsbeam_arr_elems, {{ErrsRef, Idx}, Reason}),
+                            case atomics:sub_get(RemRef, 1, 1) of
+                                0 -> promise_reject(Out, make_aggregate_error(ErrsArr, <<"All promises were rejected">>));
+                                _ -> ok
+                            end
+                    end),
                     Idx + 1
                 end,
                 0,
@@ -645,6 +666,25 @@ promise_any(Iterable) ->
             Out
     end.
 
+collect_iterable({ts_arr, Ref} = Arr) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, proto_dirty}, undefined) of
+                undefined ->
+                    Iter = tsbeam_js:get_iterator(Arr),
+                    collect_iter_loop(Iter, []);
+                DirtyRef ->
+                    case atomics:get(DirtyRef, 1) of
+                        0 -> tsbeam_js:array_to_list(Arr);
+                        _ ->
+                            Iter = tsbeam_js:get_iterator(Arr),
+                            collect_iter_loop(Iter, [])
+                    end
+            end;
+        _ ->
+            Iter = tsbeam_js:get_iterator(Arr),
+            collect_iter_loop(Iter, [])
+    end;
 collect_iterable(Iterable) ->
     Iter = tsbeam_js:get_iterator(Iterable),
     collect_iter_loop(Iter, []).
@@ -961,14 +1001,19 @@ json_parse(TextVal, Reviver) ->
             }),
             {{ts_obj, Ref}, OldAcc}
         end,
-        array_start => fun(_Acc) -> {#{}, 0} end,
-        array_push => fun(V, {E, I}) -> {E#{I => V}, I + 1} end,
-        array_finish => fun({E, Len}, OldAcc) ->
+        array_start => fun(_Acc) -> {[], 0} end,
+        array_push => fun(V, {Rev, I}) -> {[V | Rev], I + 1} end,
+        array_finish => fun({Rev, Len}, OldAcc) ->
             Ref = tsbeam_js:alloc_ref(),
+            case Len of
+                0 -> ok;
+                _ ->
+                    Rows = rev_list_to_arr_rows(Rev, Ref, Len - 1, []),
+                    ets:insert(tsbeam_arr_elems, Rows)
+            end,
+            ets:insert(tsbeam_arr_len, {Ref, Len, 0}),
             tsbeam_js:put_heap_new(Ref, #{
                 type => arr,
-                elems => E,
-                len => Len,
                 props => #{},
                 order => [],
                 proto => ArrProto,
@@ -1085,20 +1130,26 @@ fast_json_val(_Key, F, _Seen, _Ctx) when is_float(F) -> tsbeam_js:format_number(
 fast_json_val(_Key, S, _Seen, _Ctx) when is_binary(S) -> json:encode(S);
 fast_json_val(_Key, {ts_otp_atom, A}, _Seen, _Ctx) -> json:encode(atom_to_binary(A, utf8));
 fast_json_val(Key, {ts_arr, Ref} = Arr, Seen, {_ObjProto, ArrProto, _ObjHas, ArrHas} = Ctx) ->
-    Entry = #{elems := Elems, len := Len, props := Props, proto := Proto} = tsbeam_js:get_heap(Ref),
-    MaybeToJson = ArrHas orelse maps:is_key(<<"toJSON">>, Props) orelse (Proto =/= ArrProto andalso Proto =/= null),
-    case MaybeToJson of
-        true ->
-            case tsbeam_js:get_prop(Arr, <<"toJSON">>) of
-                {ts_fn, _} = ToJson ->
-                    NewVal = tsbeam_rt:call(ToJson, Arr, [key_to_bin(Key)]),
-                    json_str_val(NewVal, none, <<>>, <<>>, Seen);
-                _ ->
-                    fast_json_arr(Ref, Arr, Elems, Len, Seen, Ctx)
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, Len, 0}] when not ArrHas ->
+            fast_json_arr(Ref, Arr, Len, Seen, Ctx);
+        [{Ref, Len, _}] ->
+            #{props := Props, proto := Proto} = tsbeam_js:get_heap(Ref),
+            MaybeToJson = ArrHas orelse maps:is_key(<<"toJSON">>, Props) orelse (Proto =/= ArrProto andalso Proto =/= null),
+            case MaybeToJson of
+                true ->
+                    case tsbeam_js:get_prop(Arr, <<"toJSON">>) of
+                        {ts_fn, _} = ToJson ->
+                            NewVal = tsbeam_rt:call(ToJson, Arr, [key_to_bin(Key)]),
+                            json_str_val(NewVal, none, <<>>, <<>>, Seen);
+                        _ ->
+                            fast_json_arr(Ref, Arr, Len, Seen, Ctx)
+                    end;
+                false ->
+                    fast_json_arr(Ref, Arr, Len, Seen, Ctx)
             end;
-        false ->
-            _ = Entry,
-            fast_json_arr(Ref, Arr, Elems, Len, Seen, Ctx)
+        [] ->
+            <<"[]">>
     end;
 fast_json_val(Key, {ts_obj, Ref} = Obj, Seen, {ObjProto, _ArrProto, ObjHas, _ArrHas} = Ctx) ->
     Entry = #{props := Props, order := Order, proto := Proto} = tsbeam_js:get_heap(Ref),
@@ -1133,20 +1184,24 @@ json_str_prop_direct(KeyBin, Obj, Seen) ->
     end,
     json_str_val(Val1, none, <<>>, <<>>, Seen).
 
-fast_json_arr(Ref, _Arr, _Elems, 0, Seen, _Ctx) ->
+rev_list_to_arr_rows([], _Ref, _Idx, Acc) -> Acc;
+rev_list_to_arr_rows([H | T], Ref, Idx, Acc) ->
+    rev_list_to_arr_rows(T, Ref, Idx - 1, [{{Ref, Idx}, H} | Acc]).
+
+fast_json_arr(Ref, _Arr, 0, Seen, _Ctx) ->
     check_cycle(Ref, Seen),
     <<"[]">>;
-fast_json_arr(Ref, Arr, Elems, Len, Seen, Ctx) ->
+fast_json_arr(Ref, Arr, Len, Seen, Ctx) ->
     check_cycle(Ref, Seen),
     Seen1 = Seen#{Ref => true},
-    [<<$[>>, fast_json_arr_loop(0, Len, Elems, Arr, Seen1, Ctx, []), <<$]>>].
+    [<<$[>>, fast_json_arr_loop(0, Len, Ref, Arr, Seen1, Ctx, []), <<$]>>].
 
-fast_json_arr_loop(I, Len, _Elems, _Arr, _Seen, _Ctx, Acc) when I >= Len ->
+fast_json_arr_loop(I, Len, _Ref, _Arr, _Seen, _Ctx, Acc) when I >= Len ->
     lists:reverse(Acc);
-fast_json_arr_loop(I, Len, Elems, Arr, Seen, Ctx, Acc) ->
-    E = case maps:find(I, Elems) of
-        {ok, V} -> V;
-        error -> tsbeam_js:get_prop(Arr, I)
+fast_json_arr_loop(I, Len, Ref, Arr, Seen, Ctx, Acc) ->
+    E = case ets:lookup(tsbeam_arr_elems, {Ref, I}) of
+        [{{Ref, I}, V}] -> V;
+        [] -> tsbeam_js:get_prop(Arr, I)
     end,
     Enc = case fast_json_val({idx, I}, E, Seen, Ctx) of
         omit -> <<"null">>;
@@ -1156,7 +1211,7 @@ fast_json_arr_loop(I, Len, Elems, Arr, Seen, Ctx, Acc) ->
         [] -> [Enc];
         _ -> [[<<$,>>, Enc] | Acc]
     end,
-    fast_json_arr_loop(I + 1, Len, Elems, Arr, Seen, Ctx, Acc1).
+    fast_json_arr_loop(I + 1, Len, Ref, Arr, Seen, Ctx, Acc1).
 
 fast_json_obj(Ref, Obj, Props, Order, Seen, Ctx) ->
     check_cycle(Ref, Seen),

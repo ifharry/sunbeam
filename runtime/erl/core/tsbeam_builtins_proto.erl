@@ -625,9 +625,12 @@ install_array(GlobalObj, ArrProto) ->
     end),
 
     %% Prototype methods
-    def_fn(ArrProto, <<"push">>, 1, fun(This, Args) ->
-        lists:foreach(fun(V) -> tsbeam_js:array_push(This, V) end, Args),
-        tsbeam_js:get_prop(This, <<"length">>)
+    def_fn(ArrProto, <<"push">>, 1, fun
+        ({ts_arr, _} = This, [V]) ->
+            tsbeam_js:array_push_len(This, V);
+        (This, Args) ->
+            lists:foreach(fun(V) -> tsbeam_js:array_push(This, V) end, Args),
+            tsbeam_js:get_prop(This, <<"length">>)
     end),
     def_fn(ArrProto, <<"pop">>, 0, fun(This, _Args) ->
         arr_pop(This)
@@ -950,22 +953,25 @@ to_list_like(Obj) ->
     Len = tsbeam_js:to_uint32(tsbeam_js:get_prop(Obj, <<"length">>)),
     [tsbeam_js:get_prop(Obj, I) || I <- lists:seq(0, Len - 1)].
 
-replace_array_elems({ts_arr, Ref}, List) ->
-    Entry = tsbeam_js:get_heap(Ref),
-    {EMap, Len} = lists:foldl(fun(V, {M, I}) -> {M#{I => V}, I + 1} end, {#{}, 0}, List),
-    tsbeam_js:put_heap(Ref, Entry#{elems => EMap, len => Len});
+replace_array_elems({ts_arr, _} = Arr, List) ->
+    tsbeam_js:array_replace_elems(Arr, List);
 replace_array_elems(Obj, List) ->
     lists:foldl(fun(V, I) -> tsbeam_js:set_prop(Obj, I, V), I + 1 end, 0, List),
     tsbeam_js:set_prop(Obj, <<"length">>, length(List)).
 
-arr_pop({ts_arr, Ref}) ->
-    Entry = #{elems := Elems, len := Len} = tsbeam_js:get_heap(Ref),
+arr_pop({ts_arr, _} = Arr) ->
+    tsbeam_js:array_pop(Arr);
+arr_pop(Obj) ->
+    Len = tsbeam_js:to_uint32(tsbeam_js:get_prop(Obj, <<"length">>)),
     case Len of
-        0 -> undefined;
+        0 ->
+            tsbeam_js:set_prop(Obj, <<"length">>, 0),
+            undefined;
         _ ->
             LastIdx = Len - 1,
-            Val = maps:get(LastIdx, Elems, undefined),
-            tsbeam_js:put_heap(Ref, Entry#{elems => maps:remove(LastIdx, Elems), len => LastIdx}),
+            Val = tsbeam_js:get_prop(Obj, LastIdx),
+            tsbeam_js:del_prop(Obj, LastIdx),
+            tsbeam_js:set_prop(Obj, <<"length">>, LastIdx),
             Val
     end.
 
