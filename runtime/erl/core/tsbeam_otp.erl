@@ -116,6 +116,18 @@ invoke_erlang_export(ModAtom, FunAtom, Arities, JsArgs) ->
 %% Marshal call arguments, supplying expected callback arity hints for
 %% common higher-order OTP functions when JS callbacks have 0 declared arity
 %% (e.g. rest params or variadic wrappers).
+%% Special pass-through for tsbeam_gen_server:start*/start_link* so CallbacksObj
+%% stays a live JS object (preserving rich JS state like Map/Set/class instances
+%% on the owning BEAM node while replies/requests marshal cleanly over disterl!).
+marshal_call_args(tsbeam_gen_server, Fun, 2, [CallbacksObj, InitArg]) when
+    Fun =:= start_link; Fun =:= startLink; Fun =:= start ->
+    [CallbacksObj, {js_init_arg, InitArg}];
+marshal_call_args(tsbeam_gen_server, Fun, 3, [NameSpec, CallbacksObj, InitArg]) when
+    Fun =:= start_link; Fun =:= startLink; Fun =:= start ->
+    [to_erlang(NameSpec), CallbacksObj, {js_init_arg, InitArg}];
+marshal_call_args(tsbeam_gen_server, Fun, 4, [NameSpec, CallbacksObj, InitArg, Opts]) when
+    Fun =:= start_link; Fun =:= startLink; Fun =:= start ->
+    [to_erlang(NameSpec), CallbacksObj, {js_init_arg, InitArg}, to_erlang(Opts)];
 marshal_call_args(Mod, Fun, Arity, JsArgs) ->
     {Mapped, _} = lists:mapfoldl(
         fun(Arg, Idx) ->

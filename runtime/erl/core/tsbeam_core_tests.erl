@@ -22,14 +22,17 @@ abi_exports_test() ->
     {module, tsbeam_otp} = code:ensure_loaded(tsbeam_otp),
     {module, tsbeam_builtins} = code:ensure_loaded(tsbeam_builtins),
     {module, tsbeam_event_loop} = code:ensure_loaded(tsbeam_event_loop),
+    {module, tsbeam_gen_server} = code:ensure_loaded(tsbeam_gen_server),
     RtExpected = [
         {init, 0}, {run_entry, 1},
         {module_exports, 1}, {module_object, 1}, {finish_module, 1},
+        {cjs_init, 2}, {cjs_init, 3}, {cjs_require, 2}, {cjs_resolve, 2},
+        {cjs_require_fn, 1}, {cjs_filename, 1}, {cjs_dirname, 1}, {cjs_finish, 1},
         {import_mod, 1}, {import_node, 1}, {import_otp, 1}, {import_extern, 1},
         {dynamic_import, 2}, {require, 2}, {reexport_all, 2}, {meta_url, 1},
         {global_this, 0}, {get_global, 1}, {set_global, 2}, {typeof_global, 1},
         {cell_new, 1}, {cell_get, 1}, {cell_set, 2},
-        {make_fn, 4}, {make_fn_mfa, 6},
+        {make_fn, 4}, {make_fn, 5}, {make_fn_mfa, 6},
         {call, 3}, {call_method, 3}, {construct, 2}, {construct_super, 3},
         {call_super_method, 4}, {get_super_prop, 3}, {set_super_prop, 4},
         {make_arguments, 1}, {arg_at, 2}, {rest_args, 2}, {new_target, 0},
@@ -44,7 +47,7 @@ abi_exports_test() ->
 
     JsExpected = [
         {new_object, 0}, {new_object, 1}, {new_array, 0}, {new_array, 1},
-        {new_regexp, 2}, {new_bigint, 1},
+        {new_regexp, 2}, {new_bigint, 1}, {json_parse, 1},
         {define_getter, 3}, {define_setter, 3},
         {array_push, 2}, {array_push_spread, 2}, {array_push_hole, 1},
         {object_assign_spread, 2}, {object_rest, 2}, {array_rest, 2}, {spread_args, 1},
@@ -626,3 +629,166 @@ als_propagation_test() ->
     after
         erase(Key)
     end.
+
+%%====================================================================
+%% 12. Express JS Semantics: Function Objects, __proto__, Arguments, RegExp
+%%====================================================================
+
+express_js_semantics_test() ->
+    setup(),
+    %% Function as full mutable object with Object.setPrototypeOf (Express app pattern)
+    App = tsbeam_rt:make_fn(fun(_, [Req, _Res | _]) -> <<"handled:", Req/binary>> end, <<"app">>, 2, regular),
+    Proto = tsbeam_js:new_object([{<<"route">>, tsbeam_rt:make_fn(fun(This, [Path | _]) ->
+        Prefix = tsbeam_js:get_prop(This, <<"mountpath">>),
+        <<Prefix/binary, Path/binary>>
+    end, <<"route">>, 1, method)}]),
+    tsbeam_js:set_proto(App, Proto),
+    tsbeam_js:set_prop(App, <<"mountpath">>, <<"/api">>),
+    ?assertEqual(<<"handled:ok">>, tsbeam_rt:call(App, undefined, [<<"ok">>, undefined])),
+    ?assertEqual(<<"/api/users">>, tsbeam_rt:call_method(App, <<"route">>, [<<"/users">>])),
+    ?assertEqual(Proto, tsbeam_js:get_proto(App)),
+    ?assert(lists:member(<<"route">>, tsbeam_js:for_in_keys(App))),
+
+    %% Formal arity (fn.length === 4 for Express error middleware)
+    ErrMw = tsbeam_rt:make_fn(fun(_, _Args) -> ok end, <<"errHandler">>, 4, regular),
+    ?assertEqual(4, tsbeam_js:get_prop(ErrMw, <<"length">>)),
+
+    %% Object.prototype.toString.call(arguments) === "[object Arguments]" & Array.prototype.slice.call
+    ArgsObj = tsbeam_rt:make_arguments([<<"a">>, <<"b">>, <<"c">>]),
+    ObjProto = tsbeam_js:get_prop(tsbeam_rt:get_global(<<"Object">>), <<"prototype">>),
+    ToStr = tsbeam_js:get_prop(ObjProto, <<"toString">>),
+    ?assertEqual(<<"[object Arguments]">>, tsbeam_rt:call(ToStr, ArgsObj, [])),
+    ArrProto = tsbeam_js:get_prop(tsbeam_rt:get_global(<<"Array">>), <<"prototype">>),
+    Slice = tsbeam_js:get_prop(ArrProto, <<"slice">>),
+    Sliced = tsbeam_rt:call(Slice, ArgsObj, [1]),
+    ?assertEqual([<<"b">>, <<"c">>], tsbeam_js:array_to_list(Sliced)),
+
+    %% { __proto__: null } and __proto__ getter/setter
+    NullProtoObj = tsbeam_js:new_object([{<<"__proto__">>, null}, {<<"x">>, 1}]),
+    ?assertEqual(null, tsbeam_js:get_proto(NullProtoObj)),
+    ?assertEqual(1, tsbeam_js:get_prop(NullProtoObj, <<"x">>)),
+
+    %% new Function('fn', 'return function dep() { return fn.apply(this, arguments) }')
+    FnCtor = tsbeam_rt:get_global(<<"Function">>),
+    DepFactory = tsbeam_rt:construct(FnCtor, [<<"fn">>, <<"return function deprecated() { return fn.apply(this, arguments) }">>]),
+    Orig = tsbeam_rt:make_fn(fun(_, [A, B | _]) -> A + B end, <<"sum">>, 2, regular),
+    Wrapped = tsbeam_rt:call(DepFactory, undefined, [Orig]),
+    ?assertEqual(7, tsbeam_rt:call(Wrapped, undefined, [3, 4])),
+    ?assertEqual(2, tsbeam_js:get_prop(Wrapped, <<"length">>)),
+    ?assertEqual(<<"deprecated">>, tsbeam_js:get_prop(Wrapped, <<"name">>)),
+
+    %% RegExp JS syntax: \uXXXX, [^], [], named groups
+    ReU = tsbeam_js:new_regexp(<<"^\\u0041[^]Z$">>, <<>>),
+    ?assertEqual(true, tsbeam_rt:call_method(ReU, <<"test">>, [<<"A\nZ">>])),
+    ReEmpty = tsbeam_js:new_regexp(<<"[]">>, <<>>),
+    ?assertEqual(false, tsbeam_rt:call_method(ReEmpty, <<"test">>, [<<"a">>])),
+    ReNamed = tsbeam_js:new_regexp(<<"^/items/(?<id>\\d+)$">>, <<>>),
+    M = tsbeam_rt:call_method(ReNamed, <<"exec">>, [<<"/items/42">>]),
+    ?assertEqual(<<"42">>, tsbeam_js:get_prop(tsbeam_js:get_prop(M, <<"groups">>), <<"id">>)).
+
+%%====================================================================
+%% 13. CJS Module Lifecycle & json_parse/1
+%%====================================================================
+
+cjs_lifecycle_test() ->
+    setup(),
+    Mod = 'tsbeam$mod$test_cjs_entry',
+    ok = tsbeam_rt:cjs_init(Mod, <<"/app/src/index.cjs">>, [
+        {<<"./helper">>, {mod, 'tsbeam$mod$test_cjs_helper', <<"/app/src/helper.cjs">>}},
+        {<<"otp:lists">>, {otp, lists}}
+    ]),
+    ?assertEqual(<<"/app/src/index.cjs">>, tsbeam_rt:cjs_filename(Mod)),
+    ?assertEqual(<<"/app/src">>, tsbeam_rt:cjs_dirname(Mod)),
+    ?assertEqual(<<"/app/src/helper.cjs">>, tsbeam_rt:cjs_resolve(<<"./helper">>, Mod)),
+
+    ReqFn = tsbeam_rt:cjs_require_fn(Mod),
+    ?assertEqual(<<"/app/src/helper.cjs">>, tsbeam_rt:call_method(ReqFn, <<"resolve">>, [<<"./helper">>])),
+    Lists = tsbeam_rt:call(ReqFn, undefined, [<<"otp:lists">>]),
+    ?assertEqual([3, 2, 1], tsbeam_js:array_to_list(tsbeam_rt:call_method(Lists, <<"reverse">>, [tsbeam_js:new_array([1, 2, 3])]))),
+
+    %% Missing optional require throws Error with code === "MODULE_NOT_FOUND"
+    ErrCode = try
+        tsbeam_rt:cjs_require(<<"nonexistent_optional_pkg">>, Mod),
+        none
+    catch
+        throw:{ts_throw, Err} -> tsbeam_js:get_prop(Err, <<"code">>)
+    end,
+    ?assertEqual(<<"MODULE_NOT_FOUND">>, ErrCode),
+
+    %% json_parse/1
+    Parsed = tsbeam_js:json_parse(<<"{\"mime\":\"application/json\",\"exts\":[\"json\"]}">>),
+    ?assertEqual(<<"application/json">>, tsbeam_js:get_prop(Parsed, <<"mime">>)),
+
+    _ = tsbeam_rt:cjs_finish(Mod),
+    ?assertEqual(true, tsbeam_js:get_prop(tsbeam_rt:module_object(Mod), <<"loaded">>)).
+
+%%====================================================================
+%% 14. TypeScript OTP gen_server ("otp:tsbeam_gen_server")
+%%====================================================================
+
+tsbeam_gen_server_test() ->
+    setup(),
+    Gs = tsbeam_rt:import_otp(tsbeam_gen_server),
+    Interop = tsbeam_rt:import_otp(interop),
+
+    %% Callbacks using a real JS Map inside state!
+    MapCtor = tsbeam_rt:get_global(<<"Map">>),
+    Callbacks = tsbeam_js:new_object([
+        {<<"init">>, tsbeam_rt:make_fn(fun(_, [StartCount | _]) ->
+            M = tsbeam_rt:construct(MapCtor, []),
+            tsbeam_rt:call_method(M, <<"set">>, [<<"count">>, StartCount]),
+            tsbeam_js:new_object([{<<"ok">>, M}])
+        end, <<"init">>, 1, method)},
+        {<<"handleCall">>, tsbeam_rt:make_fn(fun(_, [Req, _From, State | _]) ->
+            case tsbeam_js:strict_eq(Req, <<"get">>) of
+                true ->
+                    V = tsbeam_rt:call_method(State, <<"get">>, [<<"count">>]),
+                    tsbeam_js:new_object([{<<"reply">>, V}, {<<"state">>, State}]);
+                false ->
+                    case tsbeam_js:strict_eq(Req, <<"shutdown">>) of
+                        true ->
+                            tsbeam_js:new_object([{<<"stop">>, <<"normal">>}, {<<"reply">>, <<"bye">>}, {<<"state">>, State}]);
+                        false ->
+                            %% {inc, N} tuple
+                            Tag = tsbeam_js:get_prop(Req, 0),
+                            case tsbeam_js:strict_eq(Tag, <<"inc">>) of
+                                true ->
+                                    Delta = tsbeam_js:get_prop(Req, 1),
+                                    Cur = tsbeam_rt:call_method(State, <<"get">>, [<<"count">>]),
+                                    Next = Cur + Delta,
+                                    tsbeam_rt:call_method(State, <<"set">>, [<<"count">>, Next]),
+                                    tsbeam_js:new_object([{<<"reply">>, Next}, {<<"state">>, State}]);
+                                false ->
+                                    tsbeam_js:new_object([{<<"reply">>, <<"unknown">>}, {<<"state">>, State}])
+                            end
+                    end
+            end
+        end, <<"handleCall">>, 3, method)},
+        {<<"handleCast">>, tsbeam_rt:make_fn(fun(_, [Msg, State | _]) ->
+            case tsbeam_js:strict_eq(Msg, <<"reset">>) of
+                true ->
+                    tsbeam_rt:call_method(State, <<"set">>, [<<"count">>, 0]),
+                    tsbeam_js:new_object([{<<"noreply">>, State}]);
+                false ->
+                    tsbeam_js:new_object([{<<"noreply">>, State}])
+            end
+        end, <<"handleCast">>, 2, method)}
+    ]),
+
+    Name = tsbeam_rt:call_method(Interop, <<"atom">>, [<<"tsbeam_test_counter">>]),
+    StartRes = tsbeam_rt:call_method(Gs, <<"start_link">>, [Name, Callbacks, 10]),
+    ?assertEqual(true, tsbeam_js:strict_eq(tsbeam_js:get_prop(StartRes, 0), <<"ok">>)),
+    Pid = tsbeam_js:get_prop(StartRes, 1),
+    ?assert(is_pid(Pid)),
+
+    %% Direct Erlang gen_server:call (simulating a remote BEAM/disterl caller!)
+    ?assertEqual(10, gen_server:call(tsbeam_test_counter, get)),
+    ?assertEqual(15, gen_server:call(tsbeam_test_counter, {inc, 5})),
+    ok = gen_server:cast(tsbeam_test_counter, reset),
+    ?assertEqual(0, gen_server:call(tsbeam_test_counter, get)),
+
+    %% Clean shutdown stops server and releases event-loop active handle
+    ?assertEqual(<<"bye">>, gen_server:call(tsbeam_test_counter, shutdown)),
+    timer:sleep(20),
+    ?assertEqual(false, is_process_alive(Pid)),
+    ok = tsbeam_event_loop:drain().

@@ -17,6 +17,14 @@
     module_exports/1,
     module_object/1,
     finish_module/1,
+    cjs_init/2,
+    cjs_init/3,
+    cjs_require/2,
+    cjs_resolve/2,
+    cjs_require_fn/1,
+    cjs_filename/1,
+    cjs_dirname/1,
+    cjs_finish/1,
     import_mod/1,
     import_node/1,
     import_otp/1,
@@ -48,6 +56,7 @@
     make_fn/2,
     make_fn/3,
     make_fn/4,
+    make_fn/5,
     make_fn_mfa/6,
     make_native_fn/3,
     make_native_ctor/3,
@@ -248,61 +257,275 @@ run_entry_no_halt(ModAtom) ->
     Exports.
 
 %%====================================================================
-%% Module System
+%% Module System & CommonJS
 %%====================================================================
 
-module_exports(ModAtom) ->
+ensure_module_slot(ModAtom) ->
     case ets:lookup(tsbeam_modules, ModAtom) of
-        [{ModAtom, _State, ExportsObj, _ModObj}] ->
-            ExportsObj;
+        [{ModAtom, _State, ExportsObj, ModuleObj}] ->
+            {ExportsObj, ModuleObj};
         [] ->
             ExportsObj = tsbeam_js:new_object(),
-            ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}]),
+            ModuleObj = tsbeam_js:new_object([
+                {<<"exports">>, ExportsObj},
+                {<<"loaded">>, false},
+                {<<"children">>, tsbeam_js:new_array()},
+                {<<"paths">>, tsbeam_js:new_array()}
+            ]),
             ets:insert(tsbeam_modules, {ModAtom, loading, ExportsObj, ModuleObj}),
-            ExportsObj
+            {ExportsObj, ModuleObj}
     end.
+
+module_exports(ModAtom) ->
+    {ExportsObj, _ModuleObj} = ensure_module_slot(ModAtom),
+    ExportsObj.
 
 module_object(ModAtom) ->
-    case ets:lookup(tsbeam_modules, ModAtom) of
-        [{ModAtom, _State, _ExportsObj, ModuleObj}] ->
-            ModuleObj;
-        [] ->
-            ExportsObj = tsbeam_js:new_object(),
-            ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}]),
-            ets:insert(tsbeam_modules, {ModAtom, loading, ExportsObj, ModuleObj}),
-            ModuleObj
-    end.
+    {_ExportsObj, ModuleObj} = ensure_module_slot(ModAtom),
+    ModuleObj.
 
 finish_module(ModAtom) ->
+    cjs_finish(ModAtom).
+
+cjs_finish(ModAtom) ->
     case ets:lookup(tsbeam_modules, ModAtom) of
         [{ModAtom, _State, _ExportsObj, ModuleObj}] ->
+            tsbeam_js:set_prop(ModuleObj, <<"loaded">>, true),
             FinalExports = tsbeam_js:get_prop(ModuleObj, <<"exports">>),
             ets:insert(tsbeam_modules, {ModAtom, loaded, FinalExports, ModuleObj}),
             FinalExports;
         [] ->
             ExportsObj = tsbeam_js:new_object(),
-            ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}]),
+            ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}, {<<"loaded">>, true}]),
             ets:insert(tsbeam_modules, {ModAtom, loaded, ExportsObj, ModuleObj}),
             ExportsObj
     end.
 
+cjs_init(ModAtom, RequireMap) ->
+    cjs_init(ModAtom, atom_to_binary(ModAtom, utf8), RequireMap).
+
+cjs_init(ModAtom, SourcePathBin, RequireMapList) when is_atom(ModAtom) ->
+    PathBin = if is_binary(SourcePathBin) -> SourcePathBin; true -> tsbeam_js:to_string(SourcePathBin) end,
+    DirBin = compute_dirname(PathBin),
+    ReqMap = case RequireMapList of
+        M when is_map(M) -> M;
+        L when is_list(L) -> maps:from_list(L);
+        _ -> #{}
+    end,
+    put_state({cjs_meta, ModAtom}, #{
+        filename => PathBin,
+        dirname => DirBin,
+        require_map => ReqMap
+    }),
+    {_ExportsObj, ModuleObj} = ensure_module_slot(ModAtom),
+    tsbeam_js:set_prop(ModuleObj, <<"id">>, PathBin),
+    tsbeam_js:set_prop(ModuleObj, <<"filename">>, PathBin),
+    tsbeam_js:set_prop(ModuleObj, <<"path">>, DirBin),
+    Cache = get_require_cache(),
+    tsbeam_js:set_prop(Cache, PathBin, ModuleObj),
+    put_state({cjs_path_to_mod, PathBin}, ModAtom),
+    case get_state(cjs_main_module) of
+        undefined -> put_state(cjs_main_module, ModuleObj);
+        _ -> ok
+    end,
+    tsbeam_js:set_prop(ModuleObj, <<"require">>, cjs_require_fn(ModAtom)),
+    ok.
+
+get_require_cache() ->
+    case get_state(cjs_require_cache) of
+        {ok, Cache} -> Cache;
+        undefined ->
+            Cache = tsbeam_js:new_object_with_proto(null),
+            put_state(cjs_require_cache, Cache),
+            Cache
+    end.
+
+compute_dirname(<<>>) -> <<".">>;
+compute_dirname(PathBin) ->
+    case filename:dirname(PathBin) of
+        <<>> -> <<".">>;
+        D -> D
+    end.
+
+cjs_filename(ModAtom) ->
+    case get_state({cjs_meta, ModAtom}) of
+        {ok, #{filename := F}} -> F;
+        _ -> atom_to_binary(ModAtom, utf8)
+    end.
+
+cjs_dirname(ModAtom) ->
+    case get_state({cjs_meta, ModAtom}) of
+        {ok, #{dirname := D}} -> D;
+        _ -> <<".">>
+    end.
+
+cjs_require_fn(ImporterMod) ->
+    case get_state({cjs_req_fn, ImporterMod}) of
+        {ok, Fn} ->
+            Fn;
+        undefined ->
+            Fn = make_native_fn(fun(_This, Args) ->
+                cjs_require(arg_at(Args, 0), ImporterMod)
+            end, <<"require">>, 1),
+            ResolveFn = make_native_fn(fun(_This, Args) ->
+                cjs_resolve(arg_at(Args, 0), ImporterMod)
+            end, <<"resolve">>, 1),
+            tsbeam_js:set_prop(Fn, <<"resolve">>, ResolveFn),
+            tsbeam_js:set_prop(Fn, <<"cache">>, get_require_cache()),
+            tsbeam_js:set_prop(Fn, <<"main">>, get_state(cjs_main_module, undefined)),
+            tsbeam_js:set_prop(Fn, <<"extensions">>, tsbeam_js:new_object()),
+            put_state({cjs_req_fn, ImporterMod}, Fn),
+            Fn
+    end.
+
+cjs_require(SpecVal, ImporterMod) ->
+    SpecBin = tsbeam_js:to_string(SpecVal),
+    ReqMap = case get_state({cjs_meta, ImporterMod}) of
+        {ok, #{require_map := RM}} -> RM;
+        _ -> #{}
+    end,
+    case maps:find(SpecBin, ReqMap) of
+        {ok, {mod, TargetAtom, _ResolvedPath}} ->
+            import_mod(TargetAtom);
+        {ok, {mod, TargetAtom}} ->
+            import_mod(TargetAtom);
+        {ok, {node, BareSpec}} ->
+            import_node(BareSpec);
+        {ok, {otp, OtpAtom}} ->
+            import_otp(OtpAtom);
+        {ok, {extern, ExtAtom, _ResolvedPath}} ->
+            import_extern(ExtAtom);
+        {ok, {extern, ExtAtom}} ->
+            import_extern(ExtAtom);
+        error ->
+            cjs_require_dynamic(SpecBin, ImporterMod)
+    end.
+
+cjs_require_dynamic(<<"otp:", Rest/binary>>, _ImporterMod) ->
+    import_otp(binary_to_atom(Rest, utf8));
+cjs_require_dynamic(<<"node:", Rest/binary>>, _ImporterMod) ->
+    import_node(Rest);
+cjs_require_dynamic(SpecBin, ImporterMod) ->
+    case is_node_builtin(SpecBin) of
+        true ->
+            import_node(SpecBin);
+        false ->
+            %% Check require.cache / path->mod registry
+            case get_state({cjs_path_to_mod, SpecBin}) of
+                {ok, TargetAtom} ->
+                    import_mod(TargetAtom);
+                undefined ->
+                    case get_state({mod_alias, SpecBin}) of
+                        {ok, ModAtom} ->
+                            import_mod(ModAtom);
+                        undefined ->
+                            cjs_require_fallback(SpecBin, ImporterMod)
+                    end
+            end
+    end.
+
+cjs_require_fallback(SpecBin, ImporterMod) ->
+    %% Try resolving relative to ImporterMod's dirname (e.g. dynamic JSON require)
+    Dir = cjs_dirname(ImporterMod),
+    Candidate = case SpecBin of
+        <<"/", _/binary>> -> SpecBin;
+        _ -> filename:join(Dir, SpecBin)
+    end,
+    case get_state({cjs_path_to_mod, Candidate}) of
+        {ok, TargetAtom} ->
+            import_mod(TargetAtom);
+        undefined ->
+            case try_load_json_file(SpecBin, Candidate) of
+                {ok, JsonVal} ->
+                    JsonVal;
+                not_found ->
+                    ModAtom = try binary_to_existing_atom(SpecBin, utf8) catch _:_ -> undefined end,
+                    case ModAtom of
+                        undefined ->
+                            throw_module_not_found(SpecBin);
+                        Atom ->
+                            case code:ensure_loaded(Atom) of
+                                {module, Atom} ->
+                                    case erlang:function_exported(Atom, '__tsbeam_init', 0) of
+                                        true -> import_mod(Atom);
+                                        false -> import_extern(Atom)
+                                    end;
+                                _ ->
+                                    throw_module_not_found(SpecBin)
+                            end
+                    end
+            end
+    end.
+
+try_load_json_file(SpecBin, Candidate) ->
+    case binary:longest_common_suffix([SpecBin, <<".json">>]) =:= 5 of
+        true ->
+            case file:read_file(SpecBin) of
+                {ok, Bin} -> {ok, tsbeam_builtins:json_parse(Bin, undefined)};
+                {error, _} ->
+                    case file:read_file(Candidate) of
+                        {ok, Bin2} -> {ok, tsbeam_builtins:json_parse(Bin2, undefined)};
+                        {error, _} -> not_found
+                    end
+            end;
+        false ->
+            not_found
+    end.
+
+cjs_resolve(SpecVal, ImporterMod) ->
+    SpecBin = tsbeam_js:to_string(SpecVal),
+    ReqMap = case get_state({cjs_meta, ImporterMod}) of
+        {ok, #{require_map := RM}} -> RM;
+        _ -> #{}
+    end,
+    case maps:find(SpecBin, ReqMap) of
+        {ok, {mod, _TargetAtom, ResolvedPath}} -> ResolvedPath;
+        {ok, {mod, TargetAtom}} -> cjs_filename(TargetAtom);
+        {ok, {node, BareSpec}} -> BareSpec;
+        {ok, {otp, OtpAtom}} -> <<"otp:", (atom_to_binary(OtpAtom, utf8))/binary>>;
+        {ok, {extern, _ExtAtom, ResolvedPath}} -> ResolvedPath;
+        {ok, {extern, ExtAtom}} -> atom_to_binary(ExtAtom, utf8);
+        error ->
+            case SpecBin of
+                <<"otp:", _/binary>> -> SpecBin;
+                <<"node:", Rest/binary>> -> Rest;
+                _ ->
+                    case is_node_builtin(SpecBin) of
+                        true -> SpecBin;
+                        false ->
+                            case get_state({cjs_path_to_mod, SpecBin}) of
+                                {ok, _} -> SpecBin;
+                                undefined -> throw_module_not_found(SpecBin)
+                            end
+                    end
+            end
+    end.
+
+throw_module_not_found(SpecBin) ->
+    Err = make_error(<<"Error">>, <<"Cannot find module '", SpecBin/binary, "'">>),
+    tsbeam_js:set_prop(Err, <<"code">>, <<"MODULE_NOT_FOUND">>),
+    throw_js(Err).
+
 import_mod(ModAtom) when is_atom(ModAtom) ->
     case ets:lookup(tsbeam_modules, ModAtom) of
-        [{ModAtom, _State, ExportsObj, _ModObj}] ->
+        [{ModAtom, loaded, ExportsObj, _ModObj}] ->
             ExportsObj;
+        [{ModAtom, loading, _OldExports, ModuleObj}] ->
+            %% Circular import: return live module.exports!
+            tsbeam_js:get_prop(ModuleObj, <<"exports">>);
         [] ->
-            ExportsObj = tsbeam_js:new_object(),
-            ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}]),
-            ets:insert(tsbeam_modules, {ModAtom, loading, ExportsObj, ModuleObj}),
+            {_ExportsObj, _ModuleObj} = ensure_module_slot(ModAtom),
             case code:ensure_loaded(ModAtom) of
                 {module, ModAtom} ->
                     _ = ModAtom:'__tsbeam_init'(),
-                    finish_module(ModAtom);
+                    cjs_finish(ModAtom);
                 {error, Reason} ->
                     ets:delete(tsbeam_modules, ModAtom),
-                    throw_js(make_error(<<"Error">>, iolist_to_binary(
+                    Err = make_error(<<"Error">>, iolist_to_binary(
                         io_lib:format("Cannot find module '~p': ~p", [ModAtom, Reason])
-                    )))
+                    )),
+                    tsbeam_js:set_prop(Err, <<"code">>, <<"MODULE_NOT_FOUND">>),
+                    throw_js(Err)
             end
     end.
 
@@ -329,59 +552,11 @@ import_extern(SpecBin) when is_binary(SpecBin) ->
 
 dynamic_import(SpecVal, ImporterMod) ->
     async_spawn(fun() ->
-        require(SpecVal, ImporterMod)
+        cjs_require(SpecVal, ImporterMod)
     end).
 
-require(SpecVal, _ImporterMod) ->
-    SpecBin = tsbeam_js:to_string(SpecVal),
-    case SpecBin of
-        <<"otp:", Rest/binary>> ->
-            import_otp(binary_to_atom(Rest, utf8));
-        <<"node:", Rest/binary>> ->
-            import_node(Rest);
-        _ ->
-            case is_node_builtin(SpecBin) of
-                true ->
-                    import_node(SpecBin);
-                false ->
-                    case get_state({mod_alias, SpecBin}) of
-                        {ok, ModAtom} ->
-                            import_mod(ModAtom);
-                        undefined ->
-                            require_fallback(SpecBin)
-                    end
-            end
-    end.
-
-require_fallback(SpecBin) ->
-    %% Check if SpecBin is directly a BEAM module atom
-    ModAtom = try binary_to_existing_atom(SpecBin, utf8) catch _:_ -> undefined end,
-    case ModAtom of
-        undefined ->
-            require_json_or_error(SpecBin);
-        Atom ->
-            case code:ensure_loaded(Atom) of
-                {module, Atom} ->
-                    case erlang:function_exported(Atom, '__tsbeam_init', 0) of
-                        true -> import_mod(Atom);
-                        false -> import_extern(Atom)
-                    end;
-                _ ->
-                    require_json_or_error(SpecBin)
-            end
-    end.
-
-require_json_or_error(SpecBin) ->
-    case binary:longest_common_suffix([SpecBin, <<".json">>]) =:= 5 of
-        true ->
-            case file:read_file(SpecBin) of
-                {ok, Bin} -> tsbeam_builtins:json_parse(Bin, undefined);
-                {error, _} ->
-                    throw_js(make_error(<<"Error">>, <<"Cannot find module '", SpecBin/binary, "'">>))
-            end;
-        false ->
-            throw_js(make_error(<<"Error">>, <<"Cannot find module '", SpecBin/binary, "'">>))
-    end.
+require(SpecVal, ImporterMod) ->
+    cjs_require(SpecVal, ImporterMod).
 
 register_module_alias(SpecBin, ModAtom) ->
     put_state({mod_alias, SpecBin}, ModAtom).
@@ -482,6 +657,9 @@ make_fn(BeamFun2, NameBin, Arity) ->
     make_fn(BeamFun2, NameBin, Arity, regular).
 
 make_fn(BeamFun2, NameBin, Arity, Kind) ->
+    make_fn_internal({fun2, BeamFun2}, NameBin, Arity, Kind).
+
+make_fn(BeamFun2, NameBin, Arity, Kind, _Meta) ->
     make_fn_internal({fun2, BeamFun2}, NameBin, Arity, Kind).
 
 make_fn_mfa(Mod, Fun, Env, NameBin, Arity, Kind) ->
@@ -715,7 +893,9 @@ make_arguments(ArgsList) when is_list(ArgsList) ->
         [integer_to_binary(I) || I <- lists:seq(0, length(ArgsList) - 1)],
         ArgsList
     ),
-    Obj = tsbeam_js:new_object(Pairs),
+    {ts_obj, Ref} = Obj = tsbeam_js:new_object(Pairs),
+    Entry = tsbeam_js:get_heap(Ref),
+    tsbeam_js:put_heap(Ref, Entry#{is_arguments => true}),
     tsbeam_js:define_property(Obj, <<"length">>, #{
         value => length(ArgsList),
         writable => true,

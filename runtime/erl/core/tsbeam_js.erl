@@ -12,7 +12,8 @@
     new_array/0,
     new_array/1,
     new_regexp/2,
-    new_bigint/1
+    new_bigint/1,
+    json_parse/1
 ]).
 
 %% Object / Array / Spread / Destructuring helpers
@@ -168,8 +169,16 @@ new_object() ->
 new_object(Pairs) when is_list(Pairs) ->
     Obj = new_object(),
     lists:foreach(
-        fun({K, V}) ->
-            set_own_data_prop(Obj, to_prop_key(K), V)
+        fun
+            ({<<"__proto__">>, V}) when V =:= null ->
+                set_proto(Obj, null);
+            ({<<"__proto__">>, V}) ->
+                case is_object_like(V) of
+                    true -> set_proto(Obj, V);
+                    false -> ok
+                end;
+            ({K, V}) ->
+                set_own_data_prop(Obj, to_prop_key(K), V)
         end,
         Pairs
     ),
@@ -245,6 +254,9 @@ new_bigint(true) -> {ts_bigint, 1};
 new_bigint(false) -> {ts_bigint, 0};
 new_bigint(Other) ->
     new_bigint(to_string(Other)).
+
+json_parse(JsonBin) ->
+    tsbeam_builtins:json_parse(JsonBin, undefined).
 
 default_proto(Name) ->
     tsbeam_rt:get_state({proto, Name}, undefined).

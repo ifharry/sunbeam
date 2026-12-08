@@ -966,11 +966,12 @@ install_regexp(GlobalObj) ->
 
 make_regexp(PatternBin, FlagsBin) ->
     Pat = if PatternBin =:= <<>> -> <<"(?:)">>; true -> PatternBin end,
+    PcrePat = translate_js_regexp(Pat),
     Opts = flags_to_re_opts(FlagsBin),
-    Compiled = case re:compile(Pat, Opts) of
+    Compiled = case re:compile(PcrePat, Opts) of
         {ok, MP} -> MP;
         {error, {ErrStr, _Pos}} ->
-            tsbeam_rt:throw_js(new_error(<<"SyntaxError">>, iolist_to_binary(["Invalid regular expression: ", ErrStr])))
+            tsbeam_rt:throw_js(new_error(<<"SyntaxError">>, iolist_to_binary(["Invalid regular expression: ", ErrStr, " in /", Pat, "/"])))
     end,
     Ref = tsbeam_js:alloc_ref(),
     Proto = tsbeam_rt:get_state({proto, regexp}, undefined),
@@ -987,6 +988,45 @@ make_regexp(PatternBin, FlagsBin) ->
     },
     tsbeam_js:put_heap(Ref, Entry),
     {ts_regexp, Ref}.
+
+%% Translate JS RegExp syntax differences to PCRE2:
+%% - \u{HEX} -> \x{HEX}
+%% - \uXXXX  -> \x{XXXX}
+%% - Unescaped [^] -> [\s\S], [] -> (?!)
+translate_js_regexp(Bin) ->
+    translate_re_loop(Bin, false, []).
+
+translate_re_loop(<<>>, _, Acc) ->
+    iolist_to_binary(lists:reverse(Acc));
+translate_re_loop(<<"\\u{", Rest/binary>>, InClass, Acc) ->
+    case binary:split(Rest, <<"}">>) of
+        [Hex, After] ->
+            translate_re_loop(After, InClass, [<<"}">>, Hex, <<"\\x{">> | Acc]);
+        _ ->
+            translate_re_loop(Rest, InClass, [<<"\\u{">> | Acc])
+    end;
+translate_re_loop(<<"\\u", H1, H2, H3, H4, Rest/binary>>, InClass, Acc) ->
+    case is_hex(H1) andalso is_hex(H2) andalso is_hex(H3) andalso is_hex(H4) of
+        true ->
+            translate_re_loop(Rest, InClass, [<<"\\x{", H1, H2, H3, H4, "}">> | Acc]);
+        false ->
+            translate_re_loop(<<H1, H2, H3, H4, Rest/binary>>, InClass, [<<"\\u">> | Acc])
+    end;
+translate_re_loop(<<"\\", C, Rest/binary>>, InClass, Acc) ->
+    translate_re_loop(Rest, InClass, [<<$\\, C>> | Acc]);
+translate_re_loop(<<"[^]", Rest/binary>>, false, Acc) ->
+    translate_re_loop(Rest, false, [<<"[\\s\\S]">> | Acc]);
+translate_re_loop(<<"[]", Rest/binary>>, false, Acc) ->
+    translate_re_loop(Rest, false, [<<"(?!)">> | Acc]);
+translate_re_loop(<<"[", Rest/binary>>, false, Acc) ->
+    translate_re_loop(Rest, true, [<<"[">> | Acc]);
+translate_re_loop(<<"]", Rest/binary>>, true, Acc) ->
+    translate_re_loop(Rest, false, [<<"]">> | Acc]);
+translate_re_loop(<<C, Rest/binary>>, InClass, Acc) ->
+    translate_re_loop(Rest, InClass, [<<C>> | Acc]).
+
+is_hex(C) ->
+    (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) orelse (C >= $A andalso C =< $F).
 
 flags_to_re_opts(FlagsBin) ->
     Base = [unicode],
@@ -1028,14 +1068,40 @@ regexp_exec({ts_regexp, Ref}, Str) ->
                     MatchArr = tsbeam_js:new_array(Groups),
                     MatchCharIdx = byte_offset_to_char_idx(Str, StartByte),
                     EndCharIdx = byte_offset_to_char_idx(Str, StartByte + LenByte),
+                    GroupsObj = extract_named_groups(MP, Str, ByteOffset, IsSticky),
                     tsbeam_js:set_prop(MatchArr, <<"index">>, MatchCharIdx),
                     tsbeam_js:set_prop(MatchArr, <<"input">>, Str),
-                    tsbeam_js:set_prop(MatchArr, <<"groups">>, undefined),
+                    tsbeam_js:set_prop(MatchArr, <<"groups">>, GroupsObj),
                     if IsGlobal orelse IsSticky ->
                         tsbeam_js:put_heap(Ref, Entry#{last_index => EndCharIdx});
                        true -> ok
                     end,
                     MatchArr
+            end
+    end.
+
+extract_named_groups(MP, Str, ByteOffset, IsSticky) ->
+    case re:inspect(MP, namelist) of
+        {namelist, []} ->
+            undefined;
+        {namelist, Names} ->
+            RunOpts = case IsSticky of
+                true -> [{capture, Names, index}, {offset, ByteOffset}, anchored];
+                false -> [{capture, Names, index}, {offset, ByteOffset}]
+            end,
+            case re:run(Str, MP, RunOpts) of
+                {match, Captures} ->
+                    Obj = tsbeam_js:new_object_with_proto(null),
+                    lists:foreach(
+                        fun
+                            ({Name, {-1, 0}}) -> tsbeam_js:set_prop(Obj, Name, undefined);
+                            ({Name, {S, L}}) -> tsbeam_js:set_prop(Obj, Name, binary:part(Str, S, L))
+                        end,
+                        lists:zip(Names, Captures)
+                    ),
+                    Obj;
+                _ ->
+                    undefined
             end
     end.
 

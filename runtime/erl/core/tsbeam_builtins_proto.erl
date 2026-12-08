@@ -122,6 +122,19 @@ install_object(GlobalObj, ObjProto) ->
         Key = tsbeam_js:to_prop_key(arg(Args, 0)),
         lists:member(Key, tsbeam_js:own_enumerable_keys(This))
     end),
+    tsbeam_js:define_property(ObjProto, <<"__proto__">>, #{
+        get => tsbeam_rt:make_native_fn(fun(This, _) -> tsbeam_js:get_proto(This) end, <<"get __proto__">>, 0),
+        set => tsbeam_rt:make_native_fn(fun(This, Args) ->
+            Proto = arg(Args, 0),
+            case Proto =:= null orelse tsbeam_js:is_object_like(Proto) of
+                true -> tsbeam_js:set_proto(This, Proto);
+                false -> ok
+            end,
+            undefined
+        end, <<"set __proto__">>, 1),
+        enumerable => false,
+        configurable => true
+    }),
 
     %% Object static methods
     def_fn(ObjCtor, <<"keys">>, 1, fun(_, Args) ->
@@ -312,6 +325,11 @@ object_to_string(Obj) ->
                 {ts_map, _} -> <<"Map">>;
                 {ts_set, _} -> <<"Set">>;
                 {ts_promise, _} -> <<"Promise">>;
+                {ts_obj, Ref} ->
+                    case tsbeam_js:get_heap(Ref) of
+                        #{is_arguments := true} -> <<"Arguments">>;
+                        _ -> <<"Object">>
+                    end;
                 _ -> <<"Object">>
             end,
             <<"[object ", Tag/binary, "]">>
@@ -339,8 +357,8 @@ box_primitive(V) -> tsbeam_js:new_object([{<<"value">>, V}]).
 %%====================================================================
 
 install_function(GlobalObj, FnProto) ->
-    FnCtor = tsbeam_rt:make_native_ctor(fun(_This, _Args) ->
-        tsbeam_rt:make_native_fn(fun(_, _) -> undefined end, <<"anonymous">>, 0)
+    FnCtor = tsbeam_rt:make_native_ctor(fun(_This, Args) ->
+        construct_dynamic_function(Args)
     end, <<"Function">>, 1),
     def_const(FnCtor, <<"prototype">>, FnProto),
     def_prop(FnProto, <<"constructor">>, FnCtor),
@@ -371,6 +389,81 @@ install_function(GlobalObj, FnProto) ->
 
     def_prop(GlobalObj, <<"Function">>, FnCtor),
     ok.
+
+construct_dynamic_function([]) ->
+    tsbeam_rt:make_native_fn(fun(_, _) -> undefined end, <<"anonymous">>, 0);
+construct_dynamic_function(Args) ->
+    StrArgs = [tsbeam_js:to_string(A) || A <- Args],
+    Body = lists:last(StrArgs),
+    ParamStrs = lists:sublist(StrArgs, length(StrArgs) - 1),
+    Params = lists:flatmap(
+        fun(P) -> [string:trim(X) || X <- binary:split(P, <<",">>, [global]), string:trim(X) =/= <<>>] end,
+        ParamStrs
+    ),
+    TrimBody = string:trim(Body),
+    %% Handle common npm dynamic Function patterns:
+    %% 1. new Function('return this') -> returns globalThis
+    %% 2. depd wrapfunction: new Function('fn', 'log', 'return function ...() { ... return fn.apply(this, arguments) }')
+    case TrimBody of
+        <<"return this">> ->
+            tsbeam_rt:make_native_fn(fun(This, _) ->
+                case This of undefined -> tsbeam_rt:global_this(); _ -> This end
+            end, <<"anonymous">>, 0);
+        <<"return this;">> ->
+            tsbeam_rt:make_native_fn(fun(This, _) ->
+                case This of undefined -> tsbeam_rt:global_this(); _ -> This end
+            end, <<"anonymous">>, 0);
+        _ ->
+            case binary:match(Body, <<"fn.apply(this, arguments)">>) =/= nomatch of
+                true ->
+                    %% depd-style wrapper factory: first param is fn (or find 'fn' index)
+                    FnIdx = index_of_param(<<"fn">>, Params, 0),
+                    InnerName = extract_inner_fn_name(Body),
+                    tsbeam_rt:make_native_fn(fun(_, FactoryArgs) ->
+                        TargetFn = tsbeam_rt:arg_at(FactoryArgs, FnIdx),
+                        TargetLen = case tsbeam_js:get_prop(TargetFn, <<"length">>) of
+                            L when is_integer(L) -> L;
+                            _ -> 0
+                        end,
+                        tsbeam_rt:make_fn(fun(CallThis, CallArgs) ->
+                            tsbeam_rt:call(TargetFn, CallThis, CallArgs)
+                        end, InnerName, TargetLen, regular)
+                    end, <<"anonymous">>, length(Params));
+                false ->
+                    tsbeam_rt:make_native_fn(fun(CallThis, CallArgs) ->
+                        case code:ensure_loaded(tsbeam_node_runtime_mods) of
+                            {module, tsbeam_node_runtime_mods} ->
+                                case erlang:function_exported(tsbeam_node_runtime_mods, eval_js, 2) of
+                                    true ->
+                                        Ctx = tsbeam_js:new_object([{<<"this">>, CallThis}]),
+                                        lists:foldl(
+                                            fun(PName, I) ->
+                                                tsbeam_js:set_prop(Ctx, PName, tsbeam_rt:arg_at(CallArgs, I)),
+                                                I + 1
+                                            end,
+                                            0,
+                                            Params
+                                        ),
+                                        try tsbeam_node_runtime_mods:eval_js(Body, Ctx)
+                                        catch _:_ -> undefined
+                                        end;
+                                    false -> undefined
+                                end;
+                            _ -> undefined
+                        end
+                    end, <<"anonymous">>, length(Params))
+            end
+    end.
+
+index_of_param(_Name, [], _Idx) -> 0;
+index_of_param(Name, [Name | _], Idx) -> Idx;
+index_of_param(Name, [_ | T], Idx) -> index_of_param(Name, T, Idx + 1).
+
+extract_inner_fn_name(Body) ->
+    case re:run(Body, <<"return\\s+function\\s+([A-Za-z_$][A-Za-z0-9_$]*)">>, [{capture, all_but_first, binary}]) of
+        {match, [Name]} -> Name;
+        _ -> <<"anonymous">>
+    end.
 
 %%====================================================================
 %% Array
@@ -450,14 +543,24 @@ install_array(GlobalObj, ArrProto) ->
         arr_splice(This, Args)
     end),
     def_fn(ArrProto, <<"concat">>, 1, fun(This, Args) ->
-        Base = to_list_like(This),
-        Extra = lists:flatmap(
-            fun
-                ({ts_arr, _} = A) -> tsbeam_js:array_to_list(A);
-                (V) -> [V]
+        SpreadableSym = tsbeam_builtins:well_known_symbol(is_concat_spreadable),
+        Expand = fun(V) ->
+            IsSpreadable = case tsbeam_js:is_object_like(V) of
+                true ->
+                    case tsbeam_js:get_prop(V, SpreadableSym) of
+                        undefined ->
+                            case V of {ts_arr, _} -> true; _ -> false end;
+                        Flag -> tsbeam_js:to_bool(Flag)
+                    end;
+                false -> false
             end,
-            Args
-        ),
+            case IsSpreadable of
+                true -> to_list_like(V);
+                false -> [V]
+            end
+        end,
+        Base = Expand(This),
+        Extra = lists:flatmap(Expand, Args),
         tsbeam_js:new_array(Base ++ Extra)
     end),
     def_fn(ArrProto, <<"join">>, 1, fun(This, Args) ->
