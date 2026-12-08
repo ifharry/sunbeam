@@ -40,15 +40,30 @@ Every compiled `.beam` module MUST export:
 | `module_info` | 0 | Standard Erlang metadata: tail-calls `erlang:get_module_info(?MODULE)`. |
 | `module_info` | 1 | Standard Erlang metadata: tail-calls `erlang:get_module_info(?MODULE, Key)`. |
 
-### 1.3 Module Initialization & Circular Import Protocol
+### 1.3 Module Initialization, Circular Imports & CommonJS (`require`)
 1. `tsbeam_rt:import_mod(ModAtom)` looks up `ModAtom` in the `public` ETS table `tsbeam_modules`.
-2. If found in state `loaded` or `loading` (circular import), it immediately returns the cached exports object.
+2. If found in state `loaded`, it returns the cached exports object. If found in state `loading` (circular ESM or CJS import), it returns the live `tsbeam_js:get_prop(ModuleObj, <<"exports">>)` (so partial `exports` or reassigned `module.exports` is immediately visible to circular importers!).
 3. Otherwise it allocates:
    - `ExportsObj = tsbeam_js:new_object()`
-   - `ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}])`
+   - `ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}, {<<"loaded">>, false}])`
    stores `{ModAtom, loading, ExportsObj, ModuleObj}` in ETS, and calls `ModAtom:'__tsbeam_init'()`.
-4. Inside `'__tsbeam_init'/0`, exported ESM bindings mutate `ExportsObj` as they execute (giving circular importers live visibility), and CJS code may mutate `exports` or reassign `module.exports`.
-5. `tsbeam_rt:finish_module(ModAtom)` reads `tsbeam_js:get_prop(ModuleObj, <<"exports">>)`, stores `{ModAtom, loaded, FinalExports, ModuleObj}` in ETS, and returns `FinalExports`.
+4. At the start of `'__tsbeam_init'/0`, codegen calls:
+   ```erlang
+   tsbeam_rt:cjs_init(?MODULE, SourcePathBin, RequireMapList)
+   ```
+   (where `RequireMapList` is a constant ETF literal `[{SpecBin, Target}, ...]`, with `Target :: {mod, ModAtom, ResolvedPathBin} | {node, BareSpecBin} | {otp, OtpModAtom} | {extern, ExtModAtom, ResolvedPathBin}`).
+   This records `__filename`, `__dirname`, the per-module specifier table, and populates `ModuleObj.id`, `ModuleObj.filename`, and `require.cache[SourcePathBin] = ModuleObj`.
+5. Inside `'__tsbeam_init'/0` (and inside any nested function / `if` / `try` block):
+   - ESM exports mutate `ExportsObj`; CJS code may mutate `exports` or reassign `module.exports = fn`.
+   - `require(expr)` calls `tsbeam_rt:cjs_require(ExprVal, ?MODULE)` (and `tsbeam_rt:require/2` delegates to `cjs_require/2`).
+   - `require.resolve(expr)` calls `tsbeam_rt:cjs_resolve(ExprVal, ?MODULE)`.
+   - First-class `require` references call `tsbeam_rt:cjs_require_fn(?MODULE)` which returns a callable `{ts_fn, Ref}` with own properties `.resolve`, `.cache`, `.main`.
+   - `__filename` / `__dirname` call `tsbeam_rt:cjs_filename(?MODULE)` / `tsbeam_rt:cjs_dirname(?MODULE)`.
+   - If a specifier is not found in `RequireMapList` and is not a Node builtin or `otp:*` module (e.g. an optional dependency inside `try { require('bufferutil') } catch {}`), `cjs_require/2` and `cjs_resolve/2` throw a JS `Error` `{ts_err, Ref}` with own property `code = <<"MODULE_NOT_FOUND">>`.
+6. At the end of `'__tsbeam_init'/0`, `tsbeam_rt:cjs_finish(?MODULE)` (or `finish_module(?MODULE)`) sets `ModuleObj.loaded = true`, reads `FinalExports = tsbeam_js:get_prop(ModuleObj, <<"exports">>)`, stores `{ModAtom, loaded, FinalExports, ModuleObj}` in ETS, and returns `FinalExports`.
+
+### 1.4 JSON Modules (`.json`)
+Large `.json` files imported via `require("./db.json")` or `import pkg from "./package.json"` (such as `node_modules/mime-db/db.json`) compile to a single `IrExprKind::JsonLiteral(RawJson)` emitted as a UTF-8 binary literal in `LitT` and parsed at module init via `tsbeam_js:json_parse(JsonBin)`.
 
 ---
 
@@ -129,12 +144,14 @@ Every compiled JS function in a `.beam` module has Erlang arity **3**:
 - `ArgsList` (`x1`): Proper Erlang list `[Arg0, Arg1, ...]` of `JsVal`.
 - `EnvTuple` (`x2`): Erlang tuple `{Cap0, Cap1, ...}` (or `{}` when empty). Mutable captured variables are stored as `{ts_cell, Ref}` inside `EnvTuple`.
 
-### 3.2 Closures (`make_fun3`)
+### 3.2 Closures (`make_fun3`) & Formal Arity (`fn.length`)
 To create a JS function value `{ts_fn, Ref}`:
 1. Emit a `FunT` entry referencing local `'__fn_<id>'/3` with `arity = 3` (total arity) and `num_free = 1`.
 2. Emit `make_fun3` with free-var list `{list, [EnvTuple]}`. OTP 29 returns a native 2-arity BEAM closure `Fun2 :: fun((This, ArgsList) -> JsVal)` which automatically unpacks `EnvTuple` into `x2` on every call!
-3. Wrap it via `tsbeam_rt:make_fn(Fun2, NameBin, ArityInt, KindAtom)` where:
+3. Wrap it via `tsbeam_rt:make_fn(Fun2, NameBin, ArityInt, KindAtom)` (or optional 5-arity `tsbeam_rt:make_fn(Fun2, NameBin, ArityInt, KindAtom, MetaMap)`) where:
+   - `ArityInt :: non_neg_integer()` MUST be the ECMAScript **formal parameter count** (number of parameters before the first default parameter or `...rest` parameter). `tsbeam_rt` sets `<<"length">> => ArityInt` as a non-writable, non-enumerable, configurable own property on `{ts_fn, Ref}`. (Express relies on `fn.length === 4` to distinguish 4-arg error middleware `(err, req, res, next)` from 3-arg middleware!)
    - `KindAtom :: regular | arrow | async | generator | async_generator | class | method`
+4. Every `{ts_fn, Ref}` is a full mutable JS object: it supports `Object.setPrototypeOf(fn, proto)`, `Object.getPrototypeOf(fn)`, `Object.defineProperty(fn, k, desc)`, custom own properties, `instanceof`, `for..in`, and `Function.prototype.{call,apply,bind,toString}` (required by Express's `app = express()` function-object pattern).
 
 Alternatively, `tsbeam_rt:make_fn_mfa(ModAtom, FunAtom, EnvTuple, NameBin, ArityInt, KindAtom)` is also supported.
 
@@ -236,10 +253,18 @@ Every `{Module, Function, Arity}` below MUST be exported by `runtime/erl/core/` 
 tsbeam_rt:init() -> ok.
 tsbeam_rt:run_entry(ModAtom :: atom()) -> no_return().
 
-%% Module system
+%% Module system & CommonJS
 tsbeam_rt:module_exports(ModAtom :: atom()) -> JsVal.
 tsbeam_rt:module_object(ModAtom :: atom()) -> JsVal.
 tsbeam_rt:finish_module(ModAtom :: atom()) -> JsVal.
+tsbeam_rt:cjs_init(ModAtom :: atom(), RequireMap :: [{binary(), term()}]) -> ok.
+tsbeam_rt:cjs_init(ModAtom :: atom(), SourcePathBin :: binary(), RequireMap :: [{binary(), term()}]) -> ok.
+tsbeam_rt:cjs_require(SpecVal :: JsVal, ImporterMod :: atom()) -> JsVal.
+tsbeam_rt:cjs_resolve(SpecVal :: JsVal, ImporterMod :: atom()) -> binary().
+tsbeam_rt:cjs_require_fn(ImporterMod :: atom()) -> JsVal.
+tsbeam_rt:cjs_filename(ModAtom :: atom()) -> binary().
+tsbeam_rt:cjs_dirname(ModAtom :: atom()) -> binary().
+tsbeam_rt:cjs_finish(ModAtom :: atom()) -> JsVal.
 tsbeam_rt:import_mod(ModAtom :: atom()) -> JsVal.
 tsbeam_rt:import_node(SpecBin :: binary()) -> JsVal.
 tsbeam_rt:import_otp(ModAtom :: atom()) -> JsVal.
@@ -262,6 +287,7 @@ tsbeam_rt:cell_set(Cell :: {ts_cell, integer()}, Val :: JsVal) -> JsVal.
 
 %% Functions, calls, construction, super
 tsbeam_rt:make_fn(BeamFun2 :: fun((JsVal, [JsVal]) -> JsVal), NameBin :: binary(), Arity :: non_neg_integer(), Kind :: atom()) -> JsVal.
+tsbeam_rt:make_fn(BeamFun2 :: fun((JsVal, [JsVal]) -> JsVal), NameBin :: binary(), Arity :: non_neg_integer(), Kind :: atom(), Meta :: map()) -> JsVal.
 tsbeam_rt:make_fn_mfa(Mod :: atom(), Fun :: atom(), Env :: tuple(), NameBin :: binary(), Arity :: non_neg_integer(), Kind :: atom()) -> JsVal.
 tsbeam_rt:call(FnVal :: JsVal, ThisVal :: JsVal, ArgsList :: [JsVal]) -> JsVal.
 tsbeam_rt:call_method(ObjVal :: JsVal, KeyVal :: JsVal, ArgsList :: [JsVal]) -> JsVal.
@@ -299,6 +325,7 @@ tsbeam_js:new_array() -> JsVal.
 tsbeam_js:new_array(Elems :: [JsVal]) -> JsVal.
 tsbeam_js:new_regexp(PatternBin :: binary(), FlagsBin :: binary()) -> JsVal.
 tsbeam_js:new_bigint(Val :: binary() | integer()) -> {ts_bigint, integer()}.
+tsbeam_js:json_parse(JsonBin :: binary()) -> JsVal.
 
 %% Object / Array / Spread / Destructuring helpers
 tsbeam_js:define_getter(Obj :: JsVal, Key :: JsVal, Fn :: JsVal) -> JsVal.
@@ -384,3 +411,45 @@ tsbeam_otp:import_extern(ModAtom :: atom()) -> JsVal.
 tsbeam_otp:to_erlang(JsVal) -> term().
 tsbeam_otp:from_erlang(term()) -> JsVal.
 ```
+
+---
+
+## 8. TypeScript OTP `gen_server` (`otp:tsbeam_gen_server`) & Distributed Erlang (`disterl`)
+
+### 8.1 `tsbeam_gen_server` (`runtime/erl/core/tsbeam_gen_server.erl`)
+`tsbeam_gen_server` is a real `-behaviour(gen_server)` Erlang/OTP module exposed to TypeScript via `import * as tsGenServer from "otp:tsbeam_gen_server"`.
+
+Exported API:
+```erlang
+tsbeam_gen_server:start_link(CallbacksObj :: JsVal, InitArg :: JsVal) -> {ok, pid()} | {error, term()}.
+tsbeam_gen_server:start_link(NameSpec :: term(), CallbacksObj :: JsVal, InitArg :: JsVal) -> {ok, pid()} | {error, term()}.
+tsbeam_gen_server:start(CallbacksObj :: JsVal, InitArg :: JsVal) -> {ok, pid()} | {error, term()}.
+tsbeam_gen_server:start(NameSpec :: term(), CallbacksObj :: JsVal, InitArg :: JsVal) -> {ok, pid()} | {error, term()}.
+tsbeam_gen_server:call(ServerRef :: term(), Request :: term()) -> term().
+tsbeam_gen_server:call(ServerRef :: term(), Request :: term(), Timeout :: timeout()) -> term().
+tsbeam_gen_server:cast(ServerRef :: term(), Message :: term()) -> ok.
+tsbeam_gen_server:stop(ServerRef :: term()) -> ok.
+tsbeam_gen_server:stop(ServerRef :: term(), Reason :: term(), Timeout :: timeout()) -> ok.
+```
+
+- **`NameSpec`**: accepts `{local, Atom}`, `{global, Atom}`, or a bare atom/string `Name` (shorthand for `{local, Atom}`). Registered servers are directly reachable from remote BEAM nodes via standard OTP `gen_server:call({Name, RemoteNode}, Req)` / `gen_server:cast({Name, RemoteNode}, Msg)` or `global:whereis_name(Name)`.
+- **`CallbacksObj` methods** (both camelCase and snake_case accepted):
+  - `init(arg)` → `{ ok: state }` | `tuple(atom("ok"), state)` | `{ stop: reason }` | `tuple(atom("stop"), reason)`
+  - `handleCall(request, from, state)` / `handle_call` → `{ reply, state }` | `tuple(atom("reply"), reply, state)` | `{ noreply: state }` | `{ noreply: true, state }` | `tuple(atom("noreply"), state)` | `{ stop: reason, reply, state }` | `tuple(atom("stop"), reason, reply, state)`
+  - `handleCast(message, state)` / `handle_cast` → `{ noreply: state }` | `{ state }` | `tuple(atom("noreply"), state)` | `{ stop: reason, state }` | `tuple(atom("stop"), reason, state)`
+  - `handleInfo(info, state)` / `handle_info` (optional; defaults to `{noreply, State}`)
+  - `terminate(reason, state)` (optional; defaults to `ok`)
+- **Cross-node `disterl` marshaling invariant**:
+  - Incoming `InitArg`, `Request`, `Message`, and `Info` terms are unmarshaled via `tsbeam_otp:from_erlang/1` before invoking TS callbacks.
+  - Outgoing `Reply` values from `handleCall` are marshaled via `tsbeam_otp:to_erlang/1` into pure Erlang terms (no local ETS refs!) so remote Erlang/Elixir/`tsbeam` nodes receive clean cross-node terms over `disterl`.
+  - Server `state` remains local to the owning BEAM node, allowing arbitrary JS objects/Maps/arrays in state.
+
+### 8.2 Distributed Erlang CLI Flags (`tsbeam run`)
+`tsbeam run` accepts the following distribution flags and forwards them to `erl`:
+
+| CLI Flag | Forwarded `erl` Argument |
+|---|---|
+| `--sname <short_name>` | `-sname <short_name>` |
+| `--name <long_name>` | `-name <long_name>` |
+| `--cookie <cookie>` | `-setcookie <cookie>` |
+| `--erl-arg <arg>` (repeatable) | `<arg>` |

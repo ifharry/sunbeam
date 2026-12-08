@@ -23,6 +23,12 @@ pub struct IrModule {
     pub is_strict: bool,
     /// Static imports discovered in this module.
     pub imports: Vec<IrImport>,
+    /// Per-module static CJS `require("spec")` resolution map passed to `tsbeam_rt:cjs_init/3`.
+    /// Entries map raw specifier strings to their resolved `ImportSource`. Unresolved optional
+    /// requires (e.g. inside `try/catch`) are omitted so runtime `cjs_require/2` throws
+    /// an `Error` with `code = "MODULE_NOT_FOUND"`.
+    #[serde(default)]
+    pub require_map: Vec<(String, ImportSource)>,
     /// Function ID of the top-level module initializer (`__tsbeam_init` body).
     pub init_fn: FuncId,
     /// All compiled functions in this module (including `init_fn`).

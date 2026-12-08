@@ -182,6 +182,9 @@ pub enum IrExprKind {
         pattern: String,
         flags: String,
     },
+    /// Raw JSON source string (used for `.json` modules such as `package.json` or `mime-db/db.json`),
+    /// lowered directly to a BEAM UTF-8 binary literal + `tsbeam_js:json_parse/1`.
+    JsonLiteral(String),
 
     // --- Scope & special bindings ---
     This,
@@ -190,6 +193,12 @@ pub enum IrExprKind {
     ImportMetaUrl,
     ModuleObject,
     ExportsObject,
+    /// First-class CJS `require` function value (with `.resolve`, `.cache`, `.main`).
+    RequireFunction,
+    /// CJS `__filename` (canonical source file path).
+    CjsFilename,
+    /// CJS `__dirname` (directory of canonical source file path).
+    CjsDirname,
     Local(LocalId),
     CellLocal(LocalId),
     Capture(CaptureId),
@@ -202,6 +211,8 @@ pub enum IrExprKind {
     Import(ImportSource),
     DynamicImport(Box<IrExpr>),
     Require(Box<IrExpr>),
+    /// CJS `require.resolve(expr)` -> calls `tsbeam_rt:cjs_resolve/2`.
+    RequireResolve(Box<IrExpr>),
 
     // --- Closures & classes ---
     MakeClosure {

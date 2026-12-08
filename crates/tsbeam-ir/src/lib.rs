@@ -152,6 +152,21 @@ mod tests {
                     is_side_effect_only: false,
                 },
             ],
+            require_map: vec![
+                (
+                    "./helper".into(),
+                    ImportSource::Relative {
+                        module_atom: module_atom_name("src/helper.ts"),
+                        resolved_path: "src/helper.ts".into(),
+                    },
+                ),
+                (
+                    "fs".into(),
+                    ImportSource::NodeBuiltin {
+                        specifier: "fs".into(),
+                    },
+                ),
+            ],
             init_fn: FuncId(0),
             functions: vec![IrFunction {
                 id: FuncId(0),

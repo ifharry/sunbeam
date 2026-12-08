@@ -85,7 +85,10 @@ pub struct IrFunction {
     pub beam_name: String,
     /// JavaScript `.name` string property.
     pub js_name: String,
-    /// JavaScript `.length` property (count of formal params before first default/rest).
+    /// JavaScript `.length` property (`fn.length`): formal parameter count before the first
+    /// parameter with a default initializer or a `...rest` parameter (per ECMAScript spec).
+    /// CRITICAL: Express relies on `fn.length === 4` to detect error-handling middleware
+    /// `(err, req, res, next)`.
     pub arity: u32,
     pub kind: FunctionKind,
     pub is_strict: bool,
