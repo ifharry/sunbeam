@@ -1076,7 +1076,7 @@ make_regexp(PatternBin, FlagsBin) ->
     Pat = if PatternBin =:= <<>> -> <<"(?:)">>; true -> PatternBin end,
     PcrePat = translate_js_regexp(Pat),
     Opts = flags_to_re_opts(FlagsBin),
-    Compiled = case re:compile(PcrePat, Opts) of
+    Compiled = case compile_pcre_with_fallback(PcrePat, Opts) of
         {ok, MP} -> MP;
         {error, {ErrStr, _Pos}} ->
             tsbeam_rt:throw_js(new_error(<<"SyntaxError">>, iolist_to_binary(["Invalid regular expression: ", ErrStr, " in /", Pat, "/"])))
@@ -1101,6 +1101,29 @@ make_regexp(PatternBin, FlagsBin) ->
 %% - \u{HEX} -> \x{HEX}
 %% - \uXXXX  -> \x{XXXX}
 %% - Unescaped [^] -> [\s\S], [] -> (?!)
+compile_pcre_with_fallback(PcrePat, Opts) ->
+    case re:compile(PcrePat, Opts) of
+        {ok, MP} -> {ok, MP};
+        {error, {"regular expression is too large", _}} ->
+            %% PCRE2 unrolls large bounded quantifiers like {1,1024} on complex groups;
+            %% relax {M,N} where N >= 100 to unbounded {M,} (matches encodeurl, etc.)
+            Relaxed = re:replace(PcrePat, <<"\\{(\\d+),\\d{3,}\\}">>, <<"{\\1,}">>, [global, {return, binary}]),
+            compile_pcre_with_fallback(Relaxed, Opts);
+        {error, {ErrStr, _}} when is_list(ErrStr) ->
+            case string:find(ErrStr, "disallowed Unicode code point") of
+                nomatch ->
+                    {error, {ErrStr, 0}};
+                _ ->
+                    %% UTF-16 surrogates (0xD800-0xDFFF) cannot occur in UTF-8 strings;
+                    %% replace pure surrogate classes with (?!) and strip surrogate ranges from mixed classes.
+                    S1 = re:replace(PcrePat, <<"\\[\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?\\]">>, <<"(?!)">>, [global, {return, binary}]),
+                    S2 = re:replace(S1, <<"\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?">>, <<>>, [global, {return, binary}]),
+                    re:compile(S2, Opts)
+            end;
+        Err ->
+            Err
+    end.
+
 translate_js_regexp(Bin) ->
     translate_re_loop(Bin, false, []).
 
@@ -1166,14 +1189,10 @@ regexp_exec({ts_regexp, Ref}, Str) ->
                 nomatch ->
                     if IsGlobal orelse IsSticky -> tsbeam_js:put_heap(Ref, Entry#{last_index => 0}); true -> ok end,
                     null;
-                {match, [{StartByte, LenByte} | _] = Captures} ->
-                    Groups = [
-                        case C of
-                            {-1, 0} -> undefined;
-                            {S, L} -> binary:part(Str, S, L)
-                        end || C <- Captures
-                    ],
-                    MatchArr = tsbeam_js:new_array(Groups),
+                {match, [{StartByte, LenByte} | GroupIdxs]} ->
+                    FullMatch = binary:part(Str, StartByte, LenByte),
+                    Groups = pad_capture_groups(MP, Str, GroupIdxs),
+                    MatchArr = tsbeam_js:new_array([FullMatch | Groups]),
                     MatchCharIdx = byte_offset_to_char_idx(Str, StartByte),
                     EndCharIdx = byte_offset_to_char_idx(Str, StartByte + LenByte),
                     GroupsObj = extract_named_groups(MP, Str, ByteOffset, IsSticky),
@@ -1187,6 +1206,23 @@ regexp_exec({ts_regexp, Ref}, Str) ->
                     MatchArr
             end
     end.
+
+pad_capture_groups({re_pattern, NumCaps, _, _, _}, Str, GroupIdxs) ->
+    Present = [
+        case C of
+            {-1, 0} -> undefined;
+            {S, L} -> binary:part(Str, S, L)
+        end || C <- GroupIdxs
+    ],
+    Missing = max(0, NumCaps - length(Present)),
+    Present ++ lists:duplicate(Missing, undefined);
+pad_capture_groups(_, Str, GroupIdxs) ->
+    [
+        case C of
+            {-1, 0} -> undefined;
+            {S, L} -> binary:part(Str, S, L)
+        end || C <- GroupIdxs
+    ].
 
 extract_named_groups(MP, Str, ByteOffset, IsSticky) ->
     case re:inspect(MP, namelist) of
@@ -1394,12 +1430,7 @@ replace_with_mp(Str, MP, Replacement, DoGlobal, ByteOff, Acc) ->
                     FullPre = binary:part(Str, 0, StartB),
                     FullPost = binary:part(Str, StartB + LenB, Size - StartB - LenB),
                     MatchBin = binary:part(Str, StartB, LenB),
-                    Groups = [
-                        case C of
-                            {-1, 0} -> undefined;
-                            {S, L} -> binary:part(Str, S, L)
-                        end || C <- GroupIdxs
-                    ],
+                    Groups = pad_capture_groups(MP, Str, GroupIdxs),
                     RepBin = case Replacement of
                         {ts_fn, _} ->
                             OffsetChar = byte_offset_to_char_idx(Str, StartB),
@@ -2451,6 +2482,26 @@ install_global_utils(GlobalObj) ->
 
     def_fn(GlobalObj, <<"parseInt">>, 2, fun(_, Args) -> js_parse_int(arg(Args, 0), arg(Args, 1)) end),
     def_fn(GlobalObj, <<"parseFloat">>, 1, fun(_, Args) -> js_parse_float(arg(Args, 0)) end),
+    def_fn(GlobalObj, <<"eval">>, 1, fun(_, Args) ->
+        case arg(Args, 0) of
+            Code when is_binary(Code) ->
+                case code:ensure_loaded(tsbeam_node_runtime_mods) of
+                    {module, tsbeam_node_runtime_mods} ->
+                        case erlang:function_exported(tsbeam_node_runtime_mods, eval_js, 2) of
+                            true -> tsbeam_node_runtime_mods:eval_js(Code, GlobalObj);
+                            false -> undefined
+                        end;
+                    _ -> undefined
+                end;
+            Other -> Other
+        end
+    end),
+    def_fn(GlobalObj, <<"escape">>, 1, fun(_, Args) ->
+        encode_uri_bin(tsbeam_js:to_string(arg(Args, 0)), component)
+    end),
+    def_fn(GlobalObj, <<"unescape">>, 1, fun(_, Args) ->
+        decode_uri_bin(tsbeam_js:to_string(arg(Args, 0)))
+    end),
     def_fn(GlobalObj, <<"isNaN">>, 1, fun(_, Args) -> tsbeam_js:to_number(arg(Args, 0)) =:= {ts_num, nan} end),
     def_fn(GlobalObj, <<"isFinite">>, 1, fun(_, Args) ->
         N = tsbeam_js:to_number(arg(Args, 0)),
