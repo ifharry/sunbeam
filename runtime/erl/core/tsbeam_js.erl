@@ -168,29 +168,17 @@ put_heap_new(Ref, Entry) ->
     ok.
 
 invalidate_proto_cache(Ref) ->
-    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
-        undefined -> ok;
-        Atomics ->
-            case Ref =< atomics:get(Atomics, 4) of
-                true ->
-                    case ets:member(tsbeam_promoted_refs, {proto, Ref}) of
-                        true -> atomics:put(Atomics, 3, 1);
-                        false -> ok
-                    end;
-                false -> ok
-            end,
-            case Ref =< atomics:get(Atomics, 5) of
-                true ->
-                    case ets:member(tsbeam_promoted_refs, {static, Ref}) of
-                        true -> atomics:put(Atomics, 2, 1);
-                        false -> ok
-                    end;
-                false -> ok
-            end,
-            case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
-                true -> atomics:put(Atomics, 1, 1);
-                false -> ok
-            end
+    case ets:member(tsbeam_promoted_refs, {proto, Ref}) of
+        true -> tsbeam_rt:invalidate_promoted_protos();
+        false -> ok
+    end,
+    case ets:member(tsbeam_promoted_refs, {static, Ref}) of
+        true -> tsbeam_rt:invalidate_promoted_static(Ref);
+        false -> ok
+    end,
+    case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
+        true -> tsbeam_rt:invalidate_global_snap();
+        false -> ok
     end,
     case ets:member(tsbeam_cached_protos, Ref) of
         true ->
@@ -202,33 +190,25 @@ invalidate_proto_cache(Ref) ->
     end.
 
 invalidate_prop_write(Ref, Key) ->
-    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
-        undefined -> ok;
-        Atomics ->
-            case Ref =< atomics:get(Atomics, 4) of
-                true ->
-                    case ets:member(tsbeam_promoted_refs, {proto, Ref}) of
-                        true -> atomics:put(Atomics, 3, 1);
+    case ets:member(tsbeam_promoted_refs, {proto, Ref}) of
+        true -> tsbeam_rt:invalidate_promoted_protos();
+        false -> ok
+    end,
+    case ets:member(tsbeam_promoted_refs, {static, Ref}) of
+        true -> tsbeam_rt:invalidate_promoted_static(Ref);
+        false -> ok
+    end,
+    case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
+        true ->
+            case persistent_term:get({tsbeam_pt, global_snap}, undefined) of
+                undefined -> ok;
+                Snap ->
+                    case maps:is_key(Key, Snap) of
+                        true -> tsbeam_rt:invalidate_global_snap();
                         false -> ok
-                    end;
-                false -> ok
-            end,
-            case Ref =< atomics:get(Atomics, 5) of
-                true ->
-                    case ets:member(tsbeam_promoted_refs, {static, Ref}) of
-                        true -> atomics:put(Atomics, 2, 1);
-                        false -> ok
-                    end;
-                false -> ok
-            end,
-            case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
-                true ->
-                    case maps:is_key(Key, persistent_term:get({tsbeam_pt, global_snap}, #{})) of
-                        true -> atomics:put(Atomics, 1, 1);
-                        false -> ok
-                    end;
-                false -> ok
-            end
+                    end
+            end;
+        false -> ok
     end,
     case ets:member(tsbeam_cached_protos, Ref) of
         true ->
@@ -751,43 +731,25 @@ collect_iterator(Iter, Acc) ->
 %%====================================================================
 
 get_prop({ts_obj, Ref} = Obj, Key) when is_binary(Key) ->
-    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+    case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
         undefined ->
             get_obj_prop_ets(Obj, Ref, Key);
-        Atomics ->
-            case Ref =< atomics:get(Atomics, 5) andalso atomics:get(Atomics, 2) =:= 0 of
-                true ->
-                    case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
-                        undefined ->
-                            get_obj_prop_ets(Obj, Ref, Key);
-                        FlatProps ->
-                            case maps:find(Key, FlatProps) of
-                                {ok, Val} -> Val;
-                                error -> get_obj_prop_ets(Obj, Ref, Key)
-                            end
-                    end;
-                false ->
-                    get_obj_prop_ets(Obj, Ref, Key)
+        StaticMap ->
+            case maps:find(Key, StaticMap) of
+                {ok, {fn, FnObj, _, _}} -> FnObj;
+                {ok, {v, Val}} -> Val;
+                error -> get_obj_prop_ets(Obj, Ref, Key)
             end
     end;
 get_prop({ts_fn, Ref} = Fn, Key) when is_binary(Key) ->
-    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+    case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
         undefined ->
             get_prop_with_receiver(Fn, Key, Fn);
-        Atomics ->
-            case Ref =< atomics:get(Atomics, 5) andalso atomics:get(Atomics, 2) =:= 0 of
-                true ->
-                    case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
-                        undefined ->
-                            get_prop_with_receiver(Fn, Key, Fn);
-                        FlatProps ->
-                            case maps:find(Key, FlatProps) of
-                                {ok, Val} -> Val;
-                                error -> get_prop_with_receiver(Fn, Key, Fn)
-                            end
-                    end;
-                false ->
-                    get_prop_with_receiver(Fn, Key, Fn)
+        StaticMap ->
+            case maps:find(Key, StaticMap) of
+                {ok, {fn, FnObj, _, _}} -> FnObj;
+                {ok, {v, Val}} -> Val;
+                error -> get_prop_with_receiver(Fn, Key, Fn)
             end
     end;
 get_prop({ts_arr, Ref}, <<"length">>) ->
@@ -1083,25 +1045,16 @@ lookup_on_proto(null, _PropKey, _Recv) -> undefined;
 lookup_on_proto({ts_proxy, _} = Proxy, PropKey, Recv) ->
     get_prop_with_receiver(Proxy, PropKey, Recv);
 lookup_on_proto({Tag, ProtoRef} = Proto, PropKey, Recv) when Tag =:= ts_obj; Tag =:= ts_fn ->
-    %% 0-ETS persistent_term snapshot for built-in & promoted node:* prototypes (guarded by 5ns atomics)
-    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+    %% 1-BIF 0-ETS persistent_term snapshot for built-in & promoted node:* prototypes
+    case persistent_term:get({tsbeam_pt, {pc, ProtoRef}}, undefined) of
         undefined ->
             lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv);
-        Atomics ->
-            case ProtoRef =< atomics:get(Atomics, 4) andalso atomics:get(Atomics, 3) =:= 0 of
-                true ->
-                    case persistent_term:get({tsbeam_pt, {pc, ProtoRef}}, undefined) of
-                        undefined ->
-                            lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv);
-                        ChainMap ->
-                            case maps:find(PropKey, ChainMap) of
-                                {ok, {v, Val}} -> Val;
-                                {ok, {get, Getter}} -> tsbeam_rt:call(Getter, Recv, []);
-                                error -> undefined
-                            end
-                    end;
-                false ->
-                    lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv)
+        ChainMap ->
+            case maps:find(PropKey, ChainMap) of
+                {ok, {fn, FnObj, _, _}} -> FnObj;
+                {ok, {v, Val}} -> Val;
+                {ok, {get, Getter}} -> tsbeam_rt:call(Getter, Recv, []);
+                error -> undefined
             end
     end;
 lookup_on_proto(Proto, PropKey, Recv) ->

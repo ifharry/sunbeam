@@ -111,6 +111,9 @@
     promote_proto/1,
     promote_static/1,
     promote_fn/1,
+    invalidate_promoted_protos/0,
+    invalidate_promoted_static/1,
+    invalidate_global_snap/0,
     capture_als/0,
     install_als/1,
     with_als/2
@@ -346,20 +349,91 @@ snapshot_init_caches({ts_obj, GlobalRef}) ->
         GlobalSnap
     ),
     lists:foreach(fun(P) -> promote_proto(P) end, ProtoObjs2),
+    %% Store direct shortcuts for Array.prototype and String.prototype chains (1-BIF call_method!)
+    case get_state({proto, array}, undefined) of
+        {ts_obj, ArrPRef} ->
+            case persistent_term:get({tsbeam_pt, {pc, ArrPRef}}, undefined) of
+                undefined -> ok;
+                ArrChain -> persistent_term:put({tsbeam_pt, arr_proto_pc}, ArrChain)
+            end;
+        _ -> ok
+    end,
+    case get_state({proto, string}, undefined) of
+        {ts_obj, StrPRef} ->
+            case persistent_term:get({tsbeam_pt, {pc, StrPRef}}, undefined) of
+                undefined -> ok;
+                StrChain -> persistent_term:put({tsbeam_pt, str_proto_pc}, StrChain)
+            end;
+        _ -> ok
+    end,
     ok.
 
 extract_plain_val({v, Val}) -> {ok, Val};
 extract_plain_val({desc, #{value := Val}}) -> {ok, Val};
 extract_plain_val(_) -> error.
 
-atomic_max(Atomics, Slot, Val) ->
-    Cur = atomics:get(Atomics, Slot),
-    if Val > Cur ->
-        case atomics:compare_exchange(Atomics, Slot, Cur, Val) of
-            ok -> ok;
-            _ -> atomic_max(Atomics, Slot, Val)
-        end;
-       true -> ok
+resolve_fn_slot({ts_fn, FRef} = FnObj) ->
+    case ets:lookup(tsbeam_fn_call, FRef) of
+        [{FRef, Kind, CallSpec}] -> {fn, FnObj, Kind, CallSpec};
+        [] -> {v, FnObj}
+    end;
+resolve_fn_slot(Val) ->
+    {v, Val}.
+
+extract_static_slots(Props) ->
+    maps:fold(
+        fun
+            (K, {v, Val}, Acc) -> Acc#{K => resolve_fn_slot(Val)};
+            (K, {desc, #{value := Val}}, Acc) -> Acc#{K => resolve_fn_slot(Val)};
+            (_K, _GetterOrOther, Acc) -> Acc
+        end,
+        #{},
+        Props
+    ).
+
+invalidate_promoted_protos() ->
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined -> ok;
+        Atomics ->
+            case atomics:compare_exchange(Atomics, 3, 0, 1) of
+                ok ->
+                    ets:foldl(
+                        fun
+                            ({{pc, PRef}, true}, _) ->
+                                persistent_term:erase({tsbeam_pt, {pc, PRef}}),
+                                ok;
+                            (_, _) -> ok
+                        end,
+                        ok,
+                        tsbeam_promoted_protos
+                    ),
+                    persistent_term:erase({tsbeam_pt, arr_proto_pc}),
+                    persistent_term:erase({tsbeam_pt, str_proto_pc}),
+                    ok;
+                _ ->
+                    ok
+            end
+    end.
+
+invalidate_promoted_static(Ref) ->
+    case ets:take(tsbeam_promoted_refs, {static, Ref}) of
+        [] -> ok;
+        _ ->
+            persistent_term:erase({tsbeam_pt, {sc, Ref}}),
+            ok
+    end.
+
+invalidate_global_snap() ->
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined -> ok;
+        Atomics ->
+            case atomics:compare_exchange(Atomics, 1, 0, 1) of
+                ok ->
+                    persistent_term:erase({tsbeam_pt, global_snap}),
+                    ok;
+                _ ->
+                    ok
+            end
     end.
 
 promote_fn({ts_fn, Ref}) ->
@@ -383,7 +457,6 @@ promote_fn_entry(Ref, Kind, CallSpec, Atomics) ->
         true ->
             _ = atomics:add_get(Atomics, 8, 1),
             persistent_term:put({tsbeam_pt, {fc, Ref}}, {Kind, CallSpec}),
-            atomic_max(Atomics, 6, Ref),
             ok;
         false ->
             ok
@@ -392,32 +465,25 @@ promote_fn_entry(Ref, Kind, CallSpec, Atomics) ->
 promote_static({Tag, Ref}) when Tag =:= ts_obj; Tag =:= ts_fn ->
     case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
         undefined -> ok;
-        Atomics ->
-            case atomics:get(Atomics, 2) of
-                0 ->
-                    case ets:insert_new(tsbeam_promoted_protos, {{sc, Ref}, true}) of
-                        true ->
-                            case tsbeam_js:get_heap(Ref) of
-                                #{props := Props} ->
-                                    Flat = extract_plain_props(Props),
-                                    ets:insert(tsbeam_promoted_refs, {{static, Ref}, true}),
-                                    persistent_term:put({tsbeam_pt, {sc, Ref}}, Flat),
-                                    atomic_max(Atomics, 5, Ref),
-                                    maps:foreach(
-                                        fun(_K, V) ->
-                                            case V of
-                                                {ts_fn, _} -> promote_fn(V);
-                                                _ -> ok
-                                            end
-                                        end,
-                                        Flat
-                                    ),
-                                    ok;
-                                _ -> ok
-                            end;
-                        false -> ok
+        _Atomics ->
+            case ets:insert_new(tsbeam_promoted_protos, {{sc, Ref}, true}) of
+                true ->
+                    case tsbeam_js:get_heap(Ref) of
+                        #{props := Props} ->
+                            Flat = extract_static_slots(Props),
+                            ets:insert(tsbeam_promoted_refs, {{static, Ref}, true}),
+                            persistent_term:put({tsbeam_pt, {sc, Ref}}, Flat),
+                            maps:foreach(
+                                fun
+                                    (_K, {fn, FnObj, _, _}) -> promote_fn(FnObj);
+                                    (_, _) -> ok
+                                end,
+                                Flat
+                            ),
+                            ok;
+                        _ -> ok
                     end;
-                _ -> ok
+                false -> ok
             end
     end;
 promote_static(_) -> ok.
@@ -438,11 +504,10 @@ promote_proto({Tag, PRef}) when Tag =:= ts_obj; Tag =:= ts_fn ->
                                         VisitedRefs
                                     ),
                                     persistent_term:put({tsbeam_pt, {pc, PRef}}, ChainMap),
-                                    atomic_max(Atomics, 4, PRef),
                                     %% Promote all method functions on this prototype into persistent_term too!
                                     maps:foreach(
                                         fun
-                                            (_K, {v, {ts_fn, _} = Fn}) -> promote_fn(Fn);
+                                            (_K, {fn, FnObj, _, _}) -> promote_fn(FnObj);
                                             (_K, {get, {ts_fn, _} = Fn}) -> promote_fn(Fn);
                                             (_, _) -> ok
                                         end,
@@ -516,10 +581,10 @@ build_proto_chain_snap(Ref, ChainMap, RefAcc) ->
                         true -> Acc;
                         false ->
                             case Desc of
-                                {v, V} -> Acc#{K => {v, V}};
+                                {v, V} -> Acc#{K => resolve_fn_slot(V)};
                                 {desc, #{get := undefined}} -> Acc#{K => {v, undefined}};
                                 {desc, #{get := G}} -> Acc#{K => {get, G}};
-                                {desc, #{value := V}} -> Acc#{K => {v, V}};
+                                {desc, #{value := V}} -> Acc#{K => resolve_fn_slot(V)};
                                 {desc, _} -> Acc#{K => {v, undefined}}
                             end
                     end
@@ -1077,18 +1142,13 @@ global_this() ->
     end.
 
 get_global(NameBin) when is_binary(NameBin) ->
-    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+    case persistent_term:get({tsbeam_pt, global_snap}, undefined) of
         undefined ->
             get_global_slow(NameBin);
-        Atomics ->
-            case atomics:get(Atomics, 1) of
-                0 ->
-                    case maps:find(NameBin, persistent_term:get({tsbeam_pt, global_snap})) of
-                        {ok, Val} -> Val;
-                        error -> get_global_slow(NameBin)
-                    end;
-                _ ->
-                    get_global_slow(NameBin)
+        Snap ->
+            case maps:find(NameBin, Snap) of
+                {ok, Val} -> Val;
+                error -> get_global_slow(NameBin)
             end
     end.
 
@@ -1191,21 +1251,11 @@ make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
     {ts_fn, Ref}.
 
 call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
-    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+    case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
+        {Kind, CallSpec} ->
+            dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
         undefined ->
-            call_from_ets(Ref, ThisVal, ArgsList);
-        Atomics ->
-            case Ref =< atomics:get(Atomics, 6) of
-                true ->
-                    case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
-                        {Kind, CallSpec} ->
-                            dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
-                        undefined ->
-                            call_from_ets(Ref, ThisVal, ArgsList)
-                    end;
-                false ->
-                    call_from_ets(Ref, ThisVal, ArgsList)
-            end
+            call_from_ets(Ref, ThisVal, ArgsList)
     end;
 call({ts_proxy, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
     case ets:lookup(tsbeam_heap, Ref) of
@@ -1336,9 +1386,107 @@ invoke_sync(#{call := {class, CtorFn, _SuperClass}}, ThisVal, ArgsList) ->
             call(CtorFn, ThisVal, ArgsList)
     end.
 
+call_method({ts_obj, Ref} = Obj, Key, Args) when is_binary(Key), is_list(Args) ->
+    case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
+        undefined ->
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, #{props := Props, proto := Proto}}] ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, FnVal}} ->
+                            call(FnVal, Obj, Args);
+                        {ok, _Desc} ->
+                            call(tsbeam_js:get_prop(Obj, Key), Obj, Args);
+                        error ->
+                            call_proto_method(Proto, Key, Obj, Args)
+                    end;
+                _ ->
+                    call(undefined, Obj, Args)
+            end;
+        StaticMap ->
+            case maps:find(Key, StaticMap) of
+                {ok, {fn, _, Kind, CallSpec}} ->
+                    dispatch_fn_call(Kind, CallSpec, Obj, Args);
+                {ok, {v, Val}} ->
+                    call(Val, Obj, Args);
+                error ->
+                    call(tsbeam_js:get_prop(Obj, Key), Obj, Args)
+            end
+    end;
+call_method({ts_fn, Ref} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
+    case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
+        undefined ->
+            call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args);
+        StaticMap ->
+            case maps:find(Key, StaticMap) of
+                {ok, {fn, _, Kind, CallSpec}} ->
+                    dispatch_fn_call(Kind, CallSpec, FnObj, Args);
+                {ok, {v, Val}} ->
+                    call(Val, FnObj, Args);
+                error ->
+                    call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args)
+            end
+    end;
+call_method({ts_buf, Ref} = Buf, Key, Args) when is_binary(Key), is_list(Args) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{props := Props, proto := Proto}}] when map_size(Props) =:= 0 ->
+            call_proto_method(Proto, Key, Buf, Args);
+        _ ->
+            call(tsbeam_js:get_prop(Buf, Key), Buf, Args)
+    end;
+call_method({ts_arr, Ref} = Arr, <<C, _/binary>> = Key, Args) when (C < $0 orelse C > $9), is_list(Args) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined ->
+                    call(tsbeam_js:get_prop(Arr, Key), Arr, Args);
+                ChainMap ->
+                    case maps:find(Key, ChainMap) of
+                        {ok, {fn, _, Kind, CallSpec}} -> dispatch_fn_call(Kind, CallSpec, Arr, Args);
+                        {ok, {v, Val}} -> call(Val, Arr, Args);
+                        {ok, {get, Getter}} -> call(call(Getter, Arr, []), Arr, Args);
+                        error -> call(undefined, Arr, Args)
+                    end
+            end;
+        _ ->
+            call(tsbeam_js:get_prop(Arr, Key), Arr, Args)
+    end;
+call_method(Str, Key, Args) when is_binary(Str), is_binary(Key), is_list(Args) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined ->
+            call(tsbeam_js:get_prop(Str, Key), Str, Args);
+        ChainMap ->
+            case maps:find(Key, ChainMap) of
+                {ok, {fn, _, Kind, CallSpec}} -> dispatch_fn_call(Kind, CallSpec, Str, Args);
+                {ok, {v, Val}} -> call(Val, Str, Args);
+                {ok, {get, Getter}} -> call(call(Getter, Str, []), Str, Args);
+                error -> call(undefined, Str, Args)
+            end
+    end;
+call_method({ts_promise, Ref} = P, Key, Args) when is_binary(Key), is_list(Args) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{props := Props, proto := Proto}}] when map_size(Props) =:= 0 ->
+            call_proto_method(Proto, Key, P, Args);
+        _ ->
+            call(tsbeam_js:get_prop(P, Key), P, Args)
+    end;
 call_method(ObjVal, KeyVal, ArgsList) ->
     FnVal = tsbeam_js:get_prop(ObjVal, KeyVal),
     call(FnVal, ObjVal, ArgsList).
+
+call_proto_method({PTag, PRef}, Key, Recv, Args) when PTag =:= ts_obj; PTag =:= ts_fn ->
+    case persistent_term:get({tsbeam_pt, {pc, PRef}}, undefined) of
+        undefined ->
+            call(tsbeam_js:get_prop(Recv, Key), Recv, Args);
+        ChainMap ->
+            case maps:find(Key, ChainMap) of
+                {ok, {fn, _, Kind, CallSpec}} -> dispatch_fn_call(Kind, CallSpec, Recv, Args);
+                {ok, {v, Val}} -> call(Val, Recv, Args);
+                {ok, {get, Getter}} -> call(call(Getter, Recv, []), Recv, Args);
+                error -> call(undefined, Recv, Args)
+            end
+    end;
+call_proto_method(_Proto, Key, Recv, Args) ->
+    call(tsbeam_js:get_prop(Recv, Key), Recv, Args).
 
 is_constructor({ts_proxy, Ref}) ->
     case ets:lookup(tsbeam_heap, Ref) of
