@@ -1,0 +1,304 @@
+//! Erlang/OTP (`erl` / `erlc`) discovery, incremental compilation, and execution helpers.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::SystemTime;
+
+use anyhow::{Context, Result, bail};
+
+/// Locate an Erlang/OTP tool (`erl` or `erlc`).
+pub fn find_otp_tool(name: &str) -> Result<PathBuf> {
+    let env_key = format!("TSBEAM_{}", name.to_uppercase());
+    if let Ok(val) = std::env::var(&env_key) {
+        let p = PathBuf::from(val);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+
+    // Check PATH first
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+
+    // Common fallback locations (including ~/.local/bin)
+    if let Ok(home) = std::env::var("HOME") {
+        let local_bin = PathBuf::from(home).join(".local/bin").join(name);
+        if local_bin.is_file() {
+            return Ok(local_bin);
+        }
+    }
+
+    for dir in ["/usr/local/bin", "/usr/bin"] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    bail!("could not find `{name}` in PATH or ~/.local/bin; set {env_key} or install Erlang/OTP 29")
+}
+
+/// Locate the `runtime/erl` directory containing `core/` and `node/` Erlang runtime sources.
+pub fn find_runtime_dir() -> Result<PathBuf> {
+    if let Ok(dir) = std::env::var("TSBEAM_RUNTIME_DIR") {
+        let p = PathBuf::from(dir);
+        if p.join("core").is_dir() {
+            return Ok(p);
+        }
+    }
+
+    // Walk up from current executable path (works for target/debug/tsbeam, installed bins, etc.)
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        while let Some(dir) = cur {
+            let candidate = dir.join("runtime/erl");
+            if candidate.join("core").is_dir() {
+                return Ok(candidate);
+            }
+            cur = dir.parent();
+        }
+    }
+
+    // Compile-time workspace fallback
+    let manifest_rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/erl");
+    if manifest_rt.join("core").is_dir() {
+        return Ok(manifest_rt.canonicalize().unwrap_or(manifest_rt));
+    }
+
+    // CWD fallback
+    let cwd_rt = PathBuf::from("runtime/erl");
+    if cwd_rt.join("core").is_dir() {
+        return Ok(cwd_rt.canonicalize().unwrap_or(cwd_rt));
+    }
+
+    bail!("could not locate `runtime/erl` directory; set TSBEAM_RUNTIME_DIR")
+}
+
+/// Collect all non-test `.erl` source files in a directory (non-recursive).
+pub fn collect_erl_sources(dir: &Path, include_tests: bool) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    if !dir.is_dir() {
+        return Ok(files);
+    }
+    for entry in std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory {}", dir.display()))?
+    {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("erl") {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if !include_tests && stem.ends_with("_tests") {
+                continue;
+            }
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Return the newest modification time of any `.hrl` file in the given include directories.
+fn newest_header_mtime(include_dirs: &[PathBuf]) -> Option<SystemTime> {
+    let mut newest: Option<SystemTime> = None;
+    for dir in include_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("hrl") {
+                if let Ok(meta) = path.metadata() {
+                    if let Ok(mtime) = meta.modified() {
+                        newest = Some(match newest {
+                            Some(cur) if cur >= mtime => cur,
+                            _ => mtime,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    newest
+}
+
+/// Extract `-module(Name).` from an `.erl` file, falling back to its filename stem.
+pub fn extract_erl_module_name(erl_path: &Path) -> String {
+    if let Ok(src) = std::fs::read_to_string(erl_path) {
+        for line in src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("-module(") {
+                if let Some(end) = rest.find(')') {
+                    let atom = rest[..end].trim().trim_matches('\'');
+                    if !atom.is_empty() {
+                        return atom.to_string();
+                    }
+                }
+            }
+        }
+    }
+    erl_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("extern")
+        .to_string()
+}
+
+/// Incrementally compile `.erl` files into `out_dir` using `erlc`.
+///
+/// Only files whose target `.beam` is missing or older than the `.erl` file (or `.hrl` headers)
+/// are recompiled. Returns the `.beam` paths for all inputs.
+pub fn compile_erl_files(
+    erl_files: &[PathBuf],
+    out_dir: &Path,
+    include_dirs: &[PathBuf],
+) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("failed to create output dir {}", out_dir.display()))?;
+
+    if erl_files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let hdr_mtime = newest_header_mtime(include_dirs);
+    let mut stale = Vec::new();
+    let mut outputs = Vec::with_capacity(erl_files.len());
+
+    for erl_file in erl_files {
+        let mod_name = extract_erl_module_name(erl_file);
+        let beam_path = out_dir.join(format!("{mod_name}.beam"));
+
+        let needs_compile = match (
+            std::fs::metadata(erl_file).and_then(|m| m.modified()),
+            std::fs::metadata(&beam_path).and_then(|m| m.modified()),
+        ) {
+            (Ok(src_t), Ok(beam_t)) => {
+                src_t > beam_t || hdr_mtime.is_some_and(|ht| ht > beam_t)
+            }
+            _ => true,
+        };
+
+        if needs_compile {
+            stale.push(erl_file.clone());
+        }
+        outputs.push(beam_path);
+    }
+
+    if !stale.is_empty() {
+        let erlc = find_otp_tool("erlc")?;
+        let mut cmd = Command::new(&erlc);
+        cmd.arg("-o").arg(out_dir);
+        for inc in include_dirs {
+            cmd.arg("-I").arg(inc);
+        }
+        for file in &stale {
+            cmd.arg(file);
+        }
+        let output = cmd
+            .output()
+            .with_context(|| format!("failed to invoke {}", erlc.display()))?;
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "erlc failed (status {}) compiling {} file(s):\n{}{}",
+                output.status,
+                stale.len(),
+                stdout,
+                stderr
+            );
+        }
+    }
+
+    Ok(outputs)
+}
+
+/// Compile the `tsbeam` Erlang runtime (`runtime/erl/core` and `runtime/erl/node`) into `out_rt_dir`.
+pub fn compile_runtime(out_rt_dir: &Path) -> Result<Vec<PathBuf>> {
+    let rt_dir = find_runtime_dir()?;
+    let core_dir = rt_dir.join("core");
+    let node_dir = rt_dir.join("node");
+
+    let mut sources = collect_erl_sources(&core_dir, false)?;
+    sources.extend(collect_erl_sources(&node_dir, false)?);
+
+    let include_dirs = vec![rt_dir.clone(), core_dir, node_dir];
+    compile_erl_files(&sources, out_rt_dir, &include_dirs)
+}
+
+/// Escape an Erlang atom for single-quoted literal syntax `'...'`.
+pub fn escape_erlang_atom(atom: &str) -> String {
+    let mut out = String::with_capacity(atom.len() + 2);
+    out.push('\'');
+    for ch in atom.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Execute a compiled `tsbeam` entrypoint module on Erlang/OTP 29 `erl`.
+///
+/// Inherits stdin/stdout/stderr and returns the exact process exit code.
+pub fn run_beam_entry(
+    entry_module: &str,
+    code_dirs: &[PathBuf],
+    script_args: &[String],
+) -> Result<i32> {
+    let erl = find_otp_tool("erl")?;
+    let mut cmd = Command::new(&erl);
+    cmd.arg("-noshell");
+    for dir in code_dirs {
+        cmd.arg("-pa").arg(dir);
+    }
+
+    let atom = escape_erlang_atom(entry_module);
+    cmd.arg("-eval").arg(format!("tsbeam_rt:run_entry({atom})"));
+
+    if !script_args.is_empty() {
+        cmd.arg("-extra");
+        for arg in script_args {
+            cmd.arg(arg);
+        }
+    }
+
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    let status = cmd
+        .status()
+        .with_context(|| format!("failed to run {}", erl.display()))?;
+
+    Ok(status.code().unwrap_or(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_find_erl_and_erlc() {
+        assert!(find_otp_tool("erl").is_ok());
+        assert!(find_otp_tool("erlc").is_ok());
+    }
+
+    #[test]
+    fn test_escape_erlang_atom() {
+        assert_eq!(escape_erlang_atom("lists"), "'lists'");
+        assert_eq!(
+            escape_erlang_atom("tsbeam$mod$a_b_12345678"),
+            "'tsbeam$mod$a_b_12345678'"
+        );
+        assert_eq!(escape_erlang_atom("a'b\\c"), "'a\\'b\\\\c'");
+    }
+}
