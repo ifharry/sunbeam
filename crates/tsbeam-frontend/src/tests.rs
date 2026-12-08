@@ -1004,6 +1004,185 @@ fn test_dts_file_compiles_cleanly() {
 }
 
 // ============================================================================
+// 7. CJS require_map, optional requires, require.resolve, JSON literals,
+//    fn.length formal arity, dual exports, and real npm Express compilation
+// ============================================================================
+
+#[test]
+fn test_cjs_optional_require_require_resolve_and_first_class_require() {
+    let tmp = TempDir::new("cjs_optional");
+    tmp.write("helper.js", "module.exports = { ok: true };");
+    let entry = tmp.write(
+        "index.cjs",
+        r#"
+        const helper = require("./helper");
+        const resolved = require.resolve("./helper");
+        let opt = null;
+        try {
+            opt = require("nonexistent-optional-native-dep");
+        } catch (e) {
+            opt = e;
+        }
+        const tReq = typeof require;
+        const tMod = typeof module;
+        const tExp = typeof exports;
+        const tFile = typeof __filename;
+        const tDir = typeof __dirname;
+        const isMain = require.main === module;
+        const cache = require.cache;
+        module.exports = { helper, resolved, opt, tReq, tMod, tExp, tFile, tDir, isMain, cache };
+        "#,
+    );
+
+    let project = compile_project(&entry, &FrontendOptions::default()).expect("compile CJS");
+    assert_eq!(project.modules.len(), 2);
+    let idx = project
+        .modules
+        .iter()
+        .find(|m| m.module_atom == project.entry_module)
+        .expect("entry module");
+    assert_eq!(idx.format, ModuleFormat::Cjs);
+    // `./helper` is in require_map; unresolved optional dep is omitted (runtime throws MODULE_NOT_FOUND)
+    assert!(idx.require_map.iter().any(|(s, _)| s == "./helper"));
+    assert!(!idx
+        .require_map
+        .iter()
+        .any(|(s, _)| s == "nonexistent-optional-native-dep"));
+
+    let init = &idx.functions[idx.init_fn.0 as usize];
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::RequireResolve(_))));
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::RequireFunction)));
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::CjsFilename)));
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::CjsDirname)));
+    // typeof require/module/exports/__filename/__dirname must NOT be TypeofGlobal in CJS!
+    assert!(!contains_expr(&init.body, &|k| matches!(k, IrExprKind::TypeofGlobal(_))));
+}
+
+#[test]
+fn test_strict_mjs_esm_has_no_cjs_globals_and_supports_import_meta() {
+    let src = r#"
+        export const tReq = typeof require;
+        export const tMod = typeof module;
+        export const url = import.meta.url;
+        export const file = import.meta.filename;
+        export const dir = import.meta.dirname;
+    "#;
+    let module = compile_source(src, "strict.mjs").expect("compile mjs");
+    assert_eq!(module.format, ModuleFormat::Esm);
+    let init = &module.functions[module.init_fn.0 as usize];
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::TypeofGlobal(n) if n == "require")));
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::TypeofGlobal(n) if n == "module")));
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::ImportMetaUrl)));
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::CjsFilename)));
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::CjsDirname)));
+}
+
+#[test]
+fn test_json_module_lowers_to_json_literal() {
+    let raw = r#"{"application/json":{"extensions":["json"],"compressible":true}}"#;
+    let module = compile_source(raw, "db.json").expect("compile json");
+    assert_eq!(validate_module(&module), Ok(()));
+    let init = &module.functions[module.init_fn.0 as usize];
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::JsonLiteral(s) if s == raw)));
+}
+
+#[test]
+fn test_formal_arity_fn_length_es_spec() {
+    let src = r#"
+        export function zero() {}
+        export function middleware3(req: any, res: any, next: any) { return [req, res, next]; }
+        export function errorMiddleware4(err: any, req: any, res: any, next: any) { return [err, req, res, next]; }
+        export function withDefault(a: number, b: number = 1, c?: number) { return a + b + (c ?? 0); }
+        export function withRest(a: number, b: number, ...rest: number[]) { return a + b + rest.length; }
+        export function withDestructure({ a }: any, [b]: any, c = 3) { return a + b + c; }
+        export function withThisParam(this: any, x: number, y?: string) { return [this, x, y]; }
+    "#;
+    let module = compile_source(src, "arity.ts").expect("compile arity");
+    assert_eq!(find_fn(&module, "zero").arity, 0);
+    assert_eq!(find_fn(&module, "middleware3").arity, 3);
+    assert_eq!(find_fn(&module, "errorMiddleware4").arity, 4);
+    assert_eq!(find_fn(&module, "withDefault").arity, 1);
+    assert_eq!(find_fn(&module, "withRest").arity, 2);
+    assert_eq!(find_fn(&module, "withDestructure").arity, 2);
+    assert_eq!(find_fn(&module, "withThisParam").arity, 2);
+}
+
+#[test]
+fn test_dual_esm_cjs_exports_and_scoped_package_resolution() {
+    let tmp = TempDir::new("dual_exports");
+    tmp.write(
+        "node_modules/@acme/dual/package.json",
+        r#"{
+            "name": "@acme/dual",
+            "exports": {
+                ".": {
+                    "import": "./esm.mjs",
+                    "require": "./cjs.cjs"
+                }
+            }
+        }"#,
+    );
+    tmp.write("node_modules/@acme/dual/esm.mjs", "export const kind = 'esm';");
+    tmp.write("node_modules/@acme/dual/cjs.cjs", "module.exports = { kind: 'cjs' };");
+    tmp.write("cjs_user.cjs", "module.exports = require('@acme/dual');");
+    let entry = tmp.write(
+        "entry.mjs",
+        r#"
+        import { kind } from "@acme/dual";
+        import cjsUser from "./cjs_user.cjs";
+        export const both = [kind, cjsUser];
+        "#,
+    );
+
+    let project = compile_project(&entry, &FrontendOptions::default()).expect("compile dual");
+    assert_eq!(project.modules.len(), 4, "entry.mjs + esm.mjs + cjs_user.cjs + cjs.cjs");
+    assert!(project.modules.iter().any(|m| m.source_path.ends_with("esm.mjs")));
+    assert!(project.modules.iter().any(|m| m.source_path.ends_with("cjs.cjs")));
+}
+
+#[test]
+fn test_real_express_api_project_compiles_cleanly_if_installed() {
+    let express_entry =
+        PathBuf::from("/home/harry/development/tsbeam/examples/express-api/src/index.ts");
+    let express_nm =
+        PathBuf::from("/home/harry/development/tsbeam/examples/express-api/node_modules/express");
+    if !express_entry.is_file() || !express_nm.is_dir() {
+        return;
+    }
+
+    let project = compile_project(&express_entry, &FrontendOptions::default())
+        .expect("compile real express-api");
+    assert!(
+        project.modules.len() >= 100,
+        "expected >=100 modules in real express graph, got {}",
+        project.modules.len()
+    );
+    for m in &project.modules {
+        assert_eq!(validate_module(m), Ok(()));
+    }
+
+    // Verify `mime-db/db.json` lowered via JsonLiteral
+    let mime_db = project
+        .modules
+        .iter()
+        .find(|m| m.source_path.ends_with("mime-db/db.json"))
+        .expect("mime-db/db.json in express graph");
+    let mime_init = &mime_db.functions[mime_db.init_fn.0 as usize];
+    assert!(contains_expr(&mime_init.body, &|k| matches!(k, IrExprKind::JsonLiteral(_))));
+
+    // Verify 4-argument Express error middleware in src/index.ts has arity == 4
+    let entry_mod = project
+        .modules
+        .iter()
+        .find(|m| m.module_atom == project.entry_module)
+        .expect("entry module");
+    assert!(
+        entry_mod.functions.iter().any(|f| f.arity == 4),
+        "expected 4-arg error middleware function with arity == 4"
+    );
+}
+
+// ============================================================================
 // 5. Classes: fields, #private, getters/setters, static blocks, super, decorators
 // ============================================================================
 
@@ -1274,6 +1453,12 @@ fn test_commonjs_require_module_exports_and_live_esm_exports() {
     let init = &cjs_mod.functions[cjs_mod.init_fn.0 as usize];
     assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::ModuleObject)));
     assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::ExportsObject)));
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::CjsFilename)));
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::CjsDirname)));
+    assert!(cjs_mod.require_map.iter().any(|(spec, src)| spec == "node:fs"
+        && matches!(src, ImportSource::NodeBuiltin { specifier } if specifier == "fs")));
+    assert!(cjs_mod.require_map.iter().any(|(spec, src)| spec == "otp:lists"
+        && matches!(src, ImportSource::OtpModule { module_atom } if module_atom == "lists")));
 
     // Live ESM export mutation syncing: `export let count = 0; export function inc() { count++; }`
     let esm_src = r#"

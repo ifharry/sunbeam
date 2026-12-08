@@ -17,8 +17,7 @@ use oxc_ast::ast::{Program, Statement};
 use thiserror::Error;
 use tsbeam_ir::{
     ErlExternFile, FuncId, FunctionKind, ImportSource, IrExpr, IrExprKind, IrFunction, IrModule,
-    IrObjProp, IrProject, IrStmt, IrStmtKind, ModuleFormat, SpanInfo, module_atom_name,
-    validate_module,
+    IrProject, IrStmt, IrStmtKind, ModuleFormat, SpanInfo, module_atom_name, validate_module,
 };
 
 pub use lower::{LoweredModule, ModuleLowerer};
@@ -323,17 +322,19 @@ fn detect_module_format(path: &Path, program: &Program<'_>) -> ModuleFormat {
     }
 }
 
-/// Lower a `.json` file into a valid `IrModule` exporting its parsed JSON value as default
-/// (and as `module.exports` for CJS `require("./data.json")`).
+/// Lower a `.json` file into a valid `IrModule` using `IrExprKind::JsonLiteral`, which
+/// compiles to a single BEAM UTF-8 binary literal + `tsbeam_js:json_parse/1` (handles huge
+/// JSON files such as `mime-db/db.json` with zero IR/stack bloat).
 fn lower_json_module(
     source: &str,
-    rel_path: &str,
+    source_path: &str,
     module_atom: &str,
 ) -> Result<IrModule, FrontendError> {
-    let val: serde_json::Value = serde_json::from_str(source)
-        .map_err(|e| FrontendError::Parse(format!("{rel_path}: invalid JSON: {e}")))?;
+    // Validate JSON syntax at compile time.
+    let _: serde_json::Value = serde_json::from_str(source)
+        .map_err(|e| FrontendError::Parse(format!("{source_path}: invalid JSON: {e}")))?;
     let span = SpanInfo::new(1, 1);
-    let ir_val = json_to_ir_expr(&val, span);
+    let ir_val = IrExpr::new(IrExprKind::JsonLiteral(source.to_string()), span);
     let body = vec![IrStmt::new(
         IrStmtKind::Expr(IrExpr::new(
             IrExprKind::Assign {
@@ -364,10 +365,11 @@ fn lower_json_module(
     };
     let ir = IrModule {
         module_atom: module_atom.to_string(),
-        source_path: rel_path.to_string(),
+        source_path: source_path.to_string(),
         format: ModuleFormat::Cjs,
         is_strict: true,
         imports: Vec::new(),
+        require_map: Vec::new(),
         init_fn: FuncId(0),
         functions: vec![init_fn],
     };
@@ -376,38 +378,4 @@ fn lower_json_module(
         source: e,
     })?;
     Ok(ir)
-}
-
-fn json_to_ir_expr(val: &serde_json::Value, span: SpanInfo) -> IrExpr {
-    match val {
-        serde_json::Value::Null => IrExpr::new(IrExprKind::Null, span),
-        serde_json::Value::Bool(b) => IrExpr::new(IrExprKind::Bool(*b), span),
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                IrExpr::new(IrExprKind::Int(i), span)
-            } else {
-                IrExpr::new(IrExprKind::Float(n.as_f64().unwrap_or(0.0)), span)
-            }
-        }
-        serde_json::Value::String(s) => IrExpr::new(IrExprKind::String(s.clone()), span),
-        serde_json::Value::Array(arr) => IrExpr::new(
-            IrExprKind::Array(
-                arr.iter()
-                    .map(|v| tsbeam_ir::IrArrayElem::Expr(json_to_ir_expr(v, span)))
-                    .collect(),
-            ),
-            span,
-        ),
-        serde_json::Value::Object(map) => IrExpr::new(
-            IrExprKind::Object(
-                map.iter()
-                    .map(|(k, v)| IrObjProp::KeyValue {
-                        key: IrExpr::new(IrExprKind::String(k.clone()), span),
-                        value: json_to_ir_expr(v, span),
-                    })
-                    .collect(),
-            ),
-            span,
-        ),
-    }
 }

@@ -640,12 +640,16 @@ fn promote_expr(expr: &mut IrExpr, cells: &HashSet<LocalId>) {
         | IrExprKind::String(_)
         | IrExprKind::BigInt(_)
         | IrExprKind::RegExp { .. }
+        | IrExprKind::JsonLiteral(_)
         | IrExprKind::This
         | IrExprKind::NewTarget
         | IrExprKind::Arguments
         | IrExprKind::ImportMetaUrl
         | IrExprKind::ModuleObject
         | IrExprKind::ExportsObject
+        | IrExprKind::RequireFunction
+        | IrExprKind::CjsFilename
+        | IrExprKind::CjsDirname
         | IrExprKind::Local(_)
         | IrExprKind::CellLocal(_)
         | IrExprKind::Capture(_)
@@ -657,6 +661,7 @@ fn promote_expr(expr: &mut IrExpr, cells: &HashSet<LocalId>) {
 
         IrExprKind::DynamicImport(e)
         | IrExprKind::Require(e)
+        | IrExprKind::RequireResolve(e)
         | IrExprKind::Await(e)
         | IrExprKind::Unary { operand: e, .. }
         | IrExprKind::ArrayRest { iterable: e, .. } => promote_expr(e, cells),

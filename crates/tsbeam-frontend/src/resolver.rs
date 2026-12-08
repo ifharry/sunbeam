@@ -213,7 +213,8 @@ pub struct ResolvedImport {
 pub struct ModuleResolver {
     project_root: PathBuf,
     tsconfig: Option<TsConfig>,
-    oxc: Resolver,
+    oxc_esm: Resolver,
+    oxc_cjs: Resolver,
 }
 
 impl ModuleResolver {
@@ -229,7 +230,7 @@ impl ModuleResolver {
             None => TsconfigDiscovery::Auto,
         };
 
-        let options = ResolveOptions {
+        let esm_options = ResolveOptions {
             tsconfig: Some(ts_discovery),
             extensions: vec![
                 ".ts".into(),
@@ -267,10 +268,23 @@ impl ModuleResolver {
             ..ResolveOptions::default()
         };
 
+        let mut cjs_options = esm_options.clone();
+        cjs_options.condition_names = vec![
+            "tsbeam".into(),
+            "node".into(),
+            "require".into(),
+            "default".into(),
+        ];
+        cjs_options.main_fields = vec!["main".into(), "module".into()];
+
+        let oxc_esm = Resolver::new(esm_options);
+        let oxc_cjs = oxc_esm.clone_with_options(cjs_options);
+
         Self {
             project_root,
             tsconfig,
-            oxc: Resolver::new(options),
+            oxc_esm,
+            oxc_cjs,
         }
     }
 
@@ -282,7 +296,8 @@ impl ModuleResolver {
         self.tsconfig.as_ref()
     }
 
-    /// Compute the deterministic `module_atom` and project-relative path for a TS/JS file.
+    /// Compute the deterministic `module_atom` (hashed from project-relative path) and canonical
+    /// absolute path string (used for `__filename`, `__dirname`, `import.meta.url`, `require.resolve`).
     pub fn module_identity(&self, file_path: &Path) -> (String, String) {
         let canonical = std::fs::canonicalize(file_path).unwrap_or_else(|_| file_path.to_path_buf());
         let rel = canonical
@@ -290,14 +305,34 @@ impl ModuleResolver {
             .unwrap_or(&canonical);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let atom = module_atom_name(&rel_str);
-        (atom, rel_str)
+        let canon_str = canonical.to_string_lossy().replace('\\', "/");
+        (atom, canon_str)
     }
 
-    /// Resolve an import/export/require specifier originating from `importer_file`.
+    /// Resolve an ESM `import` / `export ... from` specifier originating from `importer_file`.
     pub fn resolve(
         &self,
         importer_file: &Path,
         specifier: &str,
+    ) -> Result<ResolvedImport, FrontendError> {
+        self.resolve_with_mode(importer_file, specifier, false)
+    }
+
+    /// Resolve a CommonJS `require(...)` / `require.resolve(...)` specifier originating from
+    /// `importer_file` (prioritizing `"require"` export conditions and `"main"` package field).
+    pub fn resolve_cjs(
+        &self,
+        importer_file: &Path,
+        specifier: &str,
+    ) -> Result<ResolvedImport, FrontendError> {
+        self.resolve_with_mode(importer_file, specifier, true)
+    }
+
+    fn resolve_with_mode(
+        &self,
+        importer_file: &Path,
+        specifier: &str,
+        is_cjs: bool,
     ) -> Result<ResolvedImport, FrontendError> {
         // 1. OTP library bindings: "otp:<module>"
         if let Some(otp_mod) = specifier.strip_prefix("otp:") {
@@ -373,7 +408,14 @@ impl ModuleResolver {
         }
 
         // 5. Relative / package / tsconfig-aliased TS/JS/JSON module via oxc_resolver
-        if let Ok(res) = self.oxc.resolve(importer_dir, specifier) {
+        let oxc_resolver = if is_cjs { &self.oxc_cjs } else { &self.oxc_esm };
+        let res = oxc_resolver
+            .resolve(importer_dir, specifier)
+            .or_else(|_| {
+                let fallback = if is_cjs { &self.oxc_esm } else { &self.oxc_cjs };
+                fallback.resolve(importer_dir, specifier)
+            });
+        if let Ok(res) = res {
             let full_path = res.full_path();
             let canonical = std::fs::canonicalize(&full_path).unwrap_or(full_path);
             let (module_atom, resolved_path) = self.module_identity(&canonical);

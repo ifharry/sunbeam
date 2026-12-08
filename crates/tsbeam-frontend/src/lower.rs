@@ -55,6 +55,8 @@ pub struct ModuleLowerer<'a> {
 
     imports: Vec<IrImport>,
     import_seen: HashSet<(ImportSource, bool)>,
+    require_map: Vec<(String, ImportSource)>,
+    require_map_seen: HashSet<String>,
     discovered_files: Vec<PathBuf>,
 
     /// Map from module specifier string -> local holding the evaluated import namespace object.
@@ -88,6 +90,8 @@ impl<'a> ModuleLowerer<'a> {
             class_counter: 0,
             imports: Vec::new(),
             import_seen: HashSet::new(),
+            require_map: Vec::new(),
+            require_map_seen: HashSet::new(),
             discovered_files: Vec::new(),
             imported_mod_locals: HashMap::new(),
             module_export_map: HashMap::new(),
@@ -166,6 +170,7 @@ impl<'a> ModuleLowerer<'a> {
             format: self.format,
             is_strict,
             imports: self.imports,
+            require_map: self.require_map,
             init_fn: init_id,
             functions,
         };
@@ -205,6 +210,24 @@ impl<'a> ModuleLowerer<'a> {
         if let Some(p) = &resolved.file_path {
             self.discovered_files.push(p.clone());
         }
+    }
+
+    fn record_require_map(&mut self, specifier: String, source: ImportSource) {
+        if self.require_map_seen.insert(specifier.clone()) {
+            self.require_map.push((specifier, source));
+        }
+    }
+
+    fn has_cjs_bindings(&self) -> bool {
+        if self.format == ModuleFormat::Cjs {
+            return true;
+        }
+        // Strict `.mjs` follows exact Node.js ESM rules (no CJS globals);
+        // `.ts`/`.tsx` may still mix ESM syntax with CJS globals (`__dirname`, `require`, etc.).
+        !matches!(
+            self.file_path.extension().and_then(|e| e.to_str()),
+            Some("mjs")
+        )
     }
 
     fn resolve_and_record(
@@ -2869,10 +2892,20 @@ impl<'a> ModuleLowerer<'a> {
             Expression::Super(_) => Ok(self.load_current_super(span)),
             Expression::NewTarget(_) => Ok(IrExpr::new(IrExprKind::NewTarget, span)),
             Expression::ImportMeta(_) => Ok(IrExpr::new(
-                IrExprKind::Object(vec![IrObjProp::KeyValue {
-                    key: IrExpr::new(IrExprKind::String("url".into()), span),
-                    value: IrExpr::new(IrExprKind::ImportMetaUrl, span),
-                }]),
+                IrExprKind::Object(vec![
+                    IrObjProp::KeyValue {
+                        key: IrExpr::new(IrExprKind::String("url".into()), span),
+                        value: IrExpr::new(IrExprKind::ImportMetaUrl, span),
+                    },
+                    IrObjProp::KeyValue {
+                        key: IrExpr::new(IrExprKind::String("filename".into()), span),
+                        value: IrExpr::new(IrExprKind::CjsFilename, span),
+                    },
+                    IrObjProp::KeyValue {
+                        key: IrExpr::new(IrExprKind::String("dirname".into()), span),
+                        value: IrExpr::new(IrExprKind::CjsDirname, span),
+                    },
+                ]),
                 span,
             )),
             Expression::ArrayExpression(arr) => {
@@ -2934,11 +2967,14 @@ impl<'a> ModuleLowerer<'a> {
                 Ok(IrExpr::new(IrExprKind::Object(props), span))
             }
             Expression::StaticMemberExpression(sm) => {
-                // `import.meta.url` -> IrExprKind::ImportMetaUrl
-                if matches!(unwrap_parens(&sm.object), Expression::ImportMeta(_))
-                    && sm.property.name.as_str() == "url"
-                {
-                    return Ok(IrExpr::new(IrExprKind::ImportMetaUrl, span));
+                // `import.meta.url` / `.filename` / `.dirname`
+                if matches!(unwrap_parens(&sm.object), Expression::ImportMeta(_)) {
+                    match sm.property.name.as_str() {
+                        "url" => return Ok(IrExpr::new(IrExprKind::ImportMetaUrl, span)),
+                        "filename" => return Ok(IrExpr::new(IrExprKind::CjsFilename, span)),
+                        "dirname" => return Ok(IrExpr::new(IrExprKind::CjsDirname, span)),
+                        _ => {}
+                    }
                 }
                 if matches!(unwrap_parens(&sm.object), Expression::Super(_)) {
                     let super_class = self.load_current_super(span);
@@ -3219,17 +3255,18 @@ impl<'a> ModuleLowerer<'a> {
                 "undefined" => IrExpr::new(IrExprKind::Undefined, span),
                 "NaN" => IrExpr::new(IrExprKind::Float(f64::NAN), span),
                 "Infinity" => IrExpr::new(IrExprKind::Float(f64::INFINITY), span),
-                "module" => IrExpr::new(IrExprKind::ModuleObject, span),
-                "exports" => IrExpr::new(IrExprKind::ExportsObject, span),
-                "__filename" if self.format == ModuleFormat::Cjs => {
-                    IrExpr::new(IrExprKind::String(self.source_path.clone()), span)
+                "module" if self.has_cjs_bindings() => IrExpr::new(IrExprKind::ModuleObject, span),
+                "exports" if self.has_cjs_bindings() => {
+                    IrExpr::new(IrExprKind::ExportsObject, span)
                 }
-                "__dirname" if self.format == ModuleFormat::Cjs => {
-                    let dir = Path::new(&self.source_path)
-                        .parent()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| ".".to_string());
-                    IrExpr::new(IrExprKind::String(dir), span)
+                "require" if self.has_cjs_bindings() => {
+                    IrExpr::new(IrExprKind::RequireFunction, span)
+                }
+                "__filename" if self.has_cjs_bindings() => {
+                    IrExpr::new(IrExprKind::CjsFilename, span)
+                }
+                "__dirname" if self.has_cjs_bindings() => {
+                    IrExpr::new(IrExprKind::CjsDirname, span)
                 }
                 _ => IrExpr::new(IrExprKind::Global(g), span),
             },
@@ -3256,6 +3293,7 @@ impl<'a> ModuleLowerer<'a> {
         // 2. CommonJS `require(...)` when `require` is not locally shadowed.
         if let Expression::Identifier(id) = callee
             && id.name.as_str() == "require"
+            && self.has_cjs_bindings()
             && matches!(
                 resolve_name(&mut self.func_stack, "require"),
                 BindingResolution::Global(_)
@@ -3265,12 +3303,57 @@ impl<'a> ModuleLowerer<'a> {
             if let Some(arg_expr) = call.arguments[0].as_expression() {
                 if let Expression::StringLiteral(s) = unwrap_parens(arg_expr) {
                     let spec = js_str!(s.value);
-                    if let Ok(source) = self.resolve_and_record(&spec, false) {
-                        return Ok(IrExpr::new(IrExprKind::Import(source), span));
+                    // Resolve statically if possible; if unresolved (e.g. optional dep inside
+                    // try/catch like `bufferutil`), omit from `require_map` so runtime
+                    // `cjs_require` throws an Error with `code = "MODULE_NOT_FOUND"`.
+                    if let Ok(resolved) = self.resolver.resolve_cjs(self.file_path, &spec) {
+                        self.record_import(&resolved, false);
+                        self.record_require_map(spec.clone(), resolved.source);
                     }
+                    return Ok(IrExpr::new(
+                        IrExprKind::Require(Box::new(IrExpr::new(
+                            IrExprKind::String(spec),
+                            span,
+                        ))),
+                        span,
+                    ));
                 }
                 let dyn_arg = self.lower_expr(arg_expr)?;
                 return Ok(IrExpr::new(IrExprKind::Require(Box::new(dyn_arg)), span));
+            }
+        }
+
+        // 2b. CommonJS `require.resolve(...)` when `require` is not locally shadowed.
+        if let Expression::StaticMemberExpression(sm) = callee
+            && sm.property.name.as_str() == "resolve"
+            && self.has_cjs_bindings()
+            && let Expression::Identifier(id) = unwrap_parens(&sm.object)
+            && id.name.as_str() == "require"
+            && matches!(
+                resolve_name(&mut self.func_stack, "require"),
+                BindingResolution::Global(_)
+            )
+            && !call.arguments.is_empty()
+        {
+            if let Some(arg_expr) = call.arguments[0].as_expression() {
+                if let Expression::StringLiteral(s) = unwrap_parens(arg_expr) {
+                    let spec = js_str!(s.value);
+                    if let Ok(resolved) = self.resolver.resolve_cjs(self.file_path, &spec) {
+                        self.record_require_map(spec.clone(), resolved.source);
+                    }
+                    return Ok(IrExpr::new(
+                        IrExprKind::RequireResolve(Box::new(IrExpr::new(
+                            IrExprKind::String(spec),
+                            span,
+                        ))),
+                        span,
+                    ));
+                }
+                let dyn_arg = self.lower_expr(arg_expr)?;
+                return Ok(IrExpr::new(
+                    IrExprKind::RequireResolve(Box::new(dyn_arg)),
+                    span,
+                ));
             }
         }
 
@@ -3786,10 +3869,14 @@ impl<'a> ModuleLowerer<'a> {
             UnaryOperator::Typeof => {
                 if let Expression::Identifier(id) = unwrap_parens(&u.argument) {
                     let name = id.name.as_str();
+                    let is_cjs_special = self.has_cjs_bindings()
+                        && matches!(
+                            name,
+                            "module" | "exports" | "require" | "__filename" | "__dirname"
+                        );
                     if name != "undefined"
                         && name != "arguments"
-                        && name != "module"
-                        && name != "exports"
+                        && !is_cjs_special
                         && matches!(
                             resolve_name(&mut self.func_stack, name),
                             BindingResolution::Global(_)
