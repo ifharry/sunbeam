@@ -1,76 +1,57 @@
 import process from "node:process";
 import strictAssert from "node:assert/strict";
-import * as erlang from "otp:erlang";
-import * as netAdm from "otp:net_adm";
-import * as genServer from "otp:gen_server";
-import * as rpc from "otp:rpc";
-import * as interop from "otp:interop";
-import * as otpTimer from "otp:timer";
+import { GenServer, Cluster, Process } from "tsbeam";
 
 function main() {
-  const targetArg = process.argv[2] || process.env.TSBEAM_SERVER_NODE;
-  strictAssert.ok(targetArg, "Expected server node name as argv[2] or TSBEAM_SERVER_NODE");
+  const targetNode = process.argv[2] || process.env.TSBEAM_SERVER_NODE;
+  strictAssert.ok(targetNode, "Expected server node name as argv[2] or TSBEAM_SERVER_NODE");
 
-  const clientNode = String(erlang.node());
-  strictAssert.notStrictEqual(clientNode, "nonode@nohost", "Client must be running as a distributed BEAM node");
+  const clientNode = Cluster.self();
+  strictAssert.strictEqual(Cluster.isDistributed(), true, "Client must run as a distributed BEAM node");
 
-  const serverNodeAtom = interop.atom(targetArg);
-
-  // 1. Connect to Node A over distributed Erlang (disterl)
-  const pong = netAdm.ping(serverNodeAtom);
-  strictAssert.strictEqual(String(pong), "pong", `net_adm:ping(${targetArg}) must return pong`);
-
-  const connectedNodes = erlang.nodes().map((n: any) => String(n));
+  // 1. Connect to Node A over distributed Erlang (zero otp:interop!)
+  strictAssert.strictEqual(Cluster.connect(targetNode), true, `Cluster.connect(${targetNode}) must succeed`);
+  const peers = Cluster.nodes();
   strictAssert.ok(
-    connectedNodes.includes(targetArg),
-    `erlang.nodes() (${JSON.stringify(connectedNodes)}) must include ${targetArg}`
+    peers.includes(targetNode),
+    `Cluster.nodes() (${JSON.stringify(peers)}) must include ${targetNode}`,
   );
 
-  // 2. Remote OTP gen_server target: {counter_srv, ServerNode}
-  const remoteSrv = interop.tuple(interop.atom("counter_srv"), serverNodeAtom);
+  // 2. Call & cast Node A's TypeScript GenServer with plain JS objects!
+  const remote = { name: "counter_srv", node: targetNode };
 
-  // Initial count = 10
-  strictAssert.strictEqual(genServer.call(remoteSrv, interop.tuple(interop.atom("get"))), 10);
+  strictAssert.strictEqual(GenServer.call(remote, { type: "get" }), 10);
+  strictAssert.strictEqual(GenServer.call(remote, { type: "increment", by: 5 }), 15);
 
-  // Synchronous cross-node gen_server:call -> increment by 5 -> 15
-  strictAssert.strictEqual(genServer.call(remoteSrv, interop.tuple(interop.atom("increment"), 5)), 15);
-
-  // Store KV metadata on remote TypeScript gen_server
-  const putRes = genServer.call(
-    remoteSrv,
-    interop.tuple(interop.atom("put"), "cluster", "tsbeam-disterl")
-  );
-  strictAssert.strictEqual(String(putRes), "ok");
   strictAssert.strictEqual(
-    genServer.call(remoteSrv, interop.tuple(interop.atom("get_kv"), "cluster")),
-    "tsbeam-disterl"
+    GenServer.call(remote, { type: "put", key: "cluster", value: "tsbeam-disterl" }),
+    "ok",
+  );
+  strictAssert.strictEqual(
+    GenServer.call(remote, { type: "get_kv", key: "cluster" }),
+    "tsbeam-disterl",
   );
 
-  // Asynchronous cross-node gen_server:cast -> add 27 -> 42
-  const castRes = genServer.cast(remoteSrv, interop.tuple(interop.atom("add"), 27));
-  strictAssert.strictEqual(String(castRes), "ok");
-  otpTimer.sleep(20);
+  GenServer.cast(remote, { type: "add", by: 27 });
+  Process.sleep(20);
 
-  // Verify stats returned across disterl (clean marshaled JS object, no ETS refs!)
-  const stats = genServer.call(remoteSrv, interop.tuple(interop.atom("stats")));
+  const stats = GenServer.call(remote, { type: "stats" });
   strictAssert.strictEqual(stats.count, 42);
   strictAssert.strictEqual(stats.casts, 1);
-  strictAssert.strictEqual(stats.node, targetArg);
+  strictAssert.strictEqual(stats.node, targetNode);
   strictAssert.deepStrictEqual(stats.keys, ["cluster"]);
 
-  // Cast reset -> 0
-  genServer.cast(remoteSrv, interop.tuple(interop.atom("reset")));
-  strictAssert.strictEqual(genServer.call(remoteSrv, interop.tuple(interop.atom("get"))), 0);
+  GenServer.cast(remote, { type: "reset" });
+  strictAssert.strictEqual(GenServer.call(remote, { type: "get" }), 0);
 
-  // 3. Remote RPC call over disterl (otp:rpc)
-  const rpcNode = rpc.call(serverNodeAtom, interop.atom("erlang"), interop.atom("node"), []);
-  strictAssert.strictEqual(String(rpcNode), targetArg);
+  // 3. Remote RPC over disterl via Cluster.rpc
+  const rpcNode = Cluster.rpc(targetNode, "erlang", "node", []);
+  strictAssert.strictEqual(String(rpcNode), targetNode);
 
-  // 4. Cleanly shut down Node A's TypeScript gen_server
-  const bye = genServer.call(remoteSrv, interop.tuple(interop.atom("shutdown")));
-  strictAssert.strictEqual(String(bye), "bye");
+  // 4. Cleanly shut down Node A's GenServer
+  strictAssert.strictEqual(GenServer.call(remote, { type: "shutdown" }), "bye");
 
-  console.log(`PROOF 6 PASSED: gen-server-disterl (${clientNode} <-> ${targetArg})`);
+  console.log(`PROOF 6 PASSED: gen-server-disterl (${clientNode} <-> ${targetNode})`);
 }
 
 main();
