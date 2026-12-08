@@ -1579,6 +1579,10 @@ impl<'a> FuncCompiler<'a> {
                 self.emit_move(Operand::string(specifier), Reg::X(0));
                 self.emit_call_ext("tsbeam_rt", "import_node", 1);
             }
+            ImportSource::TsbeamBuiltin(specifier) => {
+                self.emit_move(Operand::string(specifier), Reg::X(0));
+                self.emit_call_ext("tsbeam_rt", "import_tsbeam", 1);
+            }
             ImportSource::OtpModule { module_atom } => {
                 self.emit_move(Operand::atom(module_atom), Reg::X(0));
                 self.emit_call_ext("tsbeam_rt", "import_otp", 1);

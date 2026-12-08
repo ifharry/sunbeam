@@ -448,11 +448,14 @@ fn test_classes_optional_chaining_imports_async_gen_validate_otp29() {
         is_cell: false,
     }];
     init.body = vec![
-        // Imports of all 4 categories
+        // Imports of all 5 categories
         s(IrStmtKind::Expr(e(IrExprKind::Import(
             ImportSource::NodeBuiltin {
                 specifier: "fs".into(),
             },
+        )))),
+        s(IrStmtKind::Expr(e(IrExprKind::Import(
+            ImportSource::TsbeamBuiltin("tsbeam/gen_server".into()),
         )))),
         s(IrStmtKind::Expr(e(IrExprKind::Import(
             ImportSource::OtpModule {
@@ -918,6 +921,10 @@ fn test_cjs_require_map_large_json_and_formal_arity_validate_otp29() {
                 ImportSource::NodeBuiltin {
                     specifier: "http".into(),
                 },
+            ),
+            (
+                "tsbeam".into(),
+                ImportSource::TsbeamBuiltin("tsbeam".into()),
             ),
             (
                 "otp:lists".into(),

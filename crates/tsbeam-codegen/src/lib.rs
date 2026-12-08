@@ -130,6 +130,10 @@ fn encode_require_map_etf(require_map: &[(String, ImportSource)]) -> EtfTerm {
                     EtfTerm::Atom("node".into()),
                     EtfTerm::utf8_binary(specifier),
                 ]),
+                ImportSource::TsbeamBuiltin(specifier) => EtfTerm::Tuple(vec![
+                    EtfTerm::Atom("tsbeam".into()),
+                    EtfTerm::utf8_binary(specifier),
+                ]),
                 ImportSource::OtpModule { module_atom } => EtfTerm::Tuple(vec![
                     EtfTerm::Atom("otp".into()),
                     EtfTerm::Atom(module_atom.clone()),
