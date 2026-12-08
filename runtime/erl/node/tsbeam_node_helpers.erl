@@ -1,0 +1,701 @@
+%%%-------------------------------------------------------------------
+%%% @doc Shared runtime helpers for all tsbeam Node.js stdlib modules.
+%%% Abstracts core runtime calls (tsbeam_rt, tsbeam_js, tsbeam_event_loop)
+%%% and manages the public ETS table `tsbeam_node_state` for internal
+%%% stdlib handles (EventEmitter listeners, sockets, FDs, servers, etc.)
+%%% without polluting enumerable JS properties.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(tsbeam_node_helpers).
+
+-export([
+    %% ETS internal state table
+    ensure_table/0,
+    state_new/1,
+    state_get/1,
+    state_get/2,
+    state_put/2,
+    state_del/1,
+    obj_state_get/2,
+    obj_state_get/3,
+    obj_state_put/3,
+    obj_state_del/2,
+
+    %% Function & class helpers
+    fn/2,
+    fn/3,
+    async_fn/2,
+    async_fn/3,
+    ctor/3,
+    method/3,
+    static_method/3,
+    getter/3,
+    setter/3,
+    class_getter/3,
+    class_setter/3,
+
+    %% Argument & value helpers
+    arg/2,
+    arg/3,
+    to_bin/1,
+    to_str/1,
+    to_num/1,
+    to_int/2,
+    to_bool/1,
+    is_nullish/1,
+    is_callable/1,
+    arr_to_list/1,
+    list_to_arr/1,
+    obj_keys/1,
+    obj_pairs/1,
+    obj_to_map/1,
+    map_to_obj/1,
+    new_obj/0,
+    new_obj/1,
+    get/2,
+    get/3,
+    set/3,
+    del/2,
+    has/2,
+    call/3,
+    call_method/3,
+    construct/2,
+
+    %% Errors & POSIX errors
+    make_error/2,
+    throw_error/2,
+    throw_type_error/1,
+    throw_range_error/1,
+    make_sys_error/4,
+    throw_posix/3,
+    posix_code/1,
+    posix_message/1,
+
+    %% Binary / Buffer helpers
+    to_bytes/1,
+    to_bytes/2,
+    from_bytes/1,
+    from_bytes/2,
+    encode_bytes/2,
+    decode_bytes/2,
+    is_buffer/1,
+
+    %% Promises / Async / Event Loop hooks
+    resolved_promise/1,
+    rejected_promise/1,
+    make_deferred/0,
+    event_loop_ref/0,
+    event_loop_unref/0,
+    event_loop_ref/1,
+    event_loop_unref/1,
+    post_callback/1,
+    next_tick/1,
+
+    %% Module export helper (sets default export + named exports)
+    make_module/1,
+    make_module/2,
+    set_default/2
+]).
+
+-define(NODE_STATE_TAB, tsbeam_node_state).
+
+%%====================================================================
+%% ETS Internal State Table
+%%====================================================================
+
+ensure_table() ->
+    case ets:whereis(?NODE_STATE_TAB) of
+        undefined ->
+            try
+                ets:new(?NODE_STATE_TAB, [
+                    named_table,
+                    public,
+                    set,
+                    {read_concurrency, true},
+                    {write_concurrency, true}
+                ]),
+                ok
+            catch
+                error:badarg -> ok
+            end;
+        _Tid ->
+            ok
+    end.
+
+state_new(Val) ->
+    ensure_table(),
+    Ref = erlang:unique_integer([positive]),
+    ets:insert(?NODE_STATE_TAB, {Ref, Val}),
+    Ref.
+
+state_get(Key) ->
+    state_get(Key, undefined).
+
+state_get(Key, Default) ->
+    ensure_table(),
+    case ets:lookup(?NODE_STATE_TAB, Key) of
+        [{_, Val}] -> Val;
+        [] -> Default
+    end.
+
+state_put(Key, Val) ->
+    ensure_table(),
+    ets:insert(?NODE_STATE_TAB, {Key, Val}),
+    ok.
+
+state_del(Key) ->
+    ensure_table(),
+    ets:delete(?NODE_STATE_TAB, Key),
+    ok.
+
+obj_state_get(Tag, Obj) ->
+    obj_state_get(Tag, Obj, undefined).
+
+obj_state_get(Tag, Obj, Default) ->
+    state_get({Tag, Obj}, Default).
+
+obj_state_put(Tag, Obj, Val) ->
+    state_put({Tag, Obj}, Val).
+
+obj_state_del(Tag, Obj) ->
+    state_del({Tag, Obj}).
+
+%%====================================================================
+%% Function & Class Construction Helpers
+%%====================================================================
+
+fn(Fun2, NameBin) ->
+    fn(Fun2, NameBin, 0).
+
+fn(Fun2, NameBin, Arity) ->
+    tsbeam_rt:make_fn(Fun2, NameBin, Arity, regular).
+
+async_fn(Fun2, NameBin) ->
+    async_fn(Fun2, NameBin, 0).
+
+async_fn(Fun2, NameBin, Arity) ->
+    tsbeam_rt:make_fn(Fun2, NameBin, Arity, async).
+
+ctor(NameBin, Fun2, SuperClass) ->
+    CtorFn = tsbeam_rt:make_fn(Fun2, NameBin, 0, class),
+    tsbeam_js:create_class(NameBin, CtorFn, SuperClass).
+
+method(ClassFn, Key, Fun2) ->
+    tsbeam_js:define_method(ClassFn, Key, tsbeam_rt:make_fn(Fun2, Key, 0, method), false).
+
+static_method(ClassFn, Key, Fun2) ->
+    tsbeam_js:define_method(ClassFn, Key, tsbeam_rt:make_fn(Fun2, Key, 0, method), true).
+
+getter(Obj, Key, Fun2) ->
+    tsbeam_js:define_getter(Obj, Key, tsbeam_rt:make_fn(Fun2, Key, 0, method)).
+
+setter(Obj, Key, Fun2) ->
+    tsbeam_js:define_setter(Obj, Key, tsbeam_rt:make_fn(Fun2, Key, 0, method)).
+
+class_getter(ClassFn, Key, Fun2) ->
+    tsbeam_js:define_accessor(ClassFn, Key, get, tsbeam_rt:make_fn(Fun2, Key, 0, method), false).
+
+class_setter(ClassFn, Key, Fun2) ->
+    tsbeam_js:define_accessor(ClassFn, Key, set, tsbeam_rt:make_fn(Fun2, Key, 0, method), false).
+
+%%====================================================================
+%% Argument & Value Helpers
+%%====================================================================
+
+arg(Args, Index) ->
+    arg(Args, Index, undefined).
+
+arg(Args, Index, Default) when is_list(Args), Index >= 0 ->
+    case nth_or_undef(Args, Index) of
+        undefined -> Default;
+        Val -> Val
+    end;
+arg(_, _, Default) ->
+    Default.
+
+nth_or_undef([], _) -> undefined;
+nth_or_undef([H | _], 0) -> H;
+nth_or_undef([_ | T], N) -> nth_or_undef(T, N - 1).
+
+to_bin(B) when is_binary(B) -> B;
+to_bin(Val) -> tsbeam_js:to_string(Val).
+
+to_str(Val) ->
+    Bin = to_bin(Val),
+    case unicode:characters_to_list(Bin, utf8) of
+        List when is_list(List) -> List;
+        _ -> binary_to_list(Bin)
+    end.
+
+to_num(N) when is_integer(N); is_float(N) -> N;
+to_num(Val) -> tsbeam_js:to_number(Val).
+
+to_int(Val, Default) ->
+    case is_nullish(Val) of
+        true -> Default;
+        false ->
+            case to_num(Val) of
+                I when is_integer(I) -> I;
+                F when is_float(F) -> trunc(F);
+                _ -> Default
+            end
+    end.
+
+to_bool(B) when is_boolean(B) -> B;
+to_bool(Val) -> tsbeam_js:to_bool(Val).
+
+is_nullish(undefined) -> true;
+is_nullish(null) -> true;
+is_nullish(_) -> false.
+
+is_callable({ts_fn, _}) -> true;
+is_callable(Val) -> tsbeam_js:typeof(Val) =:= <<"function">>.
+
+arr_to_list(Val) when is_list(Val) ->
+    Val;
+arr_to_list(Val) ->
+    case is_nullish(Val) of
+        true -> [];
+        false ->
+            case get(Val, <<"length">>) of
+                Len when is_integer(Len), Len >= 0 ->
+                    [get(Val, I) || I <- lists:seq(0, Len - 1)];
+                Len when is_float(Len), Len >= 0 ->
+                    L = trunc(Len),
+                    [get(Val, I) || I <- lists:seq(0, L - 1)];
+                _ ->
+                    %% Fallback to JS iterator protocol
+                    try
+                        Iter = tsbeam_js:get_iterator(Val),
+                        collect_iter(Iter, [])
+                    catch
+                        _:_ -> []
+                    end
+            end
+    end.
+
+collect_iter(Iter, Acc) ->
+    case tsbeam_js:iter_next(Iter) of
+        {more, Item} -> collect_iter(Iter, [Item | Acc]);
+        done -> lists:reverse(Acc)
+    end.
+
+list_to_arr(List) ->
+    tsbeam_js:new_array(List).
+
+obj_keys(Obj) ->
+    case is_nullish(Obj) of
+        true -> [];
+        false -> tsbeam_js:for_in_keys(Obj)
+    end.
+
+obj_pairs(Obj) ->
+    [{K, get(Obj, K)} || K <- obj_keys(Obj)].
+
+obj_to_map(Obj) ->
+    case is_nullish(Obj) of
+        true -> #{};
+        false ->
+            lists:foldl(
+                fun(K, Acc) -> Acc#{K => get(Obj, K)} end,
+                #{},
+                obj_keys(Obj)
+            )
+    end.
+
+map_to_obj(Map) when is_map(Map) ->
+    Pairs = maps:fold(
+        fun(K, V, Acc) ->
+            KeyBin = if
+                is_binary(K) -> K;
+                is_atom(K) -> atom_to_binary(K, utf8);
+                is_list(K) -> unicode:characters_to_binary(K, utf8);
+                is_integer(K) -> integer_to_binary(K);
+                true -> to_bin(K)
+            end,
+            [{KeyBin, erl_to_js(V)} | Acc]
+        end,
+        [],
+        Map
+    ),
+    tsbeam_js:new_object(lists:reverse(Pairs)).
+
+erl_to_js(M) when is_map(M) -> map_to_obj(M);
+erl_to_js(L) when is_list(L) ->
+    case io_lib:printable_unicode_list(L) of
+        true -> unicode:characters_to_binary(L, utf8);
+        false -> tsbeam_js:new_array([erl_to_js(E) || E <- L])
+    end;
+erl_to_js(B) when is_binary(B) -> B;
+erl_to_js(N) when is_integer(N); is_float(N) -> N;
+erl_to_js(true) -> true;
+erl_to_js(false) -> false;
+erl_to_js(null) -> null;
+erl_to_js(undefined) -> undefined;
+erl_to_js(A) when is_atom(A) -> atom_to_binary(A, utf8);
+erl_to_js(Other) -> Other.
+
+new_obj() ->
+    tsbeam_js:new_object().
+
+new_obj(Pairs) ->
+    tsbeam_js:new_object(Pairs).
+
+get(Obj, Key) ->
+    case is_nullish(Obj) of
+        true -> undefined;
+        false -> tsbeam_js:get_prop(Obj, Key)
+    end.
+
+get(Obj, Key, Default) ->
+    case get(Obj, Key) of
+        undefined -> Default;
+        Val -> Val
+    end.
+
+set(Obj, Key, Val) ->
+    tsbeam_js:set_prop(Obj, Key, Val).
+
+del(Obj, Key) ->
+    tsbeam_js:del_prop(Obj, Key).
+
+has(Key, Obj) ->
+    tsbeam_js:has_prop(Key, Obj).
+
+call(Fn, This, Args) ->
+    tsbeam_rt:call(Fn, This, Args).
+
+call_method(Obj, Key, Args) ->
+    tsbeam_rt:call_method(Obj, Key, Args).
+
+construct(Ctor, Args) ->
+    tsbeam_rt:construct(Ctor, Args).
+
+%%====================================================================
+%% Errors & POSIX Error Translation
+%%====================================================================
+
+make_error(TypeBin, MsgBin) ->
+    tsbeam_rt:make_error(TypeBin, MsgBin).
+
+throw_error(TypeBin, MsgBin) ->
+    tsbeam_rt:throw_js(make_error(TypeBin, MsgBin)).
+
+throw_type_error(MsgBin) ->
+    throw_error(<<"TypeError">>, MsgBin).
+
+throw_range_error(MsgBin) ->
+    throw_error(<<"RangeError">>, MsgBin).
+
+make_sys_error(CodeBin, SyscallBin, PathBin, MsgBin) ->
+    FullMsg = case PathBin of
+        undefined ->
+            <<CodeBin/binary, ": ", MsgBin/binary, ", ", SyscallBin/binary>>;
+        <<>> ->
+            <<CodeBin/binary, ": ", MsgBin/binary, ", ", SyscallBin/binary>>;
+        _ ->
+            <<CodeBin/binary, ": ", MsgBin/binary, ", ", SyscallBin/binary, " '", PathBin/binary, "'">>
+    end,
+    Err = make_error(<<"Error">>, FullMsg),
+    set(Err, <<"code">>, CodeBin),
+    set(Err, <<"syscall">>, SyscallBin),
+    case PathBin of
+        undefined -> ok;
+        _ -> set(Err, <<"path">>, PathBin)
+    end,
+    Err.
+
+throw_posix(Reason, SyscallBin, PathBin) ->
+    Code = posix_code(Reason),
+    Msg = posix_message(Reason),
+    Err = make_sys_error(Code, SyscallBin, PathBin, Msg),
+    tsbeam_rt:throw_js(Err).
+
+posix_code(Atom) when is_atom(Atom) ->
+    string:uppercase(atom_to_binary(Atom, utf8));
+posix_code(Bin) when is_binary(Bin) ->
+    string:uppercase(Bin);
+posix_code(_) ->
+    <<"ERR_UNKNOWN">>.
+
+posix_message(enoent) -> <<"no such file or directory">>;
+posix_message(eexist) -> <<"file already exists">>;
+posix_message(eacces) -> <<"permission denied">>;
+posix_message(eperm) -> <<"operation not permitted">>;
+posix_message(eisdir) -> <<"illegal operation on a directory">>;
+posix_message(enotdir) -> <<"not a directory">>;
+posix_message(enotempty) -> <<"directory not empty">>;
+posix_message(einval) -> <<"invalid argument">>;
+posix_message(ebadf) -> <<"bad file descriptor">>;
+posix_message(emfile) -> <<"too many open files">>;
+posix_message(enospc) -> <<"no space left on device">>;
+posix_message(erofs) -> <<"read-only file system">>;
+posix_message(exdev) -> <<"cross-device link not permitted">>;
+posix_message(ebusy) -> <<"resource busy or locked">>;
+posix_message(econnrefused) -> <<"connection refused">>;
+posix_message(eaddrinuse) -> <<"address already in use">>;
+posix_message(econnreset) -> <<"connection reset by peer">>;
+posix_message(epipe) -> <<"broken pipe">>;
+posix_message(etimedout) -> <<"operation timed out">>;
+posix_message(closed) -> <<"connection closed">>;
+posix_message(nxdomain) -> <<"host not found">>;
+posix_message(Reason) when is_atom(Reason) ->
+    atom_to_binary(Reason, utf8);
+posix_message(Reason) ->
+    iolist_to_binary(io_lib:format("~p", [Reason])).
+
+%%====================================================================
+%% Binary / Buffer Conversion Helpers
+%%====================================================================
+
+to_bytes(Val) ->
+    to_bytes(Val, <<"utf8">>).
+
+to_bytes(Bin, Encoding) when is_binary(Bin) ->
+    encode_bytes(Bin, Encoding);
+to_bytes({ts_otp_bin, Bin}, _Encoding) when is_binary(Bin) ->
+    Bin;
+to_bytes({ts_buf, _} = Buf, _Encoding) ->
+    tsbeam_node_buffer:get_bytes(Buf);
+to_bytes({ts_typed_arr, _} = TA, _Encoding) ->
+    tsbeam_node_buffer:get_bytes(TA);
+to_bytes({ts_obj, _} = Obj, Encoding) ->
+    case tsbeam_node_buffer:is_buffer(Obj) of
+        true -> tsbeam_node_buffer:get_bytes(Obj);
+        false ->
+            %% Check if ArrayBuffer / TypedArray view with byteLength
+            case get(Obj, <<"buffer">>) of
+                undefined ->
+                    encode_bytes(to_bin(Obj), Encoding);
+                _InnerBuf ->
+                    tsbeam_node_buffer:get_bytes(Obj)
+            end
+    end;
+to_bytes({ts_arr, _} = Arr, _Encoding) ->
+    Elems = arr_to_list(Arr),
+    <<<<(to_int(E, 0) band 16#ff):8>> || E <- Elems>>;
+to_bytes(Val, Encoding) ->
+    encode_bytes(to_bin(Val), Encoding).
+
+from_bytes(Bin) when is_binary(Bin) ->
+    tsbeam_node_buffer:from_binary(Bin);
+from_bytes(IoList) ->
+    tsbeam_node_buffer:from_binary(iolist_to_binary(IoList)).
+
+from_bytes(Bin, Encoding) when is_binary(Bin) ->
+    case is_nullish(Encoding) of
+        true -> from_bytes(Bin);
+        false ->
+            Enc = normalize_encoding(Encoding),
+            case Enc of
+                <<"buffer">> -> from_bytes(Bin);
+                _ -> decode_bytes(Bin, Enc)
+            end
+    end.
+
+is_buffer(Val) ->
+    tsbeam_node_buffer:is_buffer(Val).
+
+normalize_encoding(Enc) ->
+    Lower = string:lowercase(to_bin(Enc)),
+    case Lower of
+        <<"utf-8">> -> <<"utf8">>;
+        <<"utf_8">> -> <<"utf8">>;
+        <<"utf8">> -> <<"utf8">>;
+        <<"binary">> -> <<"latin1">>;
+        <<"latin1">> -> <<"latin1">>;
+        <<"latin-1">> -> <<"latin1">>;
+        <<"ascii">> -> <<"ascii">>;
+        <<"hex">> -> <<"hex">>;
+        <<"base64">> -> <<"base64">>;
+        <<"base64url">> -> <<"base64url">>;
+        <<"utf16le">> -> <<"utf16le">>;
+        <<"utf-16le">> -> <<"utf16le">>;
+        <<"ucs2">> -> <<"utf16le">>;
+        <<"ucs-2">> -> <<"utf16le">>;
+        Other -> Other
+    end.
+
+encode_bytes(StrBin, Encoding) when is_binary(StrBin) ->
+    case normalize_encoding(Encoding) of
+        <<"utf8">> -> StrBin;
+        <<"latin1">> ->
+            %% In JS, latin1 takes low 8 bits of each UTF-16 code unit
+            case unicode:characters_to_list(StrBin, utf8) of
+                Chars when is_list(Chars) ->
+                    <<<<(C band 16#ff):8>> || C <- Chars>>;
+                _ -> StrBin
+            end;
+        <<"ascii">> ->
+            case unicode:characters_to_list(StrBin, utf8) of
+                Chars when is_list(Chars) ->
+                    <<<<(C band 16#7f):8>> || C <- Chars>>;
+                _ -> StrBin
+            end;
+        <<"hex">> ->
+            decode_hex(StrBin);
+        <<"base64">> ->
+            decode_base64_lenient(StrBin);
+        <<"base64url">> ->
+            B64 = binary:replace(binary:replace(StrBin, <<"-">>, <<"+">>, [global]), <<"_">>, <<"/">>, [global]),
+            decode_base64_lenient(B64);
+        <<"utf16le">> ->
+            case unicode:characters_to_binary(StrBin, utf8, {utf16, little}) of
+                Res when is_binary(Res) -> Res;
+                _ -> StrBin
+            end;
+        _ ->
+            StrBin
+    end.
+
+decode_bytes(Bin, Encoding) when is_binary(Bin) ->
+    case normalize_encoding(Encoding) of
+        <<"utf8">> ->
+            case unicode:characters_to_binary(Bin, utf8, utf8) of
+                Res when is_binary(Res) -> Res;
+                _ -> utf8_lossy(Bin)
+            end;
+        <<"latin1">> ->
+            unicode:characters_to_binary(binary_to_list(Bin), latin1, utf8);
+        <<"ascii">> ->
+            <<<<(B band 16#7f):8>> || <<B:8>> <= Bin>>;
+        <<"hex">> ->
+            string:lowercase(binary:encode_hex(Bin));
+        <<"base64">> ->
+            base64:encode(Bin);
+        <<"base64url">> ->
+            B64 = base64:encode(Bin),
+            B1 = binary:replace(B64, <<"+">>, <<"-">>, [global]),
+            B2 = binary:replace(B1, <<"/">>, <<"_">>, [global]),
+            binary:replace(B2, <<"=">>, <<>>, [global]);
+        <<"utf16le">> ->
+            EvenLen = (byte_size(Bin) div 2) * 2,
+            <<EvenBin:EvenLen/binary, _/binary>> = Bin,
+            case unicode:characters_to_binary(EvenBin, {utf16, little}, utf8) of
+                Res when is_binary(Res) -> Res;
+                _ -> <<>>
+            end;
+        _ ->
+            Bin
+    end.
+
+decode_hex(Bin) ->
+    Clean = <<<<C>> || <<C>> <= Bin,
+        (C >= $0 andalso C =< $9) orelse
+        (C >= $a andalso C =< $f) orelse
+        (C >= $A andalso C =< $F)>>,
+    EvenLen = (byte_size(Clean) div 2) * 2,
+    <<Prefix:EvenLen/binary, _/binary>> = Clean,
+    binary:decode_hex(Prefix).
+
+decode_base64_lenient(Bin) ->
+    Clean = <<<<C>> || <<C>> <= Bin,
+        (C >= $A andalso C =< $Z) orelse
+        (C >= $a andalso C =< $z) orelse
+        (C >= $0 andalso C =< $9) orelse
+        C =:= $+ orelse C =:= $/>>,
+    PadLen = case byte_size(Clean) rem 4 of
+        0 -> 0;
+        2 -> 2;
+        3 -> 1;
+        1 -> 0
+    end,
+    Trimmed = case byte_size(Clean) rem 4 of
+        1 -> binary:part(Clean, 0, byte_size(Clean) - 1);
+        _ -> Clean
+    end,
+    Padded = <<Trimmed/binary, (binary:copy(<<"=">>, PadLen))/binary>>,
+    try base64:decode(Padded)
+    catch _:_ -> <<>>
+    end.
+
+utf8_lossy(Bin) ->
+    utf8_lossy_loop(Bin, <<>>).
+
+utf8_lossy_loop(<<>>, Acc) -> Acc;
+utf8_lossy_loop(Bin, Acc) ->
+    case unicode:characters_to_binary(Bin, utf8, utf8) of
+        Valid when is_binary(Valid) ->
+            <<Acc/binary, Valid/binary>>;
+        {error, Good, Rest} ->
+            <<_:8, Tail/binary>> = Rest,
+            utf8_lossy_loop(Tail, <<Acc/binary, Good/binary, 16#ef, 16#bf, 16#bd>>);
+        {incomplete, Good, _Rest} ->
+            <<Acc/binary, Good/binary, 16#ef, 16#bf, 16#bd>>
+    end.
+
+%%====================================================================
+%% Promises, Async & Event Loop Hooks
+%%====================================================================
+
+resolved_promise(Val) ->
+    P = tsbeam_builtins:promise_new(),
+    tsbeam_builtins:promise_resolve(P, Val),
+    P.
+
+rejected_promise(Err) ->
+    P = tsbeam_builtins:promise_new(),
+    tsbeam_builtins:promise_reject(P, Err),
+    P.
+
+%% Returns {Promise, ResolveFun1, RejectFun1}
+make_deferred() ->
+    P = tsbeam_builtins:promise_new(),
+    Resolve = fun(V) -> tsbeam_builtins:promise_resolve(P, V) end,
+    Reject = fun(E) -> tsbeam_builtins:promise_reject(P, E) end,
+    {P, Resolve, Reject}.
+
+event_loop_ref() ->
+    tsbeam_event_loop:ensure_started(),
+    Id = erlang:unique_integer([positive]),
+    Stack = state_get(event_loop_anon_refs, []),
+    state_put(event_loop_anon_refs, [Id | Stack]),
+    tsbeam_event_loop:add_ref(Id),
+    Id.
+
+event_loop_unref() ->
+    case state_get(event_loop_anon_refs, []) of
+        [Id | Rest] ->
+            state_put(event_loop_anon_refs, Rest),
+            tsbeam_event_loop:remove_ref(Id),
+            ok;
+        [] ->
+            ok
+    end.
+
+event_loop_ref(HandleId) ->
+    tsbeam_event_loop:ensure_started(),
+    tsbeam_event_loop:add_ref(HandleId),
+    ok.
+
+event_loop_unref(HandleId) ->
+    tsbeam_event_loop:remove_ref(HandleId),
+    ok.
+
+post_callback(Thunk) when is_function(Thunk, 0) ->
+    tsbeam_event_loop:ensure_started(),
+    tsbeam_event_loop:post_callback(Thunk),
+    ok.
+
+next_tick(Thunk) when is_function(Thunk, 0) ->
+    tsbeam_event_loop:ensure_started(),
+    tsbeam_event_loop:next_tick(Thunk),
+    ok.
+
+%%====================================================================
+%% Module Object Helpers
+%%====================================================================
+
+make_module(Pairs) ->
+    Mod = new_obj(Pairs),
+    set(Mod, <<"default">>, Mod),
+    Mod.
+
+make_module(DefaultVal, Pairs) ->
+    Mod = new_obj(Pairs),
+    set(Mod, <<"default">>, DefaultVal),
+    Mod.
+
+set_default(Mod, DefaultVal) ->
+    set(Mod, <<"default">>, DefaultVal),
+    Mod.

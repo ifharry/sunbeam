@@ -1,0 +1,1327 @@
+%%%-------------------------------------------------------------------
+%%% @doc Node.js `stream`, `stream/promises`, `stream/web`, `stream/consumers`.
+%%% Implements Readable, Writable, Duplex, Transform, PassThrough,
+%%% pipeline, finished, Web Streams, and stream consumers.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(tsbeam_node_stream).
+
+-export([
+    exports/0,
+    promises_exports/0,
+    web_exports/0,
+    consumers_exports/0,
+    readable_ctor/0,
+    writable_ctor/0,
+    duplex_ctor/0,
+    transform_ctor/0,
+    passthrough_ctor/0,
+    readable_stream_ctor/0,
+    writable_stream_ctor/0,
+    transform_stream_ctor/0,
+    new_readable/1,
+    new_writable/1,
+    new_transform/1
+]).
+
+-define(H, tsbeam_node_helpers).
+-define(EV, tsbeam_node_events).
+
+%%====================================================================
+%% Module Entrypoints
+%%====================================================================
+
+exports() ->
+    case ?H:state_get(mod_stream) of
+        undefined ->
+            Stream = stream_base_ctor(),
+            Readable = readable_ctor(),
+            Writable = writable_ctor(),
+            Duplex = duplex_ctor(),
+            Transform = transform_ctor(),
+            PassThrough = passthrough_ctor(),
+            Proms = promises_exports(),
+            Cons = consumers_exports(),
+            ?H:set(Stream, <<"Stream">>, Stream),
+            ?H:set(Stream, <<"Readable">>, Readable),
+            ?H:set(Stream, <<"Writable">>, Writable),
+            ?H:set(Stream, <<"Duplex">>, Duplex),
+            ?H:set(Stream, <<"Transform">>, Transform),
+            ?H:set(Stream, <<"PassThrough">>, PassThrough),
+            ?H:set(Stream, <<"pipeline">>, pipeline_cb_fn()),
+            ?H:set(Stream, <<"finished">>, finished_cb_fn()),
+            ?H:set(Stream, <<"addAbortSignal">>, add_abort_signal_fn()),
+            ?H:set(Stream, <<"promises">>, Proms),
+            ?H:set(Stream, <<"consumers">>, Cons),
+            ?H:set(Stream, <<"default">>, Stream),
+            ?H:state_put(mod_stream, Stream),
+            Stream;
+        Cached ->
+            Cached
+    end.
+
+promises_exports() ->
+    case ?H:state_get(mod_stream_promises) of
+        undefined ->
+            Mod = ?H:make_module([
+                {<<"pipeline">>, pipeline_promise_fn()},
+                {<<"finished">>, finished_promise_fn()}
+            ]),
+            ?H:state_put(mod_stream_promises, Mod),
+            Mod;
+        Cached ->
+            Cached
+    end.
+
+web_exports() ->
+    case ?H:state_get(mod_stream_web) of
+        undefined ->
+            RS = readable_stream_ctor(),
+            WS = writable_stream_ctor(),
+            TS = transform_stream_ctor(),
+            BLQ = ?H:ctor(<<"ByteLengthQueuingStrategy">>, fun(This, Args) ->
+                Opts = ?H:arg(Args, 0),
+                ?H:set(This, <<"highWaterMark">>, ?H:get(Opts, <<"highWaterMark">>, 0)),
+                ?H:set(This, <<"size">>, ?H:fn(fun(_, A) ->
+                    ?H:get(?H:arg(A, 0), <<"byteLength">>, 0)
+                end, <<"size">>, 1)),
+                This
+            end, undefined),
+            CQ = ?H:ctor(<<"CountQueuingStrategy">>, fun(This, Args) ->
+                Opts = ?H:arg(Args, 0),
+                ?H:set(This, <<"highWaterMark">>, ?H:get(Opts, <<"highWaterMark">>, 0)),
+                ?H:set(This, <<"size">>, ?H:fn(fun(_, _) -> 1 end, <<"size">>, 1)),
+                This
+            end, undefined),
+            Mod = ?H:make_module([
+                {<<"ReadableStream">>, RS},
+                {<<"WritableStream">>, WS},
+                {<<"TransformStream">>, TS},
+                {<<"ByteLengthQueuingStrategy">>, BLQ},
+                {<<"CountQueuingStrategy">>, CQ}
+            ]),
+            ?H:state_put(mod_stream_web, Mod),
+            Mod;
+        Cached ->
+            Cached
+    end.
+
+consumers_exports() ->
+    case ?H:state_get(mod_stream_consumers) of
+        undefined ->
+            Mod = ?H:make_module([
+                {<<"text">>, consumer_text_fn()},
+                {<<"json">>, consumer_json_fn()},
+                {<<"buffer">>, consumer_buffer_fn()},
+                {<<"arrayBuffer">>, consumer_array_buffer_fn()},
+                {<<"blob">>, consumer_blob_fn()}
+            ]),
+            ?H:state_put(mod_stream_consumers, Mod),
+            Mod;
+        Cached ->
+            Cached
+    end.
+
+%%====================================================================
+%% Stream Base Class
+%%====================================================================
+
+stream_base_ctor() ->
+    case ?H:state_get(ctor_stream_base) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"Stream">>, fun(This, _Args) ->
+                ?EV:init_emitter(This)
+            end, EE),
+            ?H:method(Ctor, <<"pipe">>, fun(This, Args) ->
+                pipe_impl(This, ?H:arg(Args, 0), ?H:arg(Args, 1))
+            end),
+            ?H:state_put(ctor_stream_base, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+pipe_impl(Src, Dest, Opts) ->
+    EndOnEnd = case ?H:is_nullish(Opts) of
+        true -> true;
+        false -> ?H:to_bool(?H:get(Opts, <<"end">>, true))
+    end,
+    OnData = ?H:fn(fun(_, A) ->
+        Chunk = ?H:arg(A, 0),
+        ?H:call_method(Dest, <<"write">>, [Chunk]),
+        undefined
+    end, <<"pipeOnData">>),
+    OnEnd = ?H:fn(fun(_, _) ->
+        case EndOnEnd of
+            true -> ?H:call_method(Dest, <<"end">>, []);
+            false -> ok
+        end,
+        undefined
+    end, <<"pipeOnEnd">>),
+    OnErr = ?H:fn(fun(_, A) ->
+        ?EV:emit(Dest, <<"error">>, [?H:arg(A, 0)]),
+        undefined
+    end, <<"pipeOnError">>),
+    ?H:call_method(Src, <<"on">>, [<<"data">>, OnData]),
+    ?H:call_method(Src, <<"once">>, [<<"end">>, OnEnd]),
+    ?H:call_method(Src, <<"once">>, [<<"error">>, OnErr]),
+    ?EV:emit(Dest, <<"pipe">>, [Src]),
+    Dest.
+
+%%====================================================================
+%% Readable Stream
+%%====================================================================
+
+init_readable_state(Obj, Opts) ->
+    ?EV:init_emitter(Obj),
+    ObjectMode = case ?H:is_nullish(Opts) of
+        true -> false;
+        false -> ?H:to_bool(?H:get(Opts, <<"objectMode">>, false))
+    end,
+    Encoding = case ?H:is_nullish(Opts) of
+        true -> undefined;
+        false ->
+            case ?H:get(Opts, <<"encoding">>) of
+                undefined -> undefined;
+                null -> undefined;
+                E -> ?H:to_bin(E)
+            end
+    end,
+    ?H:obj_state_put(readable_state, Obj, #{
+        buffer => [],
+        ended => false,
+        end_emitted => false,
+        flowing => false,
+        paused => false,
+        destroyed => false,
+        encoding => Encoding,
+        object_mode => ObjectMode,
+        reading => false
+    }),
+    ?H:set(Obj, <<"readable">>, true),
+    ?H:set(Obj, <<"readableEnded">>, false),
+    ?H:set(Obj, <<"readableFlowing">>, null),
+    ?H:set(Obj, <<"readableObjectMode">>, ObjectMode),
+    ?H:set(Obj, <<"destroyed">>, false),
+    case ?H:is_nullish(Opts) of
+        false ->
+            case ?H:get(Opts, <<"read">>) of
+                ReadFn when element(1, ReadFn) =:= ts_fn ->
+                    ?H:set(Obj, <<"_read">>, ReadFn);
+                _ -> ok
+            end;
+        true -> ok
+    end,
+    %% Auto-flow when a 'data' listener is attached
+    ?EV:add_listener(Obj, <<"newListener">>, ?H:fn(fun(Self, A) ->
+        case ?H:arg(A, 0) of
+            <<"data">> ->
+                ?H:next_tick(fun() -> readable_resume(Self) end);
+            _ -> ok
+        end,
+        undefined
+    end, <<"readableNewListener">>)),
+    Obj.
+
+readable_ctor() ->
+    case ?H:state_get(ctor_readable) of
+        undefined ->
+            Base = stream_base_ctor(),
+            Ctor = ?H:ctor(<<"Readable">>, fun(This, Args) ->
+                init_readable_state(This, ?H:arg(Args, 0))
+            end, Base),
+            install_readable_methods(Ctor),
+            %% Static Readable.from(iterable, opts?)
+            ?H:static_method(Ctor, <<"from">>, fun(_This, Args) ->
+                Iterable = ?H:arg(Args, 0),
+                Opts = ?H:arg(Args, 1),
+                ObjMode = case ?H:is_nullish(Opts) of
+                    true -> true;
+                    false -> ?H:to_bool(?H:get(Opts, <<"objectMode">>, true))
+                end,
+                Stream = ?H:construct(Ctor, [?H:new_obj([{<<"objectMode">>, ObjMode}])]),
+                Items = collect_iterable_items(Iterable),
+                lists:foreach(fun(Item) ->
+                    readable_push(Stream, Item, undefined)
+                end, Items),
+                readable_push(Stream, null, undefined),
+                Stream
+            end),
+            ?H:state_put(ctor_readable, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+collect_iterable_items(Bin) when is_binary(Bin) ->
+    [Bin];
+collect_iterable_items({ts_arr, _} = Arr) ->
+    ?H:arr_to_list(Arr);
+collect_iterable_items(Iterable) ->
+    try
+        Iter = tsbeam_js:get_iterator(Iterable),
+        collect_sync_iter(Iter, [])
+    catch
+        _:_ ->
+            ?H:arr_to_list(Iterable)
+    end.
+
+collect_sync_iter(Iter, Acc) ->
+    case tsbeam_js:iter_next(Iter) of
+        {more, V} -> collect_sync_iter(Iter, [V | Acc]);
+        done -> lists:reverse(Acc)
+    end.
+
+install_readable_methods(Ctor) ->
+    ?H:method(Ctor, <<"push">>, fun(This, Args) ->
+        readable_push(This, ?H:arg(Args, 0), ?H:arg(Args, 1))
+    end),
+    ?H:method(Ctor, <<"unshift">>, fun(This, Args) ->
+        Chunk = ?H:arg(Args, 0),
+        case Chunk of
+            null -> ok;
+            undefined -> ok;
+            _ ->
+                St = ?H:obj_state_get(readable_state, This, #{}),
+                Buf = maps:get(buffer, St, []),
+                ?H:obj_state_put(readable_state, This, St#{buffer => [Chunk | Buf]})
+        end,
+        undefined
+    end),
+    ?H:method(Ctor, <<"read">>, fun(This, Args) ->
+        readable_read(This, ?H:arg(Args, 0))
+    end),
+    ?H:method(Ctor, <<"resume">>, fun(This, _Args) ->
+        readable_resume(This),
+        This
+    end),
+    ?H:method(Ctor, <<"pause">>, fun(This, _Args) ->
+        St = ?H:obj_state_get(readable_state, This, #{}),
+        ?H:obj_state_put(readable_state, This, St#{flowing => false, paused => true}),
+        ?H:set(This, <<"readableFlowing">>, false),
+        ?EV:emit(This, <<"pause">>, []),
+        This
+    end),
+    ?H:method(Ctor, <<"isPaused">>, fun(This, _Args) ->
+        St = ?H:obj_state_get(readable_state, This, #{}),
+        maps:get(paused, St, false) orelse (not maps:get(flowing, St, false))
+    end),
+    ?H:method(Ctor, <<"setEncoding">>, fun(This, Args) ->
+        Enc = ?H:to_bin(?H:arg(Args, 0, <<"utf8">>)),
+        St = ?H:obj_state_get(readable_state, This, #{}),
+        ?H:obj_state_put(readable_state, This, St#{encoding => Enc}),
+        This
+    end),
+    ?H:method(Ctor, <<"destroy">>, fun(This, Args) ->
+        Err = ?H:arg(Args, 0),
+        St = ?H:obj_state_get(readable_state, This, #{}),
+        ?H:obj_state_put(readable_state, This, St#{destroyed => true, ended => true}),
+        ?H:set(This, <<"destroyed">>, true),
+        ?H:set(This, <<"readable">>, false),
+        case ?H:is_nullish(Err) of
+            false -> ?EV:emit(This, <<"error">>, [Err]);
+            true -> ok
+        end,
+        ?EV:emit(This, <<"close">>, []),
+        This
+    end),
+    ?H:method(Ctor, <<"unpipe">>, fun(This, _Args) -> This end),
+    AsyncIterSym = tsbeam_builtins:well_known_symbol(async_iterator),
+    ?H:method(Ctor, AsyncIterSym, fun(This, _Args) ->
+        make_stream_async_iterator(This)
+    end),
+    ok.
+
+readable_push(Obj, null, _Enc) ->
+    St = ?H:obj_state_get(readable_state, Obj, #{}),
+    ?H:obj_state_put(readable_state, Obj, St#{ended => true}),
+    case maps:get(flowing, St, false) of
+        true ->
+            drain_readable(Obj);
+        false ->
+            case maps:get(buffer, St, []) of
+                [] -> maybe_emit_end(Obj);
+                _ -> ok
+            end
+    end,
+    false;
+readable_push(Obj, Chunk0, EncOpt) ->
+    St = ?H:obj_state_get(readable_state, Obj, #{}),
+    ObjMode = maps:get(object_mode, St, false),
+    Enc = maps:get(encoding, St, undefined),
+    Chunk = format_readable_chunk(Chunk0, ObjMode, Enc, EncOpt),
+    Buf = maps:get(buffer, St, []) ++ [Chunk],
+    ?H:obj_state_put(readable_state, Obj, St#{buffer => Buf}),
+    case maps:get(flowing, St, false) of
+        true -> drain_readable(Obj);
+        false -> ?EV:emit(Obj, <<"readable">>, [])
+    end,
+    true.
+
+format_readable_chunk(Chunk, true, _StreamEnc, _ChunkEnc) ->
+    Chunk;
+format_readable_chunk(Chunk, false, undefined, ChunkEnc) when is_binary(Chunk) ->
+    Enc = case ?H:is_nullish(ChunkEnc) of true -> <<"utf8">>; false -> ?H:to_bin(ChunkEnc) end,
+    tsbeam_node_buffer:from_binary(?H:encode_bytes(Chunk, Enc));
+format_readable_chunk(Chunk, false, undefined, _ChunkEnc) ->
+    Chunk;
+format_readable_chunk(Chunk, false, StreamEnc, _ChunkEnc) when is_binary(Chunk) ->
+    case StreamEnc of
+        <<"utf8">> -> Chunk;
+        <<"utf-8">> -> Chunk;
+        _ -> ?H:decode_bytes(Chunk, StreamEnc)
+    end;
+format_readable_chunk(Chunk, false, StreamEnc, _ChunkEnc) ->
+    ?H:decode_bytes(tsbeam_node_buffer:get_bytes(Chunk), StreamEnc).
+
+readable_read(Obj, _Size) ->
+    maybe_trigger_read(Obj),
+    St = ?H:obj_state_get(readable_state, Obj, #{}),
+    case maps:get(buffer, St, []) of
+        [H | T] ->
+            ?H:obj_state_put(readable_state, Obj, St#{buffer => T}),
+            case T =:= [] andalso maps:get(ended, St, false) of
+                true -> maybe_emit_end(Obj);
+                false -> ok
+            end,
+            H;
+        [] ->
+            case maps:get(ended, St, false) of
+                true -> maybe_emit_end(Obj);
+                false -> ok
+            end,
+            null
+    end.
+
+readable_resume(Obj) ->
+    St = ?H:obj_state_get(readable_state, Obj, #{}),
+    ?H:obj_state_put(readable_state, Obj, St#{flowing => true, paused => false}),
+    ?H:set(Obj, <<"readableFlowing">>, true),
+    drain_readable(Obj).
+
+drain_readable(Obj) ->
+    maybe_trigger_read(Obj),
+    St = ?H:obj_state_get(readable_state, Obj, #{}),
+    case maps:get(flowing, St, false) of
+        false -> ok;
+        true ->
+            case maps:get(buffer, St, []) of
+                [H | T] ->
+                    ?H:obj_state_put(readable_state, Obj, St#{buffer => T}),
+                    ?EV:emit(Obj, <<"data">>, [H]),
+                    drain_readable(Obj);
+                [] ->
+                    case maps:get(ended, St, false) of
+                        true -> maybe_emit_end(Obj);
+                        false -> ok
+                    end
+            end
+    end.
+
+maybe_trigger_read(Obj) ->
+    St = ?H:obj_state_get(readable_state, Obj, #{}),
+    case maps:get(ended, St, false) orelse maps:get(reading, St, false) orelse (maps:get(buffer, St, []) =/= []) of
+        true -> ok;
+        false ->
+            case ?H:get(Obj, <<"_read">>) of
+                ReadFn when element(1, ReadFn) =:= ts_fn ->
+                    ?H:obj_state_put(readable_state, Obj, St#{reading => true}),
+                    try
+                        ?H:call(ReadFn, Obj, [16384])
+                    after
+                        St2 = ?H:obj_state_get(readable_state, Obj, #{}),
+                        ?H:obj_state_put(readable_state, Obj, St2#{reading => false})
+                    end;
+                _ -> ok
+            end
+    end.
+
+maybe_emit_end(Obj) ->
+    St = ?H:obj_state_get(readable_state, Obj, #{}),
+    case maps:get(end_emitted, St, false) of
+        true -> ok;
+        false ->
+            ?H:obj_state_put(readable_state, Obj, St#{end_emitted => true}),
+            ?H:set(Obj, <<"readableEnded">>, true),
+            ?H:set(Obj, <<"readable">>, false),
+            ?EV:emit(Obj, <<"end">>, []),
+            ?EV:emit(Obj, <<"close">>, []),
+            ok
+    end.
+
+make_stream_async_iterator(Stream) ->
+    QRef = ?H:state_new(#{queue => [], waiters => [], ended => false, error => undefined}),
+    OnData = ?H:fn(fun(_, A) ->
+        Chunk = ?H:arg(A, 0),
+        St = ?H:state_get(QRef),
+        case maps:get(waiters, St) of
+            [{Res, _Rej} | Rest] ->
+                ?H:state_put(QRef, St#{waiters => Rest}),
+                Res(?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]));
+            [] ->
+                ?H:state_put(QRef, St#{queue => maps:get(queue, St) ++ [Chunk]})
+        end,
+        undefined
+    end, <<"iterOnData">>),
+    OnEnd = ?H:fn(fun(_, _) ->
+        St = ?H:state_get(QRef),
+        ?H:state_put(QRef, St#{ended => true, waiters => []}),
+        lists:foreach(fun({Res, _}) ->
+            Res(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]))
+        end, maps:get(waiters, St)),
+        undefined
+    end, <<"iterOnEnd">>),
+    OnErr = ?H:fn(fun(_, A) ->
+        Err = ?H:arg(A, 0),
+        St = ?H:state_get(QRef),
+        ?H:state_put(QRef, St#{ended => true, error => Err, waiters => []}),
+        lists:foreach(fun({_, Rej}) -> Rej(Err) end, maps:get(waiters, St)),
+        undefined
+    end, <<"iterOnErr">>),
+    ?H:call_method(Stream, <<"on">>, [<<"data">>, OnData]),
+    ?H:call_method(Stream, <<"once">>, [<<"end">>, OnEnd]),
+    ?H:call_method(Stream, <<"once">>, [<<"error">>, OnErr]),
+    Iter = ?H:new_obj([
+        {<<"next">>, ?H:fn(fun(_, _) ->
+            St = ?H:state_get(QRef),
+            case maps:get(queue, St) of
+                [H | T] ->
+                    ?H:state_put(QRef, St#{queue => T}),
+                    ?H:resolved_promise(?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]));
+                [] ->
+                    case maps:get(error, St) of
+                        undefined ->
+                            case maps:get(ended, St) of
+                                true ->
+                                    ?H:resolved_promise(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]));
+                                false ->
+                                    {P, Res, Rej} = ?H:make_deferred(),
+                                    ?H:state_put(QRef, St#{waiters => maps:get(waiters, St) ++ [{Res, Rej}]}),
+                                    P
+                            end;
+                        Err ->
+                            ?H:state_put(QRef, St#{error => undefined}),
+                            ?H:rejected_promise(Err)
+                    end
+            end
+        end, <<"next">>)},
+        {<<"return">>, ?H:fn(fun(_, _) ->
+            ?H:resolved_promise(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]))
+        end, <<"return">>)}
+    ]),
+    AsyncIterSym = tsbeam_builtins:well_known_symbol(async_iterator),
+    ?H:set(Iter, AsyncIterSym, ?H:fn(fun(Self, _) -> Self end, <<"[Symbol.asyncIterator]">>)),
+    Iter.
+
+%%====================================================================
+%% Writable Stream
+%%====================================================================
+
+init_writable_state(Obj, Opts) ->
+    ?EV:init_emitter(Obj),
+    ObjectMode = case ?H:is_nullish(Opts) of
+        true -> false;
+        false -> ?H:to_bool(?H:get(Opts, <<"objectMode">>, false))
+    end,
+    ?H:obj_state_put(writable_state, Obj, #{
+        ended => false,
+        finished => false,
+        destroyed => false,
+        object_mode => ObjectMode,
+        encoding => <<"utf8">>
+    }),
+    ?H:set(Obj, <<"writable">>, true),
+    ?H:set(Obj, <<"writableEnded">>, false),
+    ?H:set(Obj, <<"writableFinished">>, false),
+    ?H:set(Obj, <<"destroyed">>, false),
+    case ?H:is_nullish(Opts) of
+        false ->
+            case ?H:get(Opts, <<"write">>) of
+                WFn when element(1, WFn) =:= ts_fn -> ?H:set(Obj, <<"_write">>, WFn);
+                _ -> ok
+            end,
+            case ?H:get(Opts, <<"final">>) of
+                FFn when element(1, FFn) =:= ts_fn -> ?H:set(Obj, <<"_final">>, FFn);
+                _ -> ok
+            end;
+        true -> ok
+    end,
+    Obj.
+
+writable_ctor() ->
+    case ?H:state_get(ctor_writable) of
+        undefined ->
+            Base = stream_base_ctor(),
+            Ctor = ?H:ctor(<<"Writable">>, fun(This, Args) ->
+                init_writable_state(This, ?H:arg(Args, 0))
+            end, Base),
+            install_writable_methods(Ctor),
+            ?H:state_put(ctor_writable, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+install_writable_methods(Ctor) ->
+    ?H:method(Ctor, <<"write">>, fun(This, Args) ->
+        writable_write(This, Args)
+    end),
+    ?H:method(Ctor, <<"end">>, fun(This, Args) ->
+        writable_end(This, Args)
+    end),
+    ?H:method(Ctor, <<"cork">>, fun(_This, _Args) -> undefined end),
+    ?H:method(Ctor, <<"uncork">>, fun(_This, _Args) -> undefined end),
+    ?H:method(Ctor, <<"setDefaultEncoding">>, fun(This, Args) ->
+        St = ?H:obj_state_get(writable_state, This, #{}),
+        ?H:obj_state_put(writable_state, This, St#{encoding => ?H:to_bin(?H:arg(Args, 0, <<"utf8">>))}),
+        This
+    end),
+    ?H:method(Ctor, <<"destroy">>, fun(This, Args) ->
+        Err = ?H:arg(Args, 0),
+        St = ?H:obj_state_get(writable_state, This, #{}),
+        ?H:obj_state_put(writable_state, This, St#{destroyed => true, ended => true}),
+        ?H:set(This, <<"destroyed">>, true),
+        ?H:set(This, <<"writable">>, false),
+        case ?H:is_nullish(Err) of
+            false -> ?EV:emit(This, <<"error">>, [Err]);
+            true -> ok
+        end,
+        ?EV:emit(This, <<"close">>, []),
+        This
+    end),
+    ok.
+
+writable_write(Obj, Args) ->
+    Chunk0 = ?H:arg(Args, 0),
+    Arg1 = ?H:arg(Args, 1),
+    Arg2 = ?H:arg(Args, 2),
+    {Enc, Cb} = case ?H:is_callable(Arg1) of
+        true -> {<<"utf8">>, Arg1};
+        false ->
+            E = case ?H:is_nullish(Arg1) of true -> <<"utf8">>; false -> ?H:to_bin(Arg1) end,
+            {E, Arg2}
+    end,
+    St = ?H:obj_state_get(writable_state, Obj, #{}),
+    ObjMode = maps:get(object_mode, St, false),
+    Chunk = case ObjMode of
+        true -> Chunk0;
+        false ->
+            case is_binary(Chunk0) of
+                true -> tsbeam_node_buffer:from_binary(?H:encode_bytes(Chunk0, Enc));
+                false -> Chunk0
+            end
+    end,
+    DoneCb = ?H:fn(fun(_, CbArgs) ->
+        Err = ?H:arg(CbArgs, 0),
+        case ?H:is_nullish(Err) of
+            false -> ?EV:emit(Obj, <<"error">>, [Err]);
+            true -> ok
+        end,
+        case ?H:is_callable(Cb) of
+            true -> ?H:call(Cb, Obj, CbArgs);
+            false -> ok
+        end,
+        undefined
+    end, <<"writeDone">>),
+    case ?H:get(Obj, <<"_write">>) of
+        WFn when element(1, WFn) =:= ts_fn ->
+            ?H:call(WFn, Obj, [Chunk, Enc, DoneCb]);
+        _ ->
+            ?H:call(DoneCb, Obj, [null])
+    end,
+    true.
+
+writable_end(Obj, Args) ->
+    {Chunk, Enc, Cb} = case Args of
+        [] -> {undefined, <<"utf8">>, undefined};
+        [A0] ->
+            case ?H:is_callable(A0) of
+                true -> {undefined, <<"utf8">>, A0};
+                false -> {A0, <<"utf8">>, undefined}
+            end;
+        [A0, A1] ->
+            case ?H:is_callable(A1) of
+                true -> {A0, <<"utf8">>, A1};
+                false -> {A0, ?H:to_bin(A1), undefined}
+            end;
+        [A0, A1, A2 | _] ->
+            {A0, ?H:to_bin(A1), A2}
+    end,
+    case Chunk of
+        undefined -> ok;
+        null -> ok;
+        _ -> writable_write(Obj, [Chunk, Enc])
+    end,
+    St = ?H:obj_state_get(writable_state, Obj, #{}),
+    ?H:obj_state_put(writable_state, Obj, St#{ended => true}),
+    ?H:set(Obj, <<"writableEnded">>, true),
+    Finish = fun() ->
+        St2 = ?H:obj_state_get(writable_state, Obj, #{}),
+        ?H:obj_state_put(writable_state, Obj, St2#{finished => true}),
+        ?H:set(Obj, <<"writableFinished">>, true),
+        ?H:set(Obj, <<"writable">>, false),
+        case ?H:is_callable(Cb) of
+            true -> ?H:call(Cb, Obj, []);
+            false -> ok
+        end,
+        ?EV:emit(Obj, <<"finish">>, []),
+        ?EV:emit(Obj, <<"close">>, [])
+    end,
+    case ?H:get(Obj, <<"_final">>) of
+        FFn when element(1, FFn) =:= ts_fn ->
+            ?H:call(FFn, Obj, [?H:fn(fun(_, A) ->
+                Err = ?H:arg(A, 0),
+                case ?H:is_nullish(Err) of
+                    false -> ?EV:emit(Obj, <<"error">>, [Err]);
+                    true -> Finish()
+                end,
+                undefined
+            end, <<"finalDone">>)]);
+        _ ->
+            Finish()
+    end,
+    Obj.
+
+%%====================================================================
+%% Duplex, Transform, PassThrough
+%%====================================================================
+
+duplex_ctor() ->
+    case ?H:state_get(ctor_duplex) of
+        undefined ->
+            Readable = readable_ctor(),
+            Ctor = ?H:ctor(<<"Duplex">>, fun(This, Args) ->
+                Opts = ?H:arg(Args, 0),
+                init_readable_state(This, Opts),
+                init_writable_state(This, Opts),
+                This
+            end, Readable),
+            install_writable_methods(Ctor),
+            ?H:state_put(ctor_duplex, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+transform_ctor() ->
+    case ?H:state_get(ctor_transform) of
+        undefined ->
+            Duplex = duplex_ctor(),
+            Ctor = ?H:ctor(<<"Transform">>, fun(This, Args) ->
+                Opts = ?H:arg(Args, 0),
+                init_readable_state(This, Opts),
+                init_writable_state(This, Opts),
+                case ?H:is_nullish(Opts) of
+                    false ->
+                        case ?H:get(Opts, <<"transform">>) of
+                            TFn when element(1, TFn) =:= ts_fn -> ?H:set(This, <<"_transform">>, TFn);
+                            _ -> ok
+                        end,
+                        case ?H:get(Opts, <<"flush">>) of
+                            FlFn when element(1, FlFn) =:= ts_fn -> ?H:set(This, <<"_flush">>, FlFn);
+                            _ -> ok
+                        end;
+                    true -> ok
+                end,
+                ?H:set(This, <<"_write">>, ?H:fn(fun(Self, WArgs) ->
+                    Chunk = ?H:arg(WArgs, 0),
+                    Enc = ?H:arg(WArgs, 1, <<"utf8">>),
+                    Cb = ?H:arg(WArgs, 2),
+                    Done = ?H:fn(fun(_, DArgs) ->
+                        Err = ?H:arg(DArgs, 0),
+                        Data = ?H:arg(DArgs, 1),
+                        case Data of
+                            undefined -> ok;
+                            _ -> readable_push(Self, Data, undefined)
+                        end,
+                        case ?H:is_callable(Cb) of
+                            true -> ?H:call(Cb, Self, [Err]);
+                            false -> ok
+                        end,
+                        undefined
+                    end, <<"transformDone">>),
+                    case ?H:get(Self, <<"_transform">>) of
+                        TFn2 when element(1, TFn2) =:= ts_fn ->
+                            ?H:call(TFn2, Self, [Chunk, Enc, Done]);
+                        _ ->
+                            ?H:call(Done, Self, [null, Chunk])
+                    end,
+                    undefined
+                end, <<"_write">>, 3)),
+                ?H:set(This, <<"_final">>, ?H:fn(fun(Self, FArgs) ->
+                    Cb = ?H:arg(FArgs, 0),
+                    FlushDone = ?H:fn(fun(_, DArgs) ->
+                        Err = ?H:arg(DArgs, 0),
+                        Data = ?H:arg(DArgs, 1),
+                        case Data of
+                            undefined -> ok;
+                            _ -> readable_push(Self, Data, undefined)
+                        end,
+                        readable_push(Self, null, undefined),
+                        case ?H:is_callable(Cb) of
+                            true -> ?H:call(Cb, Self, [Err]);
+                            false -> ok
+                        end,
+                        undefined
+                    end, <<"flushDone">>),
+                    case ?H:get(Self, <<"_flush">>) of
+                        FlFn2 when element(1, FlFn2) =:= ts_fn ->
+                            ?H:call(FlFn2, Self, [FlushDone]);
+                        _ ->
+                            ?H:call(FlushDone, Self, [null])
+                    end,
+                    undefined
+                end, <<"_final">>, 1)),
+                This
+            end, Duplex),
+            ?H:state_put(ctor_transform, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+passthrough_ctor() ->
+    case ?H:state_get(ctor_passthrough) of
+        undefined ->
+            Transform = transform_ctor(),
+            Ctor = ?H:ctor(<<"PassThrough">>, fun(This, Args) ->
+                Opts = ?H:arg(Args, 0),
+                S = ?H:construct(Transform, [Opts]),
+                ?H:set(S, <<"_transform">>, ?H:fn(fun(_, A) ->
+                    Chunk = ?H:arg(A, 0),
+                    Cb = ?H:arg(A, 2),
+                    ?H:call(Cb, undefined, [null, Chunk]),
+                    undefined
+                end, <<"_transform">>, 3)),
+                _ = This,
+                S
+            end, Transform),
+            ?H:state_put(ctor_passthrough, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+%%====================================================================
+%% Erlang Factory Helpers (used by fs, zlib, http, child_process, process)
+%%====================================================================
+
+new_readable(OptsMap) when is_map(OptsMap) ->
+    ObjMode = maps:get(object_mode, OptsMap, false),
+    OptsObj = ?H:new_obj([{<<"objectMode">>, ObjMode}]),
+    Stream = ?H:construct(readable_ctor(), [OptsObj]),
+    case maps:get(read, OptsMap, undefined) of
+        ReadFun when is_function(ReadFun, 1) ->
+            ?H:set(Stream, <<"_read">>, ?H:fn(fun(Self, _) -> ReadFun(Self), undefined end, <<"_read">>));
+        _ -> ok
+    end,
+    case maps:get(chunks, OptsMap, undefined) of
+        Chunks when is_list(Chunks) ->
+            lists:foreach(fun(C) -> readable_push(Stream, C, undefined) end, Chunks),
+            readable_push(Stream, null, undefined);
+        _ -> ok
+    end,
+    Stream.
+
+new_writable(OptsMap) when is_map(OptsMap) ->
+    ObjMode = maps:get(object_mode, OptsMap, false),
+    OptsObj = ?H:new_obj([{<<"objectMode">>, ObjMode}]),
+    Stream = ?H:construct(writable_ctor(), [OptsObj]),
+    case maps:get(write, OptsMap, undefined) of
+        WriteFun when is_function(WriteFun, 3) ->
+            ?H:set(Stream, <<"_write">>, ?H:fn(fun(_Self, A) ->
+                WriteFun(?H:arg(A, 0), ?H:arg(A, 1), ?H:arg(A, 2)),
+                undefined
+            end, <<"_write">>, 3));
+        _ -> ok
+    end,
+    case maps:get(final, OptsMap, undefined) of
+        FinalFun when is_function(FinalFun, 1) ->
+            ?H:set(Stream, <<"_final">>, ?H:fn(fun(_Self, A) ->
+                FinalFun(?H:arg(A, 0)),
+                undefined
+            end, <<"_final">>, 1));
+        _ -> ok
+    end,
+    Stream.
+
+new_transform(OptsMap) when is_map(OptsMap) ->
+    ObjMode = maps:get(object_mode, OptsMap, false),
+    OptsObj = ?H:new_obj([{<<"objectMode">>, ObjMode}]),
+    Stream = ?H:construct(transform_ctor(), [OptsObj]),
+    case maps:get(transform, OptsMap, undefined) of
+        TransFun when is_function(TransFun, 3) ->
+            ?H:set(Stream, <<"_transform">>, ?H:fn(fun(Self, A) ->
+                TransFun(Self, ?H:arg(A, 0), ?H:arg(A, 2)),
+                undefined
+            end, <<"_transform">>, 3));
+        _ -> ok
+    end,
+    case maps:get(flush, OptsMap, undefined) of
+        FlushFun when is_function(FlushFun, 2) ->
+            ?H:set(Stream, <<"_flush">>, ?H:fn(fun(Self, A) ->
+                FlushFun(Self, ?H:arg(A, 0)),
+                undefined
+            end, <<"_flush">>, 1));
+        _ -> ok
+    end,
+    Stream.
+
+%%====================================================================
+%% pipeline, finished, addAbortSignal
+%%====================================================================
+
+pipeline_cb_fn() ->
+    ?H:fn(fun(_This, Args) ->
+        case lists:reverse(Args) of
+            [Cb | RevStreams] when element(1, Cb) =:= ts_fn ->
+                Streams = flatten_stream_args(lists:reverse(RevStreams)),
+                run_pipeline(Streams, fun(Err) ->
+                    ?H:call(Cb, undefined, [Err])
+                end);
+            _ ->
+                Streams = flatten_stream_args(Args),
+                run_pipeline(Streams, fun(_) -> ok end)
+        end
+    end, <<"pipeline">>, 2).
+
+pipeline_promise_fn() ->
+    ?H:fn(fun(_This, Args) ->
+        Streams = flatten_stream_args(Args),
+        {Prom, Resolve, Reject} = ?H:make_deferred(),
+        run_pipeline(Streams, fun(Err) ->
+            case ?H:is_nullish(Err) of
+                true -> Resolve(undefined);
+                false -> Reject(Err)
+            end
+        end),
+        Prom
+    end, <<"pipeline">>, 2).
+
+flatten_stream_args([{ts_arr, _} = Arr]) -> ?H:arr_to_list(Arr);
+flatten_stream_args(List) -> List.
+
+run_pipeline([], DoneFun) ->
+    DoneFun(null),
+    undefined;
+run_pipeline([Single], DoneFun) ->
+    watch_finished(Single, DoneFun),
+    Single;
+run_pipeline([First | Rest], DoneFun) ->
+    SettledRef = ?H:state_new(false),
+    Finish = fun(Err) ->
+        case ?H:state_get(SettledRef, false) of
+            true -> ok;
+            false ->
+                ?H:state_put(SettledRef, true),
+                DoneFun(Err)
+        end
+    end,
+    All = [First | Rest],
+    lists:foreach(fun(S) ->
+        ?H:call_method(S, <<"once">>, [<<"error">>, ?H:fn(fun(_, A) ->
+            Finish(?H:arg(A, 0)),
+            undefined
+        end, <<"pipeErr">>)])
+    end, All),
+    Last = pipe_chain(First, Rest),
+    watch_finished(Last, Finish),
+    Last.
+
+pipe_chain(Src, []) -> Src;
+pipe_chain(Src, [Next | Rest]) ->
+    ?H:call_method(Src, <<"pipe">>, [Next]),
+    pipe_chain(Next, Rest).
+
+finished_cb_fn() ->
+    ?H:fn(fun(_This, Args) ->
+        Stream = ?H:arg(Args, 0),
+        Cb = case ?H:is_callable(?H:arg(Args, 1)) of
+            true -> ?H:arg(Args, 1);
+            false -> ?H:arg(Args, 2)
+        end,
+        watch_finished(Stream, fun(Err) ->
+            case ?H:is_callable(Cb) of
+                true -> ?H:call(Cb, undefined, [Err]);
+                false -> ok
+            end
+        end),
+        ?H:fn(fun(_, _) -> undefined end, <<"cleanup">>)
+    end, <<"finished">>, 2).
+
+finished_promise_fn() ->
+    ?H:fn(fun(_This, Args) ->
+        Stream = ?H:arg(Args, 0),
+        {Prom, Resolve, Reject} = ?H:make_deferred(),
+        watch_finished(Stream, fun(Err) ->
+            case ?H:is_nullish(Err) of
+                true -> Resolve(undefined);
+                false -> Reject(Err)
+            end
+        end),
+        Prom
+    end, <<"finished">>, 1).
+
+watch_finished(Stream, DoneFun) ->
+    AlreadyEnded = (?H:get(Stream, <<"writableFinished">>) =:= true)
+        orelse (?H:get(Stream, <<"readableEnded">>) =:= true),
+    case AlreadyEnded of
+        true ->
+            ?H:next_tick(fun() -> DoneFun(null) end);
+        false ->
+            SettledRef = ?H:state_new(false),
+            Fire = fun(Err) ->
+                case ?H:state_get(SettledRef, false) of
+                    true -> ok;
+                    false ->
+                        ?H:state_put(SettledRef, true),
+                        DoneFun(Err)
+                end
+            end,
+            ?H:call_method(Stream, <<"once">>, [<<"finish">>, ?H:fn(fun(_, _) -> Fire(null), undefined end, <<"onFin">>)]),
+            ?H:call_method(Stream, <<"once">>, [<<"end">>, ?H:fn(fun(_, _) -> Fire(null), undefined end, <<"onEnd">>)]),
+            ?H:call_method(Stream, <<"once">>, [<<"close">>, ?H:fn(fun(_, _) -> Fire(null), undefined end, <<"onClose">>)]),
+            ?H:call_method(Stream, <<"once">>, [<<"error">>, ?H:fn(fun(_, A) -> Fire(?H:arg(A, 0)), undefined end, <<"onErr">>)])
+    end.
+
+add_abort_signal_fn() ->
+    ?H:fn(fun(_This, Args) ->
+        Signal = ?H:arg(Args, 0),
+        Stream = ?H:arg(Args, 1),
+        OnAbort = fun() ->
+            Reason = ?H:get(Signal, <<"reason">>, ?H:make_error(<<"AbortError">>, <<"The operation was aborted">>)),
+            case ?H:is_callable(?H:get(Stream, <<"destroy">>)) of
+                true -> ?H:call_method(Stream, <<"destroy">>, [Reason]);
+                false -> ok
+            end
+        end,
+        case ?H:get(Signal, <<"aborted">>) of
+            true -> OnAbort();
+            _ ->
+                ?H:call_method(Signal, <<"addEventListener">>, [
+                    <<"abort">>,
+                    ?H:fn(fun(_, _) -> OnAbort(), undefined end, <<"onAbort">>)
+                ])
+        end,
+        Stream
+    end, <<"addAbortSignal">>, 2).
+
+%%====================================================================
+%% stream/consumers
+%%====================================================================
+
+collect_stream_bytes(Stream) ->
+    {Prom, Resolve, Reject} = ?H:make_deferred(),
+    ChunksRef = ?H:state_new([]),
+    case ?H:is_callable(?H:get(Stream, <<"on">>)) of
+        true ->
+            ?H:call_method(Stream, <<"on">>, [<<"data">>, ?H:fn(fun(_, A) ->
+                Bin = ?H:to_bytes(?H:arg(A, 0)),
+                ?H:state_put(ChunksRef, [Bin | ?H:state_get(ChunksRef, [])]),
+                undefined
+            end, <<"consData">>)]),
+            ?H:call_method(Stream, <<"once">>, [<<"end">>, ?H:fn(fun(_, _) ->
+                All = iolist_to_binary(lists:reverse(?H:state_get(ChunksRef, []))),
+                ?H:state_del(ChunksRef),
+                Resolve(All),
+                undefined
+            end, <<"consEnd">>)]),
+            ?H:call_method(Stream, <<"once">>, [<<"error">>, ?H:fn(fun(_, A) ->
+                ?H:state_del(ChunksRef),
+                Reject(?H:arg(A, 0)),
+                undefined
+            end, <<"consErr">>)]);
+        false ->
+            %% Web ReadableStream
+            case ?H:is_callable(?H:get(Stream, <<"getReader">>)) of
+                true ->
+                    Reader = ?H:call_method(Stream, <<"getReader">>, []),
+                    tsbeam_rt:async_spawn(fun() ->
+                        try
+                            Bin = read_web_stream_all(Reader, []),
+                            Resolve(Bin)
+                        catch
+                            throw:{ts_throw, E} -> Reject(E)
+                        end
+                    end);
+                false ->
+                    Resolve(?H:to_bytes(Stream))
+            end
+    end,
+    Prom.
+
+read_web_stream_all(Reader, Acc) ->
+    Step = tsbeam_rt:await(?H:call_method(Reader, <<"read">>, [])),
+    case ?H:get(Step, <<"done">>) of
+        true -> iolist_to_binary(lists:reverse(Acc));
+        _ ->
+            Val = ?H:get(Step, <<"value">>),
+            read_web_stream_all(Reader, [?H:to_bytes(Val) | Acc])
+    end.
+
+consumer_buffer_fn() ->
+    ?H:async_fn(fun(_, Args) ->
+        Bin = tsbeam_rt:await(collect_stream_bytes(?H:arg(Args, 0))),
+        tsbeam_node_buffer:from_binary(Bin)
+    end, <<"buffer">>, 1).
+
+consumer_text_fn() ->
+    ?H:async_fn(fun(_, Args) ->
+        Bin = tsbeam_rt:await(collect_stream_bytes(?H:arg(Args, 0))),
+        ?H:decode_bytes(Bin, <<"utf8">>)
+    end, <<"text">>, 1).
+
+consumer_json_fn() ->
+    ?H:async_fn(fun(_, Args) ->
+        Bin = tsbeam_rt:await(collect_stream_bytes(?H:arg(Args, 0))),
+        Str = ?H:decode_bytes(Bin, <<"utf8">>),
+        JSON = tsbeam_rt:get_global(<<"JSON">>),
+        ?H:call_method(JSON, <<"parse">>, [Str])
+    end, <<"json">>, 1).
+
+consumer_array_buffer_fn() ->
+    ?H:async_fn(fun(_, Args) ->
+        Bin = tsbeam_rt:await(collect_stream_bytes(?H:arg(Args, 0))),
+        tsbeam_builtins:buf_new(Bin, array_buffer)
+    end, <<"arrayBuffer">>, 1).
+
+consumer_blob_fn() ->
+    ?H:async_fn(fun(_, Args) ->
+        Bin = tsbeam_rt:await(collect_stream_bytes(?H:arg(Args, 0))),
+        ?H:construct(tsbeam_node_buffer:blob_ctor(), [?H:list_to_arr([tsbeam_node_buffer:from_binary(Bin)])])
+    end, <<"blob">>, 1).
+
+%%====================================================================
+%% Web Streams: ReadableStream, WritableStream, TransformStream
+%%====================================================================
+
+readable_stream_ctor() ->
+    case ?H:state_get(ctor_web_readable_stream) of
+        undefined ->
+            Ctor = ?H:ctor(<<"ReadableStream">>, fun(This, Args) ->
+                Src = ?H:arg(Args, 0),
+                StRef = ?H:state_new(#{queue => [], waiters => [], closed => false, errored => false, error => undefined, locked => false, source => Src}),
+                ?H:obj_state_put(ws_read_ref, This, StRef),
+                ?H:set(This, <<"locked">>, false),
+                Controller = make_rs_controller(StRef),
+                ?H:obj_state_put(ws_read_ctrl, This, Controller),
+                case ?H:is_nullish(Src) of
+                    false ->
+                        case ?H:get(Src, <<"start">>) of
+                            StartFn when element(1, StartFn) =:= ts_fn ->
+                                ?H:call(StartFn, Src, [Controller]);
+                            _ -> ok
+                        end;
+                    true -> ok
+                end,
+                This
+            end, undefined),
+            ?H:method(Ctor, <<"getReader">>, fun(This, _Args) ->
+                StRef = ?H:obj_state_get(ws_read_ref, This),
+                Ctrl = ?H:obj_state_get(ws_read_ctrl, This),
+                St = ?H:state_get(StRef),
+                ?H:state_put(StRef, St#{locked => true}),
+                ?H:set(This, <<"locked">>, true),
+                ?H:new_obj([
+                    {<<"read">>, ?H:fn(fun(_, _) -> rs_pull_and_read(StRef, Ctrl) end, <<"read">>)},
+                    {<<"releaseLock">>, ?H:fn(fun(_, _) ->
+                        S = ?H:state_get(StRef),
+                        ?H:state_put(StRef, S#{locked => false}),
+                        ?H:set(This, <<"locked">>, false),
+                        undefined
+                    end, <<"releaseLock">>)},
+                    {<<"cancel">>, ?H:fn(fun(_, _) ->
+                        rs_close(StRef),
+                        ?H:resolved_promise(undefined)
+                    end, <<"cancel">>)}
+                ])
+            end),
+            ?H:method(Ctor, <<"cancel">>, fun(This, _Args) ->
+                StRef = ?H:obj_state_get(ws_read_ref, This),
+                rs_close(StRef),
+                ?H:resolved_promise(undefined)
+            end),
+            ?H:method(Ctor, <<"pipeTo">>, fun(This, Args) ->
+                Dest = ?H:arg(Args, 0),
+                tsbeam_rt:async_spawn(fun() ->
+                    Reader = ?H:call_method(This, <<"getReader">>, []),
+                    Writer = ?H:call_method(Dest, <<"getWriter">>, []),
+                    pipe_web_loop(Reader, Writer),
+                    tsbeam_rt:await(?H:call_method(Writer, <<"close">>, [])),
+                    undefined
+                end)
+            end),
+            ?H:method(Ctor, <<"pipeThrough">>, fun(This, Args) ->
+                Trans = ?H:arg(Args, 0),
+                W = ?H:get(Trans, <<"writable">>),
+                R = ?H:get(Trans, <<"readable">>),
+                _ = ?H:call_method(This, <<"pipeTo">>, [W]),
+                R
+            end),
+            ?H:state_put(ctor_web_readable_stream, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+pipe_web_loop(Reader, Writer) ->
+    Step = tsbeam_rt:await(?H:call_method(Reader, <<"read">>, [])),
+    case ?H:get(Step, <<"done">>) of
+        true -> ok;
+        _ ->
+            tsbeam_rt:await(?H:call_method(Writer, <<"write">>, [?H:get(Step, <<"value">>)])),
+            pipe_web_loop(Reader, Writer)
+    end.
+
+make_rs_controller(StRef) ->
+    ?H:new_obj([
+        {<<"enqueue">>, ?H:fn(fun(_, A) ->
+            Chunk = ?H:arg(A, 0),
+            St = ?H:state_get(StRef),
+            case maps:get(waiters, St) of
+                [{Res, _} | Rest] ->
+                    ?H:state_put(StRef, St#{waiters => Rest}),
+                    Res(?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]));
+                [] ->
+                    ?H:state_put(StRef, St#{queue => maps:get(queue, St) ++ [Chunk]})
+            end,
+            undefined
+        end, <<"enqueue">>, 1)},
+        {<<"close">>, ?H:fn(fun(_, _) -> rs_close(StRef), undefined end, <<"close">>)},
+        {<<"error">>, ?H:fn(fun(_, A) ->
+            Err = ?H:arg(A, 0),
+            St = ?H:state_get(StRef),
+            ?H:state_put(StRef, St#{errored => true, error => Err, waiters => []}),
+            lists:foreach(fun({_, Rej}) -> Rej(Err) end, maps:get(waiters, St)),
+            undefined
+        end, <<"error">>, 1)}
+    ]).
+
+rs_close(StRef) ->
+    St = ?H:state_get(StRef),
+    ?H:state_put(StRef, St#{closed => true, waiters => []}),
+    lists:foreach(fun({Res, _}) ->
+        Res(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]))
+    end, maps:get(waiters, St)).
+
+rs_pull_and_read(StRef, Ctrl) ->
+    St0 = ?H:state_get(StRef),
+    case maps:get(queue, St0) of
+        [] ->
+            case maps:get(closed, St0) orelse maps:get(errored, St0) of
+                false ->
+                    Src = maps:get(source, St0),
+                    case not ?H:is_nullish(Src) andalso ?H:is_callable(?H:get(Src, <<"pull">>)) of
+                        true -> ?H:call(?H:get(Src, <<"pull">>), Src, [Ctrl]);
+                        false -> ok
+                    end;
+                true -> ok
+            end;
+        _ -> ok
+    end,
+    St = ?H:state_get(StRef),
+    case maps:get(queue, St) of
+        [H | T] ->
+            ?H:state_put(StRef, St#{queue => T}),
+            ?H:resolved_promise(?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]));
+        [] ->
+            case maps:get(errored, St) of
+                true -> ?H:rejected_promise(maps:get(error, St));
+                false ->
+                    case maps:get(closed, St) of
+                        true ->
+                            ?H:resolved_promise(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]));
+                        false ->
+                            {P, Res, Rej} = ?H:make_deferred(),
+                            ?H:state_put(StRef, St#{waiters => maps:get(waiters, St) ++ [{Res, Rej}]}),
+                            P
+                    end
+            end
+    end.
+
+writable_stream_ctor() ->
+    case ?H:state_get(ctor_web_writable_stream) of
+        undefined ->
+            Ctor = ?H:ctor(<<"WritableStream">>, fun(This, Args) ->
+                Sink = ?H:arg(Args, 0),
+                ?H:obj_state_put(ws_sink, This, Sink),
+                ?H:set(This, <<"locked">>, false),
+                This
+            end, undefined),
+            ?H:method(Ctor, <<"getWriter">>, fun(This, _Args) ->
+                Sink = ?H:obj_state_get(ws_sink, This),
+                ?H:set(This, <<"locked">>, true),
+                ?H:new_obj([
+                    {<<"write">>, ?H:fn(fun(_, A) ->
+                        Chunk = ?H:arg(A, 0),
+                        case not ?H:is_nullish(Sink) andalso ?H:is_callable(?H:get(Sink, <<"write">>)) of
+                            true -> ?H:resolved_promise(?H:call(?H:get(Sink, <<"write">>), Sink, [Chunk]));
+                            false -> ?H:resolved_promise(undefined)
+                        end
+                    end, <<"write">>, 1)},
+                    {<<"close">>, ?H:fn(fun(_, _) ->
+                        case not ?H:is_nullish(Sink) andalso ?H:is_callable(?H:get(Sink, <<"close">>)) of
+                            true -> ?H:resolved_promise(?H:call(?H:get(Sink, <<"close">>), Sink, []));
+                            false -> ?H:resolved_promise(undefined)
+                        end
+                    end, <<"close">>)},
+                    {<<"abort">>, ?H:fn(fun(_, A) ->
+                        case not ?H:is_nullish(Sink) andalso ?H:is_callable(?H:get(Sink, <<"abort">>)) of
+                            true -> ?H:resolved_promise(?H:call(?H:get(Sink, <<"abort">>), Sink, [?H:arg(A, 0)]));
+                            false -> ?H:resolved_promise(undefined)
+                        end
+                    end, <<"abort">>, 1)},
+                    {<<"releaseLock">>, ?H:fn(fun(_, _) ->
+                        ?H:set(This, <<"locked">>, false),
+                        undefined
+                    end, <<"releaseLock">>)}
+                ])
+            end),
+            ?H:state_put(ctor_web_writable_stream, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+transform_stream_ctor() ->
+    case ?H:state_get(ctor_web_transform_stream) of
+        undefined ->
+            Ctor = ?H:ctor(<<"TransformStream">>, fun(This, Args) ->
+                Transformer = ?H:arg(Args, 0),
+                CtrlRef = ?H:state_new(undefined),
+                R = ?H:construct(readable_stream_ctor(), [?H:new_obj([
+                    {<<"start">>, ?H:fn(fun(_, A) ->
+                        ?H:state_put(CtrlRef, ?H:arg(A, 0)),
+                        undefined
+                    end, <<"start">>, 1)}
+                ])]),
+                W = ?H:construct(writable_stream_ctor(), [?H:new_obj([
+                    {<<"write">>, ?H:fn(fun(_, A) ->
+                        Chunk = ?H:arg(A, 0),
+                        Ctrl = ?H:state_get(CtrlRef),
+                        case not ?H:is_nullish(Transformer) andalso ?H:is_callable(?H:get(Transformer, <<"transform">>)) of
+                            true -> ?H:call(?H:get(Transformer, <<"transform">>), Transformer, [Chunk, Ctrl]);
+                            false -> ?H:call_method(Ctrl, <<"enqueue">>, [Chunk])
+                        end,
+                        undefined
+                    end, <<"write">>, 1)},
+                    {<<"close">>, ?H:fn(fun(_, _) ->
+                        Ctrl = ?H:state_get(CtrlRef),
+                        case not ?H:is_nullish(Transformer) andalso ?H:is_callable(?H:get(Transformer, <<"flush">>)) of
+                            true -> ?H:call(?H:get(Transformer, <<"flush">>), Transformer, [Ctrl]);
+                            false -> ok
+                        end,
+                        ?H:call_method(Ctrl, <<"close">>, []),
+                        undefined
+                    end, <<"close">>)}
+                ])]),
+                ?H:set(This, <<"readable">>, R),
+                ?H:set(This, <<"writable">>, W),
+                This
+            end, undefined),
+            ?H:state_put(ctor_web_transform_stream, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.

@@ -1,0 +1,1059 @@
+%%%-------------------------------------------------------------------
+%%% @doc Node.js `buffer` module: Buffer, SlowBuffer, Blob, File, kMaxLength.
+%%% Backed by Erlang binaries and `tsbeam_builtins:buf_new/2`.
+%%% @end
+%%%-------------------------------------------------------------------
+-module(tsbeam_node_buffer).
+
+-export([
+    exports/0,
+    buffer_ctor/0,
+    blob_ctor/0,
+    file_ctor/0,
+    from_binary/1,
+    get_bytes/1,
+    set_bytes/2,
+    is_buffer/1
+]).
+
+-define(H, tsbeam_node_helpers).
+-define(K_MAX_LENGTH, 2147483647).
+-define(K_STRING_MAX_LENGTH, 536870888).
+
+%%====================================================================
+%% Public Module Entrypoints
+%%====================================================================
+
+exports() ->
+    case ?H:state_get(mod_buffer) of
+        undefined ->
+            BufCtor = buffer_ctor(),
+            BlobCtor = blob_ctor(),
+            FileCtor = file_ctor(),
+            Constants = ?H:new_obj([
+                {<<"MAX_LENGTH">>, ?K_MAX_LENGTH},
+                {<<"MAX_STRING_LENGTH">>, ?K_STRING_MAX_LENGTH}
+            ]),
+            Mod = ?H:make_module([
+                {<<"Buffer">>, BufCtor},
+                {<<"SlowBuffer">>, BufCtor},
+                {<<"Blob">>, BlobCtor},
+                {<<"File">>, FileCtor},
+                {<<"kMaxLength">>, ?K_MAX_LENGTH},
+                {<<"kStringMaxLength">>, ?K_STRING_MAX_LENGTH},
+                {<<"INSPECT_MAX_BYTES">>, 50},
+                {<<"constants">>, Constants},
+                {<<"atob">>, ?H:fn(fun(_, Args) ->
+                    Bin = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                    ?H:decode_bytes(?H:encode_bytes(Bin, <<"base64">>), <<"latin1">>)
+                end, <<"atob">>, 1)},
+                {<<"btoa">>, ?H:fn(fun(_, Args) ->
+                    Bin = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+                    ?H:decode_bytes(?H:encode_bytes(Bin, <<"latin1">>), <<"base64">>)
+                end, <<"btoa">>, 1)},
+                {<<"isUtf8">>, ?H:fn(fun(_, Args) ->
+                    Bytes = get_bytes(?H:arg(Args, 0, <<>>)),
+                    is_binary(unicode:characters_to_binary(Bytes, utf8, utf8))
+                end, <<"isUtf8">>, 1)},
+                {<<"isAscii">>, ?H:fn(fun(_, Args) ->
+                    Bytes = get_bytes(?H:arg(Args, 0, <<>>)),
+                    is_ascii_bin(Bytes)
+                end, <<"isAscii">>, 1)},
+                {<<"transcode">>, ?H:fn(fun(_, Args) ->
+                    Src = get_bytes(?H:arg(Args, 0, <<>>)),
+                    FromEnc = ?H:to_bin(?H:arg(Args, 1, <<"utf8">>)),
+                    ToEnc = ?H:to_bin(?H:arg(Args, 2, <<"utf8">>)),
+                    Str = ?H:decode_bytes(Src, FromEnc),
+                    from_binary(?H:encode_bytes(Str, ToEnc))
+                end, <<"transcode">>, 3)}
+            ]),
+            ?H:state_put(mod_buffer, Mod),
+            Mod;
+        Cached ->
+            Cached
+    end.
+
+%%====================================================================
+%% Core Binary <-> Buffer Representation
+%%====================================================================
+
+from_binary(Bin) when is_binary(Bin) ->
+    BufCtor = buffer_ctor(),
+    Buf = tsbeam_builtins:buf_new(Bin, node_buffer),
+    Proto = ?H:get(BufCtor, <<"prototype">>),
+    case ?H:is_nullish(Proto) of
+        false -> tsbeam_js:set_proto(Buf, Proto);
+        true -> ok
+    end,
+    ?H:obj_state_put(is_node_buffer, Buf, true),
+    Buf;
+from_binary(IoList) ->
+    from_binary(iolist_to_binary(IoList)).
+
+get_bytes(Bin) when is_binary(Bin) ->
+    Bin;
+get_bytes({ts_otp_bin, Bin}) when is_binary(Bin) ->
+    Bin;
+get_bytes({ts_buf, _} = Buf) ->
+    tsbeam_builtins:buf_bytes(Buf);
+get_bytes({ts_typed_arr, _} = TA) ->
+    tsbeam_builtins:buf_bytes(TA);
+get_bytes({ts_arr, _} = Arr) ->
+    Elems = ?H:arr_to_list(Arr),
+    <<<<(?H:to_int(E, 0) band 16#ff):8>> || E <- Elems>>;
+get_bytes({ts_obj, _} = Obj) ->
+    case ?H:obj_state_get(buf_bytes, Obj) of
+        Bin when is_binary(Bin) -> Bin;
+        _ ->
+            case ?H:get(Obj, <<"buffer">>) of
+                {ts_buf, _} = Inner ->
+                    Full = tsbeam_builtins:buf_bytes(Inner),
+                    Off = ?H:to_int(?H:get(Obj, <<"byteOffset">>), 0),
+                    Len = ?H:to_int(?H:get(Obj, <<"byteLength">>), byte_size(Full) - Off),
+                    slice_bin(Full, Off, Off + Len);
+                _ ->
+                    <<>>
+            end
+    end;
+get_bytes(_) ->
+    <<>>.
+
+set_bytes({ts_buf, _} = Buf, NewBin) when is_binary(NewBin) ->
+    tsbeam_builtins:buf_set_bytes(Buf, NewBin);
+set_bytes({ts_obj, _} = Obj, NewBin) when is_binary(NewBin) ->
+    ?H:obj_state_put(buf_bytes, Obj, NewBin);
+set_bytes(_, _) ->
+    ok.
+
+is_buffer({ts_buf, _} = Buf) ->
+    case ?H:obj_state_get(is_node_buffer, Buf, undefined) of
+        true -> true;
+        false -> false;
+        undefined ->
+            %% Also recognize buffers created directly by tsbeam_builtins:buf_new(Bin, node_buffer)
+            BufCtor = buffer_ctor(),
+            Proto = ?H:get(BufCtor, <<"prototype">>),
+            tsbeam_js:get_proto(Buf) =:= Proto orelse ?H:get(Buf, <<"__isBuffer">>) =:= true
+    end;
+is_buffer(_) ->
+    false.
+
+%%====================================================================
+%% Buffer Constructor & Prototype
+%%====================================================================
+
+buffer_ctor() ->
+    case ?H:state_get(ctor_buffer) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Buffer">>, fun(_This, Args) ->
+                %% Legacy `new Buffer(...)` compatibility
+                Arg0 = ?H:arg(Args, 0),
+                if
+                    is_integer(Arg0), Arg0 >= 0 ->
+                        from_binary(<<0:(Arg0 * 8)>>);
+                    is_float(Arg0), Arg0 >= 0 ->
+                        N = trunc(Arg0),
+                        from_binary(<<0:(N * 8)>>);
+                    true ->
+                        do_buffer_from(Args)
+                end
+            end, undefined),
+            ?H:state_put(ctor_buffer, Ctor),
+            install_buffer_statics(Ctor),
+            install_buffer_methods(Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+install_buffer_statics(Ctor) ->
+    ?H:static_method(Ctor, <<"from">>, fun(_This, Args) ->
+        do_buffer_from(Args)
+    end),
+    ?H:static_method(Ctor, <<"alloc">>, fun(_This, Args) ->
+        Size = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
+        Fill = ?H:arg(Args, 1),
+        Enc = ?H:arg(Args, 2, <<"utf8">>),
+        Bin = case Fill of
+            undefined ->
+                <<0:(Size * 8)>>;
+            _ ->
+                fill_binary(<<0:(Size * 8)>>, Fill, 0, Size, Enc)
+        end,
+        from_binary(Bin)
+    end),
+    ?H:static_method(Ctor, <<"allocUnsafe">>, fun(_This, Args) ->
+        Size = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
+        from_binary(<<0:(Size * 8)>>)
+    end),
+    ?H:static_method(Ctor, <<"allocUnsafeSlow">>, fun(_This, Args) ->
+        Size = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
+        from_binary(<<0:(Size * 8)>>)
+    end),
+    ?H:static_method(Ctor, <<"concat">>, fun(_This, Args) ->
+        List = ?H:arr_to_list(?H:arg(Args, 0, [])),
+        TotalOpt = ?H:arg(Args, 1),
+        Bins = [get_bytes(Item) || Item <- List],
+        Joined = iolist_to_binary(Bins),
+        Final = case TotalOpt of
+            undefined -> Joined;
+            _ ->
+                T = max(0, ?H:to_int(TotalOpt, byte_size(Joined))),
+                if
+                    byte_size(Joined) >= T -> binary:part(Joined, 0, T);
+                    true ->
+                        Pad = T - byte_size(Joined),
+                        <<Joined/binary, 0:(Pad * 8)>>
+                end
+        end,
+        from_binary(Final)
+    end),
+    ?H:static_method(Ctor, <<"isBuffer">>, fun(_This, Args) ->
+        is_buffer(?H:arg(Args, 0))
+    end),
+    ?H:static_method(Ctor, <<"isEncoding">>, fun(_This, Args) ->
+        case ?H:arg(Args, 0) of
+            B when is_binary(B) ->
+                lists:member(string:lowercase(B), [
+                    <<"utf8">>, <<"utf-8">>, <<"utf_8">>,
+                    <<"ascii">>, <<"latin1">>, <<"binary">>,
+                    <<"base64">>, <<"base64url">>, <<"hex">>,
+                    <<"ucs2">>, <<"ucs-2">>, <<"utf16le">>, <<"utf-16le">>
+                ]);
+            _ -> false
+        end
+    end),
+    ?H:static_method(Ctor, <<"byteLength">>, fun(_This, Args) ->
+        Val = ?H:arg(Args, 0, <<>>),
+        Enc = ?H:arg(Args, 1, <<"utf8">>),
+        case Val of
+            B when is_binary(B) -> byte_size(?H:encode_bytes(B, Enc));
+            {ts_buf, _} -> byte_size(get_bytes(Val));
+            {ts_typed_arr, _} -> byte_size(get_bytes(Val));
+            _ -> byte_size(?H:to_bytes(Val, Enc))
+        end
+    end),
+    ?H:static_method(Ctor, <<"compare">>, fun(_This, Args) ->
+        B1 = get_bytes(?H:arg(Args, 0)),
+        B2 = get_bytes(?H:arg(Args, 1)),
+        compare_bins(B1, B2)
+    end),
+    ?H:set(Ctor, <<"poolSize">>, 8192),
+    ok.
+
+do_buffer_from(Args) ->
+    Val = ?H:arg(Args, 0),
+    Arg1 = ?H:arg(Args, 1),
+    Arg2 = ?H:arg(Args, 2),
+    case Val of
+        B when is_binary(B) ->
+            Enc = case ?H:is_nullish(Arg1) of true -> <<"utf8">>; false -> ?H:to_bin(Arg1) end,
+            from_binary(?H:encode_bytes(B, Enc));
+        {ts_buf, _} ->
+            Raw = get_bytes(Val),
+            case is_integer(Arg1) orelse is_float(Arg1) of
+                true ->
+                    Off = max(0, ?H:to_int(Arg1, 0)),
+                    Len = ?H:to_int(Arg2, max(0, byte_size(Raw) - Off)),
+                    from_binary(slice_bin(Raw, Off, Off + Len));
+                false ->
+                    from_binary(Raw)
+            end;
+        {ts_typed_arr, _} ->
+            from_binary(get_bytes(Val));
+        {ts_arr, _} ->
+            Elems = ?H:arr_to_list(Val),
+            from_binary(<<<<(?H:to_int(E, 0) band 16#ff):8>> || E <- Elems>>);
+        {ts_otp_bin, Raw} when is_binary(Raw) ->
+            from_binary(Raw);
+        {ts_obj, _} ->
+            %% Support {type: 'Buffer', data: [...]} or object with valueOf
+            case ?H:get(Val, <<"data">>) of
+                {ts_arr, _} = DataArr ->
+                    Elems = ?H:arr_to_list(DataArr),
+                    from_binary(<<<<(?H:to_int(E, 0) band 16#ff):8>> || E <- Elems>>);
+                _ ->
+                    ?H:throw_type_error(<<"The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array">>)
+            end;
+        _ ->
+            ?H:throw_type_error(<<"The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array">>)
+    end.
+
+install_buffer_methods(Ctor) ->
+    %% toString(encoding?, start?, end?)
+    ?H:method(Ctor, <<"toString">>, fun(This, Args) ->
+        Bin = get_bytes(This),
+        Len = byte_size(Bin),
+        Enc = case ?H:is_nullish(?H:arg(Args, 0)) of
+            true -> <<"utf8">>;
+            false -> ?H:to_bin(?H:arg(Args, 0))
+        end,
+        Start = clamp_index(?H:to_int(?H:arg(Args, 1), 0), Len),
+        End = clamp_index(?H:to_int(?H:arg(Args, 2), Len), Len),
+        Sub = slice_bin(Bin, Start, End),
+        ?H:decode_bytes(Sub, Enc)
+    end),
+    %% slice / subarray
+    SliceFn = fun(This, Args) ->
+        Bin = get_bytes(This),
+        Len = byte_size(Bin),
+        Start = normalize_slice_idx(?H:arg(Args, 0), 0, Len),
+        End = normalize_slice_idx(?H:arg(Args, 1), Len, Len),
+        from_binary(slice_bin(Bin, Start, End))
+    end,
+    ?H:method(Ctor, <<"slice">>, SliceFn),
+    ?H:method(Ctor, <<"subarray">>, SliceFn),
+
+    %% copy(target, targetStart?, sourceStart?, sourceEnd?)
+    ?H:method(Ctor, <<"copy">>, fun(This, Args) ->
+        Src = get_bytes(This),
+        Target = ?H:arg(Args, 0),
+        TgtBin = get_bytes(Target),
+        SrcLen = byte_size(Src),
+        TgtLen = byte_size(TgtBin),
+        TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), TgtLen),
+        SrcStart = clamp_index(?H:to_int(?H:arg(Args, 2), 0), SrcLen),
+        SrcEnd = clamp_index(?H:to_int(?H:arg(Args, 3), SrcLen), SrcLen),
+        CopyLen = max(0, min(SrcEnd - SrcStart, TgtLen - TgtStart)),
+        case CopyLen of
+            0 -> 0;
+            _ ->
+                Chunk = binary:part(Src, SrcStart, CopyLen),
+                NewTgt = patch_bin(TgtBin, TgtStart, Chunk),
+                set_bytes(Target, NewTgt),
+                CopyLen
+        end
+    end),
+
+    %% write(string, offset?, length?, encoding?)
+    ?H:method(Ctor, <<"write">>, fun(This, Args) ->
+        Bin = get_bytes(This),
+        BinLen = byte_size(Bin),
+        Str = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+        {Offset, MaxLen, Enc} = parse_write_args(Args, BinLen),
+        Encoded = ?H:encode_bytes(Str, Enc),
+        Avail = max(0, min(MaxLen, BinLen - Offset)),
+        WriteLen = min(byte_size(Encoded), Avail),
+        case WriteLen of
+            0 -> 0;
+            _ ->
+                Chunk = binary:part(Encoded, 0, WriteLen),
+                set_bytes(This, patch_bin(Bin, Offset, Chunk)),
+                WriteLen
+        end
+    end),
+
+    %% equals(other)
+    ?H:method(Ctor, <<"equals">>, fun(This, Args) ->
+        get_bytes(This) =:= get_bytes(?H:arg(Args, 0))
+    end),
+
+    %% compare(other, targetStart?, targetEnd?, sourceStart?, sourceEnd?)
+    ?H:method(Ctor, <<"compare">>, fun(This, Args) ->
+        Src = get_bytes(This),
+        Tgt = get_bytes(?H:arg(Args, 0)),
+        TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), byte_size(Tgt)),
+        TgtEnd = clamp_index(?H:to_int(?H:arg(Args, 2), byte_size(Tgt)), byte_size(Tgt)),
+        SrcStart = clamp_index(?H:to_int(?H:arg(Args, 3), 0), byte_size(Src)),
+        SrcEnd = clamp_index(?H:to_int(?H:arg(Args, 4), byte_size(Src)), byte_size(Src)),
+        compare_bins(slice_bin(Src, SrcStart, SrcEnd), slice_bin(Tgt, TgtStart, TgtEnd))
+    end),
+
+    %% indexOf / lastIndexOf / includes
+    ?H:method(Ctor, <<"indexOf">>, fun(This, Args) ->
+        do_index_of(get_bytes(This), Args, first)
+    end),
+    ?H:method(Ctor, <<"lastIndexOf">>, fun(This, Args) ->
+        do_index_of(get_bytes(This), Args, last)
+    end),
+    ?H:method(Ctor, <<"includes">>, fun(This, Args) ->
+        do_index_of(get_bytes(This), Args, first) =/= -1
+    end),
+
+    %% fill(value, offset?, end?, encoding?)
+    ?H:method(Ctor, <<"fill">>, fun(This, Args) ->
+        Bin = get_bytes(This),
+        Len = byte_size(Bin),
+        Val = ?H:arg(Args, 0, 0),
+        {Off, End, Enc} = parse_fill_args(Args, Len),
+        NewBin = fill_binary(Bin, Val, Off, End, Enc),
+        set_bytes(This, NewBin),
+        This
+    end),
+
+    %% swap16 / swap32 / swap64
+    ?H:method(Ctor, <<"swap16">>, fun(This, _Args) ->
+        Bin = get_bytes(This),
+        case byte_size(Bin) rem 2 of
+            0 ->
+                Swapped = <<<<B, A>> || <<A:8, B:8>> <= Bin>>,
+                set_bytes(This, Swapped),
+                This;
+            _ ->
+                ?H:throw_range_error(<<"Buffer size must be a multiple of 16-bits">>)
+        end
+    end),
+    ?H:method(Ctor, <<"swap32">>, fun(This, _Args) ->
+        Bin = get_bytes(This),
+        case byte_size(Bin) rem 4 of
+            0 ->
+                Swapped = <<<<D, C, B, A>> || <<A:8, B:8, C:8, D:8>> <= Bin>>,
+                set_bytes(This, Swapped),
+                This;
+            _ ->
+                ?H:throw_range_error(<<"Buffer size must be a multiple of 32-bits">>)
+        end
+    end),
+    ?H:method(Ctor, <<"swap64">>, fun(This, _Args) ->
+        Bin = get_bytes(This),
+        case byte_size(Bin) rem 8 of
+            0 ->
+                Swapped = <<<<H, G, F, E, D, C, B, A>> || <<A:8, B:8, C:8, D:8, E:8, F:8, G:8, H:8>> <= Bin>>,
+                set_bytes(This, Swapped),
+                This;
+            _ ->
+                ?H:throw_range_error(<<"Buffer size must be a multiple of 64-bits">>)
+        end
+    end),
+
+    %% toJSON()
+    ?H:method(Ctor, <<"toJSON">>, fun(This, _Args) ->
+        Bin = get_bytes(This),
+        ?H:new_obj([
+            {<<"type">>, <<"Buffer">>},
+            {<<"data">>, ?H:list_to_arr(binary_to_list(Bin))}
+        ])
+    end),
+
+    %% Numeric readers
+    install_numeric_readers(Ctor),
+    %% Numeric writers
+    install_numeric_writers(Ctor),
+
+    %% Iteration helpers
+    ?H:method(Ctor, <<"values">>, fun(This, _Args) ->
+        ?H:list_to_arr(binary_to_list(get_bytes(This)))
+    end),
+    ?H:method(Ctor, <<"keys">>, fun(This, _Args) ->
+        Len = byte_size(get_bytes(This)),
+        case Len of
+            0 -> ?H:list_to_arr([]);
+            _ -> ?H:list_to_arr(lists:seq(0, Len - 1))
+        end
+    end),
+    ?H:method(Ctor, <<"entries">>, fun(This, _Args) ->
+        Bytes = binary_to_list(get_bytes(This)),
+        {Pairs, _} = lists:mapfoldl(fun(B, I) -> {?H:list_to_arr([I, B]), I + 1} end, 0, Bytes),
+        ?H:list_to_arr(Pairs)
+    end),
+    ok.
+
+install_numeric_readers(Ctor) ->
+    ReadU8 = fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:8/unsigned>> = read_slice(This, Off, 1),
+        Val
+    end,
+    ?H:method(Ctor, <<"readUInt8">>, ReadU8),
+    ?H:method(Ctor, <<"readUint8">>, ReadU8),
+
+    ?H:method(Ctor, <<"readInt8">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:8/signed>> = read_slice(This, Off, 1),
+        Val
+    end),
+
+    ReadU16BE = fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:16/big-unsigned>> = read_slice(This, Off, 2),
+        Val
+    end,
+    ?H:method(Ctor, <<"readUInt16BE">>, ReadU16BE),
+    ?H:method(Ctor, <<"readUint16BE">>, ReadU16BE),
+
+    ReadU16LE = fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:16/little-unsigned>> = read_slice(This, Off, 2),
+        Val
+    end,
+    ?H:method(Ctor, <<"readUInt16LE">>, ReadU16LE),
+    ?H:method(Ctor, <<"readUint16LE">>, ReadU16LE),
+
+    ?H:method(Ctor, <<"readInt16BE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:16/big-signed>> = read_slice(This, Off, 2),
+        Val
+    end),
+    ?H:method(Ctor, <<"readInt16LE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:16/little-signed>> = read_slice(This, Off, 2),
+        Val
+    end),
+
+    ReadU32BE = fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:32/big-unsigned>> = read_slice(This, Off, 4),
+        Val
+    end,
+    ?H:method(Ctor, <<"readUInt32BE">>, ReadU32BE),
+    ?H:method(Ctor, <<"readUint32BE">>, ReadU32BE),
+
+    ReadU32LE = fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:32/little-unsigned>> = read_slice(This, Off, 4),
+        Val
+    end,
+    ?H:method(Ctor, <<"readUInt32LE">>, ReadU32LE),
+    ?H:method(Ctor, <<"readUint32LE">>, ReadU32LE),
+
+    ?H:method(Ctor, <<"readInt32BE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:32/big-signed>> = read_slice(This, Off, 4),
+        Val
+    end),
+    ?H:method(Ctor, <<"readInt32LE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:32/little-signed>> = read_slice(This, Off, 4),
+        Val
+    end),
+
+    ReadUBE = fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        ByteLen = ?H:to_int(?H:arg(Args, 1), 1),
+        Bits = ByteLen * 8,
+        <<Val:Bits/big-unsigned>> = read_slice(This, Off, ByteLen),
+        Val
+    end,
+    ?H:method(Ctor, <<"readUIntBE">>, ReadUBE),
+    ?H:method(Ctor, <<"readUintBE">>, ReadUBE),
+
+    ReadULE = fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        ByteLen = ?H:to_int(?H:arg(Args, 1), 1),
+        Bits = ByteLen * 8,
+        <<Val:Bits/little-unsigned>> = read_slice(This, Off, ByteLen),
+        Val
+    end,
+    ?H:method(Ctor, <<"readUIntLE">>, ReadULE),
+    ?H:method(Ctor, <<"readUintLE">>, ReadULE),
+
+    ?H:method(Ctor, <<"readIntBE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        ByteLen = ?H:to_int(?H:arg(Args, 1), 1),
+        Bits = ByteLen * 8,
+        <<Val:Bits/big-signed>> = read_slice(This, Off, ByteLen),
+        Val
+    end),
+    ?H:method(Ctor, <<"readIntLE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        ByteLen = ?H:to_int(?H:arg(Args, 1), 1),
+        Bits = ByteLen * 8,
+        <<Val:Bits/little-signed>> = read_slice(This, Off, ByteLen),
+        Val
+    end),
+
+    ?H:method(Ctor, <<"readFloatBE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        decode_float32_be(read_slice(This, Off, 4))
+    end),
+    ?H:method(Ctor, <<"readFloatLE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        decode_float32_le(read_slice(This, Off, 4))
+    end),
+    ?H:method(Ctor, <<"readDoubleBE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        decode_float64_be(read_slice(This, Off, 8))
+    end),
+    ?H:method(Ctor, <<"readDoubleLE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        decode_float64_le(read_slice(This, Off, 8))
+    end),
+
+    ReadBU64BE = fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:64/big-unsigned>> = read_slice(This, Off, 8),
+        {ts_bigint, Val}
+    end,
+    ?H:method(Ctor, <<"readBigUInt64BE">>, ReadBU64BE),
+    ?H:method(Ctor, <<"readBigUint64BE">>, ReadBU64BE),
+
+    ReadBU64LE = fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:64/little-unsigned>> = read_slice(This, Off, 8),
+        {ts_bigint, Val}
+    end,
+    ?H:method(Ctor, <<"readBigUInt64LE">>, ReadBU64LE),
+    ?H:method(Ctor, <<"readBigUint64LE">>, ReadBU64LE),
+
+    ?H:method(Ctor, <<"readBigInt64BE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:64/big-signed>> = read_slice(This, Off, 8),
+        {ts_bigint, Val}
+    end),
+    ?H:method(Ctor, <<"readBigInt64LE">>, fun(This, Args) ->
+        Off = ?H:to_int(?H:arg(Args, 0), 0),
+        <<Val:64/little-signed>> = read_slice(This, Off, 8),
+        {ts_bigint, Val}
+    end),
+    ok.
+
+install_numeric_writers(Ctor) ->
+    WriteU8 = fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:8/unsigned>>)
+    end,
+    ?H:method(Ctor, <<"writeUInt8">>, WriteU8),
+    ?H:method(Ctor, <<"writeUint8">>, WriteU8),
+
+    ?H:method(Ctor, <<"writeInt8">>, fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:8/signed>>)
+    end),
+
+    WriteU16BE = fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:16/big-unsigned>>)
+    end,
+    ?H:method(Ctor, <<"writeUInt16BE">>, WriteU16BE),
+    ?H:method(Ctor, <<"writeUint16BE">>, WriteU16BE),
+
+    WriteU16LE = fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:16/little-unsigned>>)
+    end,
+    ?H:method(Ctor, <<"writeUInt16LE">>, WriteU16LE),
+    ?H:method(Ctor, <<"writeUint16LE">>, WriteU16LE),
+
+    ?H:method(Ctor, <<"writeInt16BE">>, fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:16/big-signed>>)
+    end),
+    ?H:method(Ctor, <<"writeInt16LE">>, fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:16/little-signed>>)
+    end),
+
+    WriteU32BE = fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:32/big-unsigned>>)
+    end,
+    ?H:method(Ctor, <<"writeUInt32BE">>, WriteU32BE),
+    ?H:method(Ctor, <<"writeUint32BE">>, WriteU32BE),
+
+    WriteU32LE = fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:32/little-unsigned>>)
+    end,
+    ?H:method(Ctor, <<"writeUInt32LE">>, WriteU32LE),
+    ?H:method(Ctor, <<"writeUint32LE">>, WriteU32LE),
+
+    ?H:method(Ctor, <<"writeInt32BE">>, fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:32/big-signed>>)
+    end),
+    ?H:method(Ctor, <<"writeInt32LE">>, fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:32/little-signed>>)
+    end),
+
+    WriteUBE = fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        ByteLen = ?H:to_int(?H:arg(Args, 2), 1),
+        Bits = ByteLen * 8,
+        write_slice(This, Off, <<V:Bits/big-unsigned>>)
+    end,
+    ?H:method(Ctor, <<"writeUIntBE">>, WriteUBE),
+    ?H:method(Ctor, <<"writeUintBE">>, WriteUBE),
+
+    WriteULE = fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        ByteLen = ?H:to_int(?H:arg(Args, 2), 1),
+        Bits = ByteLen * 8,
+        write_slice(This, Off, <<V:Bits/little-unsigned>>)
+    end,
+    ?H:method(Ctor, <<"writeUIntLE">>, WriteULE),
+    ?H:method(Ctor, <<"writeUintLE">>, WriteULE),
+
+    ?H:method(Ctor, <<"writeIntBE">>, fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        ByteLen = ?H:to_int(?H:arg(Args, 2), 1),
+        Bits = ByteLen * 8,
+        write_slice(This, Off, <<V:Bits/big-signed>>)
+    end),
+    ?H:method(Ctor, <<"writeIntLE">>, fun(This, Args) ->
+        V = ?H:to_int(?H:arg(Args, 0), 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        ByteLen = ?H:to_int(?H:arg(Args, 2), 1),
+        Bits = ByteLen * 8,
+        write_slice(This, Off, <<V:Bits/little-signed>>)
+    end),
+
+    ?H:method(Ctor, <<"writeFloatBE">>, fun(This, Args) ->
+        V = float_arg(?H:arg(Args, 0)),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, encode_float32_be(V))
+    end),
+    ?H:method(Ctor, <<"writeFloatLE">>, fun(This, Args) ->
+        V = float_arg(?H:arg(Args, 0)),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, encode_float32_le(V))
+    end),
+    ?H:method(Ctor, <<"writeDoubleBE">>, fun(This, Args) ->
+        V = float_arg(?H:arg(Args, 0)),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, encode_float64_be(V))
+    end),
+    ?H:method(Ctor, <<"writeDoubleLE">>, fun(This, Args) ->
+        V = float_arg(?H:arg(Args, 0)),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, encode_float64_le(V))
+    end),
+
+    WriteBU64BE = fun(This, Args) ->
+        V = bigint_arg(?H:arg(Args, 0)),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:64/big-unsigned>>)
+    end,
+    ?H:method(Ctor, <<"writeBigUInt64BE">>, WriteBU64BE),
+    ?H:method(Ctor, <<"writeBigUint64BE">>, WriteBU64BE),
+
+    WriteBU64LE = fun(This, Args) ->
+        V = bigint_arg(?H:arg(Args, 0)),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:64/little-unsigned>>)
+    end,
+    ?H:method(Ctor, <<"writeBigUInt64LE">>, WriteBU64LE),
+    ?H:method(Ctor, <<"writeBigUint64LE">>, WriteBU64LE),
+
+    ?H:method(Ctor, <<"writeBigInt64BE">>, fun(This, Args) ->
+        V = bigint_arg(?H:arg(Args, 0)),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:64/big-signed>>)
+    end),
+    ?H:method(Ctor, <<"writeBigInt64LE">>, fun(This, Args) ->
+        V = bigint_arg(?H:arg(Args, 0)),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        write_slice(This, Off, <<V:64/little-signed>>)
+    end),
+    ok.
+
+%%====================================================================
+%% Blob & File Web API Classes
+%%====================================================================
+
+blob_ctor() ->
+    case ?H:state_get(ctor_blob) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Blob">>, fun(This, Args) ->
+                Sources = ?H:arr_to_list(?H:arg(Args, 0, [])),
+                Opts = ?H:arg(Args, 1),
+                Type = case ?H:is_nullish(Opts) of
+                    true -> <<>>;
+                    false -> string:lowercase(?H:to_bin(?H:get(Opts, <<"type">>, <<>>)))
+                end,
+                Bin = iolist_to_binary([blob_part_to_bin(P) || P <- Sources]),
+                ?H:obj_state_put(blob_bytes, This, Bin),
+                ?H:set(This, <<"size">>, byte_size(Bin)),
+                ?H:set(This, <<"type">>, Type),
+                This
+            end, undefined),
+            ?H:method(Ctor, <<"text">>, fun(This, _Args) ->
+                Bin = ?H:obj_state_get(blob_bytes, This, <<>>),
+                ?H:resolved_promise(?H:decode_bytes(Bin, <<"utf8">>))
+            end),
+            ?H:method(Ctor, <<"arrayBuffer">>, fun(This, _Args) ->
+                Bin = ?H:obj_state_get(blob_bytes, This, <<>>),
+                ?H:resolved_promise(tsbeam_builtins:buf_new(Bin, array_buffer))
+            end),
+            ?H:method(Ctor, <<"bytes">>, fun(This, _Args) ->
+                Bin = ?H:obj_state_get(blob_bytes, This, <<>>),
+                ?H:resolved_promise(tsbeam_builtins:typed_array_new(uint8, Bin))
+            end),
+            ?H:method(Ctor, <<"slice">>, fun(This, Args) ->
+                Bin = ?H:obj_state_get(blob_bytes, This, <<>>),
+                Len = byte_size(Bin),
+                Start = normalize_slice_idx(?H:arg(Args, 0), 0, Len),
+                End = normalize_slice_idx(?H:arg(Args, 1), Len, Len),
+                CT = ?H:to_bin(?H:arg(Args, 2, <<>>)),
+                Sub = slice_bin(Bin, Start, End),
+                ?H:construct(Ctor, [?H:list_to_arr([from_binary(Sub)]), ?H:new_obj([{<<"type">>, CT}])])
+            end),
+            ?H:method(Ctor, <<"stream">>, fun(This, _Args) ->
+                Bin = ?H:obj_state_get(blob_bytes, This, <<>>),
+                tsbeam_node_stream:new_readable(#{chunks => [from_binary(Bin)]})
+            end),
+            ?H:state_put(ctor_blob, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+file_ctor() ->
+    case ?H:state_get(ctor_file) of
+        undefined ->
+            BlobCtor = blob_ctor(),
+            Ctor = ?H:ctor(<<"File">>, fun(This, Args) ->
+                Sources = ?H:arr_to_list(?H:arg(Args, 0, [])),
+                Name = ?H:to_bin(?H:arg(Args, 1, <<>>)),
+                Opts = ?H:arg(Args, 2),
+                Type = case ?H:is_nullish(Opts) of
+                    true -> <<>>;
+                    false -> string:lowercase(?H:to_bin(?H:get(Opts, <<"type">>, <<>>)))
+                end,
+                LastMod = case ?H:is_nullish(Opts) of
+                    true -> erlang:system_time(millisecond);
+                    false -> ?H:to_int(?H:get(Opts, <<"lastModified">>), erlang:system_time(millisecond))
+                end,
+                Bin = iolist_to_binary([blob_part_to_bin(P) || P <- Sources]),
+                ?H:obj_state_put(blob_bytes, This, Bin),
+                ?H:set(This, <<"size">>, byte_size(Bin)),
+                ?H:set(This, <<"type">>, Type),
+                ?H:set(This, <<"name">>, Name),
+                ?H:set(This, <<"lastModified">>, LastMod),
+                This
+            end, BlobCtor),
+            ?H:state_put(ctor_file, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+blob_part_to_bin(P) ->
+    case ?H:obj_state_get(blob_bytes, P) of
+        Bin when is_binary(Bin) -> Bin;
+        _ -> ?H:to_bytes(P, <<"utf8">>)
+    end.
+
+%%====================================================================
+%% Internal Helpers
+%%====================================================================
+
+read_slice(This, Off, Size) ->
+    Bin = get_bytes(This),
+    Len = byte_size(Bin),
+    if
+        Off < 0; Off + Size > Len ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+        true ->
+            binary:part(Bin, Off, Size)
+    end.
+
+write_slice(This, Off, Chunk) ->
+    Bin = get_bytes(This),
+    Len = byte_size(Bin),
+    Size = byte_size(Chunk),
+    if
+        Off < 0; Off + Size > Len ->
+            ?H:throw_range_error(<<"Attempt to write outside buffer bounds">>);
+        true ->
+            set_bytes(This, patch_bin(Bin, Off, Chunk)),
+            Off + Size
+    end.
+
+patch_bin(Bin, Offset, Chunk) ->
+    Before = binary:part(Bin, 0, Offset),
+    AfterStart = Offset + byte_size(Chunk),
+    AfterLen = byte_size(Bin) - AfterStart,
+    After = if AfterLen > 0 -> binary:part(Bin, AfterStart, AfterLen); true -> <<>> end,
+    <<Before/binary, Chunk/binary, After/binary>>.
+
+slice_bin(Bin, Start, End) when End =< Start ->
+    _ = Bin,
+    <<>>;
+slice_bin(Bin, Start, End) ->
+    Len = byte_size(Bin),
+    S = max(0, min(Start, Len)),
+    E = max(S, min(End, Len)),
+    binary:part(Bin, S, E - S).
+
+clamp_index(Idx, _Len) when Idx < 0 -> 0;
+clamp_index(Idx, Len) when Idx > Len -> Len;
+clamp_index(Idx, _Len) -> Idx.
+
+normalize_slice_idx(undefined, Default, _Len) -> Default;
+normalize_slice_idx(null, Default, _Len) -> Default;
+normalize_slice_idx(Val, _Default, Len) ->
+    Idx = ?H:to_int(Val, 0),
+    if
+        Idx < 0 -> max(0, Len + Idx);
+        Idx > Len -> Len;
+        true -> Idx
+    end.
+
+compare_bins(A, B) when A =:= B -> 0;
+compare_bins(A, B) when A < B -> -1;
+compare_bins(_, _) -> 1.
+
+parse_write_args(Args, BinLen) ->
+    Arg1 = ?H:arg(Args, 1),
+    Arg2 = ?H:arg(Args, 2),
+    Arg3 = ?H:arg(Args, 3),
+    if
+        is_binary(Arg1) -> {0, BinLen, Arg1};
+        is_binary(Arg2) ->
+            Off = clamp_index(?H:to_int(Arg1, 0), BinLen),
+            {Off, BinLen - Off, Arg2};
+        true ->
+            Off = clamp_index(?H:to_int(Arg1, 0), BinLen),
+            MaxL = ?H:to_int(Arg2, BinLen - Off),
+            Enc = case ?H:is_nullish(Arg3) of true -> <<"utf8">>; false -> ?H:to_bin(Arg3) end,
+            {Off, max(0, MaxL), Enc}
+    end.
+
+parse_fill_args(Args, Len) ->
+    Arg1 = ?H:arg(Args, 1),
+    Arg2 = ?H:arg(Args, 2),
+    Arg3 = ?H:arg(Args, 3),
+    if
+        is_binary(Arg1) -> {0, Len, Arg1};
+        is_binary(Arg2) ->
+            {clamp_index(?H:to_int(Arg1, 0), Len), Len, Arg2};
+        true ->
+            Off = clamp_index(?H:to_int(Arg1, 0), Len),
+            End = clamp_index(?H:to_int(Arg2, Len), Len),
+            Enc = case ?H:is_nullish(Arg3) of true -> <<"utf8">>; false -> ?H:to_bin(Arg3) end,
+            {Off, End, Enc}
+    end.
+
+fill_binary(Bin, _Val, Off, End, _Enc) when End =< Off ->
+    Bin;
+fill_binary(Bin, Val, Off, End, Enc) ->
+    FillBytes = case Val of
+        I when is_integer(I) -> <<(I band 16#ff):8>>;
+        F when is_float(F) -> <<(trunc(F) band 16#ff):8>>;
+        B when is_binary(B) -> ?H:encode_bytes(B, Enc);
+        {ts_buf, _} -> get_bytes(Val);
+        {ts_typed_arr, _} -> get_bytes(Val);
+        _ -> <<0:8>>
+    end,
+    Span = End - Off,
+    Chunk = case byte_size(FillBytes) of
+        0 -> <<0:(Span * 8)>>;
+        FLen ->
+            Reps = (Span + FLen - 1) div FLen,
+            binary:part(binary:copy(FillBytes, Reps), 0, Span)
+    end,
+    patch_bin(Bin, Off, Chunk).
+
+do_index_of(Bin, Args, Dir) ->
+    Val = ?H:arg(Args, 0),
+    Arg1 = ?H:arg(Args, 1),
+    Arg2 = ?H:arg(Args, 2),
+    {ByteOffOpt, Enc} = case is_binary(Arg1) of
+        true -> {undefined, Arg1};
+        false -> {Arg1, case ?H:is_nullish(Arg2) of true -> <<"utf8">>; false -> ?H:to_bin(Arg2) end}
+    end,
+    Needle = case Val of
+        I when is_integer(I) -> <<(I band 16#ff):8>>;
+        F when is_float(F) -> <<(trunc(F) band 16#ff):8>>;
+        B when is_binary(B) -> ?H:encode_bytes(B, Enc);
+        {ts_buf, _} -> get_bytes(Val);
+        {ts_typed_arr, _} -> get_bytes(Val);
+        _ -> <<>>
+    end,
+    Len = byte_size(Bin),
+    NLen = byte_size(Needle),
+    case {Dir, NLen} of
+        {first, 0} ->
+            Start = normalize_slice_idx(ByteOffOpt, 0, Len),
+            Start;
+        {last, 0} ->
+            Start = normalize_slice_idx(ByteOffOpt, Len, Len),
+            Start;
+        {first, _} ->
+            Start = normalize_slice_idx(ByteOffOpt, 0, Len),
+            if
+                Start + NLen > Len -> -1;
+                true ->
+                    case binary:match(Bin, Needle, [{scope, {Start, Len - Start}}]) of
+                        {Pos, _} -> Pos;
+                        nomatch -> -1
+                    end
+            end;
+        {last, _} ->
+            EndIdx = case ByteOffOpt of
+                undefined -> Len;
+                _ ->
+                    Idx = ?H:to_int(ByteOffOpt, Len),
+                    I2 = if Idx < 0 -> Len + Idx; true -> Idx end,
+                    min(Len, I2 + NLen)
+            end,
+            if
+                EndIdx < NLen -> -1;
+                true ->
+                    case binary:matches(Bin, Needle, [{scope, {0, EndIdx}}]) of
+                        [] -> -1;
+                        Matches ->
+                            {Pos, _} = lists:last(Matches),
+                            Pos
+                    end
+            end
+    end.
+
+float_arg({ts_num, nan}) -> nan;
+float_arg({ts_num, inf}) -> inf;
+float_arg({ts_num, neg_inf}) -> neg_inf;
+float_arg(N) when is_integer(N) -> float(N);
+float_arg(F) when is_float(F) -> F;
+float_arg(V) ->
+    case ?H:to_num(V) of
+        {ts_num, S} -> S;
+        N when is_number(N) -> float(N);
+        _ -> 0.0
+    end.
+
+bigint_arg({ts_bigint, I}) -> I;
+bigint_arg(I) when is_integer(I) -> I;
+bigint_arg(F) when is_float(F) -> trunc(F);
+bigint_arg(V) -> ?H:to_int(V, 0).
+
+encode_float32_be(nan) -> <<16#7fc00000:32/big>>;
+encode_float32_be(inf) -> <<16#7f800000:32/big>>;
+encode_float32_be(neg_inf) -> <<16#ff800000:32/big>>;
+encode_float32_be(F) -> <<F:32/big-float>>.
+
+encode_float32_le(nan) -> <<16#7fc00000:32/little>>;
+encode_float32_le(inf) -> <<16#7f800000:32/little>>;
+encode_float32_le(neg_inf) -> <<16#ff800000:32/little>>;
+encode_float32_le(F) -> <<F:32/little-float>>.
+
+encode_float64_be(nan) -> <<16#7ff8000000000000:64/big>>;
+encode_float64_be(inf) -> <<16#7ff0000000000000:64/big>>;
+encode_float64_be(neg_inf) -> <<16#fff0000000000000:64/big>>;
+encode_float64_be(F) -> <<F:64/big-float>>.
+
+encode_float64_le(nan) -> <<16#7ff8000000000000:64/little>>;
+encode_float64_le(inf) -> <<16#7ff0000000000000:64/little>>;
+encode_float64_le(neg_inf) -> <<16#fff0000000000000:64/little>>;
+encode_float64_le(F) -> <<F:64/little-float>>.
+
+decode_float32_be(<<F:32/big-float>>) -> F;
+decode_float32_be(<<0:1, 255:8, 0:23>>) -> {ts_num, inf};
+decode_float32_be(<<1:1, 255:8, 0:23>>) -> {ts_num, neg_inf};
+decode_float32_be(_) -> {ts_num, nan}.
+
+decode_float32_le(<<A, B, C, D>>) -> decode_float32_be(<<D, C, B, A>>).
+
+decode_float64_be(<<F:64/big-float>>) -> F;
+decode_float64_be(<<0:1, 2047:11, 0:52>>) -> {ts_num, inf};
+decode_float64_be(<<1:1, 2047:11, 0:52>>) -> {ts_num, neg_inf};
+decode_float64_be(_) -> {ts_num, nan}.
+
+decode_float64_le(<<A, B, C, D, E, F, G, H>>) -> decode_float64_be(<<H, G, F, E, D, C, B, A>>).
+
+is_ascii_bin(<<>>) -> true;
+is_ascii_bin(<<B:8, Rest/binary>>) when B < 128 -> is_ascii_bin(Rest);
+is_ascii_bin(_) -> false.
