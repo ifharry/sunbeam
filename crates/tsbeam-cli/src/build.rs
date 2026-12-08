@@ -254,10 +254,10 @@ pub fn build_project(
     })
 }
 
-/// Deterministic cache directory for `tsbeam run` based on canonical entry path.
+/// Deterministic cache directory for `tsbeam run` based on canonical entry path and runtime version/location.
 pub(crate) fn default_run_cache_dirs(entry_file: &Path) -> (PathBuf, PathBuf) {
-    let base = std::env::temp_dir().join("tsbeam-run-cache");
-    let rt_dir = base.join("rt");
+    let base = crate::erl::default_cache_base();
+    let rt_dir = crate::erl::default_runtime_cache_dir();
 
     // 32-bit FNV-1a hash of entry path for isolated per-project `.beam` dir
     let mut hash: u32 = 0x811c_9dc5;

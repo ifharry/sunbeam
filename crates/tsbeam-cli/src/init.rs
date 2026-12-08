@@ -63,19 +63,49 @@ fn sanitize_package_name(raw: &str) -> String {
     }
 }
 
-/// Locate the freshest `types/tsbeam.d.ts` on disk if running from a repo checkout,
-/// otherwise fall back to the compiled-in `EMBEDDED_TSBEAM_DTS`.
+/// Locate the freshest `types/tsbeam.d.ts` on disk (checking Homebrew/release `share/tsbeam/types`,
+/// `libexec/types`, and dev checkouts), falling back to the compiled-in `EMBEDDED_TSBEAM_DTS`.
 fn load_tsbeam_dts() -> String {
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(dir) = cur {
-            let candidate = dir.join("types/tsbeam.d.ts");
-            if candidate.is_file() {
-                if let Ok(content) = std::fs::read_to_string(&candidate) {
-                    return content;
+    if let Ok(raw_exe) = std::env::current_exe() {
+        let mut exe_dirs = Vec::new();
+        if let Ok(canon_exe) = raw_exe.canonicalize() {
+            if let Some(d) = canon_exe.parent() {
+                exe_dirs.push(d.to_path_buf());
+            }
+        }
+        if let Some(d) = raw_exe.parent() {
+            let p = d.to_path_buf();
+            if !exe_dirs.contains(&p) {
+                exe_dirs.push(p);
+            }
+        }
+
+        for exe_dir in &exe_dirs {
+            for rel in [
+                "../share/tsbeam/types/tsbeam.d.ts",
+                "../libexec/types/tsbeam.d.ts",
+                "types/tsbeam.d.ts",
+            ] {
+                let candidate = exe_dir.join(rel);
+                if candidate.is_file() {
+                    if let Ok(content) = std::fs::read_to_string(&candidate) {
+                        return content;
+                    }
                 }
             }
-            cur = dir.parent();
+        }
+
+        for exe_dir in &exe_dirs {
+            let mut cur = Some(exe_dir.as_path());
+            while let Some(dir) = cur {
+                let candidate = dir.join("types/tsbeam.d.ts");
+                if candidate.is_file() {
+                    if let Ok(content) = std::fs::read_to_string(&candidate) {
+                        return content;
+                    }
+                }
+                cur = dir.parent();
+            }
         }
     }
     let manifest_dts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../types/tsbeam.d.ts");

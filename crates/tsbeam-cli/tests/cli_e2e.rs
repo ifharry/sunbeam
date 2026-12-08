@@ -614,3 +614,156 @@ export class HotCounter implements GenServer<State, Call> {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_cli_readonly_homebrew_prefix_installation() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+
+    fn copy_tree_sources(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let name = entry.file_name();
+            let target = dst.join(&name);
+            if path.is_dir() {
+                copy_tree_sources(&path, &target);
+            } else if path.is_file() {
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                // Exclude pre-built artifacts (.beam / .so) so we prove runtime & NIF build into writable cache!
+                if matches!(ext, "beam" | "so" | "dylib") {
+                    continue;
+                }
+                std::fs::copy(&path, &target).unwrap();
+            }
+        }
+    }
+
+    fn set_readonly_recursive(path: &Path, readonly: bool) {
+        if path.is_dir() {
+            if !readonly {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+            }
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    set_readonly_recursive(&entry.path(), readonly);
+                }
+            }
+            if readonly {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o555)).unwrap();
+            }
+        } else if path.is_file() {
+            let mode = if readonly { 0o444 } else { 0o644 };
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        }
+    }
+
+    let root = temp_dir("homebrew_ro_prefix");
+    let cellar = root.join("prefix/Cellar/tsbeam/0.1.0");
+    let cellar_bin = cellar.join("bin");
+    let prefix_bin = root.join("prefix/bin");
+    let share_tsbeam = cellar.join("share/tsbeam");
+    let share_rt = share_tsbeam.join("runtime");
+    let share_types = share_tsbeam.join("types");
+    let workdir = root.join("unrelated_workdir");
+    let cache_dir = root.join("writable_cache");
+
+    std::fs::create_dir_all(&cellar_bin).unwrap();
+    std::fs::create_dir_all(&prefix_bin).unwrap();
+    std::fs::create_dir_all(&share_types).unwrap();
+    std::fs::create_dir_all(&workdir).unwrap();
+
+    // Install binary into Cellar/tsbeam/0.1.0/bin/tsbeam and symlink prefix/bin/tsbeam -> Cellar
+    let installed_bin = cellar_bin.join("tsbeam");
+    std::fs::copy(tsbeam_bin(), &installed_bin).unwrap();
+    std::fs::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let symlinked_bin = prefix_bin.join("tsbeam");
+    symlink("../Cellar/tsbeam/0.1.0/bin/tsbeam", &symlinked_bin).unwrap();
+
+    // Populate share/tsbeam/runtime/{erl,nif} and share/tsbeam/types/tsbeam.d.ts
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    copy_tree_sources(&repo_root.join("runtime/erl"), &share_rt.join("erl"));
+    copy_tree_sources(&repo_root.join("runtime/nif"), &share_rt.join("nif"));
+    std::fs::copy(
+        repo_root.join("types/tsbeam.d.ts"),
+        share_types.join("tsbeam.d.ts"),
+    )
+    .unwrap();
+
+    // Lock down the entire share/tsbeam tree as strictly read-only (0555 dirs / 0444 files)
+    set_readonly_recursive(&share_tsbeam, true);
+
+    // 1. Verify `--version` matches Cargo.toml version
+    let ver = Command::new(&symlinked_bin)
+        .arg("--version")
+        .current_dir(&workdir)
+        .env_remove("TSBEAM_RUNTIME_DIR")
+        .env("TSBEAM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("run installed tsbeam --version");
+    assert!(ver.status.success());
+    let ver_str = String::from_utf8_lossy(&ver.stdout);
+    assert!(
+        ver_str.contains(&format!("tsbeam {}", env!("CARGO_PKG_VERSION"))),
+        "unexpected --version output: {ver_str}"
+    );
+
+    // 2. Run `tsbeam init` from unrelated workdir using symlinked Homebrew binary
+    let app_dir = workdir.join("my-brew-app");
+    let init = Command::new(&symlinked_bin)
+        .arg("init")
+        .arg(&app_dir)
+        .current_dir(&workdir)
+        .env_remove("TSBEAM_RUNTIME_DIR")
+        .env("TSBEAM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("run installed tsbeam init");
+    assert!(
+        init.status.success(),
+        "installed tsbeam init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    assert!(app_dir.join("tsbeam.d.ts").is_file());
+
+    // 3. Execute the scaffolded GenServer + Supervisor app against the READ-ONLY prefix!
+    let run = Command::new(&symlinked_bin)
+        .arg(app_dir.join("src/index.ts"))
+        .current_dir(&workdir)
+        .env_remove("TSBEAM_RUNTIME_DIR")
+        .env("TSBEAM_CACHE_DIR", &cache_dir)
+        .output()
+        .expect("run installed tsbeam <file.ts>");
+    let run_out = String::from_utf8_lossy(&run.stdout);
+    let run_err = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "installed read-only prefix run failed!\nstdout: {run_out}\nstderr: {run_err}"
+    );
+    assert!(
+        run_out.contains("tsbeam GenServer counter: 5 -> 12 (current: 12)"),
+        "unexpected output from read-only prefix: {run_out}"
+    );
+
+    // 4. Verify compiled runtime went into writable cache (versioned & hashed) and NOT read-only share/
+    let rt_cache_entries: Vec<_> = std::fs::read_dir(&cache_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        rt_cache_entries
+            .iter()
+            .any(|n| n.starts_with(&format!("rt_v{}_", env!("CARGO_PKG_VERSION")))),
+        "expected versioned rt cache dir in {cache_dir:?}, got {rt_cache_entries:?}"
+    );
+    assert!(
+        !share_rt.join("nif/tsbeam_nif.so").exists(),
+        "must NEVER write tsbeam_nif.so into read-only share/tsbeam/runtime"
+    );
+
+    // Restore write perms before deleting temp tree
+    set_readonly_recursive(&share_tsbeam, false);
+    let _ = std::fs::remove_dir_all(&root);
+}

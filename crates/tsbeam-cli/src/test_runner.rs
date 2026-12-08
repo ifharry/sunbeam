@@ -150,7 +150,7 @@ pub fn run_tests(
 
     let started = Instant::now();
     let cache_base = std::env::temp_dir().join("tsbeam-test-cache");
-    let rt_dir = cache_base.join("rt");
+    let rt_dir = crate::erl::default_runtime_cache_dir();
     compile_runtime(&rt_dir)?;
     let erl = find_otp_tool("erl")?;
 

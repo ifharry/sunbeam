@@ -34,50 +34,123 @@ pub fn find_otp_tool(name: &str) -> Result<PathBuf> {
         }
     }
 
-    for dir in ["/usr/local/bin", "/usr/bin"] {
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
         let candidate = Path::new(dir).join(name);
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
 
-    bail!("could not find `{name}` in PATH or ~/.local/bin; set {env_key} or install Erlang/OTP 29")
+    bail!("could not find `{name}` in PATH, ~/.local/bin, or /opt/homebrew/bin; set {env_key} or install Erlang/OTP")
 }
 
-/// Locate the `runtime/erl` directory containing `core/` and `node/` Erlang runtime sources.
+/// Resolve a candidate path to `runtime/erl` if it contains `core/` (either directly or under `erl/`).
+fn resolve_runtime_erl_candidate(candidate: &Path) -> Option<PathBuf> {
+    if candidate.join("core").is_dir() {
+        return Some(candidate.canonicalize().unwrap_or_else(|_| candidate.to_path_buf()));
+    }
+    let nested = candidate.join("erl");
+    if nested.join("core").is_dir() {
+        return Some(nested.canonicalize().unwrap_or(nested));
+    }
+    None
+}
+
+/// Locate the `runtime/erl` directory containing `core/`, `node/`, and `beam/` Erlang runtime sources.
+///
+/// Search priority (supports Homebrew Cellar, GitHub Release tarballs, and dev checkouts):
+/// 1. `TSBEAM_RUNTIME_DIR` environment variable (accepts either `.../runtime` or `.../runtime/erl`)
+/// 2. Relative to `current_exe()` (checking both canonicalized symlink target and raw path):
+///    - `<exe_dir>/../share/tsbeam/runtime` (Homebrew / release tarball layout)
+///    - `<exe_dir>/../libexec/runtime`
+///    - `<exe_dir>/runtime`
+///    - Ancestor `<dir>/runtime/erl` (dev Cargo target dir)
+/// 3. Compile-time `CARGO_MANIFEST_DIR/../../runtime/erl` (dev checkout fallback)
+/// 4. `<cwd>/runtime/erl`
 pub fn find_runtime_dir() -> Result<PathBuf> {
+    // 1. Explicit env override
     if let Ok(dir) = std::env::var("TSBEAM_RUNTIME_DIR") {
         let p = PathBuf::from(dir);
-        if p.join("core").is_dir() {
-            return Ok(p);
+        if let Some(found) = resolve_runtime_erl_candidate(&p) {
+            return Ok(found);
         }
     }
 
-    // Walk up from current executable path (works for target/debug/tsbeam, installed bins, etc.)
-    if let Ok(exe) = std::env::current_exe() {
-        let mut cur = exe.parent();
-        while let Some(dir) = cur {
-            let candidate = dir.join("runtime/erl");
-            if candidate.join("core").is_dir() {
-                return Ok(candidate);
+    // 2. Installed prefix layouts relative to current_exe() (canonicalized first for Homebrew symlinks!)
+    if let Ok(raw_exe) = std::env::current_exe() {
+        let mut exe_dirs = Vec::new();
+        if let Ok(canon_exe) = raw_exe.canonicalize() {
+            if let Some(d) = canon_exe.parent() {
+                exe_dirs.push(d.to_path_buf());
             }
-            cur = dir.parent();
+        }
+        if let Some(d) = raw_exe.parent() {
+            let p = d.to_path_buf();
+            if !exe_dirs.contains(&p) {
+                exe_dirs.push(p);
+            }
+        }
+
+        for exe_dir in &exe_dirs {
+            for rel in ["../share/tsbeam/runtime", "../libexec/runtime", "runtime"] {
+                if let Some(found) = resolve_runtime_erl_candidate(&exe_dir.join(rel)) {
+                    return Ok(found);
+                }
+            }
+        }
+
+        // Ancestor walk for dev checkouts (e.g. target/debug/tsbeam -> ../../runtime/erl)
+        for exe_dir in &exe_dirs {
+            let mut cur = Some(exe_dir.as_path());
+            while let Some(dir) = cur {
+                if let Some(found) = resolve_runtime_erl_candidate(&dir.join("runtime")) {
+                    return Ok(found);
+                }
+                cur = dir.parent();
+            }
         }
     }
 
-    // Compile-time workspace fallback
-    let manifest_rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime/erl");
-    if manifest_rt.join("core").is_dir() {
-        return Ok(manifest_rt.canonicalize().unwrap_or(manifest_rt));
+    // 3. Compile-time workspace fallback (dev checkout)
+    let manifest_rt = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime");
+    if let Some(found) = resolve_runtime_erl_candidate(&manifest_rt) {
+        return Ok(found);
     }
 
-    // CWD fallback
-    let cwd_rt = PathBuf::from("runtime/erl");
-    if cwd_rt.join("core").is_dir() {
-        return Ok(cwd_rt.canonicalize().unwrap_or(cwd_rt));
+    // 4. CWD fallback
+    if let Some(found) = resolve_runtime_erl_candidate(Path::new("runtime")) {
+        return Ok(found);
     }
 
     bail!("could not locate `runtime/erl` directory; set TSBEAM_RUNTIME_DIR")
+}
+
+/// Base writable cache directory for compiled runtime & project `.beam` files.
+///
+/// Honors `TSBEAM_CACHE_DIR` if set, otherwise defaults to `<temp_dir>/tsbeam-run-cache`.
+pub fn default_cache_base() -> PathBuf {
+    if let Ok(dir) = std::env::var("TSBEAM_CACHE_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    std::env::temp_dir().join("tsbeam-run-cache")
+}
+
+/// Deterministic, version- and runtime-path-scoped writable cache directory for compiled runtime
+/// `.beam` and `tsbeam_nif.so` artifacts so installed Homebrew binaries and dev checkouts never
+/// collide and read-only runtime directories (`share/tsbeam/runtime`) are never written to.
+pub fn default_runtime_cache_dir() -> PathBuf {
+    let base = default_cache_base();
+    let rt_key = find_runtime_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in rt_key.as_bytes() {
+        hash ^= *b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    base.join(format!("rt_v{}_{hash:08x}", env!("CARGO_PKG_VERSION")))
 }
 
 /// Collect all non-test `.erl` source files in a directory (non-recursive).
@@ -246,7 +319,8 @@ fn newest_file_mtime(dir: &Path, exts: &[&str], exact_names: &[&str]) -> Option<
     newest
 }
 
-/// Incrementally build `runtime/nif/tsbeam_nif.so` (if `runtime/nif/` exists) and copy it into `out_rt_dir`.
+/// Incrementally ensure `tsbeam_nif.so` is available inside `out_rt_dir` without EVER writing
+/// into `runtime/nif/` (which may be read-only in Homebrew Cellar or release installations).
 fn ensure_nif_built(rt_erl_dir: &Path, out_rt_dir: &Path) -> Result<Option<PathBuf>> {
     let Some(nif_dir) = rt_erl_dir.parent().map(|p| p.join("nif")) else {
         return Ok(None);
@@ -261,50 +335,56 @@ fn ensure_nif_built(rt_erl_dir: &Path, out_rt_dir: &Path) -> Result<Option<PathB
     let build_script = nif_dir.join("build_nif.sh");
     let newest_src = newest_file_mtime(&nif_dir, &["c", "h", "rs"], &["build_nif.sh", "Cargo.toml"]);
 
-    let src_so_stale = match (
-        newest_src,
-        std::fs::metadata(&src_so).and_then(|m| m.modified()).ok(),
-    ) {
-        (Some(st), Some(bt)) => st > bt,
-        (_, None) => true,
-        (None, Some(_)) => false,
+    let out_so_mtime = std::fs::metadata(&out_so).and_then(|m| m.modified()).ok();
+    let src_so_mtime = std::fs::metadata(&src_so).and_then(|m| m.modified()).ok();
+
+    let out_up_to_date = match out_so_mtime {
+        Some(ot) => {
+            newest_src.is_none_or(|st| ot >= st) && src_so_mtime.is_none_or(|bt| ot >= bt)
+        }
+        None => false,
     };
 
-    if src_so_stale && build_script.is_file() {
-        let output = Command::new("bash")
-            .arg(&build_script)
-            .current_dir(&nif_dir)
-            .output()
-            .with_context(|| format!("failed to run {}", build_script.display()))?;
-        if !output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "NIF build failed ({}):\n{}{}",
-                output.status,
-                stdout,
-                stderr
-            );
-        }
+    if out_up_to_date {
+        return Ok(Some(nif_dir));
     }
 
-    if src_so.is_file() {
-        let needs_copy = match (
-            std::fs::metadata(&src_so).and_then(|m| m.modified()).ok(),
-            std::fs::metadata(&out_so).and_then(|m| m.modified()).ok(),
-        ) {
-            (Some(st), Some(ot)) => st > ot,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if needs_copy {
-            std::fs::copy(&src_so, &out_so).with_context(|| {
-                format!(
-                    "failed to copy NIF {} -> {}",
-                    src_so.display(),
-                    out_so.display()
-                )
-            })?;
+    // 1. If a pre-built `tsbeam_nif.so` sits alongside the installed runtime and is up to date,
+    //    copy it straight into the writable `out_rt_dir` (no C compiler needed!).
+    let src_so_fresh = match (newest_src, src_so_mtime) {
+        (Some(st), Some(bt)) => bt >= st,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if src_so_fresh && src_so.is_file() {
+        std::fs::copy(&src_so, &out_so).with_context(|| {
+            format!(
+                "failed to copy NIF {} -> {}",
+                src_so.display(),
+                out_so.display()
+            )
+        })?;
+        return Ok(Some(nif_dir));
+    }
+
+    // 2. Otherwise build directly into the writable `out_rt_dir` (NEVER into read-only `nif_dir`).
+    if build_script.is_file() {
+        let mut cmd = Command::new("bash");
+        cmd.arg(&build_script).arg(out_rt_dir);
+        if let Ok(erl) = find_otp_tool("erl") {
+            cmd.env("ERL", erl);
+        }
+        if let Ok(erlc) = find_otp_tool("erlc") {
+            cmd.env("ERLC", erlc);
+        }
+        if let Ok(output) = cmd.output() {
+            if !output.status.success() && std::env::var_os("TSBEAM_DEBUG_NIF").is_some() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                eprintln!(
+                    "note: optional native NIF build skipped ({}); using pure Erlang runtime\n{}",
+                    output.status, stderr
+                );
+            }
         }
     }
 
