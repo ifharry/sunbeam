@@ -42,11 +42,75 @@
 #define FS_DIRTY_WRITE_THRESHOLD  (64 * 1024)
 #define CRYPTO_DIRTY_BYTES        (64 * 1024)
 #define PBKDF2_DIRTY_ITERS        1000
-#define ZLIB_DIRTY_BYTES          (64 * 1024)
+#define ZLIB_DIRTY_BYTES          (128 * 1024)
 
 /* =========================================================================
- * Thread-Local Reusable Context Cache (z_stream + EVP_CIPHER_CTX)
- * Avoids repeated 256KB malloc/free inside deflateInit2/inflateInit2!
+ * Optional libdeflate.so.0 SIMD DEFLATE/gzip/zlib accelerator (via dlopen)
+ * Falls back transparently to libz when unavailable or on multi-member gzip.
+ * ========================================================================= */
+
+struct libdeflate_compressor;
+struct libdeflate_decompressor;
+
+enum {
+    LD_SUCCESS            = 0,
+    LD_BAD_DATA           = 1,
+    LD_SHORT_OUTPUT       = 2,
+    LD_INSUFFICIENT_SPACE = 3
+};
+
+static struct {
+    bool loaded;
+    void *handle;
+    struct libdeflate_compressor *(*alloc_comp)(int);
+    void (*free_comp)(struct libdeflate_compressor *);
+    struct libdeflate_decompressor *(*alloc_decomp)(void);
+    void (*free_decomp)(struct libdeflate_decompressor *);
+    size_t (*gzip_bound)(struct libdeflate_compressor *, size_t);
+    size_t (*gzip_comp)(struct libdeflate_compressor *, const void *, size_t, void *, size_t);
+    int (*gzip_decomp_ex)(struct libdeflate_decompressor *, const void *, size_t, void *, size_t, size_t *, size_t *);
+    size_t (*zlib_bound)(struct libdeflate_compressor *, size_t);
+    size_t (*zlib_comp)(struct libdeflate_compressor *, const void *, size_t, void *, size_t);
+    int (*zlib_decomp_ex)(struct libdeflate_decompressor *, const void *, size_t, void *, size_t, size_t *, size_t *);
+    size_t (*raw_bound)(struct libdeflate_compressor *, size_t);
+    size_t (*raw_comp)(struct libdeflate_compressor *, const void *, size_t, void *, size_t);
+    int (*raw_decomp_ex)(struct libdeflate_decompressor *, const void *, size_t, void *, size_t, size_t *, size_t *);
+} LD;
+
+static void init_libdeflate_dl(void) {
+    if (LD.loaded) return;
+    void *h = dlopen("libdeflate.so.0", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libdeflate.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return;
+
+#define LOAD_LD(field, sym) \
+    do { \
+        void *p = dlsym(h, sym); \
+        if (!p) { dlclose(h); return; } \
+        memcpy(&LD.field, &p, sizeof(p)); \
+    } while (0)
+
+    LOAD_LD(alloc_comp, "libdeflate_alloc_compressor");
+    LOAD_LD(free_comp, "libdeflate_free_compressor");
+    LOAD_LD(alloc_decomp, "libdeflate_alloc_decompressor");
+    LOAD_LD(free_decomp, "libdeflate_free_decompressor");
+    LOAD_LD(gzip_bound, "libdeflate_gzip_compress_bound");
+    LOAD_LD(gzip_comp, "libdeflate_gzip_compress");
+    LOAD_LD(gzip_decomp_ex, "libdeflate_gzip_decompress_ex");
+    LOAD_LD(zlib_bound, "libdeflate_zlib_compress_bound");
+    LOAD_LD(zlib_comp, "libdeflate_zlib_compress");
+    LOAD_LD(zlib_decomp_ex, "libdeflate_zlib_decompress_ex");
+    LOAD_LD(raw_bound, "libdeflate_deflate_compress_bound");
+    LOAD_LD(raw_comp, "libdeflate_deflate_compress");
+    LOAD_LD(raw_decomp_ex, "libdeflate_deflate_decompress_ex");
+#undef LOAD_LD
+
+    LD.handle = h;
+    LD.loaded = true;
+}
+
+/* =========================================================================
+ * Thread-Local Reusable Context Cache (z_stream + libdeflate + EVP_CIPHER_CTX)
  * ========================================================================= */
 
 typedef struct {
@@ -58,6 +122,10 @@ typedef struct {
     z_stream inf;
     bool inf_init;
     int inf_wbits;
+
+    struct libdeflate_compressor *ld_comp;
+    int ld_level;
+    struct libdeflate_decompressor *ld_decomp;
 
     unsigned char *scratch;
     size_t scratch_cap;
@@ -73,6 +141,8 @@ static void tls_cache_destroy(void *ptr) {
     if (!c) return;
     if (c->def_init) deflateEnd(&c->def);
     if (c->inf_init) inflateEnd(&c->inf);
+    if (c->ld_comp && LD.loaded) LD.free_comp(c->ld_comp);
+    if (c->ld_decomp && LD.loaded) LD.free_decomp(c->ld_decomp);
     if (c->scratch) free(c->scratch);
     if (c->cipher_ctx) EVP_CIPHER_CTX_free(c->cipher_ctx);
     free(c);
@@ -2726,6 +2796,61 @@ static ERL_NIF_TERM zlib_compress_common(ErlNifEnv *env, ERL_NIF_TERM bin_term, 
     }
 
     TlsCache *tls = get_tls_cache();
+
+    /* Fast path: SIMD libdeflate (3x-5x faster than libz, 100% RFC 1951/1950/1952 compliant) */
+    if (LD.loaded && tls) {
+        int ld_lvl = (level == -1) ? 6 : level;
+        if (!tls->ld_comp || tls->ld_level != ld_lvl) {
+            if (tls->ld_comp) LD.free_comp(tls->ld_comp);
+            tls->ld_comp = LD.alloc_comp(ld_lvl);
+            tls->ld_level = ld_lvl;
+        }
+        if (tls->ld_comp) {
+            size_t bound = 0;
+            if (wbits == (15 + 16))      bound = LD.gzip_bound(tls->ld_comp, in.size);
+            else if (wbits == 15)        bound = LD.zlib_bound(tls->ld_comp, in.size);
+            else                         bound = LD.raw_bound(tls->ld_comp, in.size);
+
+            unsigned char *out = NULL;
+            ERL_NIF_TERM res = 0;
+            bool used_scratch = false;
+            if (bound <= (256 * 1024)) {
+                if (tls->scratch_cap < bound) {
+                    size_t ncap = bound < 32768 ? 32768 : bound;
+                    unsigned char *nb = (unsigned char *)realloc(tls->scratch, ncap);
+                    if (nb) { tls->scratch = nb; tls->scratch_cap = ncap; }
+                }
+                if (tls->scratch && tls->scratch_cap >= bound) {
+                    out = tls->scratch;
+                    used_scratch = true;
+                }
+            }
+            if (!used_scratch) {
+                out = enif_make_new_binary(env, bound, &res);
+            }
+
+            size_t out_len = 0;
+            if (wbits == (15 + 16))      out_len = LD.gzip_comp(tls->ld_comp, in.data, in.size, out, bound);
+            else if (wbits == 15)        out_len = LD.zlib_comp(tls->ld_comp, in.data, in.size, out, bound);
+            else                         out_len = LD.raw_comp(tls->ld_comp, in.data, in.size, out, bound);
+
+            if (out_len > 0) {
+                if (in.size >= 8192) {
+                    int pct = (int)(in.size >> 11);
+                    if (pct < 1) pct = 1;
+                    if (pct > 100) pct = 100;
+                    enif_consume_timeslice(env, pct);
+                }
+                if (used_scratch) {
+                    res = make_bin_copy(env, out, out_len);
+                } else if (out_len < bound) {
+                    res = enif_make_sub_binary(env, res, 0, out_len);
+                }
+                return make_ok(env, res);
+            }
+        }
+    }
+
     z_stream local_zs;
     z_stream *zs = NULL;
     bool using_tls = false;
@@ -2847,6 +2972,62 @@ static ERL_NIF_TERM zlib_decompress_common(ErlNifEnv *env, ERL_NIF_TERM bin_term
     }
 
     TlsCache *tls = get_tls_cache();
+
+    /* Fast path: SIMD libdeflate decompressor (single-member gzip/zlib/raw) */
+    if (LD.loaded && tls && in.size > 0) {
+        int eff_wbits = wbits;
+        if (wbits == (15 + 32)) {
+            if (in.size >= 2 && in.data[0] == 0x1F && in.data[1] == 0x8B) {
+                eff_wbits = 15 + 16;
+            } else {
+                eff_wbits = 15;
+            }
+        }
+        if (!tls->ld_decomp) {
+            tls->ld_decomp = LD.alloc_decomp();
+        }
+        if (tls->ld_decomp) {
+            size_t cap = in.size * 4;
+            if (eff_wbits == (15 + 16) && in.size >= 18 && in.data[0] == 0x1F && in.data[1] == 0x8B) {
+                uint32_t isize = 0;
+                memcpy(&isize, in.data + in.size - 4, 4);
+                if (isize > 0 && isize <= (16 * 1024 * 1024)) {
+                    cap = (size_t)isize;
+                }
+            }
+            if (cap < 256) cap = 256;
+            if (cap <= (16 * 1024 * 1024)) {
+                ERL_NIF_TERM res = 0;
+                unsigned char *out = enif_make_new_binary(env, cap, &res);
+                size_t actual_in = 0, actual_out = 0;
+                int ld_rc;
+                if (eff_wbits == (15 + 16)) {
+                    ld_rc = LD.gzip_decomp_ex(tls->ld_decomp, in.data, in.size, out, cap, &actual_in, &actual_out);
+                } else if (eff_wbits == 15) {
+                    ld_rc = LD.zlib_decomp_ex(tls->ld_decomp, in.data, in.size, out, cap, &actual_in, &actual_out);
+                } else {
+                    ld_rc = LD.raw_decomp_ex(tls->ld_decomp, in.data, in.size, out, cap, &actual_in, &actual_out);
+                }
+                if (ld_rc == LD_SUCCESS && actual_in == in.size) {
+                    if (actual_out >= 8192) {
+                        int pct = (int)(actual_out >> 12);
+                        if (pct < 1) pct = 1;
+                        if (pct > 100) pct = 100;
+                        enif_consume_timeslice(env, pct);
+                    }
+                    if (actual_out < cap) {
+                        res = enif_make_sub_binary(env, res, 0, actual_out);
+                    }
+                    return make_ok(env, res);
+                }
+                if (ld_rc == LD_BAD_DATA) {
+                    return make_err(env, A.data_error);
+                }
+                /* On INSUFFICIENT_SPACE or concatenated gzip (actual_in < in.size), fall through to zlib */
+            }
+        }
+    }
+
     z_stream local_zs;
     z_stream *zs = NULL;
     bool using_tls = false;
@@ -4260,6 +4441,7 @@ static int init_resources(ErlNifEnv *env) {
         ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, &tried
     );
     if (!g_sqlite_db_rt || !g_sqlite_stmt_rt) return -1;
+    init_libdeflate_dl();
     init_sqlite3_dl();
     return 0;
 }
