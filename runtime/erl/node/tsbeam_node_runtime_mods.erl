@@ -2339,61 +2339,77 @@ sqlite_stmt_proto() ->
         undefined ->
             Ctor = ?H:ctor(<<"StatementSync">>, fun(This, _Args) -> This end, undefined),
             ?H:method(Ctor, <<"run">>, fun(Self, Args) ->
-                #{db := DbObj, stmt_ref := StmtRef} = ?H:obj_state_get(sqlite_nif_stmt, Self),
-                ensure_sqlite_open(DbObj),
-                Params = build_nif_sql_params(Args),
-                case tsbeam_nif:sqlite_run(StmtRef, Params) of
-                    {ok, Changes, LastId} ->
-                        ?H:new_obj([{<<"changes">>, Changes}, {<<"lastInsertRowid">>, LastId}]);
-                    {error, Msg} ->
-                        ?H:throw_error(<<"Error">>, Msg)
+                {OpenFlag, StmtRef, _Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                case atomics:get(OpenFlag, 1) of
+                    1 ->
+                        Params = build_nif_sql_params(Args),
+                        case tsbeam_nif:sqlite_run(StmtRef, Params) of
+                            {ok, Changes, LastId} ->
+                                ?H:new_obj([{<<"changes">>, Changes}, {<<"lastInsertRowid">>, LastId}]);
+                            {error, Msg} ->
+                                ?H:throw_error(<<"Error">>, Msg)
+                        end;
+                    _ ->
+                        ?H:throw_error(<<"Error">>, <<"database is not open">>)
                 end
             end),
             ?H:method(Ctor, <<"get">>, fun(Self, Args) ->
-                #{db := DbObj, stmt_ref := StmtRef} = ?H:obj_state_get(sqlite_nif_stmt, Self),
-                ensure_sqlite_open(DbObj),
-                Params = build_nif_sql_params(Args),
-                case tsbeam_nif:sqlite_get(StmtRef, Params) of
-                    {ok, undefined} -> undefined;
-                    {ok, Pairs} -> row_to_js_obj(Pairs);
-                    {error, Msg} -> ?H:throw_error(<<"Error">>, Msg)
+                {OpenFlag, StmtRef, _Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                case atomics:get(OpenFlag, 1) of
+                    1 ->
+                        Params = build_nif_sql_params(Args),
+                        case tsbeam_nif:sqlite_get(StmtRef, Params) of
+                            {ok, undefined} -> undefined;
+                            {ok, Pairs} -> row_to_js_obj_fast(Pairs);
+                            {error, Msg} -> ?H:throw_error(<<"Error">>, Msg)
+                        end;
+                    _ ->
+                        ?H:throw_error(<<"Error">>, <<"database is not open">>)
                 end
             end),
             ?H:method(Ctor, <<"all">>, fun(Self, Args) ->
-                #{db := DbObj, stmt_ref := StmtRef} = ?H:obj_state_get(sqlite_nif_stmt, Self),
-                ensure_sqlite_open(DbObj),
-                Params = build_nif_sql_params(Args),
-                case tsbeam_nif:sqlite_all(StmtRef, Params) of
-                    {ok, Rows} -> ?H:list_to_arr([row_to_js_obj(R) || R <- Rows]);
-                    {error, Msg} -> ?H:throw_error(<<"Error">>, Msg)
+                {OpenFlag, StmtRef, _Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                case atomics:get(OpenFlag, 1) of
+                    1 ->
+                        Params = build_nif_sql_params(Args),
+                        case tsbeam_nif:sqlite_all(StmtRef, Params) of
+                            {ok, Rows} -> ?H:list_to_arr([row_to_js_obj_fast(R) || R <- Rows]);
+                            {error, Msg} -> ?H:throw_error(<<"Error">>, Msg)
+                        end;
+                    _ ->
+                        ?H:throw_error(<<"Error">>, <<"database is not open">>)
                 end
             end),
             ?H:method(Ctor, <<"iterate">>, fun(Self, Args) ->
-                #{db := DbObj, stmt_ref := StmtRef} = ?H:obj_state_get(sqlite_nif_stmt, Self),
-                ensure_sqlite_open(DbObj),
-                Params = build_nif_sql_params(Args),
-                case tsbeam_nif:sqlite_all(StmtRef, Params) of
-                    {ok, Rows} ->
-                        Items = [row_to_js_obj(R) || R <- Rows],
-                        StateRef = ?H:state_new(Items),
-                        Iter = ?H:new_obj(),
-                        ?H:set(Iter, <<"next">>, ?H:fn(fun(_, _) ->
-                            case ?H:state_get(StateRef, []) of
-                                [H | T] ->
-                                    ?H:state_put(StateRef, T),
-                                    ?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]);
-                                [] ->
-                                    ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}])
-                            end
-                        end, <<"next">>, 0)),
-                        ?H:set(Iter, ?SYM_ITERATOR, ?H:fn(fun(IterSelf, _) -> IterSelf end, <<"[Symbol.iterator]">>, 0)),
-                        Iter;
-                    {error, Msg} ->
-                        ?H:throw_error(<<"Error">>, Msg)
+                {OpenFlag, StmtRef, _Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                case atomics:get(OpenFlag, 1) of
+                    1 ->
+                        Params = build_nif_sql_params(Args),
+                        case tsbeam_nif:sqlite_all(StmtRef, Params) of
+                            {ok, Rows} ->
+                                Items = [row_to_js_obj_fast(R) || R <- Rows],
+                                StateRef = ?H:state_new(Items),
+                                Iter = ?H:new_obj(),
+                                ?H:set(Iter, <<"next">>, ?H:fn(fun(_, _) ->
+                                    case ?H:state_get(StateRef, []) of
+                                        [H | T] ->
+                                            ?H:state_put(StateRef, T),
+                                            ?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]);
+                                        [] ->
+                                            ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}])
+                                    end
+                                end, <<"next">>, 0)),
+                                ?H:set(Iter, ?SYM_ITERATOR, ?H:fn(fun(IterSelf, _) -> IterSelf end, <<"[Symbol.iterator]">>, 0)),
+                                Iter;
+                            {error, Msg} ->
+                                ?H:throw_error(<<"Error">>, Msg)
+                        end;
+                    _ ->
+                        ?H:throw_error(<<"Error">>, <<"database is not open">>)
                 end
             end),
             ?H:class_getter(Ctor, <<"expandedSQL">>, fun(Self, _) ->
-                #{stmt_ref := StmtRef, sql := Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                {_OpenFlag, StmtRef, Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
                 case tsbeam_nif:sqlite_expanded_sql(StmtRef) of
                     {ok, Exp} -> Exp;
                     _ -> Sql
@@ -2405,6 +2421,17 @@ sqlite_stmt_proto() ->
         Cached ->
             Cached
     end.
+
+row_to_js_obj_fast(Pairs) ->
+    case has_blob_val(Pairs) of
+        false -> ?H:new_obj(Pairs);
+        true -> ?H:new_obj([{K, sql_val_to_js(V)} || {K, V} <- Pairs])
+    end.
+
+has_blob_val([]) -> false;
+has_blob_val([{_, {blob, _}} | _]) -> true;
+has_blob_val([{_, undefined} | _]) -> true;
+has_blob_val([_ | T]) -> has_blob_val(T).
 
 build_nif_sql_params([]) ->
     [];
@@ -2429,10 +2456,12 @@ make_sqlite_db_ctor() ->
             true -> true;
             _ -> false
         end,
+        OpenFlag = atomics:new(1, [{signed, false}]),
         DbState = #{
             location => Loc,
             read_only => ReadOnly,
             is_open => false,
+            open_flag => OpenFlag,
             nif_db => undefined,
             tables => #{},
             tx_backup => undefined
@@ -2464,6 +2493,7 @@ make_sqlite_db_ctor() ->
 
     ?H:method(Cls, <<"close">>, fun(This, _) ->
         St = ?H:obj_state_get(sqlite_db, This),
+        atomics:put(maps:get(open_flag, St), 1, 0),
         case maps:get(nif_db, St, undefined) of
             undefined ->
                 sqlite_persist(St),
@@ -2507,11 +2537,7 @@ make_sqlite_db_ctor() ->
                     {ok, StmtRef} ->
                         StmtObj = ?H:new_obj([{<<"sourceSQL">>, Sql}]),
                         tsbeam_js:set_proto(StmtObj, sqlite_stmt_proto()),
-                        ?H:obj_state_put(sqlite_nif_stmt, StmtObj, #{
-                            db => This,
-                            stmt_ref => StmtRef,
-                            sql => Sql
-                        }),
+                        ?H:obj_state_put(sqlite_nif_stmt, StmtObj, {maps:get(open_flag, St), StmtRef, Sql}),
                         StmtObj;
                     {error, Msg} ->
                         ?H:throw_error(<<"Error">>, Msg)
@@ -2525,10 +2551,12 @@ sqlite_open(DbObj) ->
     St = ?H:obj_state_get(sqlite_db, DbObj),
     Loc = maps:get(location, St),
     ReadOnly = maps:get(read_only, St, false),
+    OpenFlag = maps:get(open_flag, St),
     case sqlite_use_nif() of
         true ->
             case tsbeam_nif:sqlite_open(Loc, ReadOnly) of
                 {ok, DbRef} ->
+                    atomics:put(OpenFlag, 1, 1),
                     ?H:obj_state_put(sqlite_db, DbObj, St#{is_open => true, nif_db => DbRef});
                 {error, Msg} ->
                     ?H:throw_error(<<"Error">>, Msg)
@@ -2547,6 +2575,7 @@ sqlite_open(DbObj) ->
                         {error, _} -> #{}
                     end
             end,
+            atomics:put(OpenFlag, 1, 1),
             ?H:obj_state_put(sqlite_db, DbObj, St#{is_open => true, tables => Tables})
     end.
 

@@ -155,24 +155,40 @@ format_extra_arg(Val, Opts) -> inspect_impl(Val, Opts).
 
 format_string(<<>>, Rest, _Opts, Acc) ->
     {iolist_to_binary(lists:reverse(Acc)), Rest};
-format_string(<<"%%", Tail/binary>>, Rest, Opts, Acc) ->
+format_string(Fmt, Rest, Opts, Acc) ->
+    case binary:match(Fmt, <<"%">>) of
+        nomatch ->
+            {iolist_to_binary(lists:reverse([Fmt | Acc])), Rest};
+        {0, 1} ->
+            format_spec(Fmt, Rest, Opts, Acc);
+        {Pos, 1} ->
+            Prefix = binary:part(Fmt, 0, Pos),
+            After = binary:part(Fmt, Pos, byte_size(Fmt) - Pos),
+            format_spec(After, Rest, Opts, [Prefix | Acc])
+    end.
+
+format_spec(<<"%%", Tail/binary>>, Rest, Opts, Acc) ->
     format_string(Tail, Rest, Opts, [<<"%">> | Acc]);
-format_string(<<"%s", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
+format_spec(<<"%s", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
     S = case Arg of
+        B when is_binary(B) -> B;
+        I when is_integer(I) -> integer_to_binary(I);
         {ts_bigint, I} -> <<(integer_to_binary(I))/binary, "n">>;
         {ts_sym, _, Desc} -> format_symbol(Desc);
         _ -> ?H:to_bin(Arg)
     end,
     format_string(Tail, Rest, Opts, [S | Acc]);
-format_string(<<"%d", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
+format_spec(<<"%d", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
     S = case Arg of
+        I when is_integer(I) -> integer_to_binary(I);
         {ts_bigint, I} -> <<(integer_to_binary(I))/binary, "n">>;
         {ts_sym, _, _} -> <<"NaN">>;
         _ -> format_num(?H:to_num(Arg))
     end,
     format_string(Tail, Rest, Opts, [S | Acc]);
-format_string(<<"%i", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
+format_spec(<<"%i", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
     S = case Arg of
+        I when is_integer(I) -> integer_to_binary(I);
         {ts_bigint, I} -> <<(integer_to_binary(I))/binary, "n">>;
         {ts_sym, _, _} -> <<"NaN">>;
         B when is_binary(B) ->
@@ -189,24 +205,24 @@ format_string(<<"%i", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
             end
     end,
     format_string(Tail, Rest, Opts, [S | Acc]);
-format_string(<<"%f", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
+format_spec(<<"%f", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
     S = case Arg of
         {ts_sym, _, _} -> <<"NaN">>;
         _ -> format_num(?H:to_num(Arg))
     end,
     format_string(Tail, Rest, Opts, [S | Acc]);
-format_string(<<"%j", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
+format_spec(<<"%j", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
     S = safe_json_stringify(Arg),
     format_string(Tail, Rest, Opts, [S | Acc]);
-format_string(<<"%o", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
+format_spec(<<"%o", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
     S = inspect_impl(Arg, Opts#{show_hidden => true}),
     format_string(Tail, Rest, Opts, [S | Acc]);
-format_string(<<"%O", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
+format_spec(<<"%O", Tail/binary>>, [Arg | Rest], Opts, Acc) ->
     S = inspect_impl(Arg, Opts),
     format_string(Tail, Rest, Opts, [S | Acc]);
-format_string(<<"%c", Tail/binary>>, [_Arg | Rest], Opts, Acc) ->
+format_spec(<<"%c", Tail/binary>>, [_Arg | Rest], Opts, Acc) ->
     format_string(Tail, Rest, Opts, Acc);
-format_string(<<C, Tail/binary>>, Rest, Opts, Acc) ->
+format_spec(<<C, Tail/binary>>, Rest, Opts, Acc) ->
     format_string(Tail, Rest, Opts, [<<C>> | Acc]).
 
 safe_json_stringify(Val) ->
@@ -839,14 +855,24 @@ deep_eq({ts_arr, R1} = A1, {ts_arr, R2} = A2, Seen, SkipProto) ->
     case maps:is_key(Pair, Seen) of
         true -> true;
         false ->
-            proto_eq(A1, A2, SkipProto) andalso
+            E1 = tsbeam_js:get_heap(R1),
+            E2 = tsbeam_js:get_heap(R2),
+            ProtoOk = SkipProto orelse (maps:get(proto, E1, undefined) =:= maps:get(proto, E2, undefined)),
+            ProtoOk andalso
             begin
-                L1 = ?H:arr_to_list(A1),
-                L2 = ?H:arr_to_list(A2),
                 Seen2 = Seen#{Pair => true},
-                length(L1) =:= length(L2) andalso
-                    deep_eq_lists(L1, L2, Seen2, SkipProto) andalso
-                    deep_eq_obj_props(A1, A2, Seen2, SkipProto)
+                Len1 = maps:get(length, E1, 0),
+                Len2 = maps:get(length, E2, 0),
+                Len1 =:= Len2 andalso
+                deep_eq_lists(tsbeam_js:array_to_list(A1), tsbeam_js:array_to_list(A2), Seen2, SkipProto) andalso
+                begin
+                    P1 = maps:get(props, E1, #{}),
+                    P2 = maps:get(props, E2, #{}),
+                    case map_size(P1) =:= 0 andalso map_size(P2) =:= 0 of
+                        true -> true;
+                        false -> deep_eq_obj_props(A1, A2, Seen2, SkipProto)
+                    end
+                end
             end
     end;
 deep_eq({ts_map, R1} = M1, {ts_map, R2} = M2, Seen, SkipProto) ->
@@ -885,31 +911,27 @@ deep_eq({ts_err, R1} = E1, {ts_err, R2} = E2, Seen, SkipProto) ->
     ?H:get(E1, <<"message">>) =:= ?H:get(E2, <<"message">>) andalso
     deep_eq_obj_props(E1, E2, Seen#{{R1, R2} => true}, SkipProto);
 deep_eq({ts_obj, R1} = O1, {ts_obj, R2} = O2, Seen, SkipProto) ->
-    case {?H:is_buffer(O1), ?H:is_buffer(O2)} of
-        {true, true} ->
-            proto_eq(O1, O2, SkipProto) andalso
-            tsbeam_node_buffer:get_bytes(O1) =:= tsbeam_node_buffer:get_bytes(O2) andalso
-            deep_eq_obj_props(O1, O2, Seen#{{R1, R2} => true}, SkipProto);
-        {false, false} ->
-            Pair = {R1, R2},
-            case maps:is_key(Pair, Seen) of
-                true -> true;
-                false ->
+    Pair = {R1, R2},
+    case maps:is_key(Pair, Seen) of
+        true -> true;
+        false ->
+            E1 = tsbeam_js:get_heap(R1),
+            E2 = tsbeam_js:get_heap(R2),
+            ProtoOk = SkipProto orelse (maps:get(proto, E1, undefined) =:= maps:get(proto, E2, undefined)),
+            case ProtoOk of
+                false -> false;
+                true ->
                     Seen2 = Seen#{Pair => true},
-                    case {get_boxed_prim(O1), get_boxed_prim(O2)} of
+                    case {maps:find(primitive_value, E1), maps:find(primitive_value, E2)} of
                         {{ok, P1}, {ok, P2}} ->
                             boxed_prim_eq(P1, P2) andalso
-                            proto_eq(O1, O2, SkipProto) andalso
-                            deep_eq_obj_props(O1, O2, Seen2, SkipProto);
-                        {none, none} ->
-                            proto_eq(O1, O2, SkipProto) andalso
-                            deep_eq_obj_props(O1, O2, Seen2, SkipProto);
+                            deep_eq_heap_props(O1, O2, E1, E2, Seen2, SkipProto);
+                        {error, error} ->
+                            deep_eq_heap_props(O1, O2, E1, E2, Seen2, SkipProto);
                         _ ->
                             false
                     end
-            end;
-        _ ->
-            false
+            end
     end;
 deep_eq(A, B, _Seen, SkipProto) ->
     case {?H:is_buffer(A), ?H:is_buffer(B)} of
@@ -919,6 +941,36 @@ deep_eq(A, B, _Seen, SkipProto) ->
         _ ->
             false
     end.
+
+deep_eq_heap_props(O1, O2, #{props := P1}, #{props := P2}, Seen, SkipProto) ->
+    case map_size(P1) =:= map_size(P2) of
+        true ->
+            case deep_eq_fast_props(maps:next(maps:iterator(P1)), P2, Seen, SkipProto) of
+                fallback -> deep_eq_obj_props(O1, O2, Seen, SkipProto);
+                Bool -> Bool
+            end;
+        false ->
+            deep_eq_obj_props(O1, O2, Seen, SkipProto)
+    end;
+deep_eq_heap_props(O1, O2, _E1, _E2, Seen, SkipProto) ->
+    deep_eq_obj_props(O1, O2, Seen, SkipProto).
+
+deep_eq_fast_props(none, _P2, _Seen, _SkipProto) ->
+    true;
+deep_eq_fast_props({K, {v, V1}, Iter}, P2, Seen, SkipProto) when is_binary(K) ->
+    case maps:find(K, P2) of
+        {ok, {v, V2}} ->
+            case deep_eq(V1, V2, Seen, SkipProto) of
+                true -> deep_eq_fast_props(maps:next(Iter), P2, Seen, SkipProto);
+                false -> false
+            end;
+        {ok, _} ->
+            fallback;
+        error ->
+            false
+    end;
+deep_eq_fast_props(_, _P2, _Seen, _SkipProto) ->
+    fallback.
 
 proto_eq(_A, _B, true) -> true;
 proto_eq(A, B, false) -> tsbeam_js:get_proto(A) =:= tsbeam_js:get_proto(B).
@@ -1019,7 +1071,7 @@ take_matching_val(V1, [V2 | T], Seen, SkipProto, Acc) ->
 %%====================================================================
 
 text_encoder_ctor() ->
-    case ?H:state_get(ctor_text_encoder) of
+    case ?H:pt_get(ctor_text_encoder) of
         undefined ->
             Cls = ?H:ctor(<<"TextEncoder">>, fun(This, _Args) ->
                 ?H:set(This, <<"encoding">>, <<"utf-8">>),
@@ -1028,6 +1080,7 @@ text_encoder_ctor() ->
             ?H:method(Cls, <<"encode">>, fun(_This, Args) ->
                 Str = case ?H:arg(Args, 0) of
                     undefined -> <<>>;
+                    B when is_binary(B) -> B;
                     V -> ?H:to_bin(V)
                 end,
                 tsbeam_builtins:typed_array_new(uint8, Str)
@@ -1035,6 +1088,7 @@ text_encoder_ctor() ->
             ?H:method(Cls, <<"encodeInto">>, fun(_This, Args) ->
                 Src = case ?H:arg(Args, 0) of
                     undefined -> <<>>;
+                    B when is_binary(B) -> B;
                     V -> ?H:to_bin(V)
                 end,
                 Dest = ?H:arg(Args, 1),
@@ -1043,7 +1097,7 @@ text_encoder_ctor() ->
                 write_bytes_to_dest(Dest, OutBytes, 0),
                 ?H:new_obj([{<<"read">>, Read}, {<<"written">>, Written}])
             end),
-            ?H:state_put(ctor_text_encoder, Cls),
+            ?H:pt_put(ctor_text_encoder, Cls),
             Cls;
         Cached ->
             Cached
@@ -1079,7 +1133,7 @@ write_bytes_to_dest(Dest, <<B:8, Rest/binary>>, Idx) ->
     write_bytes_to_dest(Dest, Rest, Idx + 1).
 
 text_decoder_ctor() ->
-    case ?H:state_get(ctor_text_decoder) of
+    case ?H:pt_get(ctor_text_decoder) of
         undefined ->
             Cls = ?H:ctor(<<"TextDecoder">>, fun(This, Args) ->
                 Label = case ?H:arg(Args, 0) of
@@ -1098,7 +1152,7 @@ text_decoder_ctor() ->
                 ?H:set(This, <<"encoding">>, Label),
                 ?H:set(This, <<"fatal">>, Fatal),
                 ?H:set(This, <<"ignoreBOM">>, IgnoreBOM),
-                ?H:obj_state_put(td_pending, This, <<>>),
+                ?H:obj_state_put(td_state, This, {Label, Fatal, IgnoreBOM, <<>>}),
                 This
             end, undefined),
             ?H:method(Cls, <<"decode">>, fun(This, Args) ->
@@ -1108,19 +1162,21 @@ text_decoder_ctor() ->
                     true -> false;
                     false -> ?H:to_bool(?H:get(Opts, <<"stream">>, false))
                 end,
-                Enc = ?H:get(This, <<"encoding">>, <<"utf-8">>),
-                Fatal = ?H:to_bool(?H:get(This, <<"fatal">>, false)),
-                IgnoreBOM = ?H:to_bool(?H:get(This, <<"ignoreBOM">>, false)),
-                Prev = ?H:obj_state_get(td_pending, This, <<>>),
-                NewBytes = case ?H:is_nullish(Input) of
-                    true -> <<>>;
-                    false -> ?H:to_bytes(Input)
+                {Enc, Fatal, IgnoreBOM, Prev} = ?H:obj_state_get(td_state, This, {<<"utf-8">>, false, false, <<>>}),
+                NewBytes = case Input of
+                    undefined -> <<>>;
+                    null -> <<>>;
+                    {ts_typed_arr, _} -> tsbeam_builtins:buf_bytes(Input);
+                    {ts_buf, _} -> tsbeam_builtins:buf_bytes(Input);
+                    _ -> ?H:to_bytes(Input)
                 end,
-                Combined = <<Prev/binary, NewBytes/binary>>,
-                Res = decode_td_bytes(Combined, Enc, Fatal, IgnoreBOM, Stream, This),
-                Res
+                Combined = case Prev of
+                    <<>> -> NewBytes;
+                    _ -> <<Prev/binary, NewBytes/binary>>
+                end,
+                decode_td_bytes(Combined, Enc, Fatal, IgnoreBOM, Stream, This, Prev =/= <<>>)
             end),
-            ?H:state_put(ctor_text_decoder, Cls),
+            ?H:pt_put(ctor_text_decoder, Cls),
             Cls;
         Cached ->
             Cached
@@ -1144,7 +1200,11 @@ normalize_td_encoding(Label) ->
             ?H:throw_range_error(<<"The \"", Label/binary, "\" encoding is not supported">>)
     end.
 
-decode_td_bytes(Bin, <<"utf-8">>, false, IgnoreBOM, false, This) ->
+clear_td_pending(_This, _Enc, _Fatal, _IgnoreBOM, false) -> ok;
+clear_td_pending(This, Enc, Fatal, IgnoreBOM, true) ->
+    ?H:obj_state_put(td_state, This, {Enc, Fatal, IgnoreBOM, <<>>}).
+
+decode_td_bytes(Bin, <<"utf-8">>, false, IgnoreBOM, false, This, HadPrev) ->
     Bin1 = case IgnoreBOM of
         false ->
             case Bin of
@@ -1153,7 +1213,7 @@ decode_td_bytes(Bin, <<"utf-8">>, false, IgnoreBOM, false, This) ->
             end;
         true -> Bin
     end,
-    ?H:obj_state_put(td_pending, This, <<>>),
+    clear_td_pending(This, <<"utf-8">>, false, IgnoreBOM, HadPrev),
     case ?H:nif_loaded() of
         true ->
             tsbeam_nif:utf8_valid_replace(Bin1);
@@ -1163,7 +1223,7 @@ decode_td_bytes(Bin, <<"utf-8">>, false, IgnoreBOM, false, This) ->
                 _ -> ?H:decode_bytes(Bin1, <<"utf8">>)
             end
     end;
-decode_td_bytes(Bin, <<"utf-8">>, Fatal, IgnoreBOM, Stream, This) ->
+decode_td_bytes(Bin, <<"utf-8">>, Fatal, IgnoreBOM, Stream, This, HadPrev) ->
     Bin1 = case IgnoreBOM of
         false ->
             case Bin of
@@ -1174,26 +1234,26 @@ decode_td_bytes(Bin, <<"utf-8">>, Fatal, IgnoreBOM, Stream, This) ->
     end,
     case unicode:characters_to_binary(Bin1, utf8, utf8) of
         Valid when is_binary(Valid) ->
-            ?H:obj_state_put(td_pending, This, <<>>),
+            clear_td_pending(This, <<"utf-8">>, Fatal, IgnoreBOM, HadPrev),
             Valid;
         {incomplete, Good, IncRest} when Stream =:= true ->
-            ?H:obj_state_put(td_pending, This, IncRest),
+            ?H:obj_state_put(td_state, This, {<<"utf-8">>, Fatal, IgnoreBOM, IncRest}),
             Good;
         {incomplete, _Good, _Rest} when Fatal =:= true ->
-            ?H:obj_state_put(td_pending, This, <<>>),
+            clear_td_pending(This, <<"utf-8">>, Fatal, IgnoreBOM, HadPrev),
             ?H:throw_type_error(<<"The encoded data was not valid for encoding utf-8">>);
         {error, _Good, _Rest} when Fatal =:= true ->
-            ?H:obj_state_put(td_pending, This, <<>>),
+            clear_td_pending(This, <<"utf-8">>, Fatal, IgnoreBOM, HadPrev),
             ?H:throw_type_error(<<"The encoded data was not valid for encoding utf-8">>);
         _ ->
-            ?H:obj_state_put(td_pending, This, <<>>),
+            clear_td_pending(This, <<"utf-8">>, Fatal, IgnoreBOM, HadPrev),
             ?H:decode_bytes(Bin1, <<"utf8">>)
     end;
-decode_td_bytes(Bin, <<"windows-1252">>, _Fatal, _IgnoreBOM, _Stream, This) ->
-    ?H:obj_state_put(td_pending, This, <<>>),
+decode_td_bytes(Bin, <<"windows-1252">>, Fatal, IgnoreBOM, _Stream, This, HadPrev) ->
+    clear_td_pending(This, <<"windows-1252">>, Fatal, IgnoreBOM, HadPrev),
     ?H:decode_bytes(Bin, <<"latin1">>);
-decode_td_bytes(Bin, <<"utf-16le">>, _Fatal, IgnoreBOM, _Stream, This) ->
-    ?H:obj_state_put(td_pending, This, <<>>),
+decode_td_bytes(Bin, <<"utf-16le">>, Fatal, IgnoreBOM, _Stream, This, HadPrev) ->
+    clear_td_pending(This, <<"utf-16le">>, Fatal, IgnoreBOM, HadPrev),
     Bin1 = case IgnoreBOM of
         false ->
             case Bin of
@@ -1203,8 +1263,8 @@ decode_td_bytes(Bin, <<"utf-16le">>, _Fatal, IgnoreBOM, _Stream, This) ->
         true -> Bin
     end,
     ?H:decode_bytes(Bin1, <<"utf16le">>);
-decode_td_bytes(Bin, <<"utf-16be">>, _Fatal, IgnoreBOM, _Stream, This) ->
-    ?H:obj_state_put(td_pending, This, <<>>),
+decode_td_bytes(Bin, <<"utf-16be">>, Fatal, IgnoreBOM, _Stream, This, HadPrev) ->
+    clear_td_pending(This, <<"utf-16be">>, Fatal, IgnoreBOM, HadPrev),
     Bin1 = case IgnoreBOM of
         false ->
             case Bin of

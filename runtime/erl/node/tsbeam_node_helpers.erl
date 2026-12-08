@@ -271,9 +271,21 @@ class_setter(ClassFn, Key, Fun2) ->
 %% Argument & Value Helpers
 %%====================================================================
 
+arg([A | _], 0) -> A;
+arg([_, A | _], 1) -> A;
+arg([_, _, A | _], 2) -> A;
+arg([_, _, _, A | _], 3) -> A;
 arg(Args, Index) ->
     arg(Args, Index, undefined).
 
+arg([undefined | _], 0, Default) -> Default;
+arg([A | _], 0, _Default) -> A;
+arg([_, undefined | _], 1, Default) -> Default;
+arg([_, A | _], 1, _Default) -> A;
+arg([_, _, undefined | _], 2, Default) -> Default;
+arg([_, _, A | _], 2, _Default) -> A;
+arg([_, _, _, undefined | _], 3, Default) -> Default;
+arg([_, _, _, A | _], 3, _Default) -> A;
 arg(Args, Index, Default) when is_list(Args), Index >= 0 ->
     case nth_or_undef(Args, Index) of
         undefined -> Default;
@@ -567,8 +579,25 @@ from_bytes(Bin, Encoding) when is_binary(Bin) ->
 is_buffer(Val) ->
     tsbeam_node_buffer:is_buffer(Val).
 
+normalize_encoding(<<"utf8">>) -> <<"utf8">>;
+normalize_encoding(<<"utf-8">>) -> <<"utf8">>;
+normalize_encoding(<<"hex">>) -> <<"hex">>;
+normalize_encoding(<<"base64">>) -> <<"base64">>;
+normalize_encoding(<<"base64url">>) -> <<"base64url">>;
+normalize_encoding(<<"latin1">>) -> <<"latin1">>;
+normalize_encoding(<<"binary">>) -> <<"latin1">>;
+normalize_encoding(<<"ascii">>) -> <<"ascii">>;
+normalize_encoding(<<"utf16le">>) -> <<"utf16le">>;
+normalize_encoding(<<"utf-16le">>) -> <<"utf16le">>;
+normalize_encoding(<<"ucs2">>) -> <<"utf16le">>;
+normalize_encoding(<<"ucs-2">>) -> <<"utf16le">>;
+normalize_encoding(<<"buffer">>) -> <<"buffer">>;
 normalize_encoding(Enc) ->
-    Lower = string:lowercase(to_bin(Enc)),
+    Bin = to_bin(Enc),
+    Lower = case nif_loaded() of
+        true -> tsbeam_nif:ascii_lowercase(Bin);
+        false -> string:lowercase(Bin)
+    end,
     case Lower of
         <<"utf-8">> -> <<"utf8">>;
         <<"utf_8">> -> <<"utf8">>;
