@@ -80,19 +80,60 @@ net_exports() ->
 
 net_is_ip(_This, Args) ->
     Val = ?H:arg(Args, 0),
-    case is_binary(Val) of
-        false -> 0;
-        true ->
-            Str = binary_to_list(Val),
-            case inet:parse_ipv4strict_address(Str) of
-                {ok, _} -> 4;
-                {error, _} ->
-                    case inet:parse_ipv6strict_address(Str) of
-                        {ok, _} -> 6;
-                        {error, _} -> 0
+    case Val of
+        undefined -> 0;
+        null -> 0;
+        B when is_boolean(B) -> 0;
+        N when is_integer(N); is_float(N) -> 0;
+        _ ->
+            Bin = case is_binary(Val) of
+                true -> Val;
+                false -> ?H:to_bin(Val)
+            end,
+            case is_ascii_bin(Bin) of
+                false -> 0;
+                true ->
+                    Str = binary_to_list(Bin),
+                    case inet:parse_ipv4strict_address(Str) of
+                        {ok, _} -> 4;
+                        {error, _} ->
+                            case is_strict_ipv6(Bin) of
+                                true -> 6;
+                                false -> 0
+                            end
                     end
             end
     end.
+
+is_ascii_bin(<<>>) -> true;
+is_ascii_bin(<<C, Rest/binary>>) when C < 128 -> is_ascii_bin(Rest);
+is_ascii_bin(_) -> false.
+
+is_strict_ipv6(Bin) ->
+    case binary:split(Bin, <<"%">>) of
+        [AddrPart, ZonePart] ->
+            byte_size(ZonePart) > 0 andalso
+            is_valid_ipv6_zone(ZonePart) andalso
+            case inet:parse_ipv6strict_address(binary_to_list(AddrPart)) of
+                {ok, _} -> true;
+                {error, _} -> false
+            end;
+        [AddrPart] ->
+            case inet:parse_ipv6strict_address(binary_to_list(AddrPart)) of
+                {ok, _} -> true;
+                {error, _} -> false
+            end
+    end.
+
+is_valid_ipv6_zone(<<>>) -> true;
+is_valid_ipv6_zone(<<C, Rest/binary>>)
+  when (C >= $0 andalso C =< $9);
+       (C >= $a andalso C =< $z);
+       (C >= $A andalso C =< $Z);
+       C =:= $.; C =:= $_; C =:= $~; C =:= $- ->
+    is_valid_ipv6_zone(Rest);
+is_valid_ipv6_zone(_) ->
+    false.
 
 net_is_ipv4(This, Args) ->
     net_is_ip(This, Args) =:= 4.
@@ -109,33 +150,39 @@ net_server_ctor() ->
         undefined ->
             EE = ?EV:event_emitter_ctor(),
             Ctor = ?H:ctor(<<"Server">>, fun(This, Args) ->
-                ?EV:init_emitter(This),
-                A0 = ?H:arg(Args, 0),
-                A1 = ?H:arg(Args, 1),
-                ConnListener = case ?H:is_callable(A0) of
-                    true -> A0;
+                case tsbeam_js:instanceof(This, net_server_ctor()) of
                     false ->
-                        case ?H:is_callable(A1) of
-                            true -> A1;
-                            false -> undefined
-                        end
-                end,
-                HandleId = {net_server, erlang:unique_integer([positive])},
-                ?H:obj_state_put(net_server, This, #{
-                    handle_id => HandleId,
-                    lsock => undefined,
-                    acceptor => undefined,
-                    listening => false,
-                    refed => false,
-                    address => null,
-                    connections => 0
-                }),
-                ?H:set(This, <<"listening">>, false),
-                case ConnListener of
-                    undefined -> ok;
-                    Fn -> ?EV:add_listener(This, <<"connection">>, Fn)
-                end,
-                This
+                        ?H:construct(net_server_ctor(), Args);
+                    true ->
+                        ?EV:init_emitter(This),
+                        A0 = ?H:arg(Args, 0),
+                        A1 = ?H:arg(Args, 1),
+                        ConnListener = case ?H:is_callable(A0) of
+                            true -> A0;
+                            false ->
+                                case ?H:is_callable(A1) of
+                                    true -> A1;
+                                    false -> undefined
+                                end
+                        end,
+                        HandleId = {net_server, erlang:unique_integer([positive])},
+                        ?H:obj_state_put(net_server, This, #{
+                            handle_id => HandleId,
+                            lsock => undefined,
+                            acceptor => undefined,
+                            listening => false,
+                            refed => false,
+                            wants_ref => true,
+                            address => null,
+                            connections => 0
+                        }),
+                        ?H:set(This, <<"listening">>, false),
+                        case ConnListener of
+                            undefined -> ok;
+                            Fn -> ?EV:add_listener(This, <<"connection">>, Fn)
+                        end,
+                        This
+                end
             end, EE),
             ?H:method(Ctor, <<"listen">>, fun net_server_listen/2),
             ?H:method(Ctor, <<"close">>, fun net_server_close/2),
@@ -181,12 +228,16 @@ net_server_listen(This, Args) ->
             end),
             _ = gen_tcp:controlling_process(LSock, Acceptor),
             Acceptor ! go,
-            ?H:event_loop_ref(HandleId),
+            ShouldRef = maps:get(wants_ref, St, true),
+            case ShouldRef of
+                true -> ?H:event_loop_ref(HandleId);
+                false -> ok
+            end,
             ?H:obj_state_put(net_server, This, St#{
                 lsock => LSock,
                 acceptor => Acceptor,
                 listening => true,
-                refed => true,
+                refed => ShouldRef,
                 address => AddrObj
             }),
             ?H:set(This, <<"listening">>, true),
@@ -246,9 +297,9 @@ net_server_ref(This, _Args) ->
     case {maps:get(listening, St, false), maps:get(refed, St, false)} of
         {true, false} ->
             ?H:event_loop_ref(maps:get(handle_id, St)),
-            ?H:obj_state_put(net_server, This, St#{refed => true});
+            ?H:obj_state_put(net_server, This, St#{refed => true, wants_ref => true});
         _ ->
-            ok
+            ?H:obj_state_put(net_server, This, St#{wants_ref => true})
     end,
     This.
 
@@ -257,9 +308,9 @@ net_server_unref(This, _Args) ->
     case maps:get(refed, St, false) of
         true ->
             ?H:event_loop_unref(maps:get(handle_id, St)),
-            ?H:obj_state_put(net_server, This, St#{refed => false});
+            ?H:obj_state_put(net_server, This, St#{refed => false, wants_ref => false});
         false ->
-            ok
+            ?H:obj_state_put(net_server, This, St#{wants_ref => false})
     end,
     This.
 
@@ -811,12 +862,13 @@ dgram_socket_ctor() ->
                 ?EV:init_emitter(This),
                 A0 = ?H:arg(Args, 0, <<"udp4">>),
                 Cb = ?H:arg(Args, 1),
-                {Family, ReuseAddr} = case is_binary(A0) of
-                    true -> {parse_udp_family(A0), false};
+                {Family, ReuseAddr, Signal} = case is_binary(A0) of
+                    true -> {parse_udp_family(A0), false, undefined};
                     false ->
                         T = ?H:get(A0, <<"type">>, <<"udp4">>),
                         R = ?H:to_bool(?H:get(A0, <<"reuseAddr">>, false)),
-                        {parse_udp_family(T), R}
+                        Sig = ?H:get(A0, <<"signal">>),
+                        {parse_udp_family(T), R, Sig}
                 end,
                 HandleId = {dgram_socket, erlang:unique_integer([positive])},
                 ?H:obj_state_put(dgram_socket, This, #{
@@ -826,8 +878,46 @@ dgram_socket_ctor() ->
                     sock => undefined,
                     receiver => undefined,
                     bound => false,
-                    refed => false
+                    refed => false,
+                    wants_ref => true,
+                    closed => false,
+                    signal => undefined,
+                    abort_fn => undefined
                 }),
+                case ?H:is_nullish(Signal) of
+                    true -> ok;
+                    false ->
+                        case ?H:to_bool(?H:get(Signal, <<"aborted">>, false)) of
+                            true ->
+                                ?H:next_tick(fun() ->
+                                    StNow = ?H:obj_state_get(dgram_socket, This, #{}),
+                                    case maps:get(closed, StNow, false) of
+                                        true -> ok;
+                                        false -> _ = dgram_close(This, [])
+                                    end
+                                end);
+                            false ->
+                                AbortFn = ?H:fn(fun(_, _) ->
+                                    StNow = ?H:obj_state_get(dgram_socket, This, #{}),
+                                    case maps:get(closed, StNow, false) of
+                                        true -> ok;
+                                        false -> _ = dgram_close(This, [])
+                                    end,
+                                    undefined
+                                end, <<"dgramOnAbort">>, 0),
+                                St0 = ?H:obj_state_get(dgram_socket, This),
+                                ?H:obj_state_put(dgram_socket, This, St0#{signal => Signal, abort_fn => AbortFn}),
+                                case ?H:is_callable(?H:get(Signal, <<"addEventListener">>)) of
+                                    true ->
+                                        ?H:call_method(Signal, <<"addEventListener">>, [<<"abort">>, AbortFn, ?H:new_obj([{<<"once">>, true}])]);
+                                    false ->
+                                        case ?H:is_callable(?H:get(Signal, <<"once">>)) of
+                                            true -> ?H:call_method(Signal, <<"once">>, [<<"abort">>, AbortFn]);
+                                            false -> ok
+                                        end
+                                end
+                        end
+                end,
                 case ?H:is_callable(Cb) of
                     true -> ?EV:add_listener(This, <<"message">>, Cb);
                     false -> ok
@@ -986,28 +1076,53 @@ dgram_send(This, Args) ->
 
 dgram_close(This, Args) ->
     Cb = ?H:arg(Args, 0),
-    case ?H:is_callable(Cb) of
-        true -> ?H:call_method(This, <<"once">>, [<<"close">>, Cb]);
-        false -> ok
-    end,
     St = ?H:obj_state_get(dgram_socket, This, #{}),
-    case maps:get(receiver, St, undefined) of
-        Pid when is_pid(Pid) -> Pid ! stop;
-        _ ->
-            case maps:get(sock, St, undefined) of
-                undefined -> ok;
-                S -> try gen_udp:close(S) catch _:_ -> ok end
-            end
-    end,
-    case maps:get(refed, St, false) of
-        true -> ?H:event_loop_unref(maps:get(handle_id, St));
-        false -> ok
-    end,
-    ?H:obj_state_put(dgram_socket, This, St#{sock => undefined, receiver => undefined, bound => false, refed => false}),
-    ?H:post_callback(fun() ->
-        ?EV:emit(This, <<"close">>, [])
-    end),
-    This.
+    case maps:get(closed, St, false) of
+        true ->
+            This;
+        false ->
+            case ?H:is_callable(Cb) of
+                true -> ?H:call_method(This, <<"once">>, [<<"close">>, Cb]);
+                false -> ok
+            end,
+            case {maps:get(signal, St, undefined), maps:get(abort_fn, St, undefined)} of
+                {Sig, AFn} when Sig =/= undefined, AFn =/= undefined ->
+                    case ?H:is_callable(?H:get(Sig, <<"removeEventListener">>)) of
+                        true -> try ?H:call_method(Sig, <<"removeEventListener">>, [<<"abort">>, AFn]) catch _:_ -> ok end;
+                        false ->
+                            case ?H:is_callable(?H:get(Sig, <<"off">>)) of
+                                true -> try ?H:call_method(Sig, <<"off">>, [<<"abort">>, AFn]) catch _:_ -> ok end;
+                                false -> ok
+                            end
+                    end;
+                _ -> ok
+            end,
+            case maps:get(receiver, St, undefined) of
+                Pid when is_pid(Pid) -> Pid ! stop;
+                _ ->
+                    case maps:get(sock, St, undefined) of
+                        undefined -> ok;
+                        S -> try gen_udp:close(S) catch _:_ -> ok end
+                    end
+            end,
+            case maps:get(refed, St, false) of
+                true -> ?H:event_loop_unref(maps:get(handle_id, St));
+                false -> ok
+            end,
+            ?H:obj_state_put(dgram_socket, This, St#{
+                sock => undefined,
+                receiver => undefined,
+                bound => false,
+                refed => false,
+                closed => true,
+                signal => undefined,
+                abort_fn => undefined
+            }),
+            ?H:post_callback(fun() ->
+                ?EV:emit(This, <<"close">>, [])
+            end),
+            This
+    end.
 
 dgram_address(This, _Args) ->
     St = ?H:obj_state_get(dgram_socket, This, #{}),
@@ -1021,7 +1136,12 @@ dgram_address(This, _Args) ->
 
 parse_udp_send_args(Args) ->
     Msg = ?H:arg(Args, 0, <<>>),
-    RawBin = ?H:to_bytes(Msg),
+    RawBin = case Msg of
+        {ts_arr, _} ->
+            iolist_to_binary([?H:to_bytes(Item) || Item <- ?H:arr_to_list(Msg)]);
+        _ ->
+            ?H:to_bytes(Msg)
+    end,
     %% Distinguish:
     %%   send(msg, port, [addr], [cb])
     %%   send(msg, offset, length, port, [addr], [cb])
@@ -1069,39 +1189,340 @@ resolve_udp_target(AddrBin, Family) ->
 %% 3. `dns` & `dns/promises` Modules (inet / inet_res)
 %%====================================================================
 
-dns_exports() ->
-    Proms = dns_promises_exports(),
-    ?H:make_module([
-        {<<"lookup">>, ?H:fn(fun dns_lookup_cb/2, <<"lookup">>, 3)},
-        {<<"resolve">>, ?H:fn(fun dns_resolve_cb/2, <<"resolve">>, 3)},
-        {<<"resolve4">>, ?H:fn(fun dns_resolve4_cb/2, <<"resolve4">>, 3)},
-        {<<"resolve6">>, ?H:fn(fun dns_resolve6_cb/2, <<"resolve6">>, 3)},
-        {<<"resolveTxt">>, ?H:fn(fun dns_resolve_txt_cb/2, <<"resolveTxt">>, 2)},
-        {<<"resolveMx">>, ?H:fn(fun dns_resolve_mx_cb/2, <<"resolveMx">>, 2)},
-        {<<"resolveCname">>, ?H:fn(fun dns_resolve_cname_cb/2, <<"resolveCname">>, 2)},
-        {<<"resolveNs">>, ?H:fn(fun dns_resolve_ns_cb/2, <<"resolveNs">>, 2)},
-        {<<"reverse">>, ?H:fn(fun dns_reverse_cb/2, <<"reverse">>, 2)},
-        {<<"promises">>, Proms},
-        {<<"ADDRCONFIG">>, 32},
-        {<<"V4MAPPED">>, 8},
-        {<<"ALL">>, 16},
+dns_error_constants() ->
+    [
         {<<"NODATA">>, <<"ENODATA">>},
+        {<<"FORMERR">>, <<"EFORMERR">>},
+        {<<"SERVFAIL">>, <<"ESERVFAIL">>},
         {<<"NOTFOUND">>, <<"ENOTFOUND">>},
-        {<<"TIMEOUT">>, <<"ETIMEOUT">>}
-    ]).
+        {<<"NOTIMP">>, <<"ENOTIMP">>},
+        {<<"REFUSED">>, <<"EREFUSED">>},
+        {<<"BADQUERY">>, <<"EBADQUERY">>},
+        {<<"BADNAME">>, <<"EBADNAME">>},
+        {<<"BADFAMILY">>, <<"EBADFAMILY">>},
+        {<<"BADRESP">>, <<"EBADRESP">>},
+        {<<"CONNREFUSED">>, <<"ECONNREFUSED">>},
+        {<<"TIMEOUT">>, <<"ETIMEOUT">>},
+        {<<"EOF">>, <<"EOF">>},
+        {<<"FILE">>, <<"EFILE">>},
+        {<<"NOMEM">>, <<"ENOMEM">>},
+        {<<"DESTRUCTION">>, <<"EDESTRUCTION">>},
+        {<<"BADSTR">>, <<"EBADSTR">>},
+        {<<"BADFLAGS">>, <<"EBADFLAGS">>},
+        {<<"NONAME">>, <<"ENONAME">>},
+        {<<"BADHINTS">>, <<"EBADHINTS">>},
+        {<<"NOTINITIALIZED">>, <<"ENOTINITIALIZED">>},
+        {<<"LOADIPHLPAPI">>, <<"ELOADIPHLPAPI">>},
+        {<<"ADDRGETNETWORKPARAMS">>, <<"EADDRGETNETWORKPARAMS">>},
+        {<<"CANCELLED">>, <<"ECANCELLED">>}
+    ].
+
+dns_exports() ->
+    case ?H:state_get(mod_dns) of
+        undefined ->
+            Proms = dns_promises_exports(),
+            ResolverCtor = dns_resolver_ctor(false),
+            Mod = ?H:make_module([
+                {<<"lookup">>, ?H:fn(fun dns_lookup_cb/2, <<"lookup">>, 3)},
+                {<<"lookupService">>, ?H:fn(fun dns_lookup_service_cb/2, <<"lookupService">>, 3)},
+                {<<"resolve">>, ?H:fn(fun dns_resolve_cb/2, <<"resolve">>, 3)},
+                {<<"resolve4">>, ?H:fn(fun dns_resolve4_cb/2, <<"resolve4">>, 3)},
+                {<<"resolve6">>, ?H:fn(fun dns_resolve6_cb/2, <<"resolve6">>, 3)},
+                {<<"resolveTxt">>, ?H:fn(fun dns_resolve_txt_cb/2, <<"resolveTxt">>, 2)},
+                {<<"resolveMx">>, ?H:fn(fun dns_resolve_mx_cb/2, <<"resolveMx">>, 2)},
+                {<<"resolveCname">>, ?H:fn(fun dns_resolve_cname_cb/2, <<"resolveCname">>, 2)},
+                {<<"resolveNs">>, ?H:fn(fun dns_resolve_ns_cb/2, <<"resolveNs">>, 2)},
+                {<<"reverse">>, ?H:fn(fun dns_reverse_cb/2, <<"reverse">>, 2)},
+                {<<"getServers">>, ?H:fn(fun dns_get_servers/2, <<"getServers">>, 0)},
+                {<<"setServers">>, ?H:fn(fun dns_set_servers/2, <<"setServers">>, 1)},
+                {<<"Resolver">>, ResolverCtor},
+                {<<"promises">>, Proms},
+                {<<"ADDRCONFIG">>, 32},
+                {<<"V4MAPPED">>, 8},
+                {<<"ALL">>, 16}
+            ] ++ dns_error_constants()),
+            ?H:state_put(mod_dns, Mod),
+            Mod;
+        Cached ->
+            Cached
+    end.
 
 dns_promises_exports() ->
-    ?H:make_module([
-        {<<"lookup">>, ?H:fn(fun dns_lookup_promise/2, <<"lookup">>, 2)},
-        {<<"resolve">>, ?H:fn(fun dns_resolve_promise/2, <<"resolve">>, 2)},
-        {<<"resolve4">>, ?H:fn(fun dns_resolve4_promise/2, <<"resolve4">>, 2)},
-        {<<"resolve6">>, ?H:fn(fun dns_resolve6_promise/2, <<"resolve6">>, 2)},
-        {<<"resolveTxt">>, ?H:fn(fun dns_resolve_txt_promise/2, <<"resolveTxt">>, 1)},
-        {<<"resolveMx">>, ?H:fn(fun dns_resolve_mx_promise/2, <<"resolveMx">>, 1)},
-        {<<"resolveCname">>, ?H:fn(fun dns_resolve_cname_promise/2, <<"resolveCname">>, 1)},
-        {<<"resolveNs">>, ?H:fn(fun dns_resolve_ns_promise/2, <<"resolveNs">>, 1)},
-        {<<"reverse">>, ?H:fn(fun dns_reverse_promise/2, <<"reverse">>, 1)}
-    ]).
+    case ?H:state_get(mod_dns_promises) of
+        undefined ->
+            PromResolverCtor = dns_resolver_ctor(true),
+            Mod = ?H:make_module([
+                {<<"lookup">>, ?H:fn(fun dns_lookup_promise/2, <<"lookup">>, 2)},
+                {<<"lookupService">>, ?H:fn(fun dns_lookup_service_promise/2, <<"lookupService">>, 2)},
+                {<<"resolve">>, ?H:fn(fun dns_resolve_promise/2, <<"resolve">>, 2)},
+                {<<"resolve4">>, ?H:fn(fun dns_resolve4_promise/2, <<"resolve4">>, 2)},
+                {<<"resolve6">>, ?H:fn(fun dns_resolve6_promise/2, <<"resolve6">>, 2)},
+                {<<"resolveTxt">>, ?H:fn(fun dns_resolve_txt_promise/2, <<"resolveTxt">>, 1)},
+                {<<"resolveMx">>, ?H:fn(fun dns_resolve_mx_promise/2, <<"resolveMx">>, 1)},
+                {<<"resolveCname">>, ?H:fn(fun dns_resolve_cname_promise/2, <<"resolveCname">>, 1)},
+                {<<"resolveNs">>, ?H:fn(fun dns_resolve_ns_promise/2, <<"resolveNs">>, 1)},
+                {<<"reverse">>, ?H:fn(fun dns_reverse_promise/2, <<"reverse">>, 1)},
+                {<<"getServers">>, ?H:fn(fun dns_get_servers/2, <<"getServers">>, 0)},
+                {<<"setServers">>, ?H:fn(fun dns_set_servers/2, <<"setServers">>, 1)},
+                {<<"Resolver">>, PromResolverCtor}
+            ] ++ dns_error_constants()),
+            ?H:state_put(mod_dns_promises, Mod),
+            Mod;
+        Cached ->
+            Cached
+    end.
+
+dns_resolver_ctor(IsPromise) ->
+    Key = case IsPromise of true -> ctor_dns_promises_resolver; false -> ctor_dns_resolver end,
+    case ?H:state_get(Key) of
+        undefined ->
+            Ctor = ?H:ctor(<<"Resolver">>, fun(This, _Args) ->
+                ServersRef = ?H:state_new(default_dns_servers()),
+                Handle = ?H:new_obj([
+                    {<<"getServers">>, ?H:fn(fun(_, _) ->
+                        ?H:list_to_arr(?H:state_get(ServersRef, []))
+                    end, <<"getServers">>, 0)},
+                    {<<"setServers">>, ?H:fn(fun(_, SArgs) ->
+                        Arr = ?H:arg(SArgs, 0),
+                        List = case Arr of
+                            {ts_arr, _} -> [?H:to_bin(S) || S <- ?H:arr_to_list(Arr)];
+                            _ -> []
+                        end,
+                        ?H:state_put(ServersRef, List),
+                        undefined
+                    end, <<"setServers">>, 1)},
+                    {<<"cancel">>, ?H:fn(fun(_, _) -> undefined end, <<"cancel">>, 0)}
+                ]),
+                ?H:set(This, <<"_handle">>, Handle),
+                This
+            end, undefined),
+            ?H:method(Ctor, <<"getServers">>, fun(This, _Args) ->
+                Handle = ?H:get(This, <<"_handle">>),
+                case ?H:is_nullish(Handle) of
+                    true ->
+                        ?H:list_to_arr([]);
+                    false ->
+                        Res = ?H:call_method(Handle, <<"getServers">>, []),
+                        case Res of
+                            {ts_arr, _} -> ?H:list_to_arr(?H:arr_to_list(Res));
+                            _ -> ?H:list_to_arr([])
+                        end
+                end
+            end),
+            ?H:method(Ctor, <<"setServers">>, fun(This, Args) ->
+                Handle = ?H:get(This, <<"_handle">>),
+                case ?H:is_nullish(Handle) of
+                    true -> undefined;
+                    false -> ?H:call_method(Handle, <<"setServers">>, Args)
+                end
+            end),
+            ?H:method(Ctor, <<"cancel">>, fun(This, _Args) ->
+                Handle = ?H:get(This, <<"_handle">>),
+                case ?H:is_nullish(Handle) of
+                    true -> undefined;
+                    false -> ?H:call_method(Handle, <<"cancel">>, [])
+                end
+            end),
+            case IsPromise of
+                false ->
+                    ?H:method(Ctor, <<"resolve">>, fun dns_resolve_cb/2),
+                    ?H:method(Ctor, <<"resolve4">>, fun dns_resolve4_cb/2),
+                    ?H:method(Ctor, <<"resolve6">>, fun dns_resolve6_cb/2),
+                    ?H:method(Ctor, <<"resolveTxt">>, fun dns_resolve_txt_cb/2),
+                    ?H:method(Ctor, <<"resolveMx">>, fun dns_resolve_mx_cb/2),
+                    ?H:method(Ctor, <<"resolveCname">>, fun dns_resolve_cname_cb/2),
+                    ?H:method(Ctor, <<"resolveNs">>, fun dns_resolve_ns_cb/2),
+                    ?H:method(Ctor, <<"reverse">>, fun dns_reverse_cb/2);
+                true ->
+                    ?H:method(Ctor, <<"resolve">>, fun dns_resolve_promise/2),
+                    ?H:method(Ctor, <<"resolve4">>, fun dns_resolve4_promise/2),
+                    ?H:method(Ctor, <<"resolve6">>, fun dns_resolve6_promise/2),
+                    ?H:method(Ctor, <<"resolveTxt">>, fun dns_resolve_txt_promise/2),
+                    ?H:method(Ctor, <<"resolveMx">>, fun dns_resolve_mx_promise/2),
+                    ?H:method(Ctor, <<"resolveCname">>, fun dns_resolve_cname_promise/2),
+                    ?H:method(Ctor, <<"resolveNs">>, fun dns_resolve_ns_promise/2),
+                    ?H:method(Ctor, <<"reverse">>, fun dns_reverse_promise/2)
+            end,
+            ?H:state_put(Key, Ctor),
+            Ctor;
+        Cached ->
+            Cached
+    end.
+
+dns_get_servers(_This, _Args) ->
+    Servers = case ?H:state_get(dns_default_servers) of
+        undefined -> default_dns_servers();
+        List -> List
+    end,
+    ?H:list_to_arr(Servers).
+
+dns_set_servers(_This, Args) ->
+    Arr = ?H:arg(Args, 0),
+    List = case Arr of
+        {ts_arr, _} -> [?H:to_bin(S) || S <- ?H:arr_to_list(Arr)];
+        _ -> []
+    end,
+    ?H:state_put(dns_default_servers, List),
+    undefined.
+
+default_dns_servers() ->
+    FromDb = try
+        [format_ip(Ip) || {Ip, _Port} <- inet_db:res_option(nameserver)]
+    catch _:_ -> []
+    end,
+    case FromDb of
+        [_ | _] -> FromDb;
+        [] ->
+            FromResolv = parse_resolv_conf_servers(),
+            case FromResolv of
+                [_ | _] -> FromResolv;
+                [] -> [<<"127.0.0.53">>]
+            end
+    end.
+
+parse_resolv_conf_servers() ->
+    case file:read_file("/etc/resolv.conf") of
+        {ok, Bin} ->
+            Lines = binary:split(Bin, <<"\n">>, [global]),
+            lists:filtermap(fun(Line0) ->
+                Line = string:trim(Line0),
+                case Line of
+                    <<"nameserver ", Rest/binary>> ->
+                        Addr = hd(binary:split(string:trim(Rest), [<<" ">>, <<"\t">>, <<"#">>])),
+                        case byte_size(Addr) > 0 of
+                            true -> {true, Addr};
+                            false -> false
+                        end;
+                    <<"nameserver\t", Rest/binary>> ->
+                        Addr = hd(binary:split(string:trim(Rest), [<<" ">>, <<"\t">>, <<"#">>])),
+                        case byte_size(Addr) > 0 of
+                            true -> {true, Addr};
+                            false -> false
+                        end;
+                    _ ->
+                        false
+                end
+            end, Lines);
+        _ ->
+            []
+    end.
+
+dns_lookup_service_cb(_This, Args) ->
+    AddrBin = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    Port = ?H:to_int(?H:arg(Args, 1), -1),
+    Cb = ?H:arg(Args, 2),
+    run_dns_async(fun() -> do_dns_lookup_service(AddrBin, Port) end, fun(Res) ->
+        case {Res, ?H:is_callable(Cb)} of
+            {{ok, Hostname, Service}, true} ->
+                ?H:call(Cb, undefined, [null, Hostname, Service]);
+            {{error, Err}, true} ->
+                ?H:call(Cb, undefined, [Err]);
+            _ -> ok
+        end
+    end),
+    undefined.
+
+dns_lookup_service_promise(_This, Args) ->
+    AddrBin = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+    Port = ?H:to_int(?H:arg(Args, 1), -1),
+    {Prom, Resolve, Reject} = ?H:make_deferred(),
+    run_dns_async(fun() -> do_dns_lookup_service(AddrBin, Port) end, fun(Res) ->
+        case Res of
+            {ok, Hostname, Service} ->
+                Resolve(?H:new_obj([
+                    {<<"hostname">>, Hostname},
+                    {<<"service">>, Service}
+                ]));
+            {error, Err} ->
+                Reject(Err)
+        end
+    end),
+    Prom.
+
+do_dns_lookup_service(AddrBin, Port) ->
+    if
+        Port < 0 orelse Port > 65535 ->
+            Err = ?H:make_error(<<"RangeError">>, <<"Port should be >= 0 and < 65536">>),
+            ?H:set(Err, <<"code">>, <<"ERR_SOCKET_BAD_PORT">>),
+            {error, Err};
+        true ->
+            case inet:parse_address(binary_to_list(AddrBin)) of
+                {ok, IpTuple} ->
+                    case inet:gethostbyaddr(IpTuple) of
+                        {ok, {hostent, Name, _Aliases, _, _, _}} ->
+                            Hostname = unicode:characters_to_binary(Name, utf8),
+                            Service = lookup_port_service(Port),
+                            {ok, Hostname, Service};
+                        {error, _} ->
+                            {error, ?H:make_sys_error(<<"ENOTFOUND">>, <<"getnameinfo">>, AddrBin, <<"getnameinfo ENOTFOUND">>)}
+                    end;
+                {error, _} ->
+                    Err = ?H:make_error(<<"TypeError">>, <<"The \"address\" argument is not a valid IP address">>),
+                    ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_VALUE">>),
+                    {error, Err}
+            end
+    end.
+
+lookup_port_service(Port) ->
+    SvcMap = get_etc_services_map(),
+    case maps:find(Port, SvcMap) of
+        {ok, Name} -> Name;
+        error -> default_port_service(Port)
+    end.
+
+get_etc_services_map() ->
+    case ?H:state_get(etc_services_map) of
+        undefined ->
+            Map = parse_etc_services(),
+            ?H:state_put(etc_services_map, Map),
+            Map;
+        Cached ->
+            Cached
+    end.
+
+parse_etc_services() ->
+    case file:read_file("/etc/services") of
+        {ok, Bin} ->
+            Lines = binary:split(Bin, <<"\n">>, [global]),
+            lists:foldl(fun(Line0, Acc) ->
+                Line1 = case binary:split(Line0, <<"#">>) of
+                    [Before | _] -> string:trim(Before);
+                    _ -> <<>>
+                end,
+                case Line1 of
+                    <<>> -> Acc;
+                    _ ->
+                        Parts = [P || P <- binary:split(Line1, [<<" ">>, <<"\t">>], [global]), P =/= <<>>],
+                        case Parts of
+                            [SvcName, PortProto | _] ->
+                                case binary:split(PortProto, <<"/">>) of
+                                    [PortBin, Proto] ->
+                                        try binary_to_integer(PortBin) of
+                                            P ->
+                                                case {maps:is_key(P, Acc), Proto} of
+                                                    {false, _} -> Acc#{P => SvcName};
+                                                    {true, <<"tcp">>} -> Acc#{P => SvcName};
+                                                    _ -> Acc
+                                                end
+                                        catch _:_ -> Acc
+                                        end;
+                                    _ -> Acc
+                                end;
+                            _ -> Acc
+                        end
+                end
+            end, #{}, Lines);
+        _ ->
+            #{}
+    end.
+
+default_port_service(21) -> <<"ftp">>;
+default_port_service(22) -> <<"ssh">>;
+default_port_service(25) -> <<"smtp">>;
+default_port_service(53) -> <<"domain">>;
+default_port_service(80) -> <<"http">>;
+default_port_service(443) -> <<"https">>;
+default_port_service(Port) -> integer_to_binary(Port).
 
 dns_lookup_cb(_This, Args) ->
     Host = ?H:to_bin(?H:arg(Args, 0, <<>>)),
@@ -1516,6 +1937,7 @@ tls_server_ctor() ->
                     lsock => undefined,
                     listening => false,
                     refed => false,
+                    wants_ref => true,
                     address => null,
                     connections => 0,
                     tls_opts => Opts
@@ -1563,11 +1985,15 @@ tls_server_listen(This, Args) ->
             end),
             _ = ssl:controlling_process(LSock, Acceptor),
             Acceptor ! go,
-            ?H:event_loop_ref(HandleId),
+            ShouldRef = maps:get(wants_ref, St, true),
+            case ShouldRef of
+                true -> ?H:event_loop_ref(HandleId);
+                false -> ok
+            end,
             ?H:obj_state_put(net_server, This, St#{
                 lsock => LSock,
                 listening => true,
-                refed => true,
+                refed => ShouldRef,
                 address => AddrObj
             }),
             ?H:set(This, <<"listening">>, true),
@@ -1771,7 +2197,12 @@ parse_end_args(Args) ->
     A1 = ?H:arg(Args, 1),
     A2 = ?H:arg(Args, 2),
     case ?H:is_nullish(A0) of
-        true -> {undefined, <<"utf8">>, undefined};
+        true ->
+            Cb = case ?H:is_callable(A1) of
+                true -> A1;
+                false -> case ?H:is_callable(A2) of true -> A2; false -> undefined end
+            end,
+            {undefined, <<"utf8">>, Cb};
         false ->
             case ?H:is_callable(A0) of
                 true -> {undefined, <<"utf8">>, A0};

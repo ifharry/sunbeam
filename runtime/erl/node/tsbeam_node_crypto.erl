@@ -76,13 +76,66 @@ create_hash(_This, Args) ->
     make_hash_obj(AlgAtom, Ctx).
 
 make_hash_obj(AlgAtom, InitCtx) ->
-    Ref = ?H:state_new(#{alg => AlgAtom, ctx => InitCtx, finalized => false}),
-    Obj = ?H:new_obj([]),
+    Ref = ?H:state_new(#{
+        alg => AlgAtom,
+        ctx => InitCtx,
+        finalized => false,
+        flushed_digest => undefined
+    }),
+    Obj = tsbeam_node_stream:new_transform(#{
+        flush => fun(Self, Callback) ->
+            State = ?H:state_get(Ref),
+            try
+                DigestBin = case maps:get(flushed_digest, State) of
+                    B when is_binary(B) -> B;
+                    undefined ->
+                        case maps:get(finalized, State) of
+                            true ->
+                                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                            false ->
+                                D = crypto:hash_final(maps:get(ctx, State)),
+                                ?H:state_put(Ref, State#{flushed_digest => D}),
+                                D
+                        end
+                end,
+                ?H:call_method(Self, <<"push">>, [?H:from_bytes(DigestBin)]),
+                ?H:call(Callback, undefined, [])
+            catch
+                throw:{ts_throw, JsErr} ->
+                    ?H:call(Callback, undefined, [JsErr]);
+                _:Reason ->
+                    ?H:call(Callback, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+            end
+        end
+    }),
+    ?H:set(Obj, <<"_transform">>, ?H:fn(fun(_Self, TArgs) ->
+        Chunk = ?H:arg(TArgs, 0),
+        Enc = ?H:arg(TArgs, 1, <<"utf8">>),
+        Cb = ?H:arg(TArgs, 2),
+        State = ?H:state_get(Ref),
+        try
+            case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
+                true ->
+                    ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                false ->
+                    Bin = data_to_bytes(Chunk, Enc),
+                    NewCtx = crypto:hash_update(maps:get(ctx, State), Bin),
+                    ?H:state_put(Ref, State#{ctx => NewCtx}),
+                    ?H:call(Cb, undefined, [])
+            end
+        catch
+            throw:{ts_throw, JsErr} ->
+                ?H:call(Cb, undefined, [JsErr]);
+            _:Reason ->
+                ?H:call(Cb, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+        end,
+        undefined
+    end, <<"_transform">>, 3)),
     ?H:set(Obj, <<"update">>, ?H:fn(fun(Self, UArgs) ->
         Data = ?H:arg(UArgs, 0),
         Enc = ?H:arg(UArgs, 1, <<"utf8">>),
         State = ?H:state_get(Ref),
-        case maps:get(finalized, State) of
+        case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
             true ->
                 ?H:throw_error(<<"Error">>, <<"Digest already called">>);
             false ->
@@ -99,14 +152,17 @@ make_hash_obj(AlgAtom, InitCtx) ->
             true ->
                 ?H:throw_error(<<"Error">>, <<"Digest already called">>);
             false ->
-                DigestBin = crypto:hash_final(maps:get(ctx, State)),
+                DigestBin = case maps:get(flushed_digest, State) of
+                    B when is_binary(B) -> B;
+                    undefined -> crypto:hash_final(maps:get(ctx, State))
+                end,
                 ?H:state_put(Ref, State#{finalized => true}),
                 format_output(DigestBin, Enc)
         end
     end, <<"digest">>, 1)),
     ?H:set(Obj, <<"copy">>, ?H:fn(fun(_Self, _CArgs) ->
         State = ?H:state_get(Ref),
-        case maps:get(finalized, State) of
+        case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
             true ->
                 ?H:throw_error(<<"Error">>, <<"Digest already called">>);
             false ->
@@ -134,13 +190,61 @@ create_hmac(_This, Args) ->
     AlgAtom = parse_hash_alg(AlgVal),
     KeyBin = extract_secret_bytes(KeyVal),
     Ctx = crypto:mac_init(hmac, AlgAtom, KeyBin),
-    Ref = ?H:state_new(#{ctx => Ctx, finalized => false}),
-    Obj = ?H:new_obj([]),
+    Ref = ?H:state_new(#{ctx => Ctx, finalized => false, flushed_digest => undefined}),
+    Obj = tsbeam_node_stream:new_transform(#{
+        flush => fun(Self, Callback) ->
+            State = ?H:state_get(Ref),
+            try
+                MacBin = case maps:get(flushed_digest, State) of
+                    B when is_binary(B) -> B;
+                    undefined ->
+                        case maps:get(finalized, State) of
+                            true ->
+                                ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                            false ->
+                                D = crypto:mac_final(maps:get(ctx, State)),
+                                ?H:state_put(Ref, State#{flushed_digest => D}),
+                                D
+                        end
+                end,
+                ?H:call_method(Self, <<"push">>, [?H:from_bytes(MacBin)]),
+                ?H:call(Callback, undefined, [])
+            catch
+                throw:{ts_throw, JsErr} ->
+                    ?H:call(Callback, undefined, [JsErr]);
+                _:Reason ->
+                    ?H:call(Callback, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+            end
+        end
+    }),
+    ?H:set(Obj, <<"_transform">>, ?H:fn(fun(_Self, TArgs) ->
+        Chunk = ?H:arg(TArgs, 0),
+        Enc = ?H:arg(TArgs, 1, <<"utf8">>),
+        Cb = ?H:arg(TArgs, 2),
+        State = ?H:state_get(Ref),
+        try
+            case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
+                true ->
+                    ?H:throw_error(<<"Error">>, <<"Digest already called">>);
+                false ->
+                    Bin = data_to_bytes(Chunk, Enc),
+                    NewCtx = crypto:mac_update(maps:get(ctx, State), Bin),
+                    ?H:state_put(Ref, State#{ctx => NewCtx}),
+                    ?H:call(Cb, undefined, [])
+            end
+        catch
+            throw:{ts_throw, JsErr} ->
+                ?H:call(Cb, undefined, [JsErr]);
+            _:Reason ->
+                ?H:call(Cb, undefined, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+        end,
+        undefined
+    end, <<"_transform">>, 3)),
     ?H:set(Obj, <<"update">>, ?H:fn(fun(Self, UArgs) ->
         Data = ?H:arg(UArgs, 0),
         Enc = ?H:arg(UArgs, 1, <<"utf8">>),
         State = ?H:state_get(Ref),
-        case maps:get(finalized, State) of
+        case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
             true ->
                 ?H:throw_error(<<"Error">>, <<"Digest already called">>);
             false ->
@@ -157,7 +261,10 @@ create_hmac(_This, Args) ->
             true ->
                 ?H:throw_error(<<"Error">>, <<"Digest already called">>);
             false ->
-                MacBin = crypto:mac_final(maps:get(ctx, State)),
+                MacBin = case maps:get(flushed_digest, State) of
+                    B when is_binary(B) -> B;
+                    undefined -> crypto:mac_final(maps:get(ctx, State))
+                end,
                 ?H:state_put(Ref, State#{finalized => true}),
                 format_output(MacBin, Enc)
         end
@@ -245,12 +352,37 @@ random_fill_async(_This, Args) ->
             end
     end.
 
-random_uuid(_This, _Args) ->
+random_uuid(_This, Args) ->
+    case ?H:arg(Args, 0) of
+        undefined ->
+            ok;
+        {ts_obj, _} = Opts ->
+            case ?H:get(Opts, <<"disableEntropyCache">>) of
+                undefined -> ok;
+                Flag when is_boolean(Flag) -> ok;
+                _ ->
+                    throw_invalid_arg_type(<<"The \"options.disableEntropyCache\" property must be of type boolean">>)
+            end;
+        {ts_proxy, _} = Opts ->
+            case ?H:get(Opts, <<"disableEntropyCache">>) of
+                undefined -> ok;
+                Flag when is_boolean(Flag) -> ok;
+                _ ->
+                    throw_invalid_arg_type(<<"The \"options.disableEntropyCache\" property must be of type boolean">>)
+            end;
+        _ ->
+            throw_invalid_arg_type(<<"The \"options\" argument must be of type object">>)
+    end,
     <<A:32, B:16, _:4, C:12, _:2, D:14, E:48>> = crypto:strong_rand_bytes(16),
     iolist_to_binary(io_lib:format(
         "~8.16.0b-~4.16.0b-4~3.16.0b-~4.16.0b-~12.16.0b",
         [A, B, C, (2 bsl 14) bor D, E]
     )).
+
+throw_invalid_arg_type(Msg) ->
+    Err = ?H:make_error(<<"TypeError">>, Msg),
+    ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_TYPE">>),
+    tsbeam_rt:throw_js(Err).
 
 random_int(_This, Args) ->
     A0 = ?H:arg(Args, 0),

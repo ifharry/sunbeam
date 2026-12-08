@@ -157,21 +157,26 @@ agent_ctor() ->
     case ?H:state_get(ctor_http_agent) of
         undefined ->
             Ctor = ?H:ctor(<<"Agent">>, fun(This, Args) ->
-                Opts = ?H:arg(Args, 0),
-                KeepAlive = case ?H:is_nullish(Opts) of
-                    true -> false;
-                    false -> ?H:to_bool(?H:get(Opts, <<"keepAlive">>, false))
-                end,
-                MaxSockets = case ?H:is_nullish(Opts) of
-                    true -> 256;
-                    false -> ?H:to_int(?H:get(Opts, <<"maxSockets">>), 256)
-                end,
-                ?H:set(This, <<"keepAlive">>, KeepAlive),
-                ?H:set(This, <<"maxSockets">>, MaxSockets),
-                ?H:set(This, <<"sockets">>, ?H:new_obj([])),
-                ?H:set(This, <<"freeSockets">>, ?H:new_obj([])),
-                ?H:set(This, <<"requests">>, ?H:new_obj([])),
-                This
+                case tsbeam_js:instanceof(This, agent_ctor()) of
+                    false ->
+                        ?H:construct(agent_ctor(), Args);
+                    true ->
+                        Opts = ?H:arg(Args, 0),
+                        KeepAlive = case ?H:is_nullish(Opts) of
+                            true -> false;
+                            false -> ?H:to_bool(?H:get(Opts, <<"keepAlive">>, false))
+                        end,
+                        MaxSockets = case ?H:is_nullish(Opts) of
+                            true -> 256;
+                            false -> ?H:to_int(?H:get(Opts, <<"maxSockets">>), 256)
+                        end,
+                        ?H:set(This, <<"keepAlive">>, KeepAlive),
+                        ?H:set(This, <<"maxSockets">>, MaxSockets),
+                        ?H:set(This, <<"sockets">>, ?H:new_obj([])),
+                        ?H:set(This, <<"freeSockets">>, ?H:new_obj([])),
+                        ?H:set(This, <<"requests">>, ?H:new_obj([])),
+                        This
+                end
             end, undefined),
             ?H:method(Ctor, <<"destroy">>, fun(_This, _Args) -> undefined end),
             ?H:state_put(ctor_http_agent, Ctor),
@@ -190,33 +195,39 @@ http_server_ctor(IsTls) ->
         undefined ->
             EE = ?EV:event_emitter_ctor(),
             Ctor = ?H:ctor(<<"Server">>, fun(This, Args) ->
-                ?EV:init_emitter(This),
-                A0 = ?H:arg(Args, 0),
-                A1 = ?H:arg(Args, 1),
-                {Opts, ReqListener} = case ?H:is_callable(A0) of
-                    true -> {undefined, A0};
+                case tsbeam_js:instanceof(This, http_server_ctor(IsTls)) of
                     false ->
-                        L = case ?H:is_callable(A1) of true -> A1; false -> undefined end,
-                        {A0, L}
-                end,
-                HandleId = {http_server, erlang:unique_integer([positive])},
-                ?H:obj_state_put(http_server, This, #{
-                    handle_id => HandleId,
-                    is_tls => IsTls,
-                    tls_opts => Opts,
-                    lsock => undefined,
-                    listening => false,
-                    refed => false,
-                    address => null
-                }),
-                ?H:set(This, <<"listening">>, false),
-                ?H:set(This, <<"timeout">>, 0),
-                ?H:set(This, <<"keepAliveTimeout">>, 5000),
-                case ReqListener of
-                    undefined -> ok;
-                    Fn -> ?EV:add_listener(This, <<"request">>, Fn)
-                end,
-                This
+                        ?H:construct(http_server_ctor(IsTls), Args);
+                    true ->
+                        ?EV:init_emitter(This),
+                        A0 = ?H:arg(Args, 0),
+                        A1 = ?H:arg(Args, 1),
+                        {Opts, ReqListener} = case ?H:is_callable(A0) of
+                            true -> {undefined, A0};
+                            false ->
+                                L = case ?H:is_callable(A1) of true -> A1; false -> undefined end,
+                                {A0, L}
+                        end,
+                        HandleId = {http_server, erlang:unique_integer([positive])},
+                        ?H:obj_state_put(http_server, This, #{
+                            handle_id => HandleId,
+                            is_tls => IsTls,
+                            tls_opts => Opts,
+                            lsock => undefined,
+                            listening => false,
+                            refed => false,
+                            wants_ref => true,
+                            address => null
+                        }),
+                        ?H:set(This, <<"listening">>, false),
+                        ?H:set(This, <<"timeout">>, 0),
+                        ?H:set(This, <<"keepAliveTimeout">>, 5000),
+                        case ReqListener of
+                            undefined -> ok;
+                            Fn -> ?EV:add_listener(This, <<"request">>, Fn)
+                        end,
+                        This
+                end
             end, EE),
             ?H:method(Ctor, <<"listen">>, fun http_server_listen/2),
             ?H:method(Ctor, <<"close">>, fun http_server_close/2),
@@ -230,8 +241,9 @@ http_server_ctor(IsTls) ->
                 case {maps:get(listening, St, false), maps:get(refed, St, false)} of
                     {true, false} ->
                         ?H:event_loop_ref(maps:get(handle_id, St)),
-                        ?H:obj_state_put(http_server, This, St#{refed => true});
-                    _ -> ok
+                        ?H:obj_state_put(http_server, This, St#{refed => true, wants_ref => true});
+                    _ ->
+                        ?H:obj_state_put(http_server, This, St#{wants_ref => true})
                 end,
                 This
             end),
@@ -240,8 +252,9 @@ http_server_ctor(IsTls) ->
                 case maps:get(refed, St, false) of
                     true ->
                         ?H:event_loop_unref(maps:get(handle_id, St)),
-                        ?H:obj_state_put(http_server, This, St#{refed => false});
-                    false -> ok
+                        ?H:obj_state_put(http_server, This, St#{refed => false, wants_ref => false});
+                    false ->
+                        ?H:obj_state_put(http_server, This, St#{wants_ref => false})
                 end,
                 This
             end),
@@ -299,11 +312,15 @@ http_server_listen(This, Args) ->
                 true -> _ = ssl:controlling_process(LSock, Acceptor)
             end,
             Acceptor ! go,
-            ?H:event_loop_ref(HandleId),
+            ShouldRef = maps:get(wants_ref, St, true),
+            case ShouldRef of
+                true -> ?H:event_loop_ref(HandleId);
+                false -> ok
+            end,
             ?H:obj_state_put(http_server, This, St#{
                 lsock => LSock,
                 listening => true,
-                refed => true,
+                refed => ShouldRef,
                 address => AddrObj
             }),
             ?H:set(This, <<"listening">>, true),
