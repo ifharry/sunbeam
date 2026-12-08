@@ -53,6 +53,16 @@ make_console_instance(OutTarget, ErrTarget) ->
     attach_console_methods(Obj, OutTarget, ErrTarget),
     Obj.
 
+console_fn(Fun2, NameBin, Arity) ->
+    tsbeam_rt:make_fn(Fun2, NameBin, Arity, method).
+
+label_to_bin(undefined) ->
+    <<"default">>;
+label_to_bin({ts_sym, _, _}) ->
+    ?H:throw_type_error(<<"Cannot convert a Symbol value to a string">>);
+label_to_bin(Val) ->
+    ?H:to_bin(Val).
+
 attach_console_methods(Obj, OutTarget, ErrTarget) ->
     StateRef = ?H:state_new(#{
         timers => #{},
@@ -61,17 +71,17 @@ attach_console_methods(Obj, OutTarget, ErrTarget) ->
         out => OutTarget,
         err => ErrTarget
     }),
-    LogFn = ?H:fn(fun(_, Args) ->
+    LogFn = console_fn(fun(_, Args) ->
         Line = tsbeam_node_util:format_args(Args),
         write_line(StateRef, out, Line),
         undefined
     end, <<"log">>, 0),
-    ErrFn = ?H:fn(fun(_, Args) ->
+    ErrFn = console_fn(fun(_, Args) ->
         Line = tsbeam_node_util:format_args(Args),
         write_line(StateRef, err, Line),
         undefined
-    end, <<"error">>, 0),
-    TraceFn = ?H:fn(fun(_, Args) ->
+    end, <<"warn">>, 0),
+    TraceFn = console_fn(fun(_, Args) ->
         Msg = tsbeam_node_util:format_args(Args),
         Line = case Msg of
             <<>> -> <<"Trace">>;
@@ -80,7 +90,7 @@ attach_console_methods(Obj, OutTarget, ErrTarget) ->
         write_line(StateRef, err, Line),
         undefined
     end, <<"trace">>, 0),
-    DirFn = ?H:fn(fun(_, Args) ->
+    DirFn = console_fn(fun(_, Args) ->
         Val = ?H:arg(Args, 0),
         Opts = ?H:arg(Args, 1),
         Line = case ?H:is_nullish(Opts) of
@@ -92,15 +102,15 @@ attach_console_methods(Obj, OutTarget, ErrTarget) ->
         write_line(StateRef, out, Line),
         undefined
     end, <<"dir">>, 2),
-    TableFn = ?H:fn(fun(_, Args) ->
+    TableFn = console_fn(fun(_, Args) ->
         Data = ?H:arg(Args, 0),
         ColsArg = ?H:arg(Args, 1),
         Text = format_table(Data, ColsArg),
         write_line(StateRef, out, Text),
         undefined
     end, <<"table">>, 2),
-    TimeFn = ?H:fn(fun(_, Args) ->
-        Label = ?H:to_bin(?H:arg(Args, 0, <<"default">>)),
+    TimeFn = console_fn(fun(_, Args) ->
+        Label = label_to_bin(?H:arg(Args, 0)),
         St = ?H:state_get(StateRef),
         Timers = maps:get(timers, St),
         case maps:is_key(Label, Timers) of
@@ -112,8 +122,8 @@ attach_console_methods(Obj, OutTarget, ErrTarget) ->
         end,
         undefined
     end, <<"time">>, 1),
-    TimeEndFn = ?H:fn(fun(_, Args) ->
-        Label = ?H:to_bin(?H:arg(Args, 0, <<"default">>)),
+    TimeEndFn = console_fn(fun(_, Args) ->
+        Label = label_to_bin(?H:arg(Args, 0)),
         St = ?H:state_get(StateRef),
         Timers = maps:get(timers, St),
         case maps:take(Label, Timers) of
@@ -127,8 +137,8 @@ attach_console_methods(Obj, OutTarget, ErrTarget) ->
         end,
         undefined
     end, <<"timeEnd">>, 1),
-    TimeLogFn = ?H:fn(fun(_, Args) ->
-        Label = ?H:to_bin(?H:arg(Args, 0, <<"default">>)),
+    TimeLogFn = console_fn(fun(_, Args) ->
+        Label = label_to_bin(?H:arg(Args, 0)),
         Extra = case Args of
             [_ | Rest] -> Rest;
             [] -> []
@@ -149,7 +159,7 @@ attach_console_methods(Obj, OutTarget, ErrTarget) ->
         end,
         undefined
     end, <<"timeLog">>, 1),
-    AssertFn = ?H:fn(fun(_, Args) ->
+    AssertFn = console_fn(fun(_, Args) ->
         Cond = ?H:arg(Args, 0),
         case ?H:to_bool(Cond) of
             true -> ok;
@@ -166,8 +176,8 @@ attach_console_methods(Obj, OutTarget, ErrTarget) ->
         end,
         undefined
     end, <<"assert">>, 1),
-    CountFn = ?H:fn(fun(_, Args) ->
-        Label = ?H:to_bin(?H:arg(Args, 0, <<"default">>)),
+    CountFn = console_fn(fun(_, Args) ->
+        Label = label_to_bin(?H:arg(Args, 0)),
         St = ?H:state_get(StateRef),
         Counts = maps:get(counts, St),
         Next = maps:get(Label, Counts, 0) + 1,
@@ -175,8 +185,8 @@ attach_console_methods(Obj, OutTarget, ErrTarget) ->
         write_line(StateRef, out, <<Label/binary, ": ", (integer_to_binary(Next))/binary>>),
         undefined
     end, <<"count">>, 1),
-    CountResetFn = ?H:fn(fun(_, Args) ->
-        Label = ?H:to_bin(?H:arg(Args, 0, <<"default">>)),
+    CountResetFn = console_fn(fun(_, Args) ->
+        Label = label_to_bin(?H:arg(Args, 0)),
         St = ?H:state_get(StateRef),
         Counts = maps:get(counts, St),
         case maps:is_key(Label, Counts) of
@@ -187,7 +197,7 @@ attach_console_methods(Obj, OutTarget, ErrTarget) ->
         end,
         undefined
     end, <<"countReset">>, 1),
-    GroupFn = ?H:fn(fun(_, Args) ->
+    GroupFn = console_fn(fun(_, Args) ->
         case Args of
             [] -> ok;
             _ -> write_line(StateRef, out, tsbeam_node_util:format_args(Args))
@@ -196,14 +206,24 @@ attach_console_methods(Obj, OutTarget, ErrTarget) ->
         ?H:state_put(StateRef, St#{indent => maps:get(indent, St) + 2}),
         undefined
     end, <<"group">>, 0),
-    GroupEndFn = ?H:fn(fun(_, _Args) ->
+    GroupEndFn = console_fn(fun(_, _Args) ->
         St = ?H:state_get(StateRef),
         Indent = max(0, maps:get(indent, St) - 2),
         ?H:state_put(StateRef, St#{indent => Indent}),
         undefined
     end, <<"groupEnd">>, 0),
-    ClearFn = ?H:fn(fun(_, _Args) ->
-        write_raw(StateRef, out, <<27, "[2J", 27, "[0f">>),
+    ClearFn = console_fn(fun(_, _Args) ->
+        St = ?H:state_get(StateRef),
+        OutStream = resolve_stream(maps:get(out, St)),
+        IsTty = case OutStream of
+            {ts_obj, _} -> ?H:to_bool(?H:get(OutStream, <<"isTTY">>, false));
+            _ -> false
+        end,
+        Term = tsbeam_node_process:get_env(<<"TERM">>),
+        case IsTty andalso Term =/= <<"dumb">> of
+            true -> write_raw(StateRef, out, <<27, "[1;1H", 27, "[0J">>);
+            false -> ok
+        end,
         undefined
     end, <<"clear">>, 0),
 
@@ -243,10 +263,28 @@ write_line(StateRef, Which, LineBin) ->
     end,
     write_raw(StateRef, Which, Indented).
 
+resolve_stream(standard_io) ->
+    try
+        Proc = tsbeam_node_process:process_object(),
+        ?H:get(Proc, <<"stdout">>)
+    catch
+        _:_ -> standard_io
+    end;
+resolve_stream(standard_error) ->
+    try
+        Proc = tsbeam_node_process:process_object(),
+        ?H:get(Proc, <<"stderr">>)
+    catch
+        _:_ -> standard_error
+    end;
+resolve_stream(Other) ->
+    Other.
+
 write_raw(StateRef, Which, Bin) ->
     St = ?H:state_get(StateRef),
     Target = maps:get(Which, St),
-    case Target of
+    Resolved = resolve_stream(Target),
+    case Resolved of
         standard_io ->
             io:put_chars(standard_io, Bin);
         standard_error ->
@@ -254,7 +292,12 @@ write_raw(StateRef, Which, Bin) ->
         StreamObj ->
             case ?H:is_callable(?H:get(StreamObj, <<"write">>)) of
                 true -> ?H:call_method(StreamObj, <<"write">>, [Bin]);
-                false -> io:put_chars(standard_io, Bin)
+                false ->
+                    Fallback = case Target of
+                        standard_error -> standard_error;
+                        _ -> standard_io
+                    end,
+                    io:put_chars(Fallback, Bin)
             end
     end.
 

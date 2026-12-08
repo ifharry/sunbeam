@@ -1856,31 +1856,38 @@ do_unwatch_file(FilenameVal, _Listener) ->
 %%====================================================================
 
 build_constants() ->
-    ?H:new_obj([
-        {<<"F_OK">>, ?F_OK},
-        {<<"R_OK">>, ?R_OK},
-        {<<"W_OK">>, ?W_OK},
-        {<<"X_OK">>, ?X_OK},
-        {<<"O_RDONLY">>, ?O_RDONLY},
-        {<<"O_WRONLY">>, ?O_WRONLY},
-        {<<"O_RDWR">>, ?O_RDWR},
-        {<<"O_CREAT">>, ?O_CREAT},
-        {<<"O_EXCL">>, ?O_EXCL},
-        {<<"O_NOCTTY">>, ?O_NOCTTY},
-        {<<"O_TRUNC">>, ?O_TRUNC},
-        {<<"O_APPEND">>, ?O_APPEND},
-        {<<"O_DIRECTORY">>, ?O_DIRECTORY},
-        {<<"O_NOFOLLOW">>, ?O_NOFOLLOW},
-        {<<"O_SYNC">>, ?O_SYNC},
-        {<<"COPYFILE_EXCL">>, ?COPYFILE_EXCL},
-        {<<"COPYFILE_FICLONE">>, ?COPYFILE_FICLONE},
-        {<<"COPYFILE_FICLONE_FORCE">>, ?COPYFILE_FICLONE_FORCE},
-        {<<"S_IFMT">>, 8#170000},
-        {<<"S_IFREG">>, 8#100000},
-        {<<"S_IFDIR">>, 8#040000},
-        {<<"S_IFCHR">>, 8#020000},
-        {<<"S_IFBLK">>, 8#060000},
-        {<<"S_IFIFO">>, 8#010000},
-        {<<"S_IFLNK">>, 8#120000},
-        {<<"S_IFSOCK">>, 8#140000}
-    ]).
+    case ?H:state_get(mod_fs_constants) of
+        undefined ->
+            Consts = ?H:new_obj([
+                {<<"F_OK">>, ?F_OK},
+                {<<"R_OK">>, ?R_OK},
+                {<<"W_OK">>, ?W_OK},
+                {<<"X_OK">>, ?X_OK},
+                {<<"O_RDONLY">>, ?O_RDONLY},
+                {<<"O_WRONLY">>, ?O_WRONLY},
+                {<<"O_RDWR">>, ?O_RDWR},
+                {<<"O_CREAT">>, ?O_CREAT},
+                {<<"O_EXCL">>, ?O_EXCL},
+                {<<"O_NOCTTY">>, ?O_NOCTTY},
+                {<<"O_TRUNC">>, ?O_TRUNC},
+                {<<"O_APPEND">>, ?O_APPEND},
+                {<<"O_DIRECTORY">>, ?O_DIRECTORY},
+                {<<"O_NOFOLLOW">>, ?O_NOFOLLOW},
+                {<<"O_SYNC">>, ?O_SYNC},
+                {<<"COPYFILE_EXCL">>, ?COPYFILE_EXCL},
+                {<<"COPYFILE_FICLONE">>, ?COPYFILE_FICLONE},
+                {<<"COPYFILE_FICLONE_FORCE">>, ?COPYFILE_FICLONE_FORCE},
+                {<<"S_IFMT">>, 8#170000},
+                {<<"S_IFREG">>, 8#100000},
+                {<<"S_IFDIR">>, 8#040000},
+                {<<"S_IFCHR">>, 8#020000},
+                {<<"S_IFBLK">>, 8#060000},
+                {<<"S_IFIFO">>, 8#010000},
+                {<<"S_IFLNK">>, 8#120000},
+                {<<"S_IFSOCK">>, 8#140000}
+            ]),
+            ?H:state_put(mod_fs_constants, Consts),
+            Consts;
+        Cached ->
+            Cached
+    end.

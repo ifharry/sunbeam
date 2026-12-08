@@ -71,6 +71,12 @@ worker_threads_exports() ->
             Id -> Id
         end
     end),
+    ?H:getter(Mod, <<"threadName">>, fun(_, _) ->
+        case erlang:get(tsbeam_worker_thread_name) of
+            undefined -> <<>>;
+            N -> N
+        end
+    end),
     Mod.
 
 message_port_ctor() ->
@@ -298,11 +304,21 @@ make_worker_ctor(PortCtor) ->
     Cls = ?H:ctor(<<"Worker">>, fun(This, Args) ->
         tsbeam_node_events:attach_emitter_methods(This),
         Script = ?H:arg(Args, 0),
-        Opts = ?H:arg(Args, 1, ?H:new_obj()),
+        Opts = case ?H:arg(Args, 1) of
+            undefined -> ?H:new_obj();
+            null -> ?H:new_obj();
+            O -> O
+        end,
         IsEval = ?H:to_bool(?H:get(Opts, <<"eval">>, false)),
         WorkerData = ?H:get(Opts, <<"workerData">>),
+        validate_cloneable(WorkerData, #{}),
+        ThreadName = case ?H:get(Opts, <<"name">>) of
+            undefined -> <<>>;
+            N -> ?H:to_bin(N)
+        end,
         ThreadId = next_thread_id(),
         ?H:set(This, <<"threadId">>, ThreadId),
+        ?H:set(This, <<"threadName">>, ThreadName),
         ?H:set(This, <<"stdin">>, null),
         ?H:set(This, <<"stdout">>, null),
         ?H:set(This, <<"stderr">>, null),
@@ -325,6 +341,7 @@ make_worker_ctor(PortCtor) ->
         loop_add_ref(RefId),
         ?H:obj_state_put(worker_state, This, #{
             thread_id => ThreadId,
+            thread_name => ThreadName,
             parent_port => ParentPort,
             pid => undefined,
             ref_id => RefId,
@@ -334,7 +351,7 @@ make_worker_ctor(PortCtor) ->
 
         SelfWorker = This,
         Pid = spawn(fun() ->
-            run_worker_process(SelfWorker, ParentPort, ThreadId, Script, IsEval, WorkerData)
+            run_worker_process(SelfWorker, ParentPort, ThreadId, ThreadName, Script, IsEval, WorkerData)
         end),
         %% Update worker_pid on both worker_state and ParentPort
         WSt = ?H:obj_state_get(worker_state, This),
@@ -388,18 +405,51 @@ make_worker_ctor(PortCtor) ->
 
     Cls.
 
+validate_cloneable({ts_fn, _}, _Visited) ->
+    throw_data_clone_error();
+validate_cloneable({ts_sym, _, _}, _Visited) ->
+    throw_data_clone_error();
+validate_cloneable({ts_promise, _}, _Visited) ->
+    throw_data_clone_error();
+validate_cloneable({ts_proxy, _}, _Visited) ->
+    throw_data_clone_error();
+validate_cloneable({ts_arr, Ref} = Arr, Visited) ->
+    case maps:is_key(Ref, Visited) of
+        true -> ok;
+        false ->
+            V2 = Visited#{Ref => true},
+            lists:foreach(fun(E) -> validate_cloneable(E, V2) end, ?H:arr_to_list(Arr))
+    end;
+validate_cloneable({ts_obj, Ref} = Obj, Visited) ->
+    case maps:is_key(Ref, Visited) of
+        true -> ok;
+        false ->
+            V2 = Visited#{Ref => true},
+            lists:foreach(fun(K) ->
+                validate_cloneable(?H:get(Obj, K), V2)
+            end, ?H:obj_keys(Obj))
+    end;
+validate_cloneable(_, _Visited) ->
+    ok.
+
+throw_data_clone_error() ->
+    Err = ?H:make_error(<<"DataCloneError">>, <<"Data cannot be cloned, out of memory or unsupported value.">>),
+    ?H:set(Err, <<"code">>, 25),
+    tsbeam_rt:throw_js(Err).
+
 next_thread_id() ->
     Cur = ?H:state_get(wt_next_tid, 0),
     Next = Cur + 1,
     ?H:state_put(wt_next_tid, Next),
     Next.
 
-run_worker_process(WorkerObj, ParentPort, ThreadId, Script, IsEval, WorkerData) ->
+run_worker_process(WorkerObj, ParentPort, ThreadId, ThreadName, Script, IsEval, WorkerData) ->
     receive tsbeam_worker_ready -> ok after 1000 -> ok end,
     erlang:put(tsbeam_worker_is_main, false),
     erlang:put(tsbeam_worker_data, WorkerData),
     erlang:put(tsbeam_worker_parent_port, ParentPort),
     erlang:put(tsbeam_worker_thread_id, ThreadId),
+    erlang:put(tsbeam_worker_thread_name, ThreadName),
 
     loop_post_callback(fun() ->
         tsbeam_node_events:emit(WorkerObj, <<"online">>, [])
@@ -456,6 +506,7 @@ finish_worker(WorkerObj, ExitCode, ErrVal) ->
         #{ref_id := RefId, terminate_resolvers := Resolvers} = WSt ->
             ?H:obj_state_put(worker_state, WorkerObj, WSt#{exited => true, terminate_resolvers => []}),
             loop_post_callback(fun() ->
+                ?H:set(WorkerObj, <<"threadName">>, null),
                 case ErrVal of
                     undefined -> ok;
                     _ -> tsbeam_node_events:emit(WorkerObj, <<"error">>, [ErrVal])
@@ -476,6 +527,7 @@ execute_worker_entry(CodeBin, true, ParentPort, WorkerData) when is_binary(CodeB
         {<<"workerData">>, WorkerData},
         {<<"isMainThread">>, false},
         {<<"threadId">>, erlang:get(tsbeam_worker_thread_id)},
+        {<<"threadName">>, erlang:get(tsbeam_worker_thread_name)},
         {<<"console">>, tsbeam_node_console:console_object()},
         {<<"require">>, ?H:fn(fun(_, Args) ->
             Spec = ?H:to_bin(?H:arg(Args, 0, <<>>)),
@@ -485,6 +537,22 @@ execute_worker_entry(CodeBin, true, ParentPort, WorkerData) when is_binary(CodeB
     tsbeam_node_runtime_mods:eval_js(CodeBin, Sandbox);
 execute_worker_entry(PathOrMod, false, ParentPort, WorkerData) ->
     PathBin = ?H:to_bin(PathOrMod),
+    case tsbeam_rt:get_state({cjs_path_to_mod, PathBin}) of
+        {ok, ModAtom} ->
+            case code:ensure_loaded(ModAtom) of
+                {module, ModAtom} ->
+                    case erlang:function_exported(ModAtom, '__tsbeam_init', 0) of
+                        true -> ModAtom:'__tsbeam_init'();
+                        false -> execute_worker_file(PathBin, ParentPort, WorkerData)
+                    end;
+                _ ->
+                    execute_worker_file(PathBin, ParentPort, WorkerData)
+            end;
+        undefined ->
+            execute_worker_file(PathBin, ParentPort, WorkerData)
+    end.
+
+execute_worker_file(PathBin, ParentPort, WorkerData) ->
     case file:read_file(PathBin) of
         {ok, CodeBin} ->
             execute_worker_entry(CodeBin, true, ParentPort, WorkerData);
@@ -645,10 +713,17 @@ make_als_ctor() ->
 
     ?H:static_method(Cls, <<"bind">>, fun(_This, Args) ->
         Fn = ?H:arg(Args, 0),
-        Snap = capture_als_snapshot(),
-        ?H:fn(fun(CallThis, CallArgs) ->
-            with_als_snapshot(Snap, fun() -> ?H:call(Fn, CallThis, CallArgs) end)
-        end, <<"bound">>, 0)
+        case ?H:is_callable(Fn) of
+            false ->
+                Err = ?H:make_error(<<"TypeError">>, <<"The \"fn\" argument must be of type function">>),
+                ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_TYPE">>),
+                tsbeam_rt:throw_js(Err);
+            true ->
+                Snap = capture_als_snapshot(),
+                ?H:fn(fun(CallThis, CallArgs) ->
+                    with_als_snapshot(Snap, fun() -> ?H:call(Fn, CallThis, CallArgs) end)
+                end, <<"bound">>, 0)
+        end
     end),
 
     Cls.
@@ -779,6 +854,7 @@ restore_pdict(Key, Val) -> erlang:put(Key, Val).
 
 perf_hooks_exports() ->
     Perf = performance_object(),
+    TimerifyFn = ?H:get(Perf, <<"timerify">>),
     ObserverCtor = make_perf_observer_ctor(),
     EntryCtor = ?H:ctor(<<"PerformanceEntry">>, fun(This, _) -> This end, undefined),
     MarkCtor = ?H:ctor(<<"PerformanceMark">>, fun(This, _) -> This end, EntryCtor),
@@ -791,6 +867,7 @@ perf_hooks_exports() ->
     ]),
     ?H:make_module([
         {<<"performance">>, Perf},
+        {<<"timerify">>, TimerifyFn},
         {<<"PerformanceObserver">>, ObserverCtor},
         {<<"PerformanceEntry">>, EntryCtor},
         {<<"PerformanceMark">>, MarkCtor},
@@ -816,21 +893,27 @@ perf_now_ms() ->
     (erlang:monotonic_time(nanosecond) - StartMonoNs) / 1.0e6.
 
 performance_object() ->
-    {_StartMonoNs, WallMs} = ensure_perf_origin(),
-    Obj = ?H:new_obj([
-        {<<"timeOrigin">>, WallMs},
-        {<<"now">>, ?H:fn(fun(_, _) -> perf_now_ms() end, <<"now">>, 0)},
-        {<<"mark">>, ?H:fn(fun perf_mark/2, <<"mark">>, 2)},
-        {<<"measure">>, ?H:fn(fun perf_measure/2, <<"measure">>, 3)},
-        {<<"getEntries">>, ?H:fn(fun perf_get_entries/2, <<"getEntries">>, 0)},
-        {<<"getEntriesByName">>, ?H:fn(fun perf_get_entries_by_name/2, <<"getEntriesByName">>, 2)},
-        {<<"getEntriesByType">>, ?H:fn(fun perf_get_entries_by_type/2, <<"getEntriesByType">>, 1)},
-        {<<"clearMarks">>, ?H:fn(fun perf_clear_marks/2, <<"clearMarks">>, 1)},
-        {<<"clearMeasures">>, ?H:fn(fun perf_clear_measures/2, <<"clearMeasures">>, 1)},
-        {<<"timerify">>, ?H:fn(fun perf_timerify/2, <<"timerify">>, 1)},
-        {<<"toJSON">>, ?H:fn(fun(_, _) -> ?H:new_obj([{<<"timeOrigin">>, WallMs}]) end, <<"toJSON">>, 0)}
-    ]),
-    Obj.
+    case ?H:state_get(perf_singleton) of
+        undefined ->
+            {_StartMonoNs, WallMs} = ensure_perf_origin(),
+            Obj = ?H:new_obj([
+                {<<"timeOrigin">>, WallMs},
+                {<<"now">>, ?H:fn(fun(_, _) -> perf_now_ms() end, <<"now">>, 0)},
+                {<<"mark">>, ?H:fn(fun perf_mark/2, <<"mark">>, 2)},
+                {<<"measure">>, ?H:fn(fun perf_measure/2, <<"measure">>, 3)},
+                {<<"getEntries">>, ?H:fn(fun perf_get_entries/2, <<"getEntries">>, 0)},
+                {<<"getEntriesByName">>, ?H:fn(fun perf_get_entries_by_name/2, <<"getEntriesByName">>, 2)},
+                {<<"getEntriesByType">>, ?H:fn(fun perf_get_entries_by_type/2, <<"getEntriesByType">>, 1)},
+                {<<"clearMarks">>, ?H:fn(fun perf_clear_marks/2, <<"clearMarks">>, 1)},
+                {<<"clearMeasures">>, ?H:fn(fun perf_clear_measures/2, <<"clearMeasures">>, 1)},
+                {<<"timerify">>, ?H:fn(fun perf_timerify/2, <<"timerify">>, 1)},
+                {<<"toJSON">>, ?H:fn(fun(_, _) -> ?H:new_obj([{<<"timeOrigin">>, WallMs}]) end, <<"toJSON">>, 0)}
+            ]),
+            ?H:state_put(perf_singleton, Obj),
+            Obj;
+        Cached ->
+            Cached
+    end.
 
 perf_mark(_This, Args) ->
     Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
@@ -914,7 +997,7 @@ record_perf_entry(Entry, TypeBin) ->
             true ->
                 EntryList = make_perf_entry_list([Entry]),
                 loop_post_callback(fun() ->
-                    try ?H:call(Cb, ObsObj, [EntryList, ObsObj]) catch _:_ -> ok end
+                    ?H:call(Cb, ObsObj, [EntryList, ObsObj])
                 end);
             false -> ok
         end
@@ -984,23 +1067,46 @@ perf_timerify(_This, Args) ->
     case ?H:is_callable(Fn) of
         false -> ?H:throw_type_error(<<"The \"fn\" argument must be of type function">>);
         true ->
-            Name = ?H:to_bin(?H:get(Fn, <<"name">>, <<"anonymous">>)),
-            ?H:fn(fun(CallThis, CallArgs) ->
-                T0 = perf_now_ms(),
-                try
-                    ?H:call(Fn, CallThis, CallArgs)
-                after
+            RawName = ?H:to_bin(?H:get(Fn, <<"name">>, <<>>)),
+            Name = case RawName of
+                <<>> -> <<"anonymous">>;
+                _ -> RawName
+            end,
+            Handler = ?H:new_obj([
+                {<<"apply">>, ?H:fn(fun(_, TrapArgs) ->
+                    Target = ?H:arg(TrapArgs, 0),
+                    ThisArg = ?H:arg(TrapArgs, 1),
+                    ArgsArr = ?H:arg(TrapArgs, 2),
+                    CallArgs = ?H:arr_to_list(ArgsArr),
+                    T0 = perf_now_ms(),
+                    Res = ?H:call(Target, ThisArg, CallArgs),
                     T1 = perf_now_ms(),
-                    Entry = ?H:new_obj([
-                        {<<"name">>, Name},
-                        {<<"entryType">>, <<"function">>},
-                        {<<"startTime">>, T0},
-                        {<<"duration">>, T1 - T0}
-                    ]),
-                    record_perf_entry(Entry, <<"function">>)
-                end
-            end, <<"timerified ", Name/binary>>, 0)
+                    record_timerify_entry(Name, T0, T1),
+                    Res
+                end, <<"apply">>, 3)},
+                {<<"construct">>, ?H:fn(fun(_, TrapArgs) ->
+                    Target = ?H:arg(TrapArgs, 0),
+                    ArgsArr = ?H:arg(TrapArgs, 1),
+                    CallArgs = ?H:arr_to_list(ArgsArr),
+                    T0 = perf_now_ms(),
+                    Res = tsbeam_rt:construct(Target, CallArgs, Target),
+                    T1 = perf_now_ms(),
+                    record_timerify_entry(Name, T0, T1),
+                    Res
+                end, <<"construct">>, 3)}
+            ]),
+            ProxyCtor = tsbeam_rt:get_global(<<"Proxy">>),
+            ?H:construct(ProxyCtor, [Fn, Handler])
     end.
+
+record_timerify_entry(Name, T0, T1) ->
+    Entry = ?H:new_obj([
+        {<<"name">>, Name},
+        {<<"entryType">>, <<"function">>},
+        {<<"startTime">>, T0},
+        {<<"duration">>, T1 - T0}
+    ]),
+    record_perf_entry(Entry, <<"function">>).
 
 make_perf_observer_ctor() ->
     Cls = ?H:ctor(<<"PerformanceObserver">>, fun(This, Args) ->

@@ -99,8 +99,11 @@ build_process_object() ->
     ?H:state_put(process_start_ns, StartNs),
     ?H:state_put(process_umask, 8#0022),
 
-    Proc = ?H:new_obj(),
-    ?EV:attach_emitter_methods(Proc),
+    EE = ?EV:event_emitter_ctor(),
+    ProcessCtor = ?H:ctor(<<"process">>, fun(This, _Args) -> This end, EE),
+    ProcessProto = ?H:get(ProcessCtor, <<"prototype">>),
+    Proc = tsbeam_js:new_object_with_proto(ProcessProto),
+    ?EV:init_emitter(Proc),
 
     %% argv / argv0 / execPath / execArgv
     ExecPath = find_exec_path(),
@@ -146,7 +149,9 @@ build_process_object() ->
     ?H:set(Proc, <<"release">>, Release),
     ?H:set(Proc, <<"title">>, <<"tsbeam">>),
     ?H:set(Proc, <<"exitCode">>, undefined),
-    ?H:set(Proc, <<"config">>, ?H:new_obj([{<<"variables">>, ?H:new_obj()}])),
+    ?H:set(Proc, <<"config">>, ?H:new_obj([{<<"variables">>, ?H:new_obj([
+        {<<"node_module_version">>, 137}
+    ])}])),
     ?H:set(Proc, <<"features">>, ?H:new_obj([
         {<<"inspector">>, false},
         {<<"debug">>, false},

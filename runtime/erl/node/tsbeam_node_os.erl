@@ -28,35 +28,76 @@ exports() ->
                 _ -> <<"/dev/null">>
             end,
             Mod = ?H:make_module([
-                {<<"EOL">>, Eol},
                 {<<"devNull">>, DevNull},
                 {<<"constants">>, build_constants()},
-                {<<"platform">>, ?H:fn(fun(_, _) -> platform_bin() end, <<"platform">>, 0)},
-                {<<"arch">>, ?H:fn(fun(_, _) -> arch_bin() end, <<"arch">>, 0)},
-                {<<"machine">>, ?H:fn(fun(_, _) -> machine_bin() end, <<"machine">>, 0)},
-                {<<"type">>, ?H:fn(fun(_, _) -> type_bin() end, <<"type">>, 0)},
-                {<<"release">>, ?H:fn(fun(_, _) -> release_bin() end, <<"release">>, 0)},
-                {<<"version">>, ?H:fn(fun(_, _) -> version_bin() end, <<"version">>, 0)},
-                {<<"hostname">>, ?H:fn(fun(_, _) -> hostname_bin() end, <<"hostname">>, 0)},
-                {<<"homedir">>, ?H:fn(fun(_, _) -> homedir_bin() end, <<"homedir">>, 0)},
-                {<<"tmpdir">>, ?H:fn(fun(_, _) -> tmpdir_bin() end, <<"tmpdir">>, 0)},
+                {<<"platform">>, prim_fn(fun platform_bin/0, <<"platform">>)},
+                {<<"arch">>, prim_fn(fun arch_bin/0, <<"arch">>)},
+                {<<"machine">>, prim_fn(fun machine_bin/0, <<"machine">>)},
+                {<<"type">>, prim_fn(fun type_bin/0, <<"type">>)},
+                {<<"release">>, prim_fn(fun release_bin/0, <<"release">>)},
+                {<<"version">>, prim_fn(fun version_bin/0, <<"version">>)},
+                {<<"hostname">>, prim_fn(fun hostname_bin/0, <<"hostname">>)},
+                {<<"homedir">>, prim_fn(fun homedir_bin/0, <<"homedir">>)},
+                {<<"tmpdir">>, prim_fn(fun tmpdir_bin/0, <<"tmpdir">>)},
                 {<<"cpus">>, ?H:fn(fun(_, _) -> cpus_arr() end, <<"cpus">>, 0)},
-                {<<"availableParallelism">>, ?H:fn(fun(_, _) -> logical_cpus() end, <<"availableParallelism">>, 0)},
-                {<<"totalmem">>, ?H:fn(fun(_, _) -> totalmem_int() end, <<"totalmem">>, 0)},
-                {<<"freemem">>, ?H:fn(fun(_, _) -> freemem_int() end, <<"freemem">>, 0)},
-                {<<"uptime">>, ?H:fn(fun(_, _) -> uptime_num() end, <<"uptime">>, 0)},
+                {<<"availableParallelism">>, prim_fn(fun logical_cpus/0, <<"availableParallelism">>)},
+                {<<"totalmem">>, prim_fn(fun totalmem_int/0, <<"totalmem">>)},
+                {<<"freemem">>, prim_fn(fun freemem_int/0, <<"freemem">>)},
+                {<<"uptime">>, prim_fn(fun uptime_num/0, <<"uptime">>)},
                 {<<"loadavg">>, ?H:fn(fun(_, _) -> ?H:list_to_arr(loadavg_list()) end, <<"loadavg">>, 0)},
                 {<<"networkInterfaces">>, ?H:fn(fun(_, _) -> network_interfaces_obj() end, <<"networkInterfaces">>, 0)},
                 {<<"userInfo">>, ?H:fn(fun(_, Args) -> user_info_obj(?H:arg(Args, 0)) end, <<"userInfo">>, 1)},
-                {<<"endianness">>, ?H:fn(fun(_, _) -> endianness_bin() end, <<"endianness">>, 0)},
-                {<<"getPriority">>, ?H:fn(fun(_, _Args) -> 0 end, <<"getPriority">>, 1)},
-                {<<"setPriority">>, ?H:fn(fun(_, _Args) -> undefined end, <<"setPriority">>, 2)}
+                {<<"endianness">>, prim_fn(fun endianness_bin/0, <<"endianness">>)},
+                {<<"getPriority">>, ?H:fn(fun(_, Args) -> do_get_priority(Args) end, <<"getPriority">>, 1)},
+                {<<"setPriority">>, ?H:fn(fun(_, Args) -> do_set_priority(Args) end, <<"setPriority">>, 2)}
             ]),
+            tsbeam_js:define_property(Mod, <<"EOL">>, #{
+                get => ?H:fn(fun(_, _) -> Eol end, <<"get EOL">>, 0),
+                set => ?H:fn(fun(_, _) ->
+                    ?H:throw_type_error(<<"Cannot assign to read only property 'EOL' of object '#<Object>'">>)
+                end, <<"set EOL">>, 1),
+                enumerable => true,
+                configurable => true
+            }),
             ?H:state_put(mod_os, Mod),
             Mod;
         Cached ->
             Cached
     end.
+
+prim_fn(Fun0, Name) ->
+    Fn = ?H:fn(fun(_, _) -> Fun0() end, Name, 0),
+    ToPrimSym = tsbeam_builtins:well_known_symbol(to_primitive),
+    tsbeam_js:define_property(Fn, ToPrimSym, #{
+        value => Fn,
+        writable => true,
+        enumerable => false,
+        configurable => true
+    }),
+    Fn.
+
+norm_priority_pid(Pid) ->
+    SelfPid = try list_to_integer(os:getpid()) catch _:_ -> 0 end,
+    if
+        Pid =:= 0; Pid =:= SelfPid -> 0;
+        true -> Pid
+    end.
+
+do_get_priority(Args) ->
+    Pid = case ?H:arg(Args, 0) of
+        undefined -> 0;
+        P -> ?H:to_int(P, 0)
+    end,
+    ?H:state_get({os_priority, norm_priority_pid(Pid)}, 0).
+
+do_set_priority(Args) ->
+    {Pid, Prio} = case Args of
+        [P] -> {0, ?H:to_int(P, 0)};
+        [PidArg, P | _] -> {?H:to_int(PidArg, 0), ?H:to_int(P, 0)};
+        [] -> {0, 0}
+    end,
+    ?H:state_put({os_priority, norm_priority_pid(Pid)}, Prio),
+    undefined.
 
 %%====================================================================
 %% System Info Helpers
@@ -162,30 +203,55 @@ hostname_bin() ->
 
 homedir_bin() ->
     EnvKey = case os:type() of
-        {win32, _} -> "USERPROFILE";
-        _ -> "HOME"
+        {win32, _} -> <<"USERPROFILE">>;
+        _ -> <<"HOME">>
     end,
-    case os:getenv(EnvKey) of
-        false ->
+    case read_proc_env_bin(EnvKey) of
+        {ok, Val} when Val =/= <<>> ->
+            Val;
+        _ ->
             case init:get_argument(home) of
                 {ok, [[H | _] | _]} when is_list(H) -> unicode:characters_to_binary(H, utf8);
                 {ok, [H | _]} when is_list(H) -> unicode:characters_to_binary(H, utf8);
                 _ -> <<"/">>
-            end;
-        "" -> <<"/">>;
-        Val -> unicode:characters_to_binary(Val, utf8)
+            end
     end.
 
 tmpdir_bin() ->
-    case first_env(["TMPDIR", "TMP", "TEMP"]) of
-        {ok, Val} ->
-            Bin = unicode:characters_to_binary(Val, utf8),
+    Keys = case os:type() of
+        {win32, _} -> [<<"TEMP">>, <<"TMP">>];
+        _ -> [<<"TMPDIR">>, <<"TMP">>, <<"TEMP">>]
+    end,
+    case first_proc_env_bin(Keys) of
+        {ok, Bin} ->
             strip_trailing_sep_nonroot(Bin);
         error ->
             case os:type() of
-                {win32, _} -> <<"C:\\Windows\\Temp">>;
+                {win32, _} ->
+                    Root = case first_proc_env_bin([<<"SystemRoot">>, <<"windir">>]) of
+                        {ok, R} -> R;
+                        error -> <<"C:\\Windows">>
+                    end,
+                    <<Root/binary, "\\temp">>;
                 _ -> <<"/tmp">>
             end
+    end.
+
+read_proc_env_bin(KeyBin) ->
+    Proc = tsbeam_node_process:process_object(),
+    EnvObj = ?H:get(Proc, <<"env">>),
+    case ?H:get(EnvObj, KeyBin) of
+        undefined -> error;
+        null -> error;
+        Val -> {ok, ?H:to_bin(Val)}
+    end.
+
+first_proc_env_bin([]) -> error;
+first_proc_env_bin([K | Rest]) ->
+    case read_proc_env_bin(K) of
+        {ok, <<>>} -> first_proc_env_bin(Rest);
+        {ok, Bin} -> {ok, Bin};
+        error -> first_proc_env_bin(Rest)
     end.
 
 endianness_bin() ->

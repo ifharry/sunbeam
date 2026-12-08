@@ -157,6 +157,16 @@ spawn_with_callback(CmdBin, CmdArgs, Opts, Cb) ->
     OutRef = ?H:state_new({[], []}),
     StdoutStream = ?H:get(Child, <<"stdout">>),
     StderrStream = ?H:get(Child, <<"stderr">>),
+    case Enc of
+        undefined -> ok;
+        _ ->
+            case string:lowercase(Enc) of
+                <<"buffer">> -> ok;
+                _ ->
+                    ?H:call_method(StdoutStream, <<"setEncoding">>, [Enc]),
+                    ?H:call_method(StderrStream, <<"setEncoding">>, [Enc])
+            end
+    end,
     ?H:call_method(StdoutStream, <<"on">>, [<<"data">>, ?H:fn(fun(_, A) ->
         Chunk = ?H:to_bytes(?H:arg(A, 0)),
         {Outs, Errs} = ?H:state_get(OutRef),
@@ -688,7 +698,9 @@ parse_spawn_args(Args) ->
     CmdBin = assert_cmd_str(?H:arg(Args, 0)),
     case ?H:arg(Args, 1) of
         undefined ->
-            {CmdBin, [], undefined};
+            {CmdBin, [], ?H:arg(Args, 2)};
+        null ->
+            {CmdBin, [], ?H:arg(Args, 2)};
         {ts_arr, _} = Arr ->
             CmdArgs = [?H:to_bin(E) || E <- ?H:arr_to_list(Arr)],
             {CmdBin, CmdArgs, ?H:arg(Args, 2)};

@@ -46,45 +46,103 @@
 
 string_decoder_exports() ->
     Cls = ?H:ctor(<<"StringDecoder">>, fun(This, Args) ->
-        Enc = normalize_sd_enc(?H:arg(Args, 0, <<"utf8">>)),
+        Enc = normalize_sd_enc(?H:arg(Args, 0)),
+        LastChar = ?H:from_bytes(<<0, 0, 0, 0>>),
         ?H:set(This, <<"encoding">>, Enc),
-        ?H:obj_state_put(sd_buf, This, <<>>),
+        ?H:set(This, <<"lastChar">>, LastChar),
+        ?H:set(This, <<"lastNeed">>, 0),
+        ?H:set(This, <<"lastTotal">>, 0),
+        ?H:obj_state_put(sd_state, This, #{
+            enc => Enc,
+            buf => <<>>,
+            last_need => 0,
+            last_total => 0
+        }),
         This
     end, undefined),
 
     ?H:method(Cls, <<"write">>, fun(This, Args) ->
+        St = require_sd_state(This),
         Input = ?H:arg(Args, 0),
-        Enc = ?H:get(This, <<"encoding">>, <<"utf8">>),
-        Prev = ?H:obj_state_get(sd_buf, This, <<>>),
-        Chunk = case ?H:is_nullish(Input) of
-            true -> <<>>;
-            false -> ?H:to_bytes(Input)
-        end,
-        Combined = <<Prev/binary, Chunk/binary>>,
-        {Out, Rem} = sd_decode_chunk(Combined, Enc),
-        ?H:obj_state_put(sd_buf, This, Rem),
-        Out
+        case sd_extract_input(Input, false) of
+            {string, Str} -> Str;
+            {bytes, <<>>} -> <<>>;
+            {bytes, Chunk} ->
+                Enc = maps:get(enc, St),
+                check_sd_max_string_len(Chunk, Enc),
+                {Out, St2} = sd_write(Chunk, St),
+                update_sd_state(This, St2),
+                Out
+        end
     end),
 
     ?H:method(Cls, <<"end">>, fun(This, Args) ->
+        St = require_sd_state(This),
         Input = ?H:arg(Args, 0),
-        Enc = ?H:get(This, <<"encoding">>, <<"utf8">>),
-        Prev = ?H:obj_state_get(sd_buf, This, <<>>),
-        Chunk = case ?H:is_nullish(Input) of
-            true -> <<>>;
-            false -> ?H:to_bytes(Input)
+        {WriteOut, St1} = case Input of
+            undefined -> {<<>>, St};
+            _ ->
+                case sd_extract_input(Input, true) of
+                    {string, Str} -> {Str, St};
+                    {bytes, <<>>} -> {<<>>, St};
+                    {bytes, Chunk} -> sd_write(Chunk, St)
+                end
         end,
-        Combined = <<Prev/binary, Chunk/binary>>,
-        ?H:obj_state_put(sd_buf, This, <<>>),
-        sd_decode_final(Combined, Enc)
+        EndOut = sd_end(St1),
+        St2 = St1#{buf => <<>>, last_need => 0, last_total => 0},
+        update_sd_state(This, St2),
+        <<WriteOut/binary, EndOut/binary>>
+    end),
+
+    ?H:method(Cls, <<"text">>, fun(This, Args) ->
+        St = require_sd_state(This),
+        Input = ?H:arg(Args, 0),
+        Offset = ?H:to_int(?H:arg(Args, 1, 0), 0),
+        case sd_extract_input(Input, false) of
+            {string, Str} -> Str;
+            {bytes, Bytes} ->
+                case Offset >= byte_size(Bytes) of
+                    true -> <<>>;
+                    false ->
+                        Start = max(0, Offset),
+                        Slice = binary:part(Bytes, Start, byte_size(Bytes) - Start),
+                        Enc = maps:get(enc, St),
+                        {Out, Rem, Need, Total} = sd_text_fresh(Slice, Enc),
+                        update_sd_state(This, St#{buf => Rem, last_need => Need, last_total => Total}),
+                        Out
+                end
+        end
     end),
 
     ?H:make_module([
         {<<"StringDecoder">>, Cls}
     ]).
 
-normalize_sd_enc(Val) ->
-    case string:lowercase(?H:to_bin(Val)) of
+require_sd_state(This) ->
+    case ?H:obj_state_get(sd_state, This) of
+        St when is_map(St) -> St;
+        _ ->
+            Err = ?H:make_error(<<"TypeError">>, <<"The \"this\" argument must be an instance of StringDecoder">>),
+            ?H:set(Err, <<"code">>, <<"ERR_INVALID_THIS">>),
+            tsbeam_rt:throw_js(Err)
+    end.
+
+update_sd_state(This, #{buf := Buf, last_need := Need, last_total := Total} = St) ->
+    ?H:obj_state_put(sd_state, This, St),
+    PadLen = max(0, 4 - byte_size(Buf)),
+    Padded = case byte_size(Buf) >= 4 of
+        true -> binary:part(Buf, 0, 4);
+        false -> <<Buf/binary, 0:(PadLen * 8)>>
+    end,
+    ?H:set(This, <<"lastChar">>, ?H:from_bytes(Padded)),
+    ?H:set(This, <<"lastNeed">>, Need),
+    ?H:set(This, <<"lastTotal">>, Total),
+    ok.
+
+normalize_sd_enc(undefined) ->
+    <<"utf8">>;
+normalize_sd_enc(Val) when is_binary(Val) ->
+    case string:lowercase(Val) of
         <<"utf-8">> -> <<"utf8">>;
         <<"utf8">> -> <<"utf8">>;
         <<"utf-16le">> -> <<"utf16le">>;
@@ -97,56 +155,320 @@ normalize_sd_enc(Val) ->
         <<"binary">> -> <<"latin1">>;
         <<"ascii">> -> <<"ascii">>;
         <<"hex">> -> <<"hex">>;
-        Other -> Other
+        _ -> throw_unknown_encoding(Val)
+    end;
+normalize_sd_enc(Val) ->
+    throw_unknown_encoding(Val).
+
+throw_unknown_encoding(Val) ->
+    ValBin = ?H:to_bin(Val),
+    Err = ?H:make_error(<<"TypeError">>, <<"Unknown encoding: ", ValBin/binary>>),
+    ?H:set(Err, <<"code">>, <<"ERR_UNKNOWN_ENCODING">>),
+    tsbeam_rt:throw_js(Err).
+
+sd_extract_input(Val, _AllowUndef) when is_binary(Val) ->
+    {string, Val};
+sd_extract_input({ts_typed_arr, _} = TA, _AllowUndef) ->
+    {bytes, tsbeam_node_buffer:get_bytes(TA)};
+sd_extract_input({ts_buf, Ref} = Buf, _AllowUndef) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{kind := K} when K =:= array_buffer; K =:= shared_array_buffer ->
+            throw_invalid_buf_arg(Buf);
+        _ ->
+            {bytes, tsbeam_node_buffer:get_bytes(Buf)}
+    end;
+sd_extract_input({ts_obj, _} = Obj, _AllowUndef) ->
+    case ?H:get(Obj, <<"buffer">>) of
+        {ts_buf, _} ->
+            {bytes, tsbeam_node_buffer:get_bytes(Obj)};
+        _ ->
+            throw_invalid_buf_arg(Obj)
+    end;
+sd_extract_input(Val, _AllowUndef) ->
+    throw_invalid_buf_arg(Val).
+
+throw_invalid_buf_arg(Val) ->
+    Rec = case Val of
+        null -> <<"null">>;
+        undefined -> <<"undefined">>;
+        _ -> <<"type ", (tsbeam_js:typeof(Val))/binary>>
+    end,
+    Msg = <<"The \"buf\" argument must be an instance of Buffer, TypedArray, or DataView. Received ", Rec/binary>>,
+    Err = ?H:make_error(<<"TypeError">>, Msg),
+    ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_TYPE">>),
+    tsbeam_rt:throw_js(Err).
+
+check_sd_max_string_len(Chunk, Enc) ->
+    MaxLen = 16#1fffffe8,
+    TooLong = case Enc of
+        <<"utf16le">> -> (byte_size(Chunk) div 2) > MaxLen;
+        <<"hex">> -> (byte_size(Chunk) * 2) > MaxLen;
+        <<"base64">> -> ((byte_size(Chunk) * 4) div 3) > MaxLen;
+        <<"base64url">> -> ((byte_size(Chunk) * 4) div 3) > MaxLen;
+        _ -> byte_size(Chunk) > MaxLen
+    end,
+    case TooLong of
+        true ->
+            Err = ?H:make_error(<<"Error">>, <<"Cannot create a string longer than 0x1fffffe8 characters">>),
+            ?H:set(Err, <<"code">>, <<"ERR_STRING_TOO_LONG">>),
+            tsbeam_rt:throw_js(Err);
+        false ->
+            ok
     end.
 
-sd_decode_chunk(Bin, <<"utf8">>) ->
-    case unicode:characters_to_binary(Bin, utf8, utf8) of
-        Valid when is_binary(Valid) -> {Valid, <<>>};
-        {incomplete, Good, Rest} -> {Good, Rest};
-        {error, Good, Rest} ->
-            <<_:8, Tail/binary>> = Rest,
-            {MoreOut, FinalRem} = sd_decode_chunk(Tail, <<"utf8">>),
-            {<<Good/binary, 16#EF, 16#BF, 16#BD, MoreOut/binary>>, FinalRem}
-    end;
-sd_decode_chunk(Bin, <<"utf16le">>) ->
-    EvenLen = (byte_size(Bin) div 2) * 2,
-    <<Even:EvenLen/binary, Rem/binary>> = Bin,
-    Out = case unicode:characters_to_binary(Even, {utf16, little}, utf8) of
-        Valid when is_binary(Valid) -> Valid;
-        {incomplete, Good, IncRem} ->
-            %% High surrogate at end
-            {Good, <<IncRem/binary, Rem/binary>>};
-        _ -> ?H:decode_bytes(Even, <<"utf16le">>)
+sd_write(Chunk, #{enc := <<"utf8">>, buf := Pending, last_need := Need, last_total := Total} = St) ->
+    {Prefix, RestChunk, St1} = case Need > 0 of
+        true ->
+            case utf8_fill_last(Pending, Need, Total, Chunk) of
+                {incomplete, NewPending, NewNeed} ->
+                    {<<>>, <<>>, St#{buf => NewPending, last_need => NewNeed, last_total => Total}};
+                {done, CompletedBytes, RemChunk} ->
+                    {whatwg_utf8_decode(CompletedBytes), RemChunk, St#{buf => <<>>, last_need => 0, last_total => 0}}
+            end;
+        false ->
+            {<<>>, Chunk, St}
     end,
-    case Out of
-        {G, R} -> {G, R};
-        B -> {B, Rem}
+    case RestChunk of
+        <<>> ->
+            {Prefix, St1};
+        _ ->
+            {MainOut, NewRem, NewNeed2, NewTotal2} = sd_text_fresh(RestChunk, <<"utf8">>),
+            {<<Prefix/binary, MainOut/binary>>, St1#{buf => NewRem, last_need => NewNeed2, last_total => NewTotal2}}
     end;
-sd_decode_chunk(Bin, <<"base64">>) ->
-    Len = (byte_size(Bin) div 3) * 3,
-    <<Main:Len/binary, Rem/binary>> = Bin,
-    {base64:encode(Main), Rem};
-sd_decode_chunk(Bin, <<"base64url">>) ->
-    Len = (byte_size(Bin) div 3) * 3,
-    <<Main:Len/binary, Rem/binary>> = Bin,
-    {?H:decode_bytes(Main, <<"base64url">>), Rem};
-sd_decode_chunk(Bin, Enc) ->
-    {?H:decode_bytes(Bin, Enc), <<>>}.
+sd_write(Chunk, #{enc := <<"utf16le">>, buf := Pending, last_need := Need, last_total := Total} = St) ->
+    {Prefix, RestChunk, St1} = case Need > 0 of
+        true ->
+            Take = min(Need, byte_size(Chunk)),
+            <<Head:Take/binary, Tail/binary>> = Chunk,
+            NewPending = <<Pending/binary, Head/binary>>,
+            RemNeed = Need - Take,
+            case RemNeed > 0 of
+                true ->
+                    {<<>>, <<>>, St#{buf => NewPending, last_need => RemNeed, last_total => Total}};
+                false ->
+                    case Total =:= 2 andalso is_utf16le_high_surrogate(NewPending) of
+                        true ->
+                            %% Completed first 2 bytes of a surrogate pair; need 2 more!
+                            case byte_size(Tail) of
+                                0 ->
+                                    {<<>>, <<>>, St#{buf => NewPending, last_need => 2, last_total => 4}};
+                                1 ->
+                                    {<<>>, <<>>, St#{buf => <<NewPending/binary, Tail/binary>>, last_need => 1, last_total => 4}};
+                                _ ->
+                                    <<Lo:2/binary, Tail2/binary>> = Tail,
+                                    {utf16le_to_wtf8(<<NewPending/binary, Lo/binary>>), Tail2,
+                                     St#{buf => <<>>, last_need => 0, last_total => 0}}
+                            end;
+                        false ->
+                            {utf16le_to_wtf8(NewPending), Tail, St#{buf => <<>>, last_need => 0, last_total => 0}}
+                    end
+            end;
+        false ->
+            {<<>>, Chunk, St}
+    end,
+    case RestChunk of
+        <<>> ->
+            {Prefix, St1};
+        _ ->
+            {MainOut, NewRem, NewNeed2, NewTotal2} = sd_text_fresh(RestChunk, <<"utf16le">>),
+            {<<Prefix/binary, MainOut/binary>>, St1#{buf => NewRem, last_need => NewNeed2, last_total => NewTotal2}}
+    end;
+sd_write(Chunk, #{enc := Enc, buf := Pending} = St) when Enc =:= <<"base64">>; Enc =:= <<"base64url">> ->
+    Combined = <<Pending/binary, Chunk/binary>>,
+    {Out, Rem, Need, Total} = sd_text_fresh(Combined, Enc),
+    {Out, St#{buf => Rem, last_need => Need, last_total => Total}};
+sd_write(Chunk, #{enc := Enc} = St) ->
+    {?H:decode_bytes(Chunk, Enc), St#{buf => <<>>, last_need => 0, last_total => 0}}.
 
-sd_decode_final(<<>>, _Enc) -> <<>>;
-sd_decode_final(Bin, <<"utf8">>) ->
-    ?H:decode_bytes(Bin, <<"utf8">>);
-sd_decode_final(Bin, <<"utf16le">>) ->
-    EvenLen = (byte_size(Bin) div 2) * 2,
-    <<Even:EvenLen/binary, Rem/binary>> = Bin,
-    Out = ?H:decode_bytes(Even, <<"utf16le">>),
-    case byte_size(Rem) of
-        0 -> Out;
-        _ -> <<Out/binary, 16#EF, 16#BF, 16#BD>>
+sd_text_fresh(<<>>, _Enc) ->
+    {<<>>, <<>>, 0, 0};
+sd_text_fresh(Bin, <<"utf8">>) ->
+    {Main, Rem, Need, Total} = utf8_split_incomplete(Bin),
+    {whatwg_utf8_decode(Main), Rem, Need, Total};
+sd_text_fresh(Bin, <<"utf16le">>) ->
+    Len = byte_size(Bin),
+    case Len rem 2 of
+        1 ->
+            EvenLen = Len - 1,
+            <<Even:EvenLen/binary, Last:1/binary>> = Bin,
+            {utf16le_to_wtf8(Even), Last, 1, 2};
+        0 ->
+            Last2 = binary:part(Bin, Len - 2, 2),
+            case is_utf16le_high_surrogate(Last2) of
+                true ->
+                    PrefLen = Len - 2,
+                    <<Pref:PrefLen/binary, Surr:2/binary>> = Bin,
+                    {utf16le_to_wtf8(Pref), Surr, 2, 4};
+                false ->
+                    {utf16le_to_wtf8(Bin), <<>>, 0, 0}
+            end
     end;
-sd_decode_final(Bin, Enc) ->
-    ?H:decode_bytes(Bin, Enc).
+sd_text_fresh(Bin, <<"base64">>) ->
+    Len = (byte_size(Bin) div 3) * 3,
+    <<Main:Len/binary, Rem/binary>> = Bin,
+    {Need, Total} = case byte_size(Rem) of
+        0 -> {0, 0};
+        N -> {3 - N, 3}
+    end,
+    {base64:encode(Main), Rem, Need, Total};
+sd_text_fresh(Bin, <<"base64url">>) ->
+    Len = (byte_size(Bin) div 3) * 3,
+    <<Main:Len/binary, Rem/binary>> = Bin,
+    {Need, Total} = case byte_size(Rem) of
+        0 -> {0, 0};
+        N -> {3 - N, 3}
+    end,
+    {?H:decode_bytes(Main, <<"base64url">>), Rem, Need, Total};
+sd_text_fresh(Bin, Enc) ->
+    {?H:decode_bytes(Bin, Enc), <<>>, 0, 0}.
+
+sd_end(#{buf := <<>>}) ->
+    <<>>;
+sd_end(#{enc := <<"utf8">>, buf := Pending}) ->
+    whatwg_utf8_decode(Pending);
+sd_end(#{enc := <<"utf16le">>, buf := Pending}) ->
+    EvenLen = (byte_size(Pending) div 2) * 2,
+    <<Even:EvenLen/binary, _/binary>> = Pending,
+    utf16le_to_wtf8(Even);
+sd_end(#{enc := Enc, buf := Pending}) ->
+    ?H:decode_bytes(Pending, Enc).
+
+utf8_check_byte(B) when B =< 16#7F -> 0;
+utf8_check_byte(B) when (B bsr 5) =:= 2#110 -> 2;
+utf8_check_byte(B) when (B bsr 4) =:= 2#1110 -> 3;
+utf8_check_byte(B) when (B bsr 3) =:= 2#11110 -> 4;
+utf8_check_byte(_) -> 0.
+
+utf8_fill_last(Pending, 0, _Total, Rest) ->
+    {done, Pending, Rest};
+utf8_fill_last(Pending, Need, _Total, <<>>) ->
+    {incomplete, Pending, Need};
+utf8_fill_last(Pending, Need, Total, <<B, Rest/binary>>) when (B band 16#C0) =:= 16#80 ->
+    utf8_fill_last(<<Pending/binary, B>>, Need - 1, Total, Rest);
+utf8_fill_last(Pending, _Need, _Total, Rest) ->
+    %% Non-continuation byte terminates incomplete buffered sequence early
+    {done, Pending, Rest}.
+
+utf8_split_incomplete(Bin) ->
+    Len = byte_size(Bin),
+    B1 = binary:at(Bin, Len - 1),
+    case utf8_check_byte(B1) of
+        C1 when C1 > 0 ->
+            {binary:part(Bin, 0, Len - 1), <<B1>>, C1 - 1, C1};
+        0 when (B1 band 16#C0) =:= 16#80, Len >= 2 ->
+            B2 = binary:at(Bin, Len - 2),
+            case utf8_check_byte(B2) of
+                C2 when C2 >= 3 ->
+                    {binary:part(Bin, 0, Len - 2), <<B2, B1>>, C2 - 2, C2};
+                0 when (B2 band 16#C0) =:= 16#80, Len >= 3 ->
+                    B3 = binary:at(Bin, Len - 3),
+                    case utf8_check_byte(B3) of
+                        4 ->
+                            {binary:part(Bin, 0, Len - 3), <<B3, B2, B1>>, 1, 4};
+                        _ ->
+                            {Bin, <<>>, 0, 0}
+                    end;
+                _ ->
+                    {Bin, <<>>, 0, 0}
+            end;
+        _ ->
+            {Bin, <<>>, 0, 0}
+    end.
+
+whatwg_utf8_decode(<<>>) -> <<>>;
+whatwg_utf8_decode(Bin) ->
+    case unicode:characters_to_binary(Bin, utf8, utf8) of
+        Valid when is_binary(Valid) -> Valid;
+        _ -> whatwg_utf8_loop(Bin, [])
+    end.
+
+whatwg_utf8_loop(<<>>, Acc) ->
+    iolist_to_binary(lists:reverse(Acc));
+whatwg_utf8_loop(<<B, Rest/binary>>, Acc) when B =< 16#7F ->
+    whatwg_utf8_loop(Rest, [<<B>> | Acc]);
+whatwg_utf8_loop(<<B1, B2, Rest/binary>>, Acc)
+  when B1 >= 16#C2, B1 =< 16#DF, B2 >= 16#80, B2 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<B1, B2>> | Acc]);
+whatwg_utf8_loop(<<16#E0, B2, B3, Rest/binary>>, Acc)
+  when B2 >= 16#A0, B2 =< 16#BF, B3 >= 16#80, B3 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#E0, B2, B3>> | Acc]);
+whatwg_utf8_loop(<<B1, B2, B3, Rest/binary>>, Acc)
+  when ((B1 >= 16#E1 andalso B1 =< 16#EC) orelse B1 =:= 16#EE orelse B1 =:= 16#EF),
+       B2 >= 16#80, B2 =< 16#BF, B3 >= 16#80, B3 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<B1, B2, B3>> | Acc]);
+whatwg_utf8_loop(<<16#ED, B2, B3, Rest/binary>>, Acc)
+  when B2 >= 16#80, B2 =< 16#9F, B3 >= 16#80, B3 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#ED, B2, B3>> | Acc]);
+whatwg_utf8_loop(<<16#F0, B2, B3, B4, Rest/binary>>, Acc)
+  when B2 >= 16#90, B2 =< 16#BF, B3 >= 16#80, B3 =< 16#BF, B4 >= 16#80, B4 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#F0, B2, B3, B4>> | Acc]);
+whatwg_utf8_loop(<<B1, B2, B3, B4, Rest/binary>>, Acc)
+  when B1 >= 16#F1, B1 =< 16#F3, B2 >= 16#80, B2 =< 16#BF, B3 >= 16#80, B3 =< 16#BF, B4 >= 16#80, B4 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<B1, B2, B3, B4>> | Acc]);
+whatwg_utf8_loop(<<16#F4, B2, B3, B4, Rest/binary>>, Acc)
+  when B2 >= 16#80, B2 =< 16#8F, B3 >= 16#80, B3 =< 16#BF, B4 >= 16#80, B4 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#F4, B2, B3, B4>> | Acc]);
+%% Maximal subparts of ill-formed 4-byte (3 valid bytes)
+whatwg_utf8_loop(<<16#F0, B2, B3, Rest/binary>>, Acc)
+  when B2 >= 16#90, B2 =< 16#BF, B3 >= 16#80, B3 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#EF, 16#BF, 16#BD>> | Acc]);
+whatwg_utf8_loop(<<B1, B2, B3, Rest/binary>>, Acc)
+  when B1 >= 16#F1, B1 =< 16#F3, B2 >= 16#80, B2 =< 16#BF, B3 >= 16#80, B3 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#EF, 16#BF, 16#BD>> | Acc]);
+whatwg_utf8_loop(<<16#F4, B2, B3, Rest/binary>>, Acc)
+  when B2 >= 16#80, B2 =< 16#8F, B3 >= 16#80, B3 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#EF, 16#BF, 16#BD>> | Acc]);
+%% Maximal subparts of ill-formed 3-byte / 4-byte (2 valid bytes)
+whatwg_utf8_loop(<<16#E0, B2, Rest/binary>>, Acc)
+  when B2 >= 16#A0, B2 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#EF, 16#BF, 16#BD>> | Acc]);
+whatwg_utf8_loop(<<B1, B2, Rest/binary>>, Acc)
+  when ((B1 >= 16#E1 andalso B1 =< 16#EC) orelse B1 =:= 16#EE orelse B1 =:= 16#EF),
+       B2 >= 16#80, B2 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#EF, 16#BF, 16#BD>> | Acc]);
+whatwg_utf8_loop(<<16#ED, B2, Rest/binary>>, Acc)
+  when B2 >= 16#80, B2 =< 16#9F ->
+    whatwg_utf8_loop(Rest, [<<16#EF, 16#BF, 16#BD>> | Acc]);
+whatwg_utf8_loop(<<16#F0, B2, Rest/binary>>, Acc)
+  when B2 >= 16#90, B2 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#EF, 16#BF, 16#BD>> | Acc]);
+whatwg_utf8_loop(<<B1, B2, Rest/binary>>, Acc)
+  when B1 >= 16#F1, B1 =< 16#F3, B2 >= 16#80, B2 =< 16#BF ->
+    whatwg_utf8_loop(Rest, [<<16#EF, 16#BF, 16#BD>> | Acc]);
+whatwg_utf8_loop(<<16#F4, B2, Rest/binary>>, Acc)
+  when B2 >= 16#80, B2 =< 16#8F ->
+    whatwg_utf8_loop(Rest, [<<16#EF, 16#BF, 16#BD>> | Acc]);
+%% Any other invalid single byte
+whatwg_utf8_loop(<<_, Rest/binary>>, Acc) ->
+    whatwg_utf8_loop(Rest, [<<16#EF, 16#BF, 16#BD>> | Acc]).
+
+is_utf16le_high_surrogate(<<Lo:8, Hi:8>>) ->
+    Code = (Hi bsl 8) bor Lo,
+    Code >= 16#D800 andalso Code =< 16#DBFF;
+is_utf16le_high_surrogate(_) ->
+    false.
+
+utf16le_to_wtf8(<<>>) -> <<>>;
+utf16le_to_wtf8(Bin) ->
+    case unicode:characters_to_binary(Bin, {utf16, little}, utf8) of
+        Valid when is_binary(Valid) -> Valid;
+        _ -> utf16le_to_wtf8_loop(Bin, [])
+    end.
+
+utf16le_to_wtf8_loop(<<>>, Acc) ->
+    iolist_to_binary(lists:reverse(Acc));
+utf16le_to_wtf8_loop(<<Hi:16/little, Lo:16/little, Rest/binary>>, Acc)
+  when Hi >= 16#D800, Hi =< 16#DBFF, Lo >= 16#DC00, Lo =< 16#DFFF ->
+    CP = 16#10000 + ((Hi - 16#D800) bsl 10) + (Lo - 16#DC00),
+    utf16le_to_wtf8_loop(Rest, [<<CP/utf8>> | Acc]);
+utf16le_to_wtf8_loop(<<U:16/little, Rest/binary>>, Acc)
+  when U >= 16#D800, U =< 16#DFFF ->
+    W = <<16#ED, (16#A0 + ((U - 16#D800) bsr 6)), (16#80 + (U band 16#3F))>>,
+    utf16le_to_wtf8_loop(Rest, [W | Acc]);
+utf16le_to_wtf8_loop(<<U:16/little, Rest/binary>>, Acc) ->
+    utf16le_to_wtf8_loop(Rest, [<<U/utf8>> | Acc]);
+utf16le_to_wtf8_loop(_, Acc) ->
+    iolist_to_binary(lists:reverse(Acc)).
 
 %%====================================================================
 %% 2. readline & readline/promises
@@ -580,7 +902,7 @@ vm_exports() ->
 eval_js(CodeBin, Sandbox) when is_binary(CodeBin) ->
     Tokens = js_tokenize(CodeBin),
     {Stmts, _Rest} = js_parse_program(Tokens),
-    Env = #{sandbox => Sandbox, locals => #{}},
+    Env = #{sandbox => Sandbox, this => Sandbox, locals => #{}},
     {Val, _Env2} = js_eval_stmts(Stmts, Env, undefined),
     Val.
 
@@ -642,6 +964,9 @@ js_tok(<<C, Rest/binary>>, Acc) when
         <<"function">> -> {kw, function};
         <<"new">> -> {kw, new};
         <<"typeof">> -> {kw, typeof};
+        <<"delete">> -> {kw, delete};
+        <<"await">> -> {kw, await};
+        <<"this">> -> {kw, this};
         <<"throw">> -> {kw, throw};
         <<"try">> -> {kw, 'try'};
         <<"catch">> -> {kw, 'catch'};
@@ -786,6 +1111,10 @@ js_parse_stmt([{kw, 'try'} | Rest]) ->
         _ ->
             {TryBlock, Rest1}
     end;
+js_parse_stmt([{id, <<"async">>}, {kw, function}, {id, Name}, {punc, <<"(">>} | Rest]) ->
+    {Params, Rest1} = parse_param_list(Rest, []),
+    {Body, Rest2} = js_parse_stmt(Rest1),
+    {{async_fn_decl, Name, Params, Body}, Rest2};
 js_parse_stmt([{kw, function}, {id, Name}, {punc, <<"(">>} | Rest]) ->
     {Params, Rest1} = parse_param_list(Rest, []),
     {Body, Rest2} = js_parse_stmt(Rest1),
@@ -833,12 +1162,20 @@ js_parse_assign(Toks) ->
             end
     end.
 
+try_parse_arrow([{id, <<"async">>}, {id, P}, {op, <<"=>">>} | Rest]) ->
+    parse_arrow_body([P], Rest, true);
+try_parse_arrow([{id, <<"async">>}, {punc, <<"(">>} | Rest]) ->
+    case parse_arrow_params(Rest, []) of
+        {ok, Params, [{op, <<"=>">>} | Tail]} ->
+            parse_arrow_body(Params, Tail, true);
+        _ -> no
+    end;
 try_parse_arrow([{id, P}, {op, <<"=>">>} | Rest]) ->
-    parse_arrow_body([P], Rest);
+    parse_arrow_body([P], Rest, false);
 try_parse_arrow([{punc, <<"(">>} | Rest]) ->
     case parse_arrow_params(Rest, []) of
         {ok, Params, [{op, <<"=>">>} | Tail]} ->
-            parse_arrow_body(Params, Tail);
+            parse_arrow_body(Params, Tail, false);
         _ -> no
     end;
 try_parse_arrow(_) -> no.
@@ -851,12 +1188,14 @@ parse_arrow_params([{id, P}, {punc, <<")">>} | Rest], Acc) ->
     {ok, lists:reverse([P | Acc]), Rest};
 parse_arrow_params(_, _) -> no.
 
-parse_arrow_body(Params, [{punc, <<"{">>} | _] = Toks) ->
+parse_arrow_body(Params, [{punc, <<"{">>} | _] = Toks, IsAsync) ->
     {Block, Rest} = js_parse_stmt(Toks),
-    {ok, {fn_expr, Params, Block}, Rest};
-parse_arrow_body(Params, Toks) ->
+    Tag = case IsAsync of true -> async_arrow_expr; false -> arrow_expr end,
+    {ok, {Tag, Params, Block}, Rest};
+parse_arrow_body(Params, Toks, IsAsync) ->
     {Expr, Rest} = js_parse_assign(Toks),
-    {ok, {fn_expr, Params, {return, Expr}}, Rest}.
+    Tag = case IsAsync of true -> async_arrow_expr; false -> arrow_expr end,
+    {ok, {Tag, Params, {return, Expr}}, Rest}.
 
 js_parse_ternary(Toks) ->
     {Cond, Rest} = js_parse_nullish(Toks),
@@ -904,6 +1243,12 @@ js_parse_unary([{punc, <<"+">>} | Rest]) ->
 js_parse_unary([{kw, typeof} | Rest]) ->
     {E, R} = js_parse_unary(Rest),
     {{unop, <<"typeof">>, E}, R};
+js_parse_unary([{kw, delete} | Rest]) ->
+    {E, R} = js_parse_unary(Rest),
+    {{unop, <<"delete">>, E}, R};
+js_parse_unary([{kw, await} | Rest]) ->
+    {E, R} = js_parse_unary(Rest),
+    {{unop, <<"await">>, E}, R};
 js_parse_unary([{kw, new} | Rest]) ->
     {Ctor, R1} = js_parse_postfix_no_call(Rest),
     case R1 of
@@ -952,6 +1297,7 @@ tok_as_prop({bool, false}) -> <<"false">>;
 tok_as_prop(null) -> <<"null">>;
 tok_as_prop(undefined) -> <<"undefined">>;
 tok_as_prop({str, S}) -> S;
+tok_as_prop({num, N}) -> ?H:to_bin(N);
 tok_as_prop(_) -> <<>>.
 
 parse_arg_list([{punc, <<")">>} | Rest], Acc) ->
@@ -969,6 +1315,16 @@ js_parse_primary([{str, S} | Rest]) -> {{lit, S}, Rest};
 js_parse_primary([{bool, B} | Rest]) -> {{lit, B}, Rest};
 js_parse_primary([null | Rest]) -> {{lit, null}, Rest};
 js_parse_primary([undefined | Rest]) -> {{lit, undefined}, Rest};
+js_parse_primary([{kw, this} | Rest]) -> {this_expr, Rest};
+js_parse_primary([{id, <<"async">>}, {kw, function} | Rest]) ->
+    Rest1 = case Rest of
+        [{id, _} | T] -> T;
+        _ -> Rest
+    end,
+    [{punc, <<"(">>} | Rest2] = Rest1,
+    {Params, Rest3} = parse_param_list(Rest2, []),
+    {Body, Rest4} = js_parse_stmt(Rest3),
+    {{async_fn_expr, Params, Body}, Rest4};
 js_parse_primary([{id, Name} | Rest]) -> {{var, Name}, Rest};
 js_parse_primary([{punc, <<"(">>} | Rest]) ->
     {E, [{punc, <<")">>} | Rest2]} = js_parse_expr(Rest),
@@ -1033,7 +1389,10 @@ js_eval_stmt({decl_obj, _Kind, Bindings, InitExpr}, Env) ->
     end, Env2, Bindings),
     {undefined, Env3};
 js_eval_stmt({fn_decl, Name, Params, Body}, Env) ->
-    FnVal = make_eval_fn(Params, Body, Env),
+    FnVal = make_eval_fn(Params, Body, Env, false, false),
+    {undefined, env_define(Name, FnVal, Env)};
+js_eval_stmt({async_fn_decl, Name, Params, Body}, Env) ->
+    FnVal = make_eval_fn(Params, Body, Env, true, false),
     {undefined, env_define(Name, FnVal, Env)};
 js_eval_stmt({return, Expr}, Env) ->
     {Val, Env2} = js_eval_expr(Expr, Env),
@@ -1099,6 +1458,8 @@ js_eval_for(Cond, Update, Body, Env, Last) ->
             end
     end.
 
+js_eval_expr(this_expr, Env) ->
+    {maps:get(this, Env, maps:get(sandbox, Env)), Env};
 js_eval_expr({lit, V}, Env) -> {V, Env};
 js_eval_expr({var, Name}, Env) -> {env_lookup(Name, Env), Env};
 js_eval_expr({arr_lit, Exprs}, Env) ->
@@ -1111,7 +1472,13 @@ js_eval_expr({obj_lit, Pairs}, Env) ->
     end, {[], Env}, Pairs),
     {?H:new_obj(lists:reverse(EvalPairs)), Env2};
 js_eval_expr({fn_expr, Params, Body}, Env) ->
-    {make_eval_fn(Params, Body, Env), Env};
+    {make_eval_fn(Params, Body, Env, false, false), Env};
+js_eval_expr({async_fn_expr, Params, Body}, Env) ->
+    {make_eval_fn(Params, Body, Env, true, false), Env};
+js_eval_expr({arrow_expr, Params, Body}, Env) ->
+    {make_eval_fn(Params, Body, Env, false, true), Env};
+js_eval_expr({async_arrow_expr, Params, Body}, Env) ->
+    {make_eval_fn(Params, Body, Env, true, true), Env};
 js_eval_expr({member, ObjExpr, Prop}, Env) ->
     {Obj, Env2} = js_eval_expr(ObjExpr, Env),
     {?H:get(Obj, Prop), Env2};
@@ -1145,6 +1512,21 @@ js_eval_expr({unop, <<"typeof">>, {var, Name}}, Env) ->
 js_eval_expr({unop, <<"typeof">>, E}, Env) ->
     {V, Env2} = js_eval_expr(E, Env),
     {tsbeam_js:typeof(V), Env2};
+js_eval_expr({unop, <<"delete">>, {member, ObjExpr, Prop}}, Env) ->
+    {Obj, Env2} = js_eval_expr(ObjExpr, Env),
+    {tsbeam_js:del_prop(Obj, Prop), Env2};
+js_eval_expr({unop, <<"delete">>, {index, ObjExpr, IdxExpr}}, Env) ->
+    {Obj, Env2} = js_eval_expr(ObjExpr, Env),
+    {Idx, Env3} = js_eval_expr(IdxExpr, Env2),
+    {tsbeam_js:del_prop(Obj, Idx), Env3};
+js_eval_expr({unop, <<"delete">>, {var, Name}}, #{sandbox := Sandbox} = Env) ->
+    {tsbeam_js:del_prop(Sandbox, Name), Env};
+js_eval_expr({unop, <<"delete">>, E}, Env) ->
+    {_, Env2} = js_eval_expr(E, Env),
+    {true, Env2};
+js_eval_expr({unop, <<"await">>, E}, Env) ->
+    {V, Env2} = js_eval_expr(E, Env),
+    {tsbeam_rt:await(V), Env2};
 js_eval_expr({ternary, C, T, F}, Env) ->
     {CV, Env1} = js_eval_expr(C, Env),
     case ?H:to_bool(CV) of
@@ -1231,16 +1613,28 @@ eval_expr_list([E | Rest], Env, Acc) ->
     {V, Env2} = js_eval_expr(E, Env),
     eval_expr_list(Rest, Env2, [V | Acc]).
 
-make_eval_fn(Params, Body, CapturedEnv) ->
-    ?H:fn(fun(_This, Args) ->
+make_eval_fn(Params, Body, CapturedEnv, IsAsync, IsArrow) ->
+    Impl = fun(CallThis, Args) ->
         Locals0 = maps:get(locals, CapturedEnv),
         Locals1 = bind_params(Params, Args, Locals0),
-        CallEnv = CapturedEnv#{locals => Locals1, is_fn => true},
+        ThisVal = case IsArrow of
+            true -> maps:get(this, CapturedEnv, maps:get(sandbox, CapturedEnv));
+            false ->
+                case CallThis of
+                    undefined -> maps:get(sandbox, CapturedEnv);
+                    _ -> CallThis
+                end
+        end,
+        CallEnv = CapturedEnv#{locals => Locals1, this => ThisVal, is_fn => true},
         case js_eval_stmt(Body, CallEnv) of
             {{ret, V}, _} -> V;
             {_, _} -> undefined
         end
-    end, <<"evalFn">>, length(Params)).
+    end,
+    case IsAsync of
+        true -> ?H:async_fn(Impl, <<"evalAsyncFn">>, length(Params));
+        false -> ?H:fn(Impl, <<"evalFn">>, length(Params))
+    end.
 
 bind_params([], _Args, Locals) -> Locals;
 bind_params([P | RestP], [], Locals) -> bind_params(RestP, [], Locals#{P => undefined});
@@ -1283,14 +1677,9 @@ module_exports() ->
         Spec = ?H:to_bin(?H:arg(Args, 0, <<>>)),
         tsbeam_node_registry:is_builtin(Spec)
     end, <<"isBuiltin">>, 1),
-    CreateReqFn = ?H:fn(fun(_, _Args) ->
-        ?H:fn(fun(_, ReqArgs) ->
-            Spec = ?H:to_bin(?H:arg(ReqArgs, 0, <<>>)),
-            case tsbeam_node_registry:is_builtin(Spec) of
-                true -> tsbeam_rt:import_node(Spec);
-                false -> tsbeam_rt:require(Spec, undefined)
-            end
-        end, <<"require">>, 1)
+    CreateReqFn = ?H:fn(fun(_, Args) ->
+        BaseArg = ?H:arg(Args, 0, <<>>),
+        tsbeam_rt:cjs_create_require(BaseArg)
     end, <<"createRequire">>, 1),
     FindPkgFn = ?H:fn(fun(_, Args) ->
         StartPath = case ?H:arg(Args, 0) of
@@ -1361,26 +1750,40 @@ v8_exports() ->
                 {<<"does_zap_garbage">>, 0},
                 {<<"number_of_native_contexts">>, 1},
                 {<<"number_of_detached_contexts">>, 0},
+                {<<"total_global_handles_size">>, 0},
+                {<<"used_global_handles_size">>, 0},
                 {<<"external_memory">>, Bin}
             ])
         end, <<"getHeapStatistics">>, 0)},
         {<<"getHeapSpaceStatistics">>, ?H:fn(fun(_, _) ->
             Mem = erlang:memory(),
-            ?H:list_to_arr([
+            Procs = proplists:get_value(processes, Mem, 0),
+            ProcsUsed = proplists:get_value(processes_used, Mem, 0),
+            Code = proplists:get_value(code, Mem, 0),
+            Ets = proplists:get_value(ets, Mem, 0),
+            MakeSpace = fun(Name, Size, Used, Avail, Phys) ->
                 ?H:new_obj([
-                    {<<"space_name">>, <<"processes">>},
-                    {<<"space_size">>, proplists:get_value(processes, Mem, 0)},
-                    {<<"space_used_size">>, proplists:get_value(processes_used, Mem, 0)},
-                    {<<"space_available_size">>, 1073741824},
-                    {<<"physical_space_size">>, proplists:get_value(processes, Mem, 0)}
-                ]),
-                ?H:new_obj([
-                    {<<"space_name">>, <<"ets">>},
-                    {<<"space_size">>, proplists:get_value(ets, Mem, 0)},
-                    {<<"space_used_size">>, proplists:get_value(ets, Mem, 0)},
-                    {<<"space_available_size">>, 1073741824},
-                    {<<"physical_space_size">>, proplists:get_value(ets, Mem, 0)}
+                    {<<"space_name">>, Name},
+                    {<<"space_size">>, Size},
+                    {<<"space_used_size">>, Used},
+                    {<<"space_available_size">>, Avail},
+                    {<<"physical_space_size">>, Phys}
                 ])
+            end,
+            ?H:list_to_arr([
+                MakeSpace(<<"read_only_space">>, 0, 0, 0, 0),
+                MakeSpace(<<"new_space">>, 1048576, 0, 1048576, 1048576),
+                MakeSpace(<<"old_space">>, Procs, ProcsUsed, 1073741824, Procs),
+                MakeSpace(<<"code_space">>, Code, Code, 268435456, Code),
+                MakeSpace(<<"large_object_space">>, Ets, Ets, 1073741824, Ets),
+                MakeSpace(<<"code_large_object_space">>, 0, 0, 0, 0),
+                MakeSpace(<<"new_large_object_space">>, 0, 0, 0, 0),
+                MakeSpace(<<"shared_space">>, 0, 0, 0, 0),
+                MakeSpace(<<"shared_large_object_space">>, 0, 0, 0, 0),
+                MakeSpace(<<"shared_trusted_space">>, 0, 0, 0, 0),
+                MakeSpace(<<"shared_trusted_large_object_space">>, 0, 0, 0, 0),
+                MakeSpace(<<"trusted_space">>, 0, 0, 0, 0),
+                MakeSpace(<<"trusted_large_object_space">>, 0, 0, 0, 0)
             ])
         end, <<"getHeapSpaceStatistics">>, 0)},
         {<<"getHeapCodeStatistics">>, ?H:fn(fun(_, _) ->
@@ -1388,7 +1791,8 @@ v8_exports() ->
             ?H:new_obj([
                 {<<"code_and_metadata_size">>, Code},
                 {<<"bytecode_and_metadata_size">>, Code},
-                {<<"external_script_source_size">>, 0}
+                {<<"external_script_source_size">>, 0},
+                {<<"cpu_profiler_metadata_size">>, 0}
             ])
         end, <<"getHeapCodeStatistics">>, 0)},
         {<<"serialize">>, ?H:fn(fun(_, Args) ->
@@ -1504,7 +1908,11 @@ test_reporters_exports() ->
 parse_test_args(Args) ->
     case Args of
         [Fn] when element(1, Fn) =:= ts_fn ->
-            Name = ?H:to_bin(?H:get(Fn, <<"name">>, <<"<anonymous>">>)),
+            RawName = ?H:to_bin(?H:get(Fn, <<"name">>, <<>>)),
+            Name = case RawName of
+                <<>> -> <<"<anonymous>">>;
+                _ -> RawName
+            end,
             {Name, ?H:new_obj(), Fn};
         [NameVal, Fn] when element(1, Fn) =:= ts_fn ->
             {?H:to_bin(NameVal), ?H:new_obj(), Fn};
@@ -1525,6 +1933,18 @@ register_hook(Kind, Fn) ->
     end,
     undefined.
 
+current_scope_full_name() ->
+    case ?H:state_get(test_name_stack, []) of
+        [] -> <<"<root>">>;
+        Stack -> iolist_to_binary(lists:join(<<" > ">>, Stack))
+    end.
+
+compute_full_name(Name) ->
+    case ?H:state_get(test_name_stack, []) of
+        [] -> Name;
+        Stack -> iolist_to_binary(lists:join(<<" > ">>, Stack ++ [Name]))
+    end.
+
 run_suite_entry(Mode, Args, MockObj) ->
     {Name, Opts, Fn} = parse_test_args(Args),
     Skip = Mode =:= skip orelse ?H:to_bool(?H:get(Opts, <<"skip">>, false)),
@@ -1535,57 +1955,115 @@ run_suite_entry(Mode, Args, MockObj) ->
             io:put_chars(standard_io, <<Tag/binary, Name/binary, "\n">>),
             ?H:resolved_promise(undefined);
         false ->
-            %% Save & isolate suite hooks
+            %% Flush any outer/root before() hooks before entering this suite
+            flush_pending_before_hooks(MockObj),
+            %% Save & isolate suite hooks and name stack
             PrevHooks = {
                 ?H:state_get({test_hooks, before}, []),
                 ?H:state_get({test_hooks, 'after'}, []),
                 ?H:state_get({test_hooks, before_each}, []),
                 ?H:state_get({test_hooks, after_each}, [])
             },
+            PrevStack = ?H:state_get(test_name_stack, []),
+            PrevSuiteProms = ?H:state_get(test_suite_proms, undefined),
+            SuitePromsRef = ?H:state_new([]),
+            ?H:state_put(test_suite_proms, SuitePromsRef),
+            FullName = compute_full_name(Name),
+            ?H:state_put(test_name_stack, PrevStack ++ [Name]),
             ?H:state_put({test_hooks, before}, []),
             ?H:state_put({test_hooks, 'after'}, []),
             ?H:state_put({test_hooks, before_each}, []),
             ?H:state_put({test_hooks, after_each}, []),
             io:put_chars(standard_io, <<"# Subtest: ", Name/binary, "\n">>),
-            {Ctx, LocalAfterRef} = make_test_ctx(Name, MockObj),
+            {Ctx, LocalAfterRef} = make_test_ctx(Name, FullName, MockObj),
             Res = try
                 ?H:call(Fn, undefined, [Ctx])
             catch
                 throw:{ts_throw, E} ->
+                    ?H:set(Ctx, <<"passed">>, false),
                     mark_test_failure(),
                     io:put_chars(standard_error, <<"not ok - ", Name/binary, ": ", (?H:to_bin(E))/binary, "\n">>),
+                    restore_suite_state(PrevHooks, PrevStack, PrevSuiteProms, LocalAfterRef, SuitePromsRef),
                     tsbeam_rt:throw_js(E);
                 Class:Reason:Stack ->
+                    ?H:set(Ctx, <<"passed">>, false),
                     mark_test_failure(),
                     E = tsbeam_rt:catch_error(Class, Reason, Stack),
                     io:put_chars(standard_error, <<"not ok - ", Name/binary, ": ", (?H:to_bin(E))/binary, "\n">>),
+                    restore_suite_state(PrevHooks, PrevStack, PrevSuiteProms, LocalAfterRef, SuitePromsRef),
                     tsbeam_rt:throw_js(E)
-            after
-                %% Run any pending before hooks if suite had no subtests
-                flush_pending_before_hooks(),
-                LocalAfter = ?H:state_get(LocalAfterRef, []),
-                ?H:state_del(LocalAfterRef),
-                lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, LocalAfter),
-                AfterHooks = ?H:state_get({test_hooks, 'after'}, []),
-                lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, AfterHooks),
-                {PB, PA, PBE, PAE} = PrevHooks,
-                ?H:state_put({test_hooks, before}, PB),
-                ?H:state_put({test_hooks, 'after'}, PA),
-                ?H:state_put({test_hooks, before_each}, PBE),
-                ?H:state_put({test_hooks, after_each}, PAE)
             end,
-            case ?H:is_callable(?H:get(Res, <<"then">>)) of
-                true -> Res;
-                false -> ?H:resolved_promise(undefined)
+            %% Run any pending before hooks if suite had no subtests
+            flush_pending_before_hooks(MockObj),
+            LocalAfter = ?H:state_get(LocalAfterRef, []),
+            AfterHooks = ?H:state_get({test_hooks, 'after'}, []),
+            ChildProms = lists:reverse(?H:state_get(SuitePromsRef, [])),
+            restore_suite_state(PrevHooks, PrevStack, PrevSuiteProms, LocalAfterRef, SuitePromsRef),
+            AllProms = case ?H:is_callable(?H:get(Res, <<"then">>)) of
+                true -> ChildProms ++ [Res];
+                false -> ChildProms
+            end,
+            RunSuiteAfter = fun() ->
+                lists:foreach(fun(H) -> ?H:call(H, undefined, [Ctx]) end, LocalAfter),
+                lists:foreach(fun(H) -> ?H:call(H, undefined, [Ctx]) end, AfterHooks)
+            end,
+            case AllProms of
+                [] ->
+                    RunSuiteAfter(),
+                    ?H:resolved_promise(undefined);
+                _ ->
+                    {SuiteProm, SuiteResolve, SuiteReject} = ?H:make_deferred(),
+                    chain_suite_promises(AllProms, fun() ->
+                        try
+                            RunSuiteAfter(),
+                            SuiteResolve(undefined)
+                        catch
+                            throw:{ts_throw, AE} ->
+                                mark_test_failure(),
+                                SuiteReject(AE);
+                            AC:AR:AS ->
+                                mark_test_failure(),
+                                SuiteReject(tsbeam_rt:catch_error(AC, AR, AS))
+                        end
+                    end),
+                    case PrevSuiteProms of
+                        undefined -> ok;
+                        ParentRef ->
+                            ?H:state_put(ParentRef, [SuiteProm | ?H:state_get(ParentRef, [])])
+                    end,
+                    SuiteProm
             end
     end.
 
-flush_pending_before_hooks() ->
+restore_suite_state({PB, PA, PBE, PAE}, PrevStack, PrevSuiteProms, LocalAfterRef, SuitePromsRef) ->
+    ?H:state_del(LocalAfterRef),
+    ?H:state_del(SuitePromsRef),
+    ?H:state_put({test_hooks, before}, PB),
+    ?H:state_put({test_hooks, 'after'}, PA),
+    ?H:state_put({test_hooks, before_each}, PBE),
+    ?H:state_put({test_hooks, after_each}, PAE),
+    ?H:state_put(test_name_stack, PrevStack),
+    ?H:state_put(test_suite_proms, PrevSuiteProms),
+    ok.
+
+chain_suite_promises([], DoneFun) ->
+    DoneFun();
+chain_suite_promises([P | Rest], DoneFun) ->
+    NextFn = ?H:fn(fun(_, _) ->
+        chain_suite_promises(Rest, DoneFun),
+        undefined
+    end, <<"suiteNext">>, 1),
+    ?H:call_method(P, <<"then">>, [NextFn, NextFn]),
+    ok.
+
+flush_pending_before_hooks(MockObj) ->
     case ?H:state_get({test_hooks, before}, []) of
         [] -> ok;
         Hooks ->
             ?H:state_put({test_hooks, before}, []),
-            lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, Hooks)
+            ScopeFull = current_scope_full_name(),
+            {HookCtx, _} = make_test_ctx(ScopeFull, ScopeFull, MockObj),
+            lists:foreach(fun(H) -> ?H:call(H, undefined, [HookCtx]) end, Hooks)
     end.
 
 mark_test_failure() ->
@@ -1611,27 +2089,35 @@ run_test_entry(Mode, Args, MockObj) ->
             io:put_chars(standard_io, <<"ok ", (integer_to_binary(TestNum))/binary, " - ", Name/binary, " # TODO\n">>),
             ?H:resolved_promise(undefined);
         _ ->
-            %% Run pending suite before() hooks once before first test
-            flush_pending_before_hooks(),
+            %% Run pending suite/root before() hooks once before first test
+            flush_pending_before_hooks(MockObj),
+            PrevStack = ?H:state_get(test_name_stack, []),
+            FullName = compute_full_name(Name),
+            {Ctx, LocalAfterRef} = make_test_ctx(Name, FullName, MockObj),
             %% Run beforeEach hooks
             BeforeEach = ?H:state_get({test_hooks, before_each}, []),
-            lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, BeforeEach),
-            {Ctx, LocalAfterRef} = make_test_ctx(Name, MockObj),
+            lists:foreach(fun(H) -> ?H:call(H, undefined, [Ctx]) end, BeforeEach),
             AfterEach = ?H:state_get({test_hooks, after_each}, []),
             RunCleanups = fun() ->
                 LocalAfter = ?H:state_get(LocalAfterRef, []),
                 ?H:state_del(LocalAfterRef),
-                lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, LocalAfter),
-                lists:foreach(fun(H) -> ?H:call(H, undefined, []) end, AfterEach)
+                lists:foreach(fun(H) -> ?H:call(H, undefined, [Ctx]) end, LocalAfter),
+                lists:foreach(fun(H) -> ?H:call(H, undefined, [Ctx]) end, AfterEach)
             end,
             {Prom, Resolve, Reject} = ?H:make_deferred(),
+            ?H:state_put(test_name_stack, PrevStack ++ [Name]),
             try
                 Ret = case ?H:is_callable(Fn) of
                     true -> ?H:call(Fn, undefined, [Ctx]);
                     false -> undefined
                 end,
+                ?H:state_put(test_name_stack, PrevStack),
                 case ?H:is_callable(?H:get(Ret, <<"then">>)) of
                     true ->
+                        case ?H:state_get(test_suite_proms, undefined) of
+                            undefined -> ok;
+                            SRef -> ?H:state_put(SRef, [Prom | ?H:state_get(SRef, [])])
+                        end,
                         OnOk = ?H:fn(fun(_, _) ->
                             RunCleanups(),
                             io:put_chars(standard_io, <<"ok ", (integer_to_binary(TestNum))/binary, " - ", Name/binary, "\n">>),
@@ -1640,6 +2126,7 @@ run_test_entry(Mode, Args, MockObj) ->
                         end, <<"testOk">>, 1),
                         OnErr = ?H:fn(fun(_, A) ->
                             Err = ?H:arg(A, 0),
+                            ?H:set(Ctx, <<"passed">>, false),
                             mark_test_failure(),
                             RunCleanups(),
                             io:put_chars(standard_error, <<"not ok ", (integer_to_binary(TestNum))/binary, " - ", Name/binary, "\n  # ", (?H:to_bin(Err))/binary, "\n">>),
@@ -1654,11 +2141,15 @@ run_test_entry(Mode, Args, MockObj) ->
                 end
             catch
                 throw:{ts_throw, Err} ->
+                    ?H:state_put(test_name_stack, PrevStack),
+                    ?H:set(Ctx, <<"passed">>, false),
                     mark_test_failure(),
                     RunCleanups(),
                     io:put_chars(standard_error, <<"not ok ", (integer_to_binary(TestNum))/binary, " - ", Name/binary, "\n  # ", (?H:to_bin(Err))/binary, "\n">>),
                     Reject(Err);
                 Class:Reason:Stack ->
+                    ?H:state_put(test_name_stack, PrevStack),
+                    ?H:set(Ctx, <<"passed">>, false),
                     mark_test_failure(),
                     Err = tsbeam_rt:catch_error(Class, Reason, Stack),
                     RunCleanups(),
@@ -1668,13 +2159,15 @@ run_test_entry(Mode, Args, MockObj) ->
             Prom
     end.
 
-make_test_ctx(Name, MockObj) ->
+make_test_ctx(Name, FullName, MockObj) ->
     LocalAfterRef = ?H:state_new([]),
     PlanRef = ?H:state_new(undefined),
     AssertObj = try tsbeam_node_assert:strict_exports() catch _:_ -> ?H:new_obj() end,
     Ctx = ?H:new_obj([
         {<<"name">>, Name},
-        {<<"fullName">>, Name},
+        {<<"fullName">>, FullName},
+        {<<"passed">>, true},
+        {<<"attempt">>, 0},
         {<<"mock">>, MockObj},
         {<<"assert">>, AssertObj},
         {<<"test">>, ?H:fn(fun(_, Args) -> run_test_entry(normal, Args, MockObj) end, <<"test">>, 3)},
