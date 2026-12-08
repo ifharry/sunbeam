@@ -2,8 +2,12 @@
 /target/
 **/*.rs.bk
 
-# Compiled BEAM bytecode artifacts
+# Compiled BEAM & native NIF artifacts
 *.beam
+*.so
+*.dylib
+*.dll
+*.o
 erl_crash.dump
 /build/
 /dist/
