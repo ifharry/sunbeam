@@ -435,11 +435,11 @@ TypeScript projects import first-class OTP behaviors directly from `"tsbeam"` (o
 | `"tsbeam"` | Barrel re-export of all BEAM/OTP APIs below | `tsbeam_std_registry` |
 | `"tsbeam/gen_server"` | `GenServer`, `default` | `tsbeam_std_gen_server` (`-behaviour(gen_server)`) |
 | `"tsbeam/supervisor"` | `Supervisor`, `DynamicSupervisor`, `default` | `tsbeam_std_supervisor` (`-behaviour(supervisor)`) |
-| `"tsbeam/agent"` | `Agent`, `default` | `tsbeam_std_agent` |
-| `"tsbeam/task"` | `Task`, `default` | `tsbeam_std_task` |
-| `"tsbeam/ets"` | `ETS`, `default` | `tsbeam_std_data` |
-| `"tsbeam/registry"` | `Registry`, `default` | `tsbeam_std_data` |
-| `"tsbeam/process"` | `Process`, `default` | `tsbeam_std_data` |
+| `"tsbeam/agent"` | `Agent`, `default` | `tsbeam_std_agent_task` |
+| `"tsbeam/task"` | `Task`, `default` | `tsbeam_std_agent_task` |
+| `"tsbeam/ets"` | `ETS`, `default` | `tsbeam_std_ets_reg` |
+| `"tsbeam/registry"` | `Registry`, `default` | `tsbeam_std_ets_reg` |
+| `"tsbeam/process"` | `Process`, `default` | `tsbeam_std_ets_reg` |
 | `"tsbeam/cluster"` | `Cluster`, `default` | `tsbeam_std_cluster` (`libcluster`-style strategies + `pg`) |
 | `"tsbeam/hot_reload"` | `HotReload`, `default` | `tsbeam_std_hot_reload` |
 
