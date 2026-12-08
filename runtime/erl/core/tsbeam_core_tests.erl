@@ -1,0 +1,572 @@
+%%%-------------------------------------------------------------------
+%%% @doc Comprehensive EUnit test suite for runtime/erl/core/*.erl.
+%%% Verifies ABI contract exports, JS semantics, built-ins, classes,
+%%% async/await, generators, event loop, and OTP/extern interop.
+%%%-------------------------------------------------------------------
+-module(tsbeam_core_tests).
+
+-include_lib("eunit/include/eunit.hrl").
+
+setup() ->
+    tsbeam_rt:reset(),
+    ok.
+
+%%====================================================================
+%% 1. Complete docs/ABI.md Section 7 Export Verification
+%%====================================================================
+
+abi_exports_test() ->
+    setup(),
+    {module, tsbeam_rt} = code:ensure_loaded(tsbeam_rt),
+    {module, tsbeam_js} = code:ensure_loaded(tsbeam_js),
+    {module, tsbeam_otp} = code:ensure_loaded(tsbeam_otp),
+    {module, tsbeam_builtins} = code:ensure_loaded(tsbeam_builtins),
+    {module, tsbeam_event_loop} = code:ensure_loaded(tsbeam_event_loop),
+    RtExpected = [
+        {init, 0}, {run_entry, 1},
+        {module_exports, 1}, {module_object, 1}, {finish_module, 1},
+        {import_mod, 1}, {import_node, 1}, {import_otp, 1}, {import_extern, 1},
+        {dynamic_import, 2}, {require, 2}, {reexport_all, 2}, {meta_url, 1},
+        {global_this, 0}, {get_global, 1}, {set_global, 2}, {typeof_global, 1},
+        {cell_new, 1}, {cell_get, 1}, {cell_set, 2},
+        {make_fn, 4}, {make_fn_mfa, 6},
+        {call, 3}, {call_method, 3}, {construct, 2}, {construct_super, 3},
+        {call_super_method, 4}, {get_super_prop, 3}, {set_super_prop, 4},
+        {make_arguments, 1}, {arg_at, 2}, {rest_args, 2}, {new_target, 0},
+        {throw_js, 1}, {catch_error, 3}, {rethrow, 3}, {make_error, 2},
+        {async_spawn, 1}, {await, 1}, {gen_create, 1}, {async_gen_create, 1},
+        {gen_yield, 1}, {gen_yield_star, 1}
+    ],
+    lists:foreach(
+        fun({F, A}) -> ?assert(erlang:function_exported(tsbeam_rt, F, A)) end,
+        RtExpected
+    ),
+
+    JsExpected = [
+        {new_object, 0}, {new_object, 1}, {new_array, 0}, {new_array, 1},
+        {new_regexp, 2}, {new_bigint, 1},
+        {define_getter, 3}, {define_setter, 3},
+        {array_push, 2}, {array_push_spread, 2}, {array_push_hole, 1},
+        {object_assign_spread, 2}, {object_rest, 2}, {array_rest, 2}, {spread_args, 1},
+        {get_prop, 2}, {set_prop, 3}, {del_prop, 2}, {has_prop, 2},
+        {get_private, 3}, {set_private, 4}, {init_private, 4},
+        {create_class, 3}, {define_method, 4}, {define_accessor, 5},
+        {add, 2}, {sub, 2}, {mul, 2}, {div_op, 2}, {rem_op, 2}, {pow, 2},
+        {bit_and, 2}, {bit_or, 2}, {bit_xor, 2}, {bit_not, 1},
+        {shl, 2}, {shr, 2}, {ushr, 2}, {neg, 1}, {pos, 1}, {log_not, 1},
+        {eq, 2}, {neq, 2}, {strict_eq, 2}, {strict_neq, 2},
+        {lt, 2}, {lte, 2}, {gt, 2}, {gte, 2},
+        {typeof, 1}, {instanceof, 2}, {to_bool, 1}, {to_number, 1}, {to_string, 1},
+        {is_nullish, 1}, {concat_template, 1}, {tagged_template, 5},
+        {for_in_keys, 1}, {get_iterator, 1}, {iter_next, 1}, {iter_close, 1},
+        {get_async_iterator, 1}, {async_iter_next, 1}, {iter_take_rest, 1}
+    ],
+    lists:foreach(
+        fun({F, A}) -> ?assert(erlang:function_exported(tsbeam_js, F, A)) end,
+        JsExpected
+    ),
+
+    OtpExpected = [
+        {import_otp, 1}, {import_extern, 1}, {to_erlang, 1}, {from_erlang, 1}
+    ],
+    lists:foreach(
+        fun({F, A}) -> ?assert(erlang:function_exported(tsbeam_otp, F, A)) end,
+        OtpExpected
+    ).
+
+%%====================================================================
+%% 2. Operators, Coercions, BigInt, Symbols, Cells
+%%====================================================================
+
+operators_and_coercions_test() ->
+    setup(),
+    %% Arithmetic
+    ?assertEqual(7, tsbeam_js:add(3, 4)),
+    ?assertEqual(<<"a42">>, tsbeam_js:add(<<"a">>, 42)),
+    ?assertEqual(<<"42b">>, tsbeam_js:add(42, <<"b">>)),
+    ?assertEqual(10, tsbeam_js:sub(<<"15">>, 5)),
+    ?assertEqual(12, tsbeam_js:mul(3, 4)),
+    ?assertEqual(2.5, tsbeam_js:div_op(5, 2)),
+    ?assertEqual({ts_num, inf}, tsbeam_js:div_op(1, 0)),
+    ?assertEqual({ts_num, neg_inf}, tsbeam_js:div_op(-1, 0)),
+    ?assertEqual({ts_num, nan}, tsbeam_js:div_op(0, 0)),
+    ?assertEqual(1, tsbeam_js:rem_op(7, 3)),
+    ?assertEqual(8, tsbeam_js:pow(2, 3)),
+
+    %% Bitwise
+    ?assertEqual(1, tsbeam_js:bit_and(5, 3)),
+    ?assertEqual(7, tsbeam_js:bit_or(5, 3)),
+    ?assertEqual(6, tsbeam_js:bit_xor(5, 3)),
+    ?assertEqual(-6, tsbeam_js:bit_not(5)),
+    ?assertEqual(20, tsbeam_js:shl(5, 2)),
+    ?assertEqual(-2, tsbeam_js:shr(-8, 2)),
+    ?assertEqual(1073741823, tsbeam_js:ushr(-1, 2)),
+
+    %% Equality & comparisons
+    ?assertEqual(true, tsbeam_js:eq(null, undefined)),
+    ?assertEqual(false, tsbeam_js:strict_eq(null, undefined)),
+    ?assertEqual(true, tsbeam_js:eq(<<"42">>, 42)),
+    ?assertEqual(false, tsbeam_js:strict_eq(<<"42">>, 42)),
+    ?assertEqual(false, tsbeam_js:strict_eq({ts_num, nan}, {ts_num, nan})),
+    ?assertEqual(true, tsbeam_js:lt(1, 2)),
+    ?assertEqual(true, tsbeam_js:lt(<<"abc">>, <<"abd">>)),
+    ?assertEqual(false, tsbeam_js:lt({ts_num, nan}, 5)),
+
+    %% BigInt
+    B1 = tsbeam_js:new_bigint(<<"9007199254740993">>),
+    B2 = tsbeam_js:new_bigint(<<"7">>),
+    ?assertEqual({ts_bigint, 9007199254741000}, tsbeam_js:add(B1, B2)),
+    ?assertEqual(<<"bigint">>, tsbeam_js:typeof(B1)),
+
+    %% Mutable cells
+    C = tsbeam_rt:cell_new(10),
+    ?assertEqual(10, tsbeam_rt:cell_get(C)),
+    ?assertEqual(25, tsbeam_rt:cell_set(C, 25)),
+    ?assertEqual(25, tsbeam_rt:cell_get(C)).
+
+%%====================================================================
+%% 3. Objects, Prototypes, Getters/Setters, Freeze/Seal, Private Fields
+%%====================================================================
+
+objects_and_descriptors_test() ->
+    setup(),
+    Obj = tsbeam_js:new_object([{<<"a">>, 1}, {<<"b">>, 2}]),
+    ?assertEqual(1, tsbeam_js:get_prop(Obj, <<"a">>)),
+    ?assertEqual(true, tsbeam_js:has_prop(<<"a">>, Obj)),
+    ?assertEqual(true, tsbeam_js:del_prop(Obj, <<"a">>)),
+    ?assertEqual(false, tsbeam_js:has_prop(<<"a">>, Obj)),
+
+    %% Getter & setter
+    Backing = tsbeam_rt:cell_new(100),
+    Getter = tsbeam_rt:make_fn(fun(_This, _Args) -> tsbeam_rt:cell_get(Backing) end, <<"get x">>, 0, method),
+    Setter = tsbeam_rt:make_fn(fun(_This, [V | _]) -> tsbeam_rt:cell_set(Backing, V * 2) end, <<"set x">>, 1, method),
+    tsbeam_js:define_getter(Obj, <<"x">>, Getter),
+    tsbeam_js:define_setter(Obj, <<"x">>, Setter),
+    ?assertEqual(100, tsbeam_js:get_prop(Obj, <<"x">>)),
+    tsbeam_js:set_prop(Obj, <<"x">>, 21),
+    ?assertEqual(42, tsbeam_js:get_prop(Obj, <<"x">>)),
+
+    %% Object.freeze
+    Frozen = tsbeam_js:new_object([{<<"k">>, <<"orig">>}]),
+    tsbeam_js:freeze(Frozen),
+    ?assertEqual(true, tsbeam_js:is_frozen(Frozen)),
+    tsbeam_js:set_prop(Frozen, <<"k">>, <<"changed">>),
+    tsbeam_js:set_prop(Frozen, <<"extra">>, 1),
+    ?assertEqual(<<"orig">>, tsbeam_js:get_prop(Frozen, <<"k">>)),
+    ?assertEqual(undefined, tsbeam_js:get_prop(Frozen, <<"extra">>)),
+
+    %% Private fields
+    Inst = tsbeam_js:new_object(),
+    tsbeam_js:init_private(Inst, <<"MyClass">>, <<"secret">>, 99),
+    ?assertEqual(99, tsbeam_js:get_private(Inst, <<"MyClass">>, <<"secret">>)),
+    tsbeam_js:set_private(Inst, <<"MyClass">>, <<"secret">>, 123),
+    ?assertEqual(123, tsbeam_js:get_private(Inst, <<"MyClass">>, <<"secret">>)),
+    ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_js:get_private(Obj, <<"MyClass">>, <<"secret">>)).
+
+%%====================================================================
+%% 4. Classes, Inheritance, Super, instanceof
+%%====================================================================
+
+classes_and_inheritance_test() ->
+    setup(),
+    AnimalCtor = tsbeam_rt:make_fn(fun(This, [Name | _]) ->
+        tsbeam_js:set_prop(This, <<"name">>, Name),
+        undefined
+    end, <<"Animal">>, 1, regular),
+    Animal = tsbeam_js:create_class(<<"Animal">>, AnimalCtor, undefined),
+    tsbeam_js:define_method(Animal, <<"speak">>, tsbeam_rt:make_fn(fun(This, _) ->
+        <<(tsbeam_js:to_string(tsbeam_js:get_prop(This, <<"name">>)))/binary, " makes a sound">>
+    end, <<"speak">>, 0, method), false),
+    tsbeam_js:define_method(Animal, <<"kind">>, tsbeam_rt:make_fn(fun(_, _) -> <<"animal">> end, <<"kind">>, 0, method), true),
+
+    DogCtor = tsbeam_rt:make_fn(fun(This, [Name, Breed | _]) ->
+        _ = tsbeam_rt:construct_super(Animal, This, [Name]),
+        tsbeam_js:set_prop(This, <<"breed">>, Breed),
+        undefined
+    end, <<"Dog">>, 2, regular),
+    Dog = tsbeam_js:create_class(<<"Dog">>, DogCtor, Animal),
+    tsbeam_js:define_method(Dog, <<"speak">>, tsbeam_rt:make_fn(fun(This, _) ->
+        Base = tsbeam_rt:call_super_method(Animal, This, <<"speak">>, []),
+        <<Base/binary, " (woof!)">>
+    end, <<"speak">>, 0, method), false),
+
+    Rex = tsbeam_rt:construct(Dog, [<<"Rex">>, <<"Lab">>]),
+    ?assertEqual(true, tsbeam_js:instanceof(Rex, Dog)),
+    ?assertEqual(true, tsbeam_js:instanceof(Rex, Animal)),
+    ?assertEqual(<<"Rex makes a sound (woof!)">>, tsbeam_rt:call_method(Rex, <<"speak">>, [])),
+    %% Static inheritance
+    ?assertEqual(<<"animal">>, tsbeam_rt:call_method(Dog, <<"kind">>, [])).
+
+%%====================================================================
+%% 5. Arrays & Strings ES2024 Methods
+%%====================================================================
+
+arrays_and_strings_test() ->
+    setup(),
+    Arr = tsbeam_js:new_array([3, 1, 4, 1, 5]),
+    ?assertEqual(5, tsbeam_js:get_prop(Arr, <<"length">>)),
+    ?assertEqual(5, tsbeam_rt:call_method(Arr, <<"at">>, [-1])),
+
+    %% map + filter + reduce
+    DoubleFn = tsbeam_rt:make_fn(fun(_, [X | _]) -> X * 2 end, <<>>, 1, arrow),
+    Doubled = tsbeam_rt:call_method(Arr, <<"map">>, [DoubleFn]),
+    ?assertEqual([6, 2, 8, 2, 10], tsbeam_js:array_to_list(Doubled)),
+
+    Gt4 = tsbeam_rt:make_fn(fun(_, [X | _]) -> X > 4 end, <<>>, 1, arrow),
+    Filtered = tsbeam_rt:call_method(Doubled, <<"filter">>, [Gt4]),
+    ?assertEqual([6, 8, 10], tsbeam_js:array_to_list(Filtered)),
+
+    SumFn = tsbeam_rt:make_fn(fun(_, [Acc, X | _]) -> Acc + X end, <<>>, 2, arrow),
+    ?assertEqual(24, tsbeam_rt:call_method(Filtered, <<"reduce">>, [SumFn, 0])),
+
+    %% toSorted (non-mutating)
+    NumCmp = tsbeam_rt:make_fn(fun(_, [A, B | _]) -> A - B end, <<>>, 2, arrow),
+    Sorted = tsbeam_rt:call_method(Arr, <<"toSorted">>, [NumCmp]),
+    ?assertEqual([1, 1, 3, 4, 5], tsbeam_js:array_to_list(Sorted)),
+    ?assertEqual([3, 1, 4, 1, 5], tsbeam_js:array_to_list(Arr)),
+
+    %% String methods
+    S = <<"  Hello, tsbeam!  ">>,
+    Trimmed = tsbeam_rt:call_method(S, <<"trim">>, []),
+    ?assertEqual(<<"Hello, tsbeam!">>, Trimmed),
+    ?assertEqual(<<"HELLO, TSBEAM!">>, tsbeam_rt:call_method(Trimmed, <<"toUpperCase">>, [])),
+    ?assertEqual(true, tsbeam_rt:call_method(Trimmed, <<"startsWith">>, [<<"Hello">>])),
+    ?assertEqual(true, tsbeam_rt:call_method(Trimmed, <<"endsWith">>, [<<"tsbeam!">>])),
+    ?assertEqual(<<"00042">>, tsbeam_rt:call_method(<<"42">>, <<"padStart">>, [5, <<"0">>])),
+    Parts = tsbeam_rt:call_method(<<"a,b,c">>, <<"split">>, [<<",">>]),
+    ?assertEqual([<<"a">>, <<"b">>, <<"c">>], tsbeam_js:array_to_list(Parts)).
+
+%%====================================================================
+%% 6. JSON, RegExp, Date, Map, Set, TypedArrays, DataView, Proxy, Reflect
+%%====================================================================
+
+builtins_suite_test() ->
+    setup(),
+    %% JSON
+    JsonObj = tsbeam_rt:get_global(<<"JSON">>),
+    Parsed = tsbeam_rt:call_method(JsonObj, <<"parse">>, [<<"{\"x\":1,\"arr\":[2,3]}">>]),
+    ?assertEqual(1, tsbeam_js:get_prop(Parsed, <<"x">>)),
+    Str = tsbeam_rt:call_method(JsonObj, <<"stringify">>, [Parsed]),
+    Reparsed = tsbeam_rt:call_method(JsonObj, <<"parse">>, [Str]),
+    ?assertEqual(3, tsbeam_js:get_prop(tsbeam_js:get_prop(Reparsed, <<"arr">>), 1)),
+
+    %% RegExp + String.replace with groups & callback
+    Re = tsbeam_js:new_regexp(<<"(\\w+)=(\\d+)">>, <<"g">>),
+    ?assertEqual(true, tsbeam_rt:call_method(Re, <<"test">>, [<<"a=1 b=2">>])),
+    Replaced = tsbeam_rt:call_method(<<"a=1 b=2">>, <<"replace">>, [Re, <<"$1:$2">>]),
+    ?assertEqual(<<"a:1 b:2">>, Replaced),
+
+    %% Date
+    DateCtor = tsbeam_rt:get_global(<<"Date">>),
+    D = tsbeam_rt:construct(DateCtor, [<<"2026-06-15T12:30:45.123Z">>]),
+    ?assertEqual(<<"2026-06-15T12:30:45.123Z">>, tsbeam_rt:call_method(D, <<"toISOString">>, [])),
+    ?assertEqual(2026, tsbeam_rt:call_method(D, <<"getUTCFullYear">>, [])),
+
+    %% Map & Set
+    MapCtor = tsbeam_rt:get_global(<<"Map">>),
+    M = tsbeam_rt:construct(MapCtor, []),
+    tsbeam_rt:call_method(M, <<"set">>, [<<"k1">>, 10]),
+    tsbeam_rt:call_method(M, <<"set">>, [{ts_num, nan}, <<"nan_val">>]),
+    ?assertEqual(2, tsbeam_js:get_prop(M, <<"size">>)),
+    ?assertEqual(<<"nan_val">>, tsbeam_rt:call_method(M, <<"get">>, [{ts_num, nan}])),
+
+    SetCtor = tsbeam_rt:get_global(<<"Set">>),
+    S = tsbeam_rt:construct(SetCtor, [tsbeam_js:new_array([1, 2, 2, 3])]),
+    ?assertEqual(3, tsbeam_js:get_prop(S, <<"size">>)),
+    ?assertEqual(true, tsbeam_rt:call_method(S, <<"has">>, [2])),
+
+    %% ArrayBuffer + DataView + Uint8Array shared view
+    ABCtor = tsbeam_rt:get_global(<<"ArrayBuffer">>),
+    DVCtor = tsbeam_rt:get_global(<<"DataView">>),
+    U8Ctor = tsbeam_rt:get_global(<<"Uint8Array">>),
+    AB = tsbeam_rt:construct(ABCtor, [4]),
+    DV = tsbeam_rt:construct(DVCtor, [AB]),
+    U8 = tsbeam_rt:construct(U8Ctor, [AB]),
+    tsbeam_rt:call_method(DV, <<"setUint16">>, [0, 16#1234, false]),
+    ?assertEqual(16#12, tsbeam_js:get_prop(U8, 0)),
+    ?assertEqual(16#34, tsbeam_js:get_prop(U8, 1)),
+
+    %% Proxy + Reflect
+    ProxyCtor = tsbeam_rt:get_global(<<"Proxy">>),
+    Target = tsbeam_js:new_object([{<<"a">>, 10}]),
+    Handler = tsbeam_js:new_object([{<<"get">>, tsbeam_rt:make_fn(fun(_, [T, K | _]) ->
+        case tsbeam_js:has_prop(K, T) of
+            true -> tsbeam_js:get_prop(T, K);
+            false -> 404
+        end
+    end, <<"get">>, 2, method)}]),
+    P = tsbeam_rt:construct(ProxyCtor, [Target, Handler]),
+    ?assertEqual(10, tsbeam_js:get_prop(P, <<"a">>)),
+    ?assertEqual(404, tsbeam_js:get_prop(P, <<"missing">>)).
+
+%%====================================================================
+%% 7. Async/Await, Promises, Event Loop Timers
+%%====================================================================
+
+async_await_and_timers_test() ->
+    setup(),
+    OrderCell = tsbeam_rt:cell_new([]),
+    Push = fun(Tag) ->
+        tsbeam_rt:cell_set(OrderCell, tsbeam_rt:cell_get(OrderCell) ++ [Tag])
+    end,
+
+    %% Verify JS sync-prefix ordering: code before first await runs synchronously!
+    AsyncFn = tsbeam_rt:make_fn(fun(_, _) ->
+        Push(before_await),
+        P = tsbeam_builtins:promise_new(),
+        tsbeam_event_loop:set_timeout(fun() ->
+            Push(timer_fired),
+            tsbeam_builtins:promise_resolve(P, 21)
+        end, 15),
+        V = tsbeam_rt:await(P),
+        Push(after_await),
+        V * 2
+    end, <<"work">>, 0, async),
+
+    Promise = tsbeam_rt:call(AsyncFn, undefined, []),
+    %% Sync prefix MUST already have executed before call() returned!
+    ?assertEqual([before_await], tsbeam_rt:cell_get(OrderCell)),
+
+    ResCell = tsbeam_rt:cell_new(undefined),
+    tsbeam_builtins:promise_then(
+        Promise,
+        tsbeam_rt:make_fn(fun(_, [V | _]) -> tsbeam_rt:cell_set(ResCell, V), undefined end, <<>>, 1, arrow),
+        undefined
+    ),
+    tsbeam_event_loop:drain(),
+    ?assertEqual(42, tsbeam_rt:cell_get(ResCell)),
+    ?assertEqual([before_await, timer_fired, after_await], tsbeam_rt:cell_get(OrderCell)),
+
+    %% Promise.all
+    PromiseCtor = tsbeam_rt:get_global(<<"Promise">>),
+    P1 = tsbeam_rt:call_method(PromiseCtor, <<"resolve">>, [10]),
+    P2 = tsbeam_rt:call_method(PromiseCtor, <<"resolve">>, [20]),
+    PAll = tsbeam_rt:call_method(PromiseCtor, <<"all">>, [tsbeam_js:new_array([P1, P2, 30])]),
+    AllCell = tsbeam_rt:cell_new(undefined),
+    tsbeam_builtins:promise_then(
+        PAll,
+        tsbeam_rt:make_fn(fun(_, [V | _]) -> tsbeam_rt:cell_set(AllCell, tsbeam_js:array_to_list(V)), undefined end, <<>>, 1, arrow),
+        undefined
+    ),
+    tsbeam_event_loop:drain(),
+    ?assertEqual([10, 20, 30], tsbeam_rt:cell_get(AllCell)).
+
+%%====================================================================
+%% 8. Generators, yield*, .return() with try/finally
+%%====================================================================
+
+generators_test() ->
+    setup(),
+    FinallyRan = tsbeam_rt:cell_new(false),
+
+    SubGenFn = tsbeam_rt:make_fn(fun(_, _) ->
+        _ = tsbeam_rt:gen_yield(2),
+        _ = tsbeam_rt:gen_yield(3),
+        <<"sub_ret">>
+    end, <<"sub">>, 0, generator),
+
+    MainGenFn = tsbeam_rt:make_fn(fun(_, _) ->
+        try
+            A = tsbeam_rt:gen_yield(1),
+            SubRet = tsbeam_rt:gen_yield_star(tsbeam_rt:call(SubGenFn, undefined, [])),
+            _ = tsbeam_rt:gen_yield(tsbeam_js:add(SubRet, A)),
+            <<"done_val">>
+        after
+            tsbeam_rt:cell_set(FinallyRan, true)
+        end
+    end, <<"main">>, 0, generator),
+
+    Gen = tsbeam_rt:call(MainGenFn, undefined, []),
+    R1 = tsbeam_rt:call_method(Gen, <<"next">>, []),
+    ?assertEqual(1, tsbeam_js:get_prop(R1, <<"value">>)),
+    ?assertEqual(false, tsbeam_js:get_prop(R1, <<"done">>)),
+
+    R2 = tsbeam_rt:call_method(Gen, <<"next">>, [<<"!">>]),
+    ?assertEqual(2, tsbeam_js:get_prop(R2, <<"value">>)),
+
+    R3 = tsbeam_rt:call_method(Gen, <<"next">>, []),
+    ?assertEqual(3, tsbeam_js:get_prop(R3, <<"value">>)),
+
+    R4 = tsbeam_rt:call_method(Gen, <<"next">>, []),
+    ?assertEqual(<<"sub_ret!">>, tsbeam_js:get_prop(R4, <<"value">>)),
+
+    R5 = tsbeam_rt:call_method(Gen, <<"next">>, []),
+    ?assertEqual(<<"done_val">>, tsbeam_js:get_prop(R5, <<"value">>)),
+    ?assertEqual(true, tsbeam_js:get_prop(R5, <<"done">>)),
+    ?assertEqual(true, tsbeam_rt:cell_get(FinallyRan)),
+
+    %% Test early .return() triggers finally block cleanly
+    EarlyFinally = tsbeam_rt:cell_new(false),
+    EarlyGenFn = tsbeam_rt:make_fn(fun(_, _) ->
+        try
+            _ = tsbeam_rt:gen_yield(10),
+            _ = tsbeam_rt:gen_yield(20)
+        after
+            tsbeam_rt:cell_set(EarlyFinally, true)
+        end
+    end, <<"early">>, 0, generator),
+    G2 = tsbeam_rt:call(EarlyGenFn, undefined, []),
+    _ = tsbeam_rt:call_method(G2, <<"next">>, []),
+    RetObj = tsbeam_rt:call_method(G2, <<"return">>, [999]),
+    ?assertEqual(999, tsbeam_js:get_prop(RetObj, <<"value">>)),
+    ?assertEqual(true, tsbeam_js:get_prop(RetObj, <<"done">>)),
+    ?assertEqual(true, tsbeam_rt:cell_get(EarlyFinally)).
+
+%%====================================================================
+%% 9. OTP Dynamic Bindings & JS Callbacks in OTP
+%%====================================================================
+
+otp_bindings_test() ->
+    setup(),
+    Lists = tsbeam_rt:import_otp(lists),
+    Interop = tsbeam_rt:import_otp(interop),
+    Ets = tsbeam_rt:import_otp(ets),
+    Maps = tsbeam_rt:import_otp(maps),
+
+    %% lists:reverse
+    Rev = tsbeam_rt:call_method(Lists, <<"reverse">>, [tsbeam_js:new_array([1, 2, 3])]),
+    ?assertEqual([3, 2, 1], tsbeam_js:array_to_list(Rev)),
+
+    %% Pass a JS closure directly into OTP lists:map/2 & lists:foldl/3!
+    SquareFn = tsbeam_rt:make_fn(fun(_, [X | _]) -> X * X end, <<"sq">>, 1, arrow),
+    Squared = tsbeam_rt:call_method(Lists, <<"map">>, [SquareFn, tsbeam_js:new_array([2, 3, 4])]),
+    ?assertEqual([4, 9, 16], tsbeam_js:array_to_list(Squared)),
+
+    FoldFn = tsbeam_rt:make_fn(fun(_, [X, Acc | _]) -> X + Acc end, <<"add">>, 2, arrow),
+    Sum = tsbeam_rt:call_method(Lists, <<"foldl">>, [FoldFn, 0, Squared]),
+    ?assertEqual(29, Sum),
+
+    %% OTP ETS from JS!
+    Tbl = tsbeam_rt:call_method(Ets, <<"new">>, [
+        tsbeam_rt:call_method(Interop, <<"atom">>, [<<"my_tbl">>]),
+        tsbeam_js:new_array([tsbeam_rt:call_method(Interop, <<"atom">>, [<<"set">>])])
+    ]),
+    Row = tsbeam_rt:call_method(Interop, <<"tuple">>, [
+        tsbeam_rt:call_method(Interop, <<"atom">>, [<<"answer">>]),
+        42
+    ]),
+    ?assertEqual(true, tsbeam_rt:call_method(Ets, <<"insert">>, [Tbl, Row])),
+    Found = tsbeam_rt:call_method(Ets, <<"lookup">>, [Tbl, tsbeam_rt:call_method(Interop, <<"atom">>, [<<"answer">>])]),
+    FirstRow = tsbeam_js:get_prop(Found, 0),
+    ?assertEqual(2, tsbeam_js:get_prop(FirstRow, <<"length">>)),
+    %% Tuple destructuring / indexing + ergonomic atom === string!
+    ?assertEqual(true, tsbeam_js:strict_eq(tsbeam_js:get_prop(FirstRow, 0), <<"answer">>)),
+    ?assertEqual(42, tsbeam_js:get_prop(FirstRow, 1)),
+
+    %% OTP maps:merge
+    M1 = tsbeam_js:new_object([{<<"a">>, 1}]),
+    M2 = tsbeam_js:new_object([{<<"b">>, 2}]),
+    Merged = tsbeam_rt:call_method(Maps, <<"merge">>, [M1, M2]),
+    ?assertEqual(1, tsbeam_js:get_prop(Merged, <<"a">>)),
+    ?assertEqual(2, tsbeam_js:get_prop(Merged, <<"b">>)),
+
+    %% BEAM spawn + send + receive via otp:interop!
+    Me = tsbeam_rt:call_method(Interop, <<"self">>, []),
+    ?assertEqual(true, tsbeam_rt:call_method(Interop, <<"isPid">>, [Me])),
+    WorkerFn = tsbeam_rt:make_fn(fun(_, _) ->
+        Msg = tsbeam_rt:call_method(Interop, <<"tuple">>, [
+            tsbeam_rt:call_method(Interop, <<"atom">>, [<<"pong">>]),
+            123
+        ]),
+        tsbeam_rt:call_method(Interop, <<"send">>, [Me, Msg])
+    end, <<>>, 0, arrow),
+    _Pid = tsbeam_rt:call_method(Interop, <<"spawn">>, [WorkerFn]),
+    Got = tsbeam_rt:call_method(Interop, <<"receive">>, [2000]),
+    ?assertEqual(true, tsbeam_rt:call_method(Interop, <<"isTuple">>, [Got])),
+    ?assertEqual(true, tsbeam_js:strict_eq(tsbeam_js:get_prop(Got, 0), <<"pong">>)),
+    ?assertEqual(123, tsbeam_js:get_prop(Got, 1)),
+
+    %% listModules discovers hundreds of OTP 29 modules
+    Mods = tsbeam_rt:call_method(Interop, <<"listModules">>, []),
+    ?assert(tsbeam_js:array_len(Mods) > 200),
+
+    %% OTP crypto + binary:encode_hex (non-UTF8 binary roundtrip!)
+    Crypto = tsbeam_rt:import_otp(crypto),
+    BinMod = tsbeam_rt:import_otp(binary),
+    ShaAtom = tsbeam_rt:call_method(Interop, <<"atom">>, [<<"sha256">>]),
+    Digest = tsbeam_rt:call_method(Crypto, <<"hash">>, [ShaAtom, <<"hello">>]),
+    Hex = tsbeam_rt:call_method(BinMod, <<"encode_hex">>, [Digest]),
+    ?assertEqual(<<"2CF24DBA5FB0A30E26E83B2AC5B9E29E1B161E5C1FA7425E73043362938B9824">>, Hex).
+
+%%====================================================================
+%% 10. Iteration, Spread, Templates, Errors, Async Rejection, Globals
+%%====================================================================
+
+iteration_and_misc_test() ->
+    setup(),
+    %% for-in keys
+    Parent = tsbeam_js:new_object([{<<"p">>, 1}]),
+    Child = tsbeam_js:new_object_with_proto(Parent),
+    tsbeam_js:set_prop(Child, <<"c">>, 2),
+    ?assertEqual([<<"c">>, <<"p">>], tsbeam_js:for_in_keys(Child)),
+
+    %% Spread & rest
+    A = tsbeam_js:new_array([1, 2]),
+    tsbeam_js:array_push_spread(A, tsbeam_js:new_array([3, 4])),
+    ?assertEqual([1, 2, 3, 4], tsbeam_js:array_to_list(A)),
+    RestArr = tsbeam_js:array_rest(A, 2),
+    ?assertEqual([3, 4], tsbeam_js:array_to_list(RestArr)),
+    ?assertEqual([10, 1, 2, 3, 4, 20], tsbeam_js:spread_args([{val, 10}, {spread, A}, {val, 20}])),
+
+    FullObj = tsbeam_js:new_object([{<<"a">>, 1}, {<<"b">>, 2}, {<<"c">>, 3}]),
+    RestObj = tsbeam_js:object_rest(FullObj, [<<"b">>]),
+    ?assertEqual(1, tsbeam_js:get_prop(RestObj, <<"a">>)),
+    ?assertEqual(undefined, tsbeam_js:get_prop(RestObj, <<"b">>)),
+    ?assertEqual(3, tsbeam_js:get_prop(RestObj, <<"c">>)),
+
+    %% Tagged template
+    TagFn = tsbeam_rt:make_fn(fun(_, [Strings, V1 | _]) ->
+        S0 = tsbeam_js:get_prop(Strings, 0),
+        S1 = tsbeam_js:get_prop(Strings, 1),
+        tsbeam_js:concat_template([S0, <<"[">>, V1, <<"]">>, S1])
+    end, <<"tag">>, 2, regular),
+    ?assertEqual(<<"hi [42]!">>, tsbeam_js:tagged_template(TagFn, undefined, [<<"hi ">>, <<"!">>], [<<"hi ">>, <<"!">>], [42])),
+
+    %% Error hierarchy & instanceof
+    ErrCtor = tsbeam_rt:get_global(<<"Error">>),
+    TypeErrCtor = tsbeam_rt:get_global(<<"TypeError">>),
+    TE = tsbeam_rt:construct(TypeErrCtor, [<<"bad type">>]),
+    ?assertEqual(true, tsbeam_js:instanceof(TE, TypeErrCtor)),
+    ?assertEqual(true, tsbeam_js:instanceof(TE, ErrCtor)),
+    ?assertEqual(<<"TypeError: bad type">>, tsbeam_rt:call_method(TE, <<"toString">>, [])),
+
+    %% Rejected await caught by native try/catch
+    CaughtCell = tsbeam_rt:cell_new(undefined),
+    RejAsync = tsbeam_rt:make_fn(fun(_, _) ->
+        P = tsbeam_builtins:promise_new(),
+        tsbeam_builtins:promise_reject(P, <<"boom">>),
+        try
+            tsbeam_rt:await(P)
+        catch
+            C:R:S ->
+                Err = tsbeam_rt:catch_error(C, R, S),
+                tsbeam_rt:cell_set(CaughtCell, Err),
+                <<"recovered">>
+        end
+    end, <<"rejTest">>, 0, async),
+    PRes = tsbeam_rt:call(RejAsync, undefined, []),
+    OutCell = tsbeam_rt:cell_new(undefined),
+    tsbeam_builtins:promise_then(
+        PRes,
+        tsbeam_rt:make_fn(fun(_, [V | _]) -> tsbeam_rt:cell_set(OutCell, V), undefined end, <<>>, 1, arrow),
+        undefined
+    ),
+    tsbeam_event_loop:drain(),
+    ?assertEqual(<<"boom">>, tsbeam_rt:cell_get(CaughtCell)),
+    ?assertEqual(<<"recovered">>, tsbeam_rt:cell_get(OutCell)),
+
+    %% Global utils: encodeURIComponent, btoa/atob, parseInt, structuredClone, Symbol.for
+    G = tsbeam_rt:global_this(),
+    Enc = tsbeam_rt:call_method(G, <<"encodeURIComponent">>, [<<"hello world&a=1">>]),
+    ?assertEqual(<<"hello%20world%26a%3D1">>, Enc),
+    ?assertEqual(<<"hello world&a=1">>, tsbeam_rt:call_method(G, <<"decodeURIComponent">>, [Enc])),
+    B64 = tsbeam_rt:call_method(G, <<"btoa">>, [<<"tsbeam">>]),
+    ?assertEqual(<<"tsbeam">>, tsbeam_rt:call_method(G, <<"atob">>, [B64])),
+    ?assertEqual(255, tsbeam_rt:call_method(G, <<"parseInt">>, [<<"0xff">>])),
+    ?assertEqual(<<"undefined">>, tsbeam_rt:typeof_global(<<"__definitely_not_defined__">>)),
+
+    SymCtor = tsbeam_rt:get_global(<<"Symbol">>),
+    S1 = tsbeam_rt:call_method(SymCtor, <<"for">>, [<<"shared">>]),
+    S2 = tsbeam_rt:call_method(SymCtor, <<"for">>, [<<"shared">>]),
+    ?assertEqual(true, tsbeam_js:strict_eq(S1, S2)),
+    ?assertEqual(<<"shared">>, tsbeam_rt:call_method(SymCtor, <<"keyFor">>, [S1])).
