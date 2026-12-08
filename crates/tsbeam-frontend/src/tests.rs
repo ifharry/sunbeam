@@ -856,11 +856,11 @@ fn test_recursive_hoisted_function_single_cell() {
     assert_eq!(validate_module(&module), Ok(()));
 
     let init = &module.functions[module.init_fn.0 as usize];
-    // render, Fragment, mutualA, mutualB are all captured cells at module root:
-    // codegen prologue allocates each cell ONCE, so init.body must NOT emit ANY VarDecl
-    // for them (which would allocate a second cell and orphan the captured cell!).
-    // Instead, they must be initialized via Assign(CellLocal(id), ...)!
-    for name in ["Fragment", "render", "mutualA", "mutualB"] {
+    // Fragment, render (self-recursive), and mutualB (forward-captured by mutualA) MUST be
+    // single prologue-allocated cells initialized via Assign(CellLocal), with NO VarDecl at root.
+    // mutualA is already initialized before mutualB captures it and never reassigned, so it is
+    // unboxed (`is_cell = false`)!
+    for name in ["Fragment", "render", "mutualB"] {
         let loc = init
             .locals
             .iter()
@@ -891,6 +891,15 @@ fn test_recursive_hoisted_function_single_cell() {
             "{name} must initialize its prologue cell via Assign(CellLocal)"
         );
     }
+    let mutual_a = init
+        .locals
+        .iter()
+        .find(|l| l.name == "mutualA")
+        .expect("mutualA local");
+    assert!(
+        !mutual_a.is_cell,
+        "mutualA is initialized before mutualB captures it and never mutated, so it stays unboxed"
+    );
 }
 
 #[test]
@@ -909,8 +918,8 @@ fn test_forward_class_and_mutual_recursion_cell_capture() {
     assert_eq!(validate_module(&module), Ok(()));
 
     let init = &module.functions[module.init_fn.0 as usize];
-    // Widget, isEven, isOdd must all be prologue-allocated cells initialized via Assign(CellLocal)!
-    for name in ["Widget", "isEven", "isOdd"] {
+    // Widget and isOdd are captured BEFORE their initializers run -> must be prologue-allocated cells!
+    for name in ["Widget", "isOdd"] {
         let loc = init
             .locals
             .iter()
@@ -936,6 +945,114 @@ fn test_forward_class_and_mutual_recursion_cell_capture() {
             })
         }));
     }
+    // isEven is initialized BEFORE isOdd captures it and never mutated -> unboxed (is_cell = false)!
+    let is_even = init
+        .locals
+        .iter()
+        .find(|l| l.name == "isEven")
+        .expect("isEven local");
+    assert!(!is_even.is_cell);
+}
+
+#[test]
+fn test_unboxed_immutable_captures_and_sibling_mutation_reconciliation() {
+    let src = r#"
+        export function unboxedBench(workerId: number, port: any) {
+            const ROUND_TRIPS = 20000;
+            let neverMutated = workerId + 1;
+            const reader = () => ROUND_TRIPS + neverMutated + port.id;
+            return reader;
+        }
+
+        export function siblingMutated() {
+            let count = 0;
+            const get = () => () => count;
+            const inc = () => ++count;
+            return [get, inc];
+        }
+
+        export function mutatedAfterCapture() {
+            let x = 1;
+            const read = () => x;
+            x = 2;
+            return read;
+        }
+
+        export function varInsideLoop() {
+            const fns: Array<() => number> = [];
+            for (let i = 0; i < 3; i++) {
+                var y = i;
+                fns.push(() => y);
+            }
+            return fns;
+        }
+    "#;
+    let module = compile_source(src, "unboxed_captures.ts").expect("compile unboxed");
+    assert_eq!(validate_module(&module), Ok(()));
+
+    // 1. All immutable captures in `unboxedBench` MUST have is_cell == false!
+    let bench = find_fn(&module, "unboxedBench");
+    for name in ["workerId", "port", "ROUND_TRIPS", "neverMutated"] {
+        let loc = bench
+            .locals
+            .iter()
+            .find(|l| l.name == name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        assert!(!loc.is_cell, "immutable {name} must NOT be boxed in a cell");
+    }
+    let reader_arrow = module
+        .functions
+        .iter()
+        .find(|f| f.kind == FunctionKind::Arrow && f.captures.len() == 3)
+        .expect("reader arrow capturing ROUND_TRIPS, neverMutated, port");
+    assert!(
+        reader_arrow.captures.iter().all(|c| !c.is_cell),
+        "all captures of reader arrow must be unboxed"
+    );
+    assert!(
+        !contains_expr(&reader_arrow.body, &|k| matches!(k, IrExprKind::CellCapture(_))),
+        "reader arrow must use Capture, never CellCapture"
+    );
+
+    // 2. Sibling 2-level read closure `get = () => () => count` reconciled to CellCapture!
+    let sib = find_fn(&module, "siblingMutated");
+    assert!(sib.locals.iter().any(|l| l.name == "count" && l.is_cell));
+    let inner_get = module
+        .functions
+        .iter()
+        .find(|f| {
+            f.kind == FunctionKind::Arrow
+                && f.captures.len() == 1
+                && f.captures[0].name == "count"
+                && matches!(f.captures[0].source, CaptureSource::ParentCapture(_))
+        })
+        .expect("inner get arrow");
+    assert!(inner_get.captures[0].is_cell);
+    assert!(contains_expr(&inner_get.body, &|k| matches!(
+        k,
+        IrExprKind::CellCapture(_)
+    )));
+
+    // 3. `let x = 1; const read = () => x; x = 2;` reconciled to CellCapture!
+    let mut_after = find_fn(&module, "mutatedAfterCapture");
+    assert!(mut_after.locals.iter().any(|l| l.name == "x" && l.is_cell));
+    let read_fn = module
+        .functions
+        .iter()
+        .find(|f| f.kind == FunctionKind::Arrow && f.captures.len() == 1 && f.captures[0].name == "x")
+        .expect("read arrow");
+    assert!(read_fn.captures[0].is_cell);
+    assert!(contains_expr(&read_fn.body, &|k| matches!(
+        k,
+        IrExprKind::CellCapture(_)
+    )));
+
+    // 4. Function-scoped `var y = i` inside a loop MUST remain a mutable cell!
+    let var_loop = find_fn(&module, "varInsideLoop");
+    assert!(
+        var_loop.locals.iter().any(|l| l.name == "y" && l.is_cell),
+        "var y assigned inside a loop must be a cell"
+    );
 }
 
 #[test]
@@ -982,14 +1099,21 @@ fn test_for_of_destructuring_capture_and_private_in() {
             for (const [k, v] of entries) {
                 fns.push(() => `${k}=${v}`);
             }
+            for (let [a, b] of entries) {
+                fns.push(() => `${a}=${++b}`);
+            }
             return fns;
         }
     "#;
     let module = compile_source(src, "forof_priv.ts").expect("compile");
     assert_eq!(validate_module(&module), Ok(()));
     let cap = find_fn(&module, "captureEntries");
-    assert!(cap.locals.iter().any(|l| l.name == "k" && l.is_cell));
-    assert!(cap.locals.iter().any(|l| l.name == "v" && l.is_cell));
+    // Immutable `const [k, v]` and never-mutated `a` stay unboxed (per-iteration copy in EnvTuple),
+    // while mutated `b` (`++b`) is promoted to a per-iteration mutable cell!
+    assert!(cap.locals.iter().any(|l| l.name == "k" && !l.is_cell));
+    assert!(cap.locals.iter().any(|l| l.name == "v" && !l.is_cell));
+    assert!(cap.locals.iter().any(|l| l.name == "a" && !l.is_cell));
+    assert!(cap.locals.iter().any(|l| l.name == "b" && l.is_cell));
 }
 
 #[test]

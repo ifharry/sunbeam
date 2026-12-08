@@ -79,6 +79,15 @@ pub struct FuncBuilder {
     /// Locals whose initial `VarDecl(undefined)` was already emitted at scope entry (Pass 2.5)
     /// so closures created before their initializer share the exact same heap cell.
     pub predeclared_locals: HashSet<LocalId>,
+    /// Locals that have completed their one-time initialization (used to keep immutable
+    /// captured locals unboxed as `is_cell = false` when initialized before capture).
+    pub initialized_locals: HashSet<LocalId>,
+    /// Locals captured by at least one nested closure.
+    pub captured_locals: HashSet<LocalId>,
+    /// Locals reassigned/mutated after initialization (or `var` assigned inside a loop).
+    pub mutated_locals: HashSet<LocalId>,
+    /// Current loop nesting depth within this function (for function-scoped `var` inside loops).
+    pub loop_depth: u32,
     /// Counter for compiler-generated temporary locals.
     pub temp_counter: u32,
     pub uses_arguments: bool,
@@ -113,6 +122,10 @@ impl FuncBuilder {
             scopes: vec![HashMap::new()],
             exported_locals: HashMap::new(),
             predeclared_locals: HashSet::new(),
+            initialized_locals: HashSet::new(),
+            captured_locals: HashSet::new(),
+            mutated_locals: HashSet::new(),
+            loop_depth: 0,
             temp_counter: 0,
             uses_arguments: false,
             uses_this: false,
@@ -193,6 +206,40 @@ impl FuncBuilder {
         None
     }
 
+    /// Record the one-time initialization of `lid`. If `lid` was already captured before
+    /// being initialized (e.g., recursive/mutually recursive hoisted functions, forward
+    /// `const`/class references) or was already initialized once, mark it mutated/cell.
+    pub fn mark_initialized(&mut self, lid: LocalId) {
+        if self.captured_locals.contains(&lid) || self.initialized_locals.contains(&lid) {
+            self.mutated_locals.insert(lid);
+            if self.captured_locals.contains(&lid) {
+                self.locals[lid.0 as usize].is_cell = true;
+            }
+        } else {
+            self.initialized_locals.insert(lid);
+        }
+    }
+
+    /// Record a mutation/reassignment of `lid` (`Assign`, `CompoundAssign`, `LogicalAssign`,
+    /// `Update`, destructuring assign, or `var` inside a loop). Promotes to a mutable cell
+    /// immediately if `lid` is already captured.
+    pub fn mark_mutated(&mut self, lid: LocalId) {
+        self.mutated_locals.insert(lid);
+        if self.captured_locals.contains(&lid) {
+            self.locals[lid.0 as usize].is_cell = true;
+        }
+    }
+
+    /// Record that `lid` is captured by an inner closure. Returns `true` iff `lid` requires
+    /// a mutable ETS heap cell (i.e. it is mutated or has not yet been initialized).
+    pub fn mark_captured(&mut self, lid: LocalId) -> bool {
+        self.captured_locals.insert(lid);
+        if !self.initialized_locals.contains(&lid) || self.mutated_locals.contains(&lid) {
+            self.locals[lid.0 as usize].is_cell = true;
+        }
+        self.locals[lid.0 as usize].is_cell
+    }
+
     /// Ensure a `CaptureSource` is present in `self.captures`, returning its `CaptureId`.
     pub fn ensure_capture(&mut self, name: &str, source: CaptureSource, is_cell: bool) -> CaptureId {
         if let Some(&cid) = self.capture_map.get(&source) {
@@ -262,8 +309,73 @@ impl FuncBuilder {
     }
 }
 
-/// Resolve a name across the active function stack, automatically creating
-/// cell captures through any intervening closures.
+/// Module-wide fixpoint reconciliation: if a parent local or capture was promoted to `is_cell`
+/// AFTER a sibling closure had already finished lowering (e.g. `const get = () => x; const inc = () => ++x;`),
+/// propagate `is_cell = true` down to all descendant closures and promote their `Capture -> CellCapture`.
+pub fn reconcile_module_cell_captures(
+    functions: &mut [IrFunction],
+    parents: &[Option<tsbeam_ir::FuncId>],
+) {
+    let mut dirty = vec![false; functions.len()];
+    loop {
+        let mut changed = false;
+        for fidx in 0..functions.len() {
+            let Some(pid) = parents[fidx] else { continue };
+            let pidx = pid.0 as usize;
+            let cap_len = functions[fidx].captures.len();
+            for cidx in 0..cap_len {
+                if functions[fidx].captures[cidx].is_cell {
+                    continue;
+                }
+                let parent_is_cell = match functions[fidx].captures[cidx].source {
+                    CaptureSource::ParentLocal(lid) => functions[pidx].locals[lid.0 as usize].is_cell,
+                    CaptureSource::ParentCapture(cid) => {
+                        functions[pidx].captures[cid.0 as usize].is_cell
+                    }
+                    CaptureSource::ParentThis => false,
+                };
+                if parent_is_cell {
+                    functions[fidx].captures[cidx].is_cell = true;
+                    dirty[fidx] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (fidx, was_dirty) in dirty.into_iter().enumerate() {
+        if !was_dirty {
+            continue;
+        }
+        let func = &mut functions[fidx];
+        let cell_locals: HashSet<LocalId> = func
+            .locals
+            .iter()
+            .filter(|l| l.is_cell)
+            .map(|l| l.id)
+            .collect();
+        let cell_captures: HashSet<CaptureId> = func
+            .captures
+            .iter()
+            .filter(|c| c.is_cell)
+            .map(|c| c.id)
+            .collect();
+        for param in &mut func.params {
+            if let Some(default_expr) = &mut param.default {
+                promote_expr(default_expr, &cell_locals, &cell_captures);
+            }
+        }
+        for stmt in &mut func.body {
+            promote_stmt(stmt, &cell_locals, &cell_captures);
+        }
+    }
+}
+
+/// Resolve a name across the active function stack for a **read**, keeping immutable captured
+/// variables unboxed (`is_cell = false`) whenever they are initialized before capture and never mutated.
 pub fn resolve_name(stack: &mut [FuncBuilder], name: &str) -> BindingResolution {
     let cur = stack.len() - 1;
 
@@ -300,10 +412,11 @@ pub fn resolve_name(stack: &mut [FuncBuilder], name: &str) -> BindingResolution 
         if let Some(entry) = stack[owner].lookup_local(name).cloned() {
             return match entry {
                 ScopeEntry::Local(owner_local) => {
-                    let cap_id = capture_local_from(stack, owner, owner_local, name, true);
+                    let needs_cell = stack[owner].mark_captured(owner_local);
+                    let cap_id = capture_local_from(stack, owner, owner_local, name, needs_cell);
                     BindingResolution::Capture {
                         id: cap_id,
-                        is_cell: true,
+                        is_cell: needs_cell,
                     }
                 }
                 ScopeEntry::ImportedNamespace { module_local } => {
@@ -335,6 +448,82 @@ pub fn resolve_name(stack: &mut [FuncBuilder], name: &str) -> BindingResolution 
                         }),
                     }
                 }
+            };
+        }
+    }
+
+    BindingResolution::Global(name.to_string())
+}
+
+/// Resolve a name across the active function stack for a **write** (assignment or update).
+/// Marks the target binding as mutated and promotes it to a mutable cell if captured.
+pub fn resolve_name_for_write(stack: &mut [FuncBuilder], name: &str) -> BindingResolution {
+    let cur = stack.len() - 1;
+
+    if let Some(entry) = stack[cur].lookup_local(name).cloned() {
+        return match entry {
+            ScopeEntry::Local(id) => {
+                stack[cur].mark_mutated(id);
+                BindingResolution::Local {
+                    id,
+                    is_cell: stack[cur].locals[id.0 as usize].is_cell,
+                }
+            }
+            ScopeEntry::ImportedNamespace { module_local } => BindingResolution::Local {
+                id: module_local,
+                is_cell: stack[cur].locals[module_local.0 as usize].is_cell,
+            },
+            ScopeEntry::ImportedNamed {
+                module_local,
+                export_name,
+            } => BindingResolution::ImportedNamed {
+                module_binding: Box::new(BindingResolution::Local {
+                    id: module_local,
+                    is_cell: stack[cur].locals[module_local.0 as usize].is_cell,
+                }),
+                export_name,
+            },
+            ScopeEntry::ImportedDefault { module_local } => BindingResolution::ImportedDefault {
+                module_binding: Box::new(BindingResolution::Local {
+                    id: module_local,
+                    is_cell: stack[cur].locals[module_local.0 as usize].is_cell,
+                }),
+            },
+        };
+    }
+
+    for owner in (0..cur).rev() {
+        if let Some(entry) = stack[owner].lookup_local(name).cloned() {
+            return match entry {
+                ScopeEntry::Local(owner_local) => {
+                    stack[owner].mark_mutated(owner_local);
+                    stack[owner].mark_captured(owner_local);
+                    let cap_id = capture_local_from(stack, owner, owner_local, name, true);
+                    BindingResolution::Capture {
+                        id: cap_id,
+                        is_cell: true,
+                    }
+                }
+                ScopeEntry::ImportedNamespace { module_local } => BindingResolution::Capture {
+                    id: capture_local_from(stack, owner, module_local, name, false),
+                    is_cell: stack[owner].locals[module_local.0 as usize].is_cell,
+                },
+                ScopeEntry::ImportedNamed {
+                    module_local,
+                    export_name,
+                } => BindingResolution::ImportedNamed {
+                    module_binding: Box::new(BindingResolution::Capture {
+                        id: capture_local_from(stack, owner, module_local, "__mod", false),
+                        is_cell: stack[owner].locals[module_local.0 as usize].is_cell,
+                    }),
+                    export_name,
+                },
+                ScopeEntry::ImportedDefault { module_local } => BindingResolution::ImportedDefault {
+                    module_binding: Box::new(BindingResolution::Capture {
+                        id: capture_local_from(stack, owner, module_local, "__mod", false),
+                        is_cell: stack[owner].locals[module_local.0 as usize].is_cell,
+                    }),
+                },
             };
         }
     }

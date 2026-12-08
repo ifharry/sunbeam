@@ -43,7 +43,8 @@ use crate::parser::LineIndex;
 use crate::resolver::{ModuleResolver, ResolvedImport};
 use crate::scope::{
     BindingResolution, ClassContext, FuncBuilder, ScopeEntry, find_export_names_for_local,
-    load_from_depth, resolve_arguments, resolve_name, resolve_this,
+    load_from_depth, reconcile_module_cell_captures, resolve_arguments, resolve_name,
+    resolve_name_for_write, resolve_this,
 };
 
 /// Result of lowering a single module, including any newly discovered relative TS/JS files.
@@ -63,6 +64,8 @@ pub struct ModuleLowerer<'a> {
     resolver: &'a ModuleResolver,
 
     functions: Vec<Option<IrFunction>>,
+    /// Immediate enclosing parent `FuncId` for each function slot (for module-wide cell reconciliation).
+    func_parents: Vec<Option<FuncId>>,
     func_stack: Vec<FuncBuilder>,
     class_stack: Vec<ClassContext>,
     class_counter: u32,
@@ -102,6 +105,7 @@ impl<'a> ModuleLowerer<'a> {
             line_index,
             resolver,
             functions: Vec::new(),
+            func_parents: Vec::new(),
             func_stack: Vec::new(),
             class_stack: Vec::new(),
             class_counter: 0,
@@ -154,6 +158,7 @@ impl<'a> ModuleLowerer<'a> {
             ] {
                 let lid = self.cur_fn_mut().declare_hoisted(name);
                 self.cur_fn_mut().predeclared_locals.insert(lid);
+                self.cur_fn_mut().mark_initialized(lid);
                 body.push(IrStmt::new(
                     IrStmtKind::Expr(IrExpr::new(
                         IrExprKind::Assign {
@@ -199,7 +204,7 @@ impl<'a> ModuleLowerer<'a> {
         let init_fn = init_builder.finish(body);
         self.functions[init_id.0 as usize] = Some(init_fn);
 
-        let functions: Vec<IrFunction> = self
+        let mut functions: Vec<IrFunction> = self
             .functions
             .into_iter()
             .enumerate()
@@ -207,6 +212,10 @@ impl<'a> ModuleLowerer<'a> {
                 f.unwrap_or_else(|| panic!("uninitialized function slot {i}"))
             })
             .collect();
+
+        // Propagate any parent local/capture cell promotions to sibling & descendant closures
+        // that finished lowering before a later mutation promoted the variable to a cell.
+        reconcile_module_cell_captures(&mut functions, &self.func_parents);
 
         let ir = IrModule {
             module_atom: self.module_atom,
@@ -231,7 +240,9 @@ impl<'a> ModuleLowerer<'a> {
 
     fn reserve_func_slot(&mut self) -> FuncId {
         let id = FuncId(self.functions.len() as u32);
+        let parent = self.func_stack.last().map(|f| f.id);
         self.functions.push(None);
+        self.func_parents.push(parent);
         id
     }
 
@@ -400,6 +411,7 @@ impl<'a> ModuleLowerer<'a> {
             existing
         } else {
             let lid = self.cur_fn_mut().alloc_temp("mod");
+            self.cur_fn_mut().mark_initialized(lid);
             out.push(IrStmt::new(
                 IrStmtKind::VarDecl {
                     local: lid,
@@ -617,6 +629,7 @@ impl<'a> ModuleLowerer<'a> {
             let span = self.span_of(func.span);
             let name = func.id.as_ref().map(|i| i.name.to_string()).unwrap_or_default();
             let closure = self.lower_function(func, &name, None, false)?;
+            self.cur_fn_mut().mark_initialized(lid);
             out.push(IrStmt::new(
                 IrStmtKind::Expr(IrExpr::new(
                     IrExprKind::Assign {
@@ -708,6 +721,7 @@ impl<'a> ModuleLowerer<'a> {
                         let name = id.name.to_string();
                         let lid = self.cur_fn_mut().declare_block(&name);
                         let closure = self.lower_function(func, &name, None, false)?;
+                        self.cur_fn_mut().mark_initialized(lid);
                         out.push(IrStmt::new(
                             IrStmtKind::VarDecl {
                                 local: lid,
@@ -764,14 +778,18 @@ impl<'a> ModuleLowerer<'a> {
             }
             Statement::WhileStatement(w) => {
                 let cond = self.lower_expr(&w.test)?;
+                self.cur_fn_mut().loop_depth += 1;
                 let body = self.lower_single_or_block(&w.body)?;
+                self.cur_fn_mut().loop_depth -= 1;
                 out.push(IrStmt::new(
                     IrStmtKind::While { label, cond, body },
                     span,
                 ));
             }
             Statement::DoWhileStatement(dw) => {
+                self.cur_fn_mut().loop_depth += 1;
                 let body = self.lower_single_or_block(&dw.body)?;
+                self.cur_fn_mut().loop_depth -= 1;
                 let cond = self.lower_expr(&dw.test)?;
                 out.push(IrStmt::new(
                     IrStmtKind::DoWhile { label, body, cond },
@@ -833,6 +851,7 @@ impl<'a> ModuleLowerer<'a> {
                         match &param.pattern {
                             BindingPattern::BindingIdentifier(ident) => {
                                 let lid = self.cur_fn_mut().declare_block(ident.name.as_str());
+                                self.cur_fn_mut().mark_initialized(lid);
                                 Some(lid)
                             }
                             pattern => {
@@ -934,6 +953,7 @@ impl<'a> ModuleLowerer<'a> {
                         ref other => self.lower_ts_module_ref_expr(other, span)?,
                     };
                     let lid = self.cur_fn_mut().declare_block(local_name);
+                    self.cur_fn_mut().mark_initialized(lid);
                     out.push(IrStmt::new(
                         IrStmtKind::VarDecl {
                             local: lid,
@@ -1119,11 +1139,13 @@ impl<'a> ModuleLowerer<'a> {
             Some(e) => Some(self.lower_expr(e)?),
             None => None,
         };
+        self.cur_fn_mut().loop_depth += 1;
         let update = match &f.update {
             Some(e) => Some(self.lower_expr(e)?),
             None => None,
         };
         let body = self.lower_single_or_block(&f.body)?;
+        self.cur_fn_mut().loop_depth -= 1;
 
         self.cur_fn_mut().pop_scope();
 
@@ -1300,6 +1322,7 @@ impl<'a> ModuleLowerer<'a> {
         span: SpanInfo,
     ) -> Result<(IrAssignTarget, Vec<IrStmt>), FrontendError> {
         self.cur_fn_mut().push_scope();
+        self.cur_fn_mut().loop_depth += 1;
         let iter_tmp = self.cur_fn_mut().alloc_temp("iter");
         let mut body = Vec::new();
 
@@ -1329,6 +1352,7 @@ impl<'a> ModuleLowerer<'a> {
 
         let user_body = self.lower_single_or_block(body_stmt)?;
         body.extend(user_body);
+        self.cur_fn_mut().loop_depth -= 1;
         self.cur_fn_mut().pop_scope();
         Ok((IrAssignTarget::Local(iter_tmp), body))
     }
@@ -1706,6 +1730,11 @@ impl<'a> ModuleLowerer<'a> {
                 if is_var {
                     let lid = self.cur_fn_mut().declare_hoisted(name);
                     self.register_module_export_names(name, lid);
+                    if self.cur_fn().loop_depth > 0 {
+                        self.cur_fn_mut().mark_mutated(lid);
+                    } else {
+                        self.cur_fn_mut().mark_initialized(lid);
+                    }
                     out.push(IrStmt::new(
                         IrStmtKind::Expr(IrExpr::new(
                             IrExprKind::Assign {
@@ -1719,6 +1748,7 @@ impl<'a> ModuleLowerer<'a> {
                 } else {
                     let lid = self.cur_fn_mut().declare_block(name);
                     self.register_module_export_names(name, lid);
+                    self.cur_fn_mut().mark_initialized(lid);
                     if self.cur_fn().predeclared_locals.contains(&lid) {
                         out.push(IrStmt::new(
                             IrStmtKind::Expr(IrExpr::new(
@@ -2039,6 +2069,7 @@ impl<'a> ModuleLowerer<'a> {
                 let name = id.name.as_str();
                 if self.cur_fn().lookup_local(name).is_none() {
                     let lid = self.cur_fn_mut().declare_hoisted(name);
+                    self.cur_fn_mut().mark_initialized(lid);
                     Some(lid)
                 } else {
                     None
@@ -2215,6 +2246,7 @@ impl<'a> ModuleLowerer<'a> {
                 BindingPattern::BindingIdentifier(ident) => {
                     let name = ident.name.to_string();
                     let lid = self.cur_fn_mut().declare_hoisted(&name);
+                    self.cur_fn_mut().mark_initialized(lid);
                     self.cur_fn_mut().params.push(IrParam {
                         local: lid,
                         name,
@@ -2248,6 +2280,7 @@ impl<'a> ModuleLowerer<'a> {
                 BindingPattern::BindingIdentifier(ident) => {
                     let name = ident.name.to_string();
                     let lid = self.cur_fn_mut().declare_hoisted(&name);
+                    self.cur_fn_mut().mark_initialized(lid);
                     self.cur_fn_mut().params.push(IrParam {
                         local: lid,
                         name,
@@ -2299,6 +2332,7 @@ impl<'a> ModuleLowerer<'a> {
         };
         let cls_expr = self.lower_class(cls, &name)?;
         if let Some(lid) = lid {
+            self.cur_fn_mut().mark_initialized(lid);
             if self.cur_fn().predeclared_locals.contains(&lid) {
                 out.push(IrStmt::new(
                     IrStmtKind::Expr(IrExpr::new(
@@ -2353,6 +2387,7 @@ impl<'a> ModuleLowerer<'a> {
             let sc_expr = self.lower_expr(&heritage.expression)?;
             let depth = self.func_stack.len() - 1;
             let super_lid = self.cur_fn_mut().alloc_temp("super");
+            self.cur_fn_mut().mark_initialized(super_lid);
             pre_stmts.push(IrStmt::new(
                 IrStmtKind::VarDecl {
                     local: super_lid,
@@ -4652,7 +4687,7 @@ impl<'a> ModuleLowerer<'a> {
     }
 
     fn resolve_identifier_assign_target(&mut self, name: &str) -> IrAssignTarget {
-        match resolve_name(&mut self.func_stack, name) {
+        match resolve_name_for_write(&mut self.func_stack, name) {
             BindingResolution::Local { id, is_cell } => {
                 if is_cell {
                     IrAssignTarget::CellLocal(id)
