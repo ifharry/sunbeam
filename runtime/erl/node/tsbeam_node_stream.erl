@@ -301,16 +301,26 @@ init_readable_state(Obj, Opts) ->
             end;
         true -> ok
     end,
-    %% Auto-flow when a 'data' listener is attached
-    ?EV:add_listener(Obj, <<"newListener">>, ?H:fn(fun(Self, A) ->
-        case ?H:arg(A, 0) of
-            <<"data">> ->
-                ?H:next_tick(fun() -> readable_resume(Self) end);
-            _ -> ok
-        end,
-        undefined
-    end, <<"readableNewListener">>)),
+    %% Auto-flow when a 'data' listener is attached (shared cached listener fn — zero per-stream fn alloc!)
+    ?EV:add_listener(Obj, <<"newListener">>, readable_new_listener_fn()),
     Obj.
+
+readable_new_listener_fn() ->
+    case ?H:state_get(fn_readable_new_listener) of
+        undefined ->
+            Fn = ?H:fn(fun(Self, A) ->
+                case ?H:arg(A, 0) of
+                    <<"data">> ->
+                        ?H:next_tick(fun() -> readable_resume(Self) end);
+                    _ -> ok
+                end,
+                undefined
+            end, <<"readableNewListener">>),
+            ?H:state_put(fn_readable_new_listener, Fn),
+            Fn;
+        Cached ->
+            Cached
+    end.
 
 readable_ctor() ->
     case ?H:state_get(ctor_readable) of

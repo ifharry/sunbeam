@@ -9,8 +9,9 @@
 -module(tsbeam_node_helpers).
 
 -export([
-    %% ETS internal state table
+    %% ETS internal state table & NIF fast check
     ensure_table/0,
+    nif_loaded/0,
     state_new/1,
     state_get/1,
     state_get/2,
@@ -112,7 +113,8 @@ ensure_table() ->
                     public,
                     set,
                     {read_concurrency, true},
-                    {write_concurrency, true}
+                    {write_concurrency, auto},
+                    {decentralized_counters, true}
                 ]),
                 ok
             catch
@@ -122,30 +124,64 @@ ensure_table() ->
             ok
     end.
 
+nif_loaded() ->
+    case persistent_term:get(tsbeam_nif_loaded_flag, undefined) of
+        true -> true;
+        false -> false;
+        undefined ->
+            Loaded = case code:ensure_loaded(tsbeam_nif) of
+                {module, tsbeam_nif} ->
+                    try tsbeam_nif:is_loaded()
+                    catch _:_ -> false
+                    end;
+                _ ->
+                    false
+            end,
+            persistent_term:put(tsbeam_nif_loaded_flag, Loaded),
+            Loaded
+    end.
+
 state_new(Val) ->
-    ensure_table(),
     Ref = erlang:unique_integer([positive]),
-    ets:insert(?NODE_STATE_TAB, {Ref, Val}),
+    try
+        ets:insert(?NODE_STATE_TAB, {Ref, Val})
+    catch
+        error:badarg ->
+            ensure_table(),
+            ets:insert(?NODE_STATE_TAB, {Ref, Val})
+    end,
     Ref.
 
 state_get(Key) ->
     state_get(Key, undefined).
 
 state_get(Key, Default) ->
-    ensure_table(),
-    case ets:lookup(?NODE_STATE_TAB, Key) of
+    try ets:lookup(?NODE_STATE_TAB, Key) of
         [{_, Val}] -> Val;
         [] -> Default
+    catch
+        error:badarg ->
+            ensure_table(),
+            Default
     end.
 
 state_put(Key, Val) ->
-    ensure_table(),
-    ets:insert(?NODE_STATE_TAB, {Key, Val}),
+    try
+        ets:insert(?NODE_STATE_TAB, {Key, Val})
+    catch
+        error:badarg ->
+            ensure_table(),
+            ets:insert(?NODE_STATE_TAB, {Key, Val})
+    end,
     ok.
 
 state_del(Key) ->
-    ensure_table(),
-    ets:delete(?NODE_STATE_TAB, Key),
+    try
+        ets:delete(?NODE_STATE_TAB, Key)
+    catch
+        error:badarg ->
+            ensure_table()
+    end,
     ok.
 
 obj_state_get(Tag, Obj) ->
@@ -235,15 +271,15 @@ to_str(Val) ->
 to_num(N) when is_integer(N); is_float(N) -> N;
 to_num(Val) -> tsbeam_js:to_number(Val).
 
+to_int(I, _Default) when is_integer(I) -> I;
+to_int(F, _Default) when is_float(F) -> trunc(F);
+to_int(undefined, Default) -> Default;
+to_int(null, Default) -> Default;
 to_int(Val, Default) ->
-    case is_nullish(Val) of
-        true -> Default;
-        false ->
-            case to_num(Val) of
-                I when is_integer(I) -> I;
-                F when is_float(F) -> trunc(F);
-                _ -> Default
-            end
+    case to_num(Val) of
+        I when is_integer(I) -> I;
+        F when is_float(F) -> trunc(F);
+        _ -> Default
     end.
 
 to_bool(B) when is_boolean(B) -> B;
@@ -258,6 +294,8 @@ is_callable(Val) -> tsbeam_js:typeof(Val) =:= <<"function">>.
 
 arr_to_list(Val) when is_list(Val) ->
     Val;
+arr_to_list({ts_arr, _} = Arr) ->
+    tsbeam_js:array_to_list(Arr);
 arr_to_list(Val) ->
     case is_nullish(Val) of
         true -> [];

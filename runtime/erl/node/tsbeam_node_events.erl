@@ -188,38 +188,66 @@ do_remove_all_listeners(Obj, EventKey0) ->
 
 emit(Obj, EventKey0, ArgsList) ->
     Key = norm_event_key(EventKey0),
-    St = get_ee_state(Obj),
-    ListenersMap = maps:get(listeners, St),
-    case maps:get(Key, ListenersMap, []) of
-        [] ->
-            case Key of
-                <<"error">> ->
-                    Err = case ArgsList of
-                        [E | _] -> E;
-                        [] -> ?H:make_error(<<"Error">>, <<"Unhandled error.">>)
-                    end,
-                    tsbeam_rt:throw_js(Err);
-                _ ->
-                    false
-            end;
-        Entries ->
-            %% Remove once listeners BEFORE invoking callbacks (Node.js semantics)
-            Remaining = [E || {_Fn, Once} = E <- Entries, Once =:= false],
-            {NewMap, NewOrder} = case Remaining of
-                [] ->
-                    {maps:remove(Key, ListenersMap), lists:delete(Key, maps:get(order, St))};
-                _ ->
-                    {ListenersMap#{Key => Remaining}, maps:get(order, St)}
-            end,
-            put_ee_state(Obj, St#{listeners => NewMap, order => NewOrder}),
-            lists:foreach(
-                fun({Fn, _Once}) ->
-                    ?H:call(Fn, Obj, ArgsList)
-                end,
-                Entries
-            ),
-            true
+    case ?H:obj_state_get(ee_state, Obj) of
+        undefined ->
+            emit_no_listeners(Key, ArgsList);
+        St ->
+            ListenersMap = maps:get(listeners, St),
+            case maps:find(Key, ListenersMap) of
+                error ->
+                    emit_no_listeners(Key, ArgsList);
+                {ok, []} ->
+                    emit_no_listeners(Key, ArgsList);
+                {ok, [{Fn, false}]} ->
+                    %% Fast path: single persistent listener — zero ETS writes, zero allocations!
+                    ?H:call(Fn, Obj, ArgsList),
+                    true;
+                {ok, [{Fn, true}]} ->
+                    %% Fast path: single once listener
+                    NewMap = maps:remove(Key, ListenersMap),
+                    NewOrder = lists:delete(Key, maps:get(order, St)),
+                    put_ee_state(Obj, St#{listeners => NewMap, order => NewOrder}),
+                    ?H:call(Fn, Obj, ArgsList),
+                    true;
+                {ok, Entries} ->
+                    case has_once_listener(Entries) of
+                        false ->
+                            %% Fast path: multiple persistent listeners — zero ETS writes!
+                            call_entries(Entries, Obj, ArgsList),
+                            true;
+                        true ->
+                            %% Remove once listeners BEFORE invoking callbacks (Node.js semantics)
+                            Remaining = [E || {_Fn, Once} = E <- Entries, Once =:= false],
+                            {NewMap, NewOrder} = case Remaining of
+                                [] ->
+                                    {maps:remove(Key, ListenersMap), lists:delete(Key, maps:get(order, St))};
+                                _ ->
+                                    {ListenersMap#{Key => Remaining}, maps:get(order, St)}
+                            end,
+                            put_ee_state(Obj, St#{listeners => NewMap, order => NewOrder}),
+                            call_entries(Entries, Obj, ArgsList),
+                            true
+                    end
+            end
     end.
+
+emit_no_listeners(<<"error">>, ArgsList) ->
+    Err = case ArgsList of
+        [E | _] -> E;
+        [] -> ?H:make_error(<<"Error">>, <<"Unhandled error.">>)
+    end,
+    tsbeam_rt:throw_js(Err);
+emit_no_listeners(_, _) ->
+    false.
+
+has_once_listener([]) -> false;
+has_once_listener([{_, true} | _]) -> true;
+has_once_listener([_ | T]) -> has_once_listener(T).
+
+call_entries([], _Obj, _Args) -> ok;
+call_entries([{Fn, _} | T], Obj, Args) ->
+    ?H:call(Fn, Obj, Args),
+    call_entries(T, Obj, Args).
 
 %%====================================================================
 %% EventEmitter Constructor & Prototype

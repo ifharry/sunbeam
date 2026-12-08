@@ -389,7 +389,23 @@ promises_exports() ->
 %%====================================================================
 
 run_promise(Thunk) ->
-    tsbeam_rt:async_spawn(Thunk).
+    Promise = tsbeam_builtins:promise_new(),
+    Ref = {fs_promise, erlang:unique_integer([positive])},
+    ?H:event_loop_ref(Ref),
+    spawn(fun() ->
+        try
+            Val = Thunk(),
+            tsbeam_builtins:promise_resolve(Promise, Val)
+        catch
+            throw:{ts_throw, Err} ->
+                tsbeam_builtins:promise_reject(Promise, Err);
+            Class:Reason:Stack ->
+                tsbeam_builtins:promise_reject(Promise, tsbeam_rt:catch_error(Class, Reason, Stack))
+        after
+            ?H:event_loop_unref(Ref)
+        end
+    end),
+    Promise.
 
 split_cb(Args) when is_list(Args), length(Args) > 0 ->
     Last = lists:last(Args),
@@ -557,9 +573,8 @@ parse_mode(_) -> 8#666.
 
 do_read_file(PathVal, Opts) ->
     PathBin = to_path_bin(PathVal),
-    PathStr = to_path_str(PathBin),
     Enc = opt_encoding(Opts),
-    case file:read_file(PathStr) of
+    case prim_file:read_file(PathBin) of
         {ok, Bin} ->
             case Enc of
                 undefined -> ?H:from_bytes(Bin);
@@ -571,7 +586,6 @@ do_read_file(PathVal, Opts) ->
 
 do_write_file(PathVal, Data, Opts) ->
     PathBin = to_path_bin(PathVal),
-    PathStr = to_path_str(PathBin),
     Enc = case opt_encoding(Opts) of
         undefined -> <<"utf8">>;
         E -> E
@@ -579,21 +593,21 @@ do_write_file(PathVal, Data, Opts) ->
     Flag = opt_flag(Opts, <<"w">>),
     Bytes = ?H:to_bytes(Data, Enc),
     Modes = flag_to_file_modes(Flag, write),
-    case open_write_replace(PathStr, Modes, Bytes) of
+    case open_write_replace(PathBin, Modes, Bytes) of
         ok ->
             case opt_mode(Opts) of
                 undefined -> ok;
-                Mode -> _ = file:change_mode(PathStr, Mode)
+                Mode -> _ = file:change_mode(PathBin, Mode)
             end,
             undefined;
         {error, Reason} ->
             ?H:throw_posix(Reason, <<"open">>, PathBin)
     end.
 
-open_write_replace(PathStr, Modes, Bytes) ->
+open_write_replace(PathBin, Modes, Bytes) ->
     case lists:member(exclusive, Modes) of
         true ->
-            case file:open(PathStr, [raw, binary | Modes]) of
+            case file:open(PathBin, [raw, binary | Modes]) of
                 {ok, Io} ->
                     Res = file:write(Io, Bytes),
                     _ = file:close(Io),
@@ -603,25 +617,24 @@ open_write_replace(PathStr, Modes, Bytes) ->
         false ->
             case lists:member(append, Modes) of
                 true ->
-                    file:write_file(PathStr, Bytes, [append]);
+                    file:write_file(PathBin, Bytes, [append]);
                 false ->
-                    file:write_file(PathStr, Bytes)
+                    prim_file:write_file(PathBin, Bytes)
             end
     end.
 
 do_append_file(PathVal, Data, Opts) ->
     PathBin = to_path_bin(PathVal),
-    PathStr = to_path_str(PathBin),
     Enc = case opt_encoding(Opts) of
         undefined -> <<"utf8">>;
         E -> E
     end,
     Bytes = ?H:to_bytes(Data, Enc),
-    case file:write_file(PathStr, Bytes, [append]) of
+    case file:write_file(PathBin, Bytes, [append]) of
         ok ->
             case opt_mode(Opts) of
                 undefined -> ok;
-                Mode -> _ = file:change_mode(PathStr, Mode)
+                Mode -> _ = file:change_mode(PathBin, Mode)
             end,
             undefined;
         {error, Reason} ->
@@ -634,7 +647,7 @@ do_exists(PathVal) ->
         false ->
             try
                 PathBin = to_path_bin(PathVal),
-                case file:read_file_info(to_path_str(PathBin)) of
+                case prim_file:read_file_info(PathBin, [{time, posix}]) of
                     {ok, _} -> true;
                     _ -> false
                 end
@@ -645,11 +658,10 @@ do_exists(PathVal) ->
 
 do_stat(PathVal, Opts, IsLstat) ->
     PathBin = to_path_bin(PathVal),
-    PathStr = to_path_str(PathBin),
     ThrowIfNoEntry = opt_bool(Opts, <<"throwIfNoEntry">>, true),
     Res = case IsLstat of
-        true -> file:read_link_info(PathStr, [{time, posix}]);
-        false -> file:read_file_info(PathStr, [{time, posix}])
+        true -> prim_file:read_link_info(PathBin, [{time, posix}]);
+        false -> prim_file:read_file_info(PathBin, [{time, posix}])
     end,
     case Res of
         {ok, FI} ->
@@ -664,7 +676,7 @@ do_stat(PathVal, Opts, IsLstat) ->
 make_stats(#file_info{
     size = Size,
     type = Type,
-    mode = Mode,
+    mode = Mode0,
     atime = Atime,
     mtime = Mtime,
     ctime = Ctime,
@@ -679,15 +691,20 @@ make_stats(#file_info{
     MtimeMs = posix_to_ms(Mtime),
     CtimeMs = posix_to_ms(Ctime),
     BirthMs = CtimeMs,
-    ModeMask = Mode band 8#170000,
-    IsFile = (Type =:= regular),
-    IsDir = (Type =:= directory),
-    IsSymlink = (Type =:= symlink),
-    IsFifo = (ModeMask =:= 8#010000),
-    IsSocket = (ModeMask =:= 8#140000),
-    IsBlockDev = (ModeMask =:= 8#060000),
-    IsCharDev = (ModeMask =:= 8#020000) orelse (Type =:= device andalso not IsBlockDev),
-    ?H:new_obj([
+    %% Ensure POSIX file type bits are encoded in Mode for Stats.prototype.is*()
+    Mode = case Mode0 band 8#170000 of
+        0 ->
+            TypeBits = case Type of
+                regular -> 8#100000;
+                directory -> 8#040000;
+                symlink -> 8#120000;
+                device -> 8#020000;
+                _ -> 0
+            end,
+            Mode0 bor TypeBits;
+        _ -> Mode0
+    end,
+    Obj = ?H:new_obj([
         {<<"dev">>, Dev},
         {<<"mode">>, Mode},
         {<<"nlink">>, Links},
@@ -701,19 +718,14 @@ make_stats(#file_info{
         {<<"atimeMs">>, AtimeMs},
         {<<"mtimeMs">>, MtimeMs},
         {<<"ctimeMs">>, CtimeMs},
-        {<<"birthtimeMs">>, BirthMs},
-        {<<"atime">>, make_js_date(AtimeMs)},
-        {<<"mtime">>, make_js_date(MtimeMs)},
-        {<<"ctime">>, make_js_date(CtimeMs)},
-        {<<"birthtime">>, make_js_date(BirthMs)},
-        {<<"isFile">>, ?H:fn(fun(_, _) -> IsFile end, <<"isFile">>, 0)},
-        {<<"isDirectory">>, ?H:fn(fun(_, _) -> IsDir end, <<"isDirectory">>, 0)},
-        {<<"isSymbolicLink">>, ?H:fn(fun(_, _) -> IsSymlink end, <<"isSymbolicLink">>, 0)},
-        {<<"isFIFO">>, ?H:fn(fun(_, _) -> IsFifo end, <<"isFIFO">>, 0)},
-        {<<"isSocket">>, ?H:fn(fun(_, _) -> IsSocket end, <<"isSocket">>, 0)},
-        {<<"isBlockDevice">>, ?H:fn(fun(_, _) -> IsBlockDev end, <<"isBlockDevice">>, 0)},
-        {<<"isCharacterDevice">>, ?H:fn(fun(_, _) -> IsCharDev end, <<"isCharacterDevice">>, 0)}
-    ]).
+        {<<"birthtimeMs">>, BirthMs}
+    ]),
+    StatsProto = ?H:get(stats_ctor(), <<"prototype">>),
+    case ?H:is_nullish(StatsProto) of
+        false -> tsbeam_js:set_proto(Obj, StatsProto);
+        true -> ok
+    end,
+    Obj.
 
 posix_to_ms(Sec) when is_integer(Sec) -> Sec * 1000;
 posix_to_ms(Sec) when is_float(Sec) -> Sec * 1000.0;
@@ -1469,6 +1481,31 @@ stats_ctor() ->
     case ?H:state_get(ctor_fs_stats) of
         undefined ->
             Ctor = ?H:ctor(<<"Stats">>, fun(This, _Args) -> This end, undefined),
+            ?H:method(Ctor, <<"isFile">>, fun(This, _) ->
+                (?H:to_int(?H:get(This, <<"mode">>), 0) band 8#170000) =:= 8#100000
+            end),
+            ?H:method(Ctor, <<"isDirectory">>, fun(This, _) ->
+                (?H:to_int(?H:get(This, <<"mode">>), 0) band 8#170000) =:= 8#040000
+            end),
+            ?H:method(Ctor, <<"isSymbolicLink">>, fun(This, _) ->
+                (?H:to_int(?H:get(This, <<"mode">>), 0) band 8#170000) =:= 8#120000
+            end),
+            ?H:method(Ctor, <<"isFIFO">>, fun(This, _) ->
+                (?H:to_int(?H:get(This, <<"mode">>), 0) band 8#170000) =:= 8#010000
+            end),
+            ?H:method(Ctor, <<"isSocket">>, fun(This, _) ->
+                (?H:to_int(?H:get(This, <<"mode">>), 0) band 8#170000) =:= 8#140000
+            end),
+            ?H:method(Ctor, <<"isBlockDevice">>, fun(This, _) ->
+                (?H:to_int(?H:get(This, <<"mode">>), 0) band 8#170000) =:= 8#060000
+            end),
+            ?H:method(Ctor, <<"isCharacterDevice">>, fun(This, _) ->
+                (?H:to_int(?H:get(This, <<"mode">>), 0) band 8#170000) =:= 8#020000
+            end),
+            ?H:class_getter(Ctor, <<"atime">>, fun(This, _) -> make_js_date(?H:get(This, <<"atimeMs">>, 0)) end),
+            ?H:class_getter(Ctor, <<"mtime">>, fun(This, _) -> make_js_date(?H:get(This, <<"mtimeMs">>, 0)) end),
+            ?H:class_getter(Ctor, <<"ctime">>, fun(This, _) -> make_js_date(?H:get(This, <<"ctimeMs">>, 0)) end),
+            ?H:class_getter(Ctor, <<"birthtime">>, fun(This, _) -> make_js_date(?H:get(This, <<"birthtimeMs">>, 0)) end),
             ?H:state_put(ctor_fs_stats, Ctor),
             Ctor;
         Cached -> Cached

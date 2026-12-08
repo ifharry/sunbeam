@@ -312,6 +312,15 @@ http_server_listen(This, Args) ->
                 true -> _ = ssl:controlling_process(LSock, Acceptor)
             end,
             Acceptor ! go,
+            %% Spawn additional concurrent acceptors for 16-core HTTP parallelism
+            case IsTls of
+                false ->
+                    lists:foreach(fun(_) ->
+                        spawn(fun() -> http_accept_loop(LSock, This, false) end)
+                    end, lists:seq(1, 7));
+                true ->
+                    ok
+            end,
             ShouldRef = maps:get(wants_ref, St, true),
             case ShouldRef of
                 true -> ?H:event_loop_ref(HandleId);
@@ -453,31 +462,77 @@ incoming_message_ctor() ->
                 ?H:set(This, <<"statusMessage">>, null),
                 ?H:set(This, <<"socket">>, null),
                 ?H:set(This, <<"connection">>, null),
-                %% Mark complete=true when 'end' fires
-                ?EV:add_listener(This, <<"end">>, ?H:fn(fun(Self, _) ->
-                    ?H:set(Self, <<"complete">>, true),
-                    undefined
-                end, <<"imOnEnd">>, 0)),
-                %% If body is empty and caller only attaches 'end', trigger drain
-                ?EV:add_listener(This, <<"newListener">>, ?H:fn(fun(Self, A) ->
-                    case ?H:arg(A, 0) of
-                        <<"end">> ->
-                            St = ?H:obj_state_get(readable_state, Self, #{}),
-                            case maps:get(ended, St, false) andalso maps:get(buffer, St, []) =:= [] andalso not maps:get(end_emitted, St, false) of
-                                true ->
-                                    ?H:next_tick(fun() ->
-                                        ?H:call_method(Self, <<"resume">>, [])
-                                    end);
-                                false -> ok
-                            end;
-                        _ -> ok
-                    end,
-                    undefined
-                end, <<"imNewListener">>, 2)),
+                %% Mark complete=true when 'end' fires (shared cached fn — zero per-request alloc!)
+                ?EV:add_listener(This, <<"end">>, im_on_end_fn()),
+                %% If body is empty and caller only attaches 'end', trigger drain (shared cached fn!)
+                ?EV:add_listener(This, <<"newListener">>, im_new_listener_fn()),
                 This
             end, Readable),
             ?H:state_put(ctor_incoming_message, Ctor),
             Ctor;
+        Cached ->
+            Cached
+    end.
+
+im_on_end_fn() ->
+    case ?H:state_get(fn_im_on_end) of
+        undefined ->
+            Fn = ?H:fn(fun(Self, _) ->
+                ?H:set(Self, <<"complete">>, true),
+                undefined
+            end, <<"imOnEnd">>, 0),
+            ?H:state_put(fn_im_on_end, Fn),
+            Fn;
+        Cached -> Cached
+    end.
+
+im_new_listener_fn() ->
+    case ?H:state_get(fn_im_new_listener) of
+        undefined ->
+            Fn = ?H:fn(fun(Self, A) ->
+                case ?H:arg(A, 0) of
+                    <<"end">> ->
+                        St = ?H:obj_state_get(readable_state, Self, #{}),
+                        case maps:get(ended, St, false) andalso maps:get(buffer, St, []) =:= [] andalso not maps:get(end_emitted, St, false) of
+                            true ->
+                                ?H:next_tick(fun() ->
+                                    ?H:call_method(Self, <<"resume">>, [])
+                                end);
+                            false -> ok
+                        end;
+                    _ -> ok
+                end,
+                undefined
+            end, <<"imNewListener">>, 2),
+            ?H:state_put(fn_im_new_listener, Fn),
+            Fn;
+        Cached -> Cached
+    end.
+
+http_socket_proto() ->
+    case ?H:state_get(proto_http_socket) of
+        undefined ->
+            EE = ?EV:event_emitter_ctor(),
+            Ctor = ?H:ctor(<<"HttpSocket">>, fun(This, _Args) -> This end, EE),
+            ?H:method(Ctor, <<"destroy">>, fun(Self, _) ->
+                ?H:set(Self, <<"destroyed">>, true),
+                ?H:set(Self, <<"writable">>, false),
+                ?H:set(Self, <<"readable">>, false),
+                case ?H:obj_state_get(http_sock_conn_pid, Self) of
+                    Pid when is_pid(Pid) -> Pid ! close_conn;
+                    _ -> ok
+                end,
+                ?EV:emit(Self, <<"close">>, [false]),
+                Self
+            end),
+            ?H:method(Ctor, <<"setTimeout">>, fun(Self, _) -> Self end),
+            ?H:method(Ctor, <<"setNoDelay">>, fun(Self, _) -> Self end),
+            ?H:method(Ctor, <<"setKeepAlive">>, fun(Self, _) -> Self end),
+            ?H:method(Ctor, <<"ref">>, fun(Self, _) -> Self end),
+            ?H:method(Ctor, <<"unref">>, fun(Self, _) -> Self end),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            ?H:state_put(proto_http_socket, Proto),
+            Proto;
         Cached ->
             Cached
     end.
@@ -522,23 +577,8 @@ make_http_socket_info(Sock, Transport, ConnPid) ->
         {<<"readable">>, true},
         {<<"destroyed">>, false}
     ]),
-    ?EV:attach_emitter_methods(SockObj),
-    ?H:set(SockObj, <<"destroy">>, ?H:fn(fun(Self, _) ->
-        ?H:set(Self, <<"destroyed">>, true),
-        ?H:set(Self, <<"writable">>, false),
-        ?H:set(Self, <<"readable">>, false),
-        case ConnPid of
-            Pid when is_pid(Pid) -> Pid ! close_conn;
-            _ -> ok
-        end,
-        ?EV:emit(Self, <<"close">>, [false]),
-        Self
-    end, <<"destroy">>, 1)),
-    ?H:set(SockObj, <<"setTimeout">>, ?H:fn(fun(Self, _) -> Self end, <<"setTimeout">>, 2)),
-    ?H:set(SockObj, <<"setNoDelay">>, ?H:fn(fun(Self, _) -> Self end, <<"setNoDelay">>, 1)),
-    ?H:set(SockObj, <<"setKeepAlive">>, ?H:fn(fun(Self, _) -> Self end, <<"setKeepAlive">>, 2)),
-    ?H:set(SockObj, <<"ref">>, ?H:fn(fun(Self, _) -> Self end, <<"ref">>, 0)),
-    ?H:set(SockObj, <<"unref">>, ?H:fn(fun(Self, _) -> Self end, <<"unref">>, 0)),
+    tsbeam_js:set_proto(SockObj, http_socket_proto()),
+    ?H:obj_state_put(http_sock_conn_pid, SockObj, ConnPid),
     SockObj.
 
 make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport, ConnPid) ->
