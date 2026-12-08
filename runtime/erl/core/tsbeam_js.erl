@@ -155,6 +155,9 @@ get_heap(Ref) ->
         [] -> undefined
     end.
 
+put_heap(Ref, #{type := Type} = Entry) when Type =/= obj, Type =/= fn ->
+    ets:insert(tsbeam_heap, {Ref, Entry}),
+    ok;
 put_heap(Ref, Entry) ->
     invalidate_proto_cache(Ref),
     ets:insert(tsbeam_heap, {Ref, Entry}),
@@ -165,25 +168,29 @@ put_heap_new(Ref, Entry) ->
     ok.
 
 invalidate_proto_cache(Ref) ->
-    case Ref =< persistent_term:get({tsbeam_pt, max_proto_ref}, 0) of
-        true ->
-            case maps:is_key(Ref, persistent_term:get({tsbeam_pt, proto_snap_refs}, #{})) of
-                true -> atomics:put(persistent_term:get({tsbeam_pt, proto_dirty}), 1, 1);
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined -> ok;
+        Atomics ->
+            case Ref =< atomics:get(Atomics, 4) of
+                true ->
+                    case ets:member(tsbeam_promoted_refs, {proto, Ref}) of
+                        true -> atomics:put(Atomics, 3, 1);
+                        false -> ok
+                    end;
                 false -> ok
-            end;
-        false -> ok
-    end,
-    case Ref =< persistent_term:get({tsbeam_pt, max_static_ref}, 0) of
-        true ->
-            case maps:is_key(Ref, persistent_term:get({tsbeam_pt, static_snap}, #{})) of
-                true -> atomics:put(persistent_term:get({tsbeam_pt, static_dirty}), 1, 1);
+            end,
+            case Ref =< atomics:get(Atomics, 5) of
+                true ->
+                    case ets:member(tsbeam_promoted_refs, {static, Ref}) of
+                        true -> atomics:put(Atomics, 2, 1);
+                        false -> ok
+                    end;
                 false -> ok
-            end;
-        false -> ok
-    end,
-    case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
-        true -> atomics:put(persistent_term:get({tsbeam_pt, global_dirty}), 1, 1);
-        false -> ok
+            end,
+            case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
+                true -> atomics:put(Atomics, 1, 1);
+                false -> ok
+            end
     end,
     case ets:member(tsbeam_cached_protos, Ref) of
         true ->
@@ -195,29 +202,33 @@ invalidate_proto_cache(Ref) ->
     end.
 
 invalidate_prop_write(Ref, Key) ->
-    case Ref =< persistent_term:get({tsbeam_pt, max_proto_ref}, 0) of
-        true ->
-            case maps:is_key(Ref, persistent_term:get({tsbeam_pt, proto_snap_refs}, #{})) of
-                true -> atomics:put(persistent_term:get({tsbeam_pt, proto_dirty}), 1, 1);
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined -> ok;
+        Atomics ->
+            case Ref =< atomics:get(Atomics, 4) of
+                true ->
+                    case ets:member(tsbeam_promoted_refs, {proto, Ref}) of
+                        true -> atomics:put(Atomics, 3, 1);
+                        false -> ok
+                    end;
                 false -> ok
-            end;
-        false -> ok
-    end,
-    case Ref =< persistent_term:get({tsbeam_pt, max_static_ref}, 0) of
-        true ->
-            case maps:is_key(Ref, persistent_term:get({tsbeam_pt, static_snap}, #{})) of
-                true -> atomics:put(persistent_term:get({tsbeam_pt, static_dirty}), 1, 1);
+            end,
+            case Ref =< atomics:get(Atomics, 5) of
+                true ->
+                    case ets:member(tsbeam_promoted_refs, {static, Ref}) of
+                        true -> atomics:put(Atomics, 2, 1);
+                        false -> ok
+                    end;
                 false -> ok
-            end;
-        false -> ok
-    end,
-    case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
-        true ->
-            case maps:is_key(Key, persistent_term:get({tsbeam_pt, global_snap}, #{})) of
-                true -> atomics:put(persistent_term:get({tsbeam_pt, global_dirty}), 1, 1);
+            end,
+            case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
+                true ->
+                    case maps:is_key(Key, persistent_term:get({tsbeam_pt, global_snap}, #{})) of
+                        true -> atomics:put(Atomics, 1, 1);
+                        false -> ok
+                    end;
                 false -> ok
-            end;
-        false -> ok
+            end
     end,
     case ets:member(tsbeam_cached_protos, Ref) of
         true ->
@@ -740,44 +751,44 @@ collect_iterator(Iter, Acc) ->
 %%====================================================================
 
 get_prop({ts_obj, Ref} = Obj, Key) when is_binary(Key) ->
-    case Ref =< persistent_term:get({tsbeam_pt, max_static_ref}, 0) of
-        true ->
-            case atomics:get(persistent_term:get({tsbeam_pt, static_dirty}), 1) of
-                0 ->
-                    case maps:find(Ref, persistent_term:get({tsbeam_pt, static_snap})) of
-                        {ok, FlatProps} ->
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined ->
+            get_obj_prop_ets(Obj, Ref, Key);
+        Atomics ->
+            case Ref =< atomics:get(Atomics, 5) andalso atomics:get(Atomics, 2) =:= 0 of
+                true ->
+                    case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
+                        undefined ->
+                            get_obj_prop_ets(Obj, Ref, Key);
+                        FlatProps ->
                             case maps:find(Key, FlatProps) of
                                 {ok, Val} -> Val;
                                 error -> get_obj_prop_ets(Obj, Ref, Key)
-                            end;
-                        error ->
-                            get_obj_prop_ets(Obj, Ref, Key)
+                            end
                     end;
-                _ ->
+                false ->
                     get_obj_prop_ets(Obj, Ref, Key)
-            end;
-        false ->
-            get_obj_prop_ets(Obj, Ref, Key)
+            end
     end;
 get_prop({ts_fn, Ref} = Fn, Key) when is_binary(Key) ->
-    case Ref =< persistent_term:get({tsbeam_pt, max_static_ref}, 0) of
-        true ->
-            case atomics:get(persistent_term:get({tsbeam_pt, static_dirty}), 1) of
-                0 ->
-                    case maps:find(Ref, persistent_term:get({tsbeam_pt, static_snap})) of
-                        {ok, FlatProps} ->
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined ->
+            get_prop_with_receiver(Fn, Key, Fn);
+        Atomics ->
+            case Ref =< atomics:get(Atomics, 5) andalso atomics:get(Atomics, 2) =:= 0 of
+                true ->
+                    case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
+                        undefined ->
+                            get_prop_with_receiver(Fn, Key, Fn);
+                        FlatProps ->
                             case maps:find(Key, FlatProps) of
                                 {ok, Val} -> Val;
                                 error -> get_prop_with_receiver(Fn, Key, Fn)
-                            end;
-                        error ->
-                            get_prop_with_receiver(Fn, Key, Fn)
+                            end
                     end;
-                _ ->
+                false ->
                     get_prop_with_receiver(Fn, Key, Fn)
-            end;
-        false ->
-            get_prop_with_receiver(Fn, Key, Fn)
+            end
     end;
 get_prop({ts_arr, Ref}, <<"length">>) ->
     arr_get_len(Ref);
@@ -815,6 +826,8 @@ get_prop({ts_buf, Ref}, <<"byteLength">>) ->
     end;
 get_prop({ts_buf, Ref} = Buf, Idx) when is_integer(Idx), Idx >= 0 ->
     case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{mutbuf := Res, byte_offset := Off, byte_length := BLen}}] when Idx < BLen ->
+            tsbeam_nif:mutbuf_get_u8(Res, Off + Idx);
         [{Ref, #{bin := Bin, byte_offset := Off, byte_length := BLen}}] when Idx < BLen ->
             binary:at(Bin, Off + Idx);
         [{Ref, Entry}] ->
@@ -992,7 +1005,7 @@ get_heap_prop({ts_fn, Ref} = FnObj, Ref, #{kind := Kind, props := Props} = Entry
                     lookup_on_proto(maps:get(proto, Entry, undefined), <<"prototype">>, Recv)
             end
     end;
-get_heap_prop({ts_buf, _} = BufObj, _Ref, #{bin := Bin, byte_offset := Off, byte_length := BLen} = Entry, PropKey, Recv) ->
+get_heap_prop({ts_buf, _} = BufObj, _Ref, #{byte_offset := Off, byte_length := BLen} = Entry, PropKey, Recv) ->
     case PropKey of
         <<"byteLength">> -> BLen;
         <<"length">> -> BLen;
@@ -1005,7 +1018,10 @@ get_heap_prop({ts_buf, _} = BufObj, _Ref, #{bin := Bin, byte_offset := Off, byte
         _ ->
             case is_array_index(PropKey) of
                 {ok, Idx} when Idx < BLen ->
-                    binary:at(Bin, Off + Idx);
+                    case Entry of
+                        #{mutbuf := Res} -> tsbeam_nif:mutbuf_get_u8(Res, Off + Idx);
+                        #{bin := Bin} -> binary:at(Bin, Off + Idx)
+                    end;
                 _ ->
                     lookup_props_then_proto(Entry, PropKey, Recv)
             end
@@ -1067,26 +1083,26 @@ lookup_on_proto(null, _PropKey, _Recv) -> undefined;
 lookup_on_proto({ts_proxy, _} = Proxy, PropKey, Recv) ->
     get_prop_with_receiver(Proxy, PropKey, Recv);
 lookup_on_proto({Tag, ProtoRef} = Proto, PropKey, Recv) when Tag =:= ts_obj; Tag =:= ts_fn ->
-    %% 0-ETS persistent_term snapshot for built-in prototypes (guarded by 5ns atomics dirty flag)
-    case ProtoRef =< persistent_term:get({tsbeam_pt, max_proto_ref}, 0) of
-        true ->
-            case atomics:get(persistent_term:get({tsbeam_pt, proto_dirty}), 1) of
-                0 ->
-                    case maps:find(ProtoRef, persistent_term:get({tsbeam_pt, proto_snap})) of
-                        {ok, ChainMap} ->
+    %% 0-ETS persistent_term snapshot for built-in & promoted node:* prototypes (guarded by 5ns atomics)
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined ->
+            lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv);
+        Atomics ->
+            case ProtoRef =< atomics:get(Atomics, 4) andalso atomics:get(Atomics, 3) =:= 0 of
+                true ->
+                    case persistent_term:get({tsbeam_pt, {pc, ProtoRef}}, undefined) of
+                        undefined ->
+                            lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv);
+                        ChainMap ->
                             case maps:find(PropKey, ChainMap) of
                                 {ok, {v, Val}} -> Val;
                                 {ok, {get, Getter}} -> tsbeam_rt:call(Getter, Recv, []);
                                 error -> undefined
-                            end;
-                        error ->
-                            lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv)
+                            end
                     end;
-                _ ->
+                false ->
                     lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv)
-            end;
-        false ->
-            lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv)
+            end
     end;
 lookup_on_proto(Proto, PropKey, Recv) ->
     get_prop_with_receiver(Proto, PropKey, Recv).
@@ -1105,6 +1121,9 @@ lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv) ->
     end.
 
 resolve_and_cache_proto(RootRef, RootProto, PropKey, Recv) ->
+    %% Auto-promote hot lazy prototypes (e.g. StatementSync, MessagePort, Hash, Stats, IncomingMessage)
+    %% into persistent_term (capped at 256, 0 global GC, invalidated immediately if mutated).
+    _ = tsbeam_rt:promote_proto(RootProto),
     case walk_proto_chain(RootProto, PropKey, []) of
         {found_val, Val, VisitedRefs} ->
             lists:foreach(fun(R) -> ets:insert(tsbeam_cached_protos, {R, true}) end, VisitedRefs),
@@ -1193,6 +1212,30 @@ set_prop({ts_arr, Ref}, Idx, Val) when is_integer(Idx), Idx >= 0, Idx < 42949672
         [] ->
             Val
     end;
+set_prop({ts_buf, Ref}, Idx, Val) when is_integer(Idx), Idx >= 0 ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{mutbuf := Res, byte_offset := Off, byte_length := BLen}}] when Idx < BLen ->
+            ByteVal = (if is_integer(Val) -> Val; true -> to_int32(Val) end) band 16#FF,
+            tsbeam_nif:mutbuf_set_u8(Res, Off + Idx, ByteVal),
+            Val;
+        [{Ref, #{bin := Bin, byte_offset := Off, byte_length := BLen} = Entry}] when Idx < BLen ->
+            ByteVal = (if is_integer(Val) -> Val; true -> to_int32(Val) end) band 16#FF,
+            Pos = Off + Idx,
+            <<Pre:Pos/binary, _:8, Post/binary>> = Bin,
+            NewBin = <<Pre/binary, ByteVal:8, Post/binary>>,
+            ets:insert(tsbeam_heap, {Ref, Entry#{bin => NewBin}}),
+            case maps:get(underlying, Entry, undefined) of
+                undefined -> ok;
+                URef ->
+                    case ets:lookup(tsbeam_heap, URef) of
+                        [{URef, UEntry}] -> ets:insert(tsbeam_heap, {URef, UEntry#{bin => NewBin}});
+                        [] -> ok
+                    end
+            end,
+            Val;
+        _ ->
+            set_prop_with_receiver({ts_buf, Ref}, Idx, Val, {ts_buf, Ref})
+    end;
 set_prop({ts_typed_arr, _} = TA, Idx, Val) when is_integer(Idx), Idx >= 0 ->
     tsbeam_builtins:typed_array_set(TA, Idx, Val),
     Val;
@@ -1275,21 +1318,27 @@ set_prop_with_receiver({ts_typed_arr, _} = TAObj, Key, Val, Recv) ->
     end;
 set_prop_with_receiver({ts_buf, Ref} = BufObj, Key, Val, Recv) ->
     PropKey = to_prop_key(Key),
-    Entry = #{bin := Bin, byte_offset := Off, byte_length := BLen} = get_heap(Ref),
+    Entry = #{byte_offset := Off, byte_length := BLen} = get_heap(Ref),
     case is_array_index(PropKey) of
         {ok, Idx} when Idx < BLen ->
-            ByteVal = to_int32(Val) band 16#FF,
-            Pos = Off + Idx,
-            <<Pre:Pos/binary, _:8, Post/binary>> = Bin,
-            NewBin = <<Pre/binary, ByteVal:8, Post/binary>>,
-            put_heap(Ref, Entry#{bin => NewBin}),
-            case maps:get(underlying, Entry, undefined) of
-                undefined -> ok;
-                URef ->
-                    UEntry = get_heap(URef),
-                    put_heap(URef, UEntry#{bin => NewBin})
-            end,
-            Val;
+            ByteVal = (if is_integer(Val) -> Val; true -> to_int32(Val) end) band 16#FF,
+            case Entry of
+                #{mutbuf := Res} ->
+                    tsbeam_nif:mutbuf_set_u8(Res, Off + Idx, ByteVal),
+                    Val;
+                #{bin := Bin} ->
+                    Pos = Off + Idx,
+                    <<Pre:Pos/binary, _:8, Post/binary>> = Bin,
+                    NewBin = <<Pre/binary, ByteVal:8, Post/binary>>,
+                    ets:insert(tsbeam_heap, {Ref, Entry#{bin => NewBin}}),
+                    case maps:get(underlying, Entry, undefined) of
+                        undefined -> ok;
+                        URef ->
+                            UEntry = get_heap(URef),
+                            ets:insert(tsbeam_heap, {URef, UEntry#{bin => NewBin}})
+                    end,
+                    Val
+            end;
         _ ->
             set_heap_prop(BufObj, Ref, Entry, PropKey, Val, Recv)
     end;

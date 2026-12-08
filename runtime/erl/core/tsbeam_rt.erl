@@ -108,6 +108,9 @@
     get_state/2,
     put_state/2,
     register_fn_call/3,
+    promote_proto/1,
+    promote_static/1,
+    promote_fn/1,
     capture_als/0,
     install_als/1,
     with_als/2
@@ -154,6 +157,9 @@ reset() ->
     ets:delete_all_objects(tsbeam_cached_protos),
     ets:delete_all_objects(tsbeam_arr_elems),
     ets:delete_all_objects(tsbeam_arr_len),
+    ets:delete_all_objects(tsbeam_promoted_protos),
+    ets:delete_all_objects(tsbeam_promoted_refs),
+    ets:delete_all_objects(tsbeam_promoted_fns),
     lists:foreach(
         fun
             ({{tsbeam_pt, _} = K, _}) -> persistent_term:erase(K);
@@ -192,6 +198,9 @@ ets_owner_loop(Caller, Tag) ->
             _ = ets:new(tsbeam_cached_protos, Opts),
             _ = ets:new(tsbeam_arr_elems, Opts),
             _ = ets:new(tsbeam_arr_len, Opts),
+            _ = ets:new(tsbeam_promoted_protos, Opts),
+            _ = ets:new(tsbeam_promoted_refs, Opts),
+            _ = ets:new(tsbeam_promoted_fns, Opts),
             Caller ! {ets_ready, Tag},
             ets_owner_wait()
     catch
@@ -252,84 +261,239 @@ put_state(Key, Val) ->
     ets:insert(tsbeam_state, {Key, Val}),
     ok.
 
+%% Cache atomics slots (1 single atomics ref in persistent_term):
+%% 1: global_dirty (0/1)
+%% 2: static_dirty (0/1)
+%% 3: proto_dirty  (0/1)
+%% 4: max_proto_ref
+%% 5: max_static_ref
+%% 6: max_fn_ref
+%% 7: promoted_proto_count (cap 256)
+%% 8: promoted_fn_count    (cap 4096)
+
 snapshot_init_caches({ts_obj, GlobalRef}) ->
-    %% 1. Snapshot plain globalThis data properties into persistent_term (guarded by 5ns atomics dirty flag)
+    CacheAtomics = atomics:new(8, [{signed, false}]),
+    persistent_term:put({tsbeam_pt, cache_atomics}, CacheAtomics),
+
+    %% 1. Snapshot plain globalThis data properties into persistent_term
     GlobalSnap = case tsbeam_js:get_heap(GlobalRef) of
         #{props := GProps} -> extract_plain_props(GProps);
         _ -> #{}
     end,
-    GlobalDirty = atomics:new(1, [{signed, false}]),
     persistent_term:put({tsbeam_pt, global_ref}, GlobalRef),
     persistent_term:put({tsbeam_pt, global_snap}, GlobalSnap),
-    persistent_term:put({tsbeam_pt, global_dirty}, GlobalDirty),
 
-    %% 2. Snapshot hot static namespaces/ctors (Math, JSON, Object, Array, Promise, Number, Buffer, ...)
+    %% 2. Precompile common String.prototype.split patterns
+    CommonSeps = [<<"/">>, <<"&">>, <<"=">>, <<"?">>, <<"\n">>, <<"\r\n">>,
+                  <<",">>, <<" ">>, <<":">>, <<".">>, <<"-">>, <<"_">>],
+    lists:foreach(
+        fun(Sep) -> persistent_term:put({tsbeam_pt, {split_pat, Sep}}, binary:compile_pattern(Sep)) end,
+        CommonSeps
+    ),
+
+    %% 3. Promote all init-time built-in functions into individual persistent_term keys (0 ETS on call/3!)
+    ets:foldl(
+        fun({FRef, Kind, CallSpec}, _) ->
+            promote_fn_entry(FRef, Kind, CallSpec, CacheAtomics),
+            ok
+        end,
+        ok,
+        tsbeam_fn_call
+    ),
+
+    %% 4. Promote hot static namespaces/ctors (Math, JSON, Object, Array, Promise, Buffer, ...)
     StaticNames = [
         <<"Math">>, <<"JSON">>, <<"Object">>, <<"Array">>, <<"Promise">>,
         <<"Number">>, <<"String">>, <<"Boolean">>, <<"Symbol">>, <<"BigInt">>,
         <<"Date">>, <<"RegExp">>, <<"Reflect">>, <<"Buffer">>, <<"console">>,
         <<"performance">>
     ],
-    StaticSnap = lists:foldl(
-        fun(Name, Acc) ->
+    lists:foreach(
+        fun(Name) ->
             case maps:find(Name, GlobalSnap) of
-                {ok, {Tag, Ref}} when Tag =:= ts_obj; Tag =:= ts_fn ->
-                    case tsbeam_js:get_heap(Ref) of
-                        #{props := Props} ->
-                            Flat = extract_plain_props(Props),
-                            Acc#{Ref => Flat};
-                        _ ->
-                            Acc
-                    end;
-                _ ->
-                    Acc
+                {ok, Obj} -> promote_static(Obj);
+                error -> ok
             end
         end,
-        #{},
         StaticNames
     ),
-    StaticDirty = atomics:new(1, [{signed, false}]),
-    MaxStaticRef = lists:max([0 | maps:keys(StaticSnap)]),
-    persistent_term:put({tsbeam_pt, static_snap}, StaticSnap),
-    persistent_term:put({tsbeam_pt, static_dirty}, StaticDirty),
-    persistent_term:put({tsbeam_pt, max_static_ref}, MaxStaticRef),
 
-    %% 3. Snapshot all built-in prototype chains into persistent_term (0 ETS lookups on method dispatch!)
-    ProtoEntries = ets:foldl(
+    %% 5. Promote all built-in prototypes (both tsbeam_state {proto,_} AND .prototype of every global ctor like Buffer!)
+    ProtoObjs1 = ets:foldl(
         fun
-            ({{proto, _}, {Tag, PRef}}, Acc) when Tag =:= ts_obj; Tag =:= ts_fn -> [PRef | Acc];
+            ({{proto, _}, {Tag, _} = P}, Acc) when Tag =:= ts_obj; Tag =:= ts_fn -> [P | Acc];
             (_, Acc) -> Acc
         end,
         [],
         tsbeam_state
     ),
-    {ProtoSnap, ProtoRefs} = lists:foldl(
-        fun(PRef, {PSAcc, RefAcc}) ->
-            case build_proto_chain_snap(PRef, #{}, RefAcc) of
-                {ok, ChainMap, RefAcc1} -> {PSAcc#{PRef => ChainMap}, RefAcc1};
-                uncacheable -> {PSAcc, RefAcc}
+    ProtoObjs2 = maps:fold(
+        fun(_Name, Val, Acc) ->
+            case Val of
+                {ts_fn, CtorRef} ->
+                    case tsbeam_js:get_heap(CtorRef) of
+                        #{props := #{<<"prototype">> := Desc}} ->
+                            case extract_plain_val(Desc) of
+                                {ok, {PTag, _} = PObj} when PTag =:= ts_obj; PTag =:= ts_fn -> [PObj | Acc];
+                                _ -> Acc
+                            end;
+                        _ -> Acc
+                    end;
+                _ -> Acc
             end
         end,
-        {#{}, #{}},
-        ProtoEntries
+        ProtoObjs1,
+        GlobalSnap
     ),
-    ProtoDirty = atomics:new(1, [{signed, false}]),
-    MaxProtoRef = lists:max([0 | maps:keys(ProtoRefs)]),
-    persistent_term:put({tsbeam_pt, proto_snap}, ProtoSnap),
-    persistent_term:put({tsbeam_pt, proto_snap_refs}, ProtoRefs),
-    persistent_term:put({tsbeam_pt, proto_dirty}, ProtoDirty),
-    persistent_term:put({tsbeam_pt, max_proto_ref}, MaxProtoRef),
-
-    %% 4. Snapshot immutable CallSpec for all init-time built-in functions (0 ETS lookups on call/3!)
-    InitFnCalls = ets:foldl(
-        fun({FRef, Kind, CallSpec}, Acc) -> Acc#{FRef => {Kind, CallSpec}} end,
-        #{},
-        tsbeam_fn_call
-    ),
-    MaxInitFnRef = lists:max([0 | maps:keys(InitFnCalls)]),
-    persistent_term:put({tsbeam_pt, init_fn_calls}, InitFnCalls),
-    persistent_term:put({tsbeam_pt, max_init_fn_ref}, MaxInitFnRef),
+    lists:foreach(fun(P) -> promote_proto(P) end, ProtoObjs2),
     ok.
+
+extract_plain_val({v, Val}) -> {ok, Val};
+extract_plain_val({desc, #{value := Val}}) -> {ok, Val};
+extract_plain_val(_) -> error.
+
+atomic_max(Atomics, Slot, Val) ->
+    Cur = atomics:get(Atomics, Slot),
+    if Val > Cur ->
+        case atomics:compare_exchange(Atomics, Slot, Cur, Val) of
+            ok -> ok;
+            _ -> atomic_max(Atomics, Slot, Val)
+        end;
+       true -> ok
+    end.
+
+promote_fn({ts_fn, Ref}) ->
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined -> ok;
+        Atomics ->
+            case atomics:get(Atomics, 8) < 4096 of
+                true ->
+                    case ets:lookup(tsbeam_fn_call, Ref) of
+                        [{Ref, Kind, CallSpec}] ->
+                            promote_fn_entry(Ref, Kind, CallSpec, Atomics);
+                        [] -> ok
+                    end;
+                false -> ok
+            end
+    end;
+promote_fn(_) -> ok.
+
+promote_fn_entry(Ref, Kind, CallSpec, Atomics) ->
+    case ets:insert_new(tsbeam_promoted_fns, {Ref, true}) of
+        true ->
+            _ = atomics:add_get(Atomics, 8, 1),
+            persistent_term:put({tsbeam_pt, {fc, Ref}}, {Kind, CallSpec}),
+            atomic_max(Atomics, 6, Ref),
+            ok;
+        false ->
+            ok
+    end.
+
+promote_static({Tag, Ref}) when Tag =:= ts_obj; Tag =:= ts_fn ->
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined -> ok;
+        Atomics ->
+            case atomics:get(Atomics, 2) of
+                0 ->
+                    case ets:insert_new(tsbeam_promoted_protos, {{sc, Ref}, true}) of
+                        true ->
+                            case tsbeam_js:get_heap(Ref) of
+                                #{props := Props} ->
+                                    Flat = extract_plain_props(Props),
+                                    ets:insert(tsbeam_promoted_refs, {{static, Ref}, true}),
+                                    persistent_term:put({tsbeam_pt, {sc, Ref}}, Flat),
+                                    atomic_max(Atomics, 5, Ref),
+                                    maps:foreach(
+                                        fun(_K, V) ->
+                                            case V of
+                                                {ts_fn, _} -> promote_fn(V);
+                                                _ -> ok
+                                            end
+                                        end,
+                                        Flat
+                                    ),
+                                    ok;
+                                _ -> ok
+                            end;
+                        false -> ok
+                    end;
+                _ -> ok
+            end
+    end;
+promote_static(_) -> ok.
+
+promote_proto({Tag, PRef}) when Tag =:= ts_obj; Tag =:= ts_fn ->
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined -> ok;
+        Atomics ->
+            case atomics:get(Atomics, 3) =:= 0 andalso atomics:get(Atomics, 7) < 256 of
+                true ->
+                    case ets:insert_new(tsbeam_promoted_protos, {{pc, PRef}, true}) of
+                        true ->
+                            case build_proto_chain_snap(PRef, #{}, #{}) of
+                                {ok, ChainMap, VisitedRefs} ->
+                                    _ = atomics:add_get(Atomics, 7, 1),
+                                    maps:foreach(
+                                        fun(VRef, _) -> ets:insert(tsbeam_promoted_refs, {{proto, VRef}, true}) end,
+                                        VisitedRefs
+                                    ),
+                                    persistent_term:put({tsbeam_pt, {pc, PRef}}, ChainMap),
+                                    atomic_max(Atomics, 4, PRef),
+                                    %% Promote all method functions on this prototype into persistent_term too!
+                                    maps:foreach(
+                                        fun
+                                            (_K, {v, {ts_fn, _} = Fn}) -> promote_fn(Fn);
+                                            (_K, {get, {ts_fn, _} = Fn}) -> promote_fn(Fn);
+                                            (_, _) -> ok
+                                        end,
+                                        ChainMap
+                                    ),
+                                    ok;
+                                uncacheable ->
+                                    ok
+                            end;
+                        false -> ok
+                    end;
+                false -> ok
+            end
+    end;
+promote_proto(_) -> ok.
+
+promote_node_module(Normalized, ModExports) ->
+    case ets:insert_new(tsbeam_state, {{node_promoted, Normalized}, true}) of
+        true ->
+            promote_static(ModExports),
+            case ModExports of
+                {Tag, Ref} when Tag =:= ts_obj; Tag =:= ts_fn ->
+                    case tsbeam_js:get_heap(Ref) of
+                        #{props := Props} ->
+                            maps:foreach(
+                                fun(_K, Desc) ->
+                                    case extract_plain_val(Desc) of
+                                        {ok, {ts_fn, CtorRef} = Fn} ->
+                                            promote_fn(Fn),
+                                            case tsbeam_js:get_heap(CtorRef) of
+                                                #{props := #{<<"prototype">> := PDesc}} ->
+                                                    case extract_plain_val(PDesc) of
+                                                        {ok, PObj} -> promote_proto(PObj);
+                                                        _ -> ok
+                                                    end;
+                                                _ -> ok
+                                            end;
+                                        {ok, {ts_obj, _} = SubObj} ->
+                                            promote_static(SubObj);
+                                        _ -> ok
+                                    end
+                                end,
+                                Props
+                            );
+                        _ -> ok
+                    end;
+                _ -> ok
+            end;
+        false ->
+            ok
+    end.
 
 extract_plain_props(Props) ->
     maps:fold(
@@ -828,7 +992,9 @@ import_node(SpecBin) when is_binary(SpecBin) ->
     Normalized = strip_node_prefix(SpecBin),
     case code:ensure_loaded(tsbeam_node_registry) of
         {module, tsbeam_node_registry} ->
-            tsbeam_node_registry:import_node(Normalized);
+            ModExports = tsbeam_node_registry:import_node(Normalized),
+            promote_node_module(Normalized, ModExports),
+            ModExports;
         _ ->
             throw_js(make_error(<<"Error">>, <<"Node.js stdlib module not loaded: ", Normalized/binary>>))
     end;
@@ -911,11 +1077,11 @@ global_this() ->
     end.
 
 get_global(NameBin) when is_binary(NameBin) ->
-    case persistent_term:get({tsbeam_pt, global_dirty}, undefined) of
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
         undefined ->
             get_global_slow(NameBin);
-        DirtyRef ->
-            case atomics:get(DirtyRef, 1) of
+        Atomics ->
+            case atomics:get(Atomics, 1) of
                 0 ->
                     case maps:find(NameBin, persistent_term:get({tsbeam_pt, global_snap})) of
                         {ok, Val} -> Val;
@@ -1025,17 +1191,21 @@ make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
     {ts_fn, Ref}.
 
 call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
-    MaxInit = persistent_term:get({tsbeam_pt, max_init_fn_ref}, 0),
-    case Ref =< MaxInit of
-        true ->
-            case maps:find(Ref, persistent_term:get({tsbeam_pt, init_fn_calls})) of
-                {ok, {Kind, CallSpec}} ->
-                    dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
-                error ->
+    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+        undefined ->
+            call_from_ets(Ref, ThisVal, ArgsList);
+        Atomics ->
+            case Ref =< atomics:get(Atomics, 6) of
+                true ->
+                    case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
+                        {Kind, CallSpec} ->
+                            dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+                        undefined ->
+                            call_from_ets(Ref, ThisVal, ArgsList)
+                    end;
+                false ->
                     call_from_ets(Ref, ThisVal, ArgsList)
-            end;
-        false ->
-            call_from_ets(Ref, ThisVal, ArgsList)
+            end
     end;
 call({ts_proxy, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
     case ets:lookup(tsbeam_heap, Ref) of

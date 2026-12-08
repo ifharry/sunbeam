@@ -1258,19 +1258,19 @@ install_string(GlobalObj, StrProto) ->
         string:uppercase(tsbeam_js:to_string(This))
     end),
     def_fn(StrProto, <<"trim">>, 0, fun(This, _) ->
-        string:trim(tsbeam_js:to_string(This), both)
+        fast_trim(tsbeam_js:to_string(This), both)
     end),
     def_fn(StrProto, <<"trimStart">>, 0, fun(This, _) ->
-        string:trim(tsbeam_js:to_string(This), leading)
+        fast_trim(tsbeam_js:to_string(This), leading)
     end),
     def_fn(StrProto, <<"trimLeft">>, 0, fun(This, _) ->
-        string:trim(tsbeam_js:to_string(This), leading)
+        fast_trim(tsbeam_js:to_string(This), leading)
     end),
     def_fn(StrProto, <<"trimEnd">>, 0, fun(This, _) ->
-        string:trim(tsbeam_js:to_string(This), trailing)
+        fast_trim(tsbeam_js:to_string(This), trailing)
     end),
     def_fn(StrProto, <<"trimRight">>, 0, fun(This, _) ->
-        string:trim(tsbeam_js:to_string(This), trailing)
+        fast_trim(tsbeam_js:to_string(This), trailing)
     end),
     def_fn(StrProto, <<"repeat">>, 1, fun(This, Args) ->
         S = tsbeam_js:to_string(This),
@@ -1621,13 +1621,48 @@ str_split(S, SepVal, Limit) ->
         <<>> ->
             [<<C/utf8>> || <<C/utf8>> <= S];
         _ ->
-            binary:split(S, Sep, [global])
+            Pat = case persistent_term:get({tsbeam_pt, {split_pat, Sep}}, undefined) of
+                undefined -> Sep;
+                Compiled -> Compiled
+            end,
+            binary:split(S, Pat, [global])
     end,
     Limited = case Limit of
         unlimited -> Parts;
         N -> lists:sublist(Parts, N)
     end,
     tsbeam_js:new_array(Limited).
+
+fast_trim(<<>>, _Dir) -> <<>>;
+fast_trim(Bin, leading) ->
+    trim_lead(Bin);
+fast_trim(Bin, trailing) ->
+    trim_trail(Bin, byte_size(Bin));
+fast_trim(Bin, both) ->
+    B1 = trim_lead(Bin),
+    trim_trail(B1, byte_size(B1)).
+
+trim_lead(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t; C =:= $\n; C =:= $\r; C =:= 11; C =:= 12 ->
+    trim_lead(Rest);
+trim_lead(<<C, _/binary>> = Bin) when C >= 128 ->
+    string:trim(Bin, leading);
+trim_lead(Bin) ->
+    Bin.
+
+trim_trail(_Bin, 0) -> <<>>;
+trim_trail(Bin, Len) ->
+    C = binary:at(Bin, Len - 1),
+    if
+        C =:= $\s; C =:= $\t; C =:= $\n; C =:= $\r; C =:= 11; C =:= 12 ->
+            trim_trail(Bin, Len - 1);
+        C >= 128 ->
+            Sub = if Len =:= byte_size(Bin) -> Bin; true -> binary:part(Bin, 0, Len) end,
+            string:trim(Sub, trailing);
+        Len =:= byte_size(Bin) ->
+            Bin;
+        true ->
+            binary:part(Bin, 0, Len)
+    end.
 
 %%====================================================================
 %% Number

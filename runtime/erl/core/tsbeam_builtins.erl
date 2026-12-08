@@ -214,7 +214,7 @@ promise_mgr_loop() ->
 handle_pmgr({settle, Ref, NewState, Val}) ->
     case tsbeam_js:get_heap(Ref) of
         #{state := pending, reactions := Reactions} = Entry ->
-            tsbeam_js:put_heap(Ref, Entry#{state => NewState, value => Val, reactions => []}),
+            ets:insert(tsbeam_heap, {Ref, Entry#{state => NewState, value => Val, reactions => []}}),
             lists:foreach(
                 fun(R) -> trigger_reaction(R, NewState, Val) end,
                 lists:reverse(Reactions)
@@ -226,10 +226,10 @@ handle_pmgr({settle, Ref, NewState, Val}) ->
 handle_pmgr({add_reaction, Ref, Reaction}) ->
     case tsbeam_js:get_heap(Ref) of
         #{state := pending, reactions := Reactions} = Entry ->
-            tsbeam_js:put_heap(Ref, Entry#{reactions => [Reaction | Reactions], handled => true}),
+            ets:insert(tsbeam_heap, {Ref, Entry#{reactions => [Reaction | Reactions], handled => true}}),
             queued;
         #{state := State, value := Val} = Entry ->
-            tsbeam_js:put_heap(Ref, Entry#{handled => true}),
+            ets:insert(tsbeam_heap, {Ref, Entry#{handled => true}}),
             trigger_reaction(Reaction, State, Val),
             settled;
         _ ->
@@ -238,11 +238,11 @@ handle_pmgr({add_reaction, Ref, Reaction}) ->
 handle_pmgr({add_waiter, Ref, Pid, WTag}) ->
     case tsbeam_js:get_heap(Ref) of
         #{state := pending, reactions := Reactions} = Entry ->
-            tsbeam_js:put_heap(Ref, Entry#{reactions => [{waiter, Pid, WTag} | Reactions], handled => true}),
+            ets:insert(tsbeam_heap, {Ref, Entry#{reactions => [{waiter, Pid, WTag} | Reactions], handled => true}}),
             tsbeam_event_loop:async_parked(Pid),
             pending;
         #{state := State, value := Val} = Entry ->
-            tsbeam_js:put_heap(Ref, Entry#{handled => true}),
+            ets:insert(tsbeam_heap, {Ref, Entry#{handled => true}}),
             tsbeam_event_loop:async_yield_microtask(Pid, fun() ->
                 Pid ! {tsbeam_promise_settled, WTag, State, Val}
             end),
@@ -669,12 +669,12 @@ promise_any(Iterable) ->
 collect_iterable({ts_arr, Ref} = Arr) ->
     case ets:lookup(tsbeam_arr_len, Ref) of
         [{Ref, _Len, 0}] ->
-            case persistent_term:get({tsbeam_pt, proto_dirty}, undefined) of
+            case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
                 undefined ->
                     Iter = tsbeam_js:get_iterator(Arr),
                     collect_iter_loop(Iter, []);
-                DirtyRef ->
-                    case atomics:get(DirtyRef, 1) of
+                Atomics ->
+                    case atomics:get(Atomics, 3) of
                         0 -> tsbeam_js:array_to_list(Arr);
                         _ ->
                             Iter = tsbeam_js:get_iterator(Arr),
@@ -2348,6 +2348,8 @@ buf_new(Bin, Kind) when is_binary(Bin) ->
 buf_bytes(Bin) when is_binary(Bin) -> Bin;
 buf_bytes({ts_buf, Ref}) ->
     case tsbeam_js:get_heap(Ref) of
+        #{mutbuf := Res, byte_offset := Off, byte_length := Len} ->
+            tsbeam_nif:mutbuf_to_bin(Res, Off, Len);
         #{bin := Bin, byte_offset := Off, byte_length := Len} ->
             binary:part(Bin, Off, Len);
         _ -> <<>>
@@ -2356,8 +2358,10 @@ buf_bytes({ts_typed_arr, Ref}) ->
     case tsbeam_js:get_heap(Ref) of
         #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} ->
             Bpe = typed_array_bpe(Kind),
-            #{bin := Bin} = tsbeam_js:get_heap(BRef),
-            binary:part(Bin, Off, Len * Bpe);
+            case tsbeam_js:get_heap(BRef) of
+                #{mutbuf := Res} -> tsbeam_nif:mutbuf_to_bin(Res, Off, Len * Bpe);
+                #{bin := Bin} -> binary:part(Bin, Off, Len * Bpe)
+            end;
         _ -> <<>>
     end;
 buf_bytes({ts_otp_bin, Bin}) -> Bin;
@@ -2365,7 +2369,13 @@ buf_bytes(_) -> <<>>.
 
 buf_set_bytes({ts_buf, Ref}, NewBin) when is_binary(NewBin) ->
     Entry = tsbeam_js:get_heap(Ref),
-    tsbeam_js:put_heap(Ref, Entry#{bin => NewBin, byte_offset => 0, byte_length => byte_size(NewBin)}),
+    case maps:is_key(mutbuf, Entry) of
+        true ->
+            Res = tsbeam_nif:mutbuf_from_bin(NewBin),
+            ets:insert(tsbeam_heap, {Ref, Entry#{mutbuf => Res, byte_offset => 0, byte_length => byte_size(NewBin)}});
+        false ->
+            ets:insert(tsbeam_heap, {Ref, Entry#{bin => NewBin, byte_offset => 0, byte_length => byte_size(NewBin)}})
+    end,
     ok.
 
 typed_array_bpe(uint8) -> 1;
@@ -2413,8 +2423,10 @@ typed_array_get({ts_typed_arr, Ref}, Idx) ->
     if Idx < 0 orelse Idx >= Len -> undefined;
        true ->
            Bpe = typed_array_bpe(Kind),
-           #{bin := Bin} = tsbeam_js:get_heap(BRef),
-           Slice = binary:part(Bin, Off + Idx * Bpe, Bpe),
+           Slice = case tsbeam_js:get_heap(BRef) of
+               #{mutbuf := Res} -> tsbeam_nif:mutbuf_to_bin(Res, Off + Idx * Bpe, Bpe);
+               #{bin := Bin} -> binary:part(Bin, Off + Idx * Bpe, Bpe)
+           end,
            decode_typed_elem(Kind, Slice)
     end.
 
@@ -2423,12 +2435,17 @@ typed_array_set({ts_typed_arr, Ref}, Idx, Val) ->
     if Idx < 0 orelse Idx >= Len -> ok;
        true ->
            Bpe = typed_array_bpe(Kind),
-           BEntry = #{bin := Bin} = tsbeam_js:get_heap(BRef),
            Pos = Off + Idx * Bpe,
            Encoded = encode_typed_elem(Kind, Val),
-           <<Pre:Pos/binary, _:Bpe/binary, Post/binary>> = Bin,
-           tsbeam_js:put_heap(BRef, BEntry#{bin => <<Pre/binary, Encoded/binary, Post/binary>>}),
-           ok
+           case tsbeam_js:get_heap(BRef) of
+               #{mutbuf := Res} ->
+                   _ = tsbeam_nif:mutbuf_write_bytes(Res, Pos, Encoded),
+                   ok;
+               #{bin := Bin} = BEntry ->
+                   <<Pre:Pos/binary, _:Bpe/binary, Post/binary>> = Bin,
+                   ets:insert(tsbeam_heap, {BRef, BEntry#{bin => <<Pre/binary, Encoded/binary, Post/binary>>}}),
+                   ok
+           end
     end.
 
 decode_typed_elem(uint8, <<V:8/unsigned>>) -> V;
@@ -2724,10 +2741,13 @@ install_dataview_methods(DVProto) ->
         fun({Name, Size, Dec}) ->
             def_fn(DVProto, Name, 1, fun({ts_buf, Ref}, Args) ->
                 #{byte_offset := BaseOff, underlying := URef} = tsbeam_js:get_heap(Ref),
-                #{bin := Bin} = tsbeam_js:get_heap(URef),
                 Off = BaseOff + trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
                 LE = tsbeam_js:to_bool(arg(Args, 1, false)),
-                Dec(binary:part(Bin, Off, Size), LE)
+                Slice = case tsbeam_js:get_heap(URef) of
+                    #{mutbuf := Res} -> tsbeam_nif:mutbuf_to_bin(Res, Off, Size);
+                    #{bin := Bin} -> binary:part(Bin, Off, Size)
+                end,
+                Dec(Slice, LE)
             end)
         end,
         Getters
@@ -2749,14 +2769,19 @@ install_dataview_methods(DVProto) ->
         fun({Name, Size, Enc}) ->
             def_fn(DVProto, Name, 2, fun({ts_buf, Ref}, Args) ->
                 Entry = #{byte_offset := BaseOff, underlying := URef} = tsbeam_js:get_heap(Ref),
-                UEntry = #{bin := Bin} = tsbeam_js:get_heap(URef),
                 Off = BaseOff + trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
                 Bytes = Enc(arg(Args, 1), tsbeam_js:to_bool(arg(Args, 2, false))),
-                <<Pre:Off/binary, _:Size/binary, Post/binary>> = Bin,
-                NewBin = <<Pre/binary, Bytes/binary, Post/binary>>,
-                tsbeam_js:put_heap(URef, UEntry#{bin => NewBin}),
-                tsbeam_js:put_heap(Ref, Entry#{bin => NewBin}),
-                undefined
+                case tsbeam_js:get_heap(URef) of
+                    #{mutbuf := Res} ->
+                        _ = tsbeam_nif:mutbuf_write_bytes(Res, Off, Bytes),
+                        undefined;
+                    #{bin := Bin} = UEntry ->
+                        <<Pre:Off/binary, _:Size/binary, Post/binary>> = Bin,
+                        NewBin = <<Pre/binary, Bytes/binary, Post/binary>>,
+                        ets:insert(tsbeam_heap, {URef, UEntry#{bin => NewBin}}),
+                        ets:insert(tsbeam_heap, {Ref, Entry#{bin => NewBin}}),
+                        undefined
+                end
             end)
         end,
         Setters
@@ -3150,8 +3175,9 @@ deep_clone(Val, Seen) ->
             #{pattern := Pat, flags := Flags} = tsbeam_js:get_heap(Ref),
             make_regexp(Pat, Flags);
         {ts_buf, Ref} ->
-            #{bin := Bin, kind := Kind} = tsbeam_js:get_heap(Ref),
-            buf_new(binary:copy(Bin), Kind);
+            Entry = tsbeam_js:get_heap(Ref),
+            Kind = maps:get(kind, Entry, array_buffer),
+            buf_new(binary:copy(buf_bytes(Val)), Kind);
         {ts_typed_arr, Ref} ->
             #{kind := Kind} = tsbeam_js:get_heap(Ref),
             typed_array_new(Kind, binary:copy(buf_bytes(Val)));
