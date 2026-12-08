@@ -180,23 +180,28 @@ ctor(NameBin, Fun2, SuperClass) ->
     CtorFn = tsbeam_rt:make_fn(Fun2, NameBin, 0, class),
     tsbeam_js:create_class(NameBin, CtorFn, SuperClass).
 
+key_name_bin(B) when is_binary(B) -> B;
+key_name_bin({ts_sym, _, Desc}) when is_binary(Desc) -> <<"[", Desc/binary, "]">>;
+key_name_bin({ts_sym, Id, _}) when is_atom(Id) -> <<"[", (atom_to_binary(Id, utf8))/binary, "]">>;
+key_name_bin(Other) -> to_bin(Other).
+
 method(ClassFn, Key, Fun2) ->
-    tsbeam_js:define_method(ClassFn, Key, tsbeam_rt:make_fn(Fun2, Key, 0, method), false).
+    tsbeam_js:define_method(ClassFn, Key, tsbeam_rt:make_fn(Fun2, key_name_bin(Key), 0, method), false).
 
 static_method(ClassFn, Key, Fun2) ->
-    tsbeam_js:define_method(ClassFn, Key, tsbeam_rt:make_fn(Fun2, Key, 0, method), true).
+    tsbeam_js:define_method(ClassFn, Key, tsbeam_rt:make_fn(Fun2, key_name_bin(Key), 0, method), true).
 
 getter(Obj, Key, Fun2) ->
-    tsbeam_js:define_getter(Obj, Key, tsbeam_rt:make_fn(Fun2, Key, 0, method)).
+    tsbeam_js:define_getter(Obj, Key, tsbeam_rt:make_fn(Fun2, key_name_bin(Key), 0, method)).
 
 setter(Obj, Key, Fun2) ->
-    tsbeam_js:define_setter(Obj, Key, tsbeam_rt:make_fn(Fun2, Key, 0, method)).
+    tsbeam_js:define_setter(Obj, Key, tsbeam_rt:make_fn(Fun2, key_name_bin(Key), 0, method)).
 
 class_getter(ClassFn, Key, Fun2) ->
-    tsbeam_js:define_accessor(ClassFn, Key, get, tsbeam_rt:make_fn(Fun2, Key, 0, method), false).
+    tsbeam_js:define_accessor(ClassFn, Key, get, tsbeam_rt:make_fn(Fun2, key_name_bin(Key), 0, method), false).
 
 class_setter(ClassFn, Key, Fun2) ->
-    tsbeam_js:define_accessor(ClassFn, Key, set, tsbeam_rt:make_fn(Fun2, Key, 0, method), false).
+    tsbeam_js:define_accessor(ClassFn, Key, set, tsbeam_rt:make_fn(Fun2, key_name_bin(Key), 0, method), false).
 
 %%====================================================================
 %% Argument & Value Helpers
