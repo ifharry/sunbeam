@@ -74,9 +74,49 @@ exports() ->
 %% Core Binary <-> Buffer Representation
 %%====================================================================
 
+make_mutbuf_node_buffer(Res, Off, Len) ->
+    Ref = tsbeam_js:alloc_ref(),
+    Proto = buffer_proto(),
+    Entry = #{
+        type => buf,
+        kind => node_buffer,
+        mutbuf => Res,
+        byte_offset => Off,
+        byte_length => Len,
+        props => #{},
+        order => [],
+        proto => Proto,
+        extensible => true
+    },
+    tsbeam_js:put_heap(Ref, Entry),
+    {ts_buf, Ref}.
+
+get_mutbuf_view({ts_buf, Ref}) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{mutbuf := Res, byte_offset := Off, byte_length := Len} -> {ok, Res, Off, Len};
+        _ -> none
+    end;
+get_mutbuf_view({ts_typed_arr, Ref}) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{kind := uint8, buf_ref := BRef, byte_offset := Off, length := Len} ->
+            case tsbeam_js:get_heap(BRef) of
+                #{mutbuf := Res, byte_offset := BOff} -> {ok, Res, BOff + Off, Len};
+                _ -> none
+            end;
+        _ -> none
+    end;
+get_mutbuf_view(_) ->
+    none.
+
 from_binary(Bin) when is_binary(Bin) ->
-    _ = buffer_proto(),
-    tsbeam_builtins:buf_new(Bin, node_buffer);
+    case ?H:nif_loaded() of
+        true ->
+            Res = tsbeam_nif:mutbuf_from_bin(Bin),
+            make_mutbuf_node_buffer(Res, 0, byte_size(Bin));
+        false ->
+            _ = buffer_proto(),
+            tsbeam_builtins:buf_new(Bin, node_buffer)
+    end;
 from_binary(IoList) ->
     from_binary(iolist_to_binary(IoList)).
 
@@ -125,11 +165,17 @@ set_bytes({ts_buf, _} = Buf, NewBin) when is_binary(NewBin) ->
 set_bytes({ts_typed_arr, Ref}, NewBin) when is_binary(NewBin) ->
     case tsbeam_js:get_heap(Ref) of
         #{buf_ref := BRef, byte_offset := Off, length := Len} ->
-            #{bin := FullBin} = BEntry = tsbeam_js:get_heap(BRef),
             PatchLen = min(Len, byte_size(NewBin)),
             Chunk = binary:part(NewBin, 0, PatchLen),
-            tsbeam_js:put_heap(BRef, BEntry#{bin => patch_bin(FullBin, Off, Chunk)}),
-            ok;
+            case tsbeam_js:get_heap(BRef) of
+                #{mutbuf := Res, byte_offset := BOff} ->
+                    _ = tsbeam_nif:mutbuf_write_bytes(Res, BOff + Off, Chunk),
+                    ok;
+                #{bin := FullBin} = BEntry ->
+                    tsbeam_js:put_heap(BRef, BEntry#{bin => patch_bin(FullBin, Off, Chunk)}),
+                    ok;
+                _ -> ok
+            end;
         _ -> ok
     end;
 set_bytes({ts_obj, _} = Obj, NewBin) when is_binary(NewBin) ->
@@ -193,21 +239,43 @@ install_buffer_statics(Ctor) ->
         Size = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
         Fill = ?H:arg(Args, 1),
         Enc = ?H:arg(Args, 2, <<"utf8">>),
-        Bin = case Fill of
-            undefined ->
-                <<0:(Size * 8)>>;
-            _ ->
-                fill_binary(<<0:(Size * 8)>>, Fill, 0, Size, Enc)
-        end,
-        from_binary(Bin)
+        case ?H:nif_loaded() of
+            true ->
+                case Fill of
+                    undefined ->
+                        make_mutbuf_node_buffer(tsbeam_nif:mutbuf_alloc(Size), 0, Size);
+                    _ ->
+                        Res = tsbeam_nif:mutbuf_alloc_unsafe(Size),
+                        case Size > 0 of
+                            true ->
+                                Pat = fill_pattern_bytes(Fill, Enc),
+                                _ = tsbeam_nif:mutbuf_fill(Res, 0, Size, Pat),
+                                ok;
+                            false -> ok
+                        end,
+                        make_mutbuf_node_buffer(Res, 0, Size)
+                end;
+            false ->
+                Bin = case Fill of
+                    undefined -> <<0:(Size * 8)>>;
+                    _ -> fill_binary(<<0:(Size * 8)>>, Fill, 0, Size, Enc)
+                end,
+                from_binary(Bin)
+        end
     end),
     ?H:static_method(Ctor, <<"allocUnsafe">>, fun(_This, Args) ->
         Size = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
-        from_binary(<<0:(Size * 8)>>)
+        case ?H:nif_loaded() of
+            true -> make_mutbuf_node_buffer(tsbeam_nif:mutbuf_alloc_unsafe(Size), 0, Size);
+            false -> from_binary(<<0:(Size * 8)>>)
+        end
     end),
     ?H:static_method(Ctor, <<"allocUnsafeSlow">>, fun(_This, Args) ->
         Size = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
-        from_binary(<<0:(Size * 8)>>)
+        case ?H:nif_loaded() of
+            true -> make_mutbuf_node_buffer(tsbeam_nif:mutbuf_alloc_unsafe(Size), 0, Size);
+            false -> from_binary(<<0:(Size * 8)>>)
+        end
     end),
     ?H:static_method(Ctor, <<"concat">>, fun(_This, Args) ->
         ListVal = ?H:arg(Args, 0),
@@ -260,7 +328,11 @@ install_buffer_statics(Ctor) ->
         Enc = ?H:arg(Args, 1, <<"utf8">>),
         case Val of
             B when is_binary(B) -> byte_size(?H:encode_bytes(B, Enc));
-            {ts_buf, _} -> byte_size(get_bytes(Val));
+            {ts_buf, Ref} ->
+                case tsbeam_js:get_heap(Ref) of
+                    #{byte_length := BL} -> BL;
+                    _ -> byte_size(get_bytes(Val))
+                end;
             {ts_typed_arr, _} -> byte_size(get_bytes(Val));
             _ -> byte_size(?H:to_bytes(Val, Enc))
         end
@@ -270,7 +342,12 @@ install_buffer_statics(Ctor) ->
         Arg1 = ?H:arg(Args, 1),
         assert_buf_or_u8(<<"buf1">>, Arg0),
         assert_buf_or_u8(<<"buf2">>, Arg1),
-        compare_bins(get_bytes(Arg0), get_bytes(Arg1))
+        case {get_mutbuf_view(Arg0), get_mutbuf_view(Arg1)} of
+            {{ok, R1, O1, L1}, {ok, R2, O2, L2}} ->
+                tsbeam_nif:mutbuf_compare(R1, O1, L1, R2, O2, L2);
+            _ ->
+                compare_bins(get_bytes(Arg0), get_bytes(Arg1))
+        end
     end),
     ?H:set(Ctor, <<"poolSize">>, 8192),
     ok.
@@ -316,65 +393,119 @@ do_buffer_from(Args) ->
 install_buffer_methods(Ctor) ->
     %% toString(encoding?, start?, end?)
     ?H:method(Ctor, <<"toString">>, fun(This, Args) ->
-        Bin = get_bytes(This),
-        Len = byte_size(Bin),
-        Enc = case ?H:is_nullish(?H:arg(Args, 0)) of
+        EncRaw = ?H:arg(Args, 0),
+        Enc = case ?H:is_nullish(EncRaw) of
             true -> <<"utf8">>;
-            false -> ?H:to_bin(?H:arg(Args, 0))
+            false -> ?H:to_bin(EncRaw)
         end,
-        Start = clamp_index(?H:to_int(?H:arg(Args, 1), 0), Len),
-        End = clamp_index(?H:to_int(?H:arg(Args, 2), Len), Len),
-        Sub = slice_bin(Bin, Start, End),
-        ?H:decode_bytes(Sub, Enc)
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} ->
+                Start = clamp_index(?H:to_int(?H:arg(Args, 1), 0), Len),
+                End = clamp_index(?H:to_int(?H:arg(Args, 2), Len), Len),
+                SubLen = max(0, End - Start),
+                case SubLen of
+                    0 -> <<>>;
+                    _ ->
+                        case Enc of
+                            <<"hex">> -> tsbeam_nif:mutbuf_hex_encode(Res, BaseOff + Start, SubLen);
+                            <<"base64">> -> tsbeam_nif:mutbuf_b64_encode(Res, BaseOff + Start, SubLen, false);
+                            <<"base64url">> -> tsbeam_nif:mutbuf_b64_encode(Res, BaseOff + Start, SubLen, true);
+                            <<"utf8">> -> tsbeam_nif:utf8_valid_replace(tsbeam_nif:mutbuf_to_bin(Res, BaseOff + Start, SubLen));
+                            <<"utf-8">> -> tsbeam_nif:utf8_valid_replace(tsbeam_nif:mutbuf_to_bin(Res, BaseOff + Start, SubLen));
+                            _ -> ?H:decode_bytes(tsbeam_nif:mutbuf_to_bin(Res, BaseOff + Start, SubLen), Enc)
+                        end
+                end;
+            none ->
+                Bin = get_bytes(This),
+                Len = byte_size(Bin),
+                Start = clamp_index(?H:to_int(?H:arg(Args, 1), 0), Len),
+                End = clamp_index(?H:to_int(?H:arg(Args, 2), Len), Len),
+                Sub = slice_bin(Bin, Start, End),
+                ?H:decode_bytes(Sub, Enc)
+        end
     end),
-    %% slice / subarray (true zero-copy shared backing view via ts_typed_arr -> buf_ref)
+    %% slice / subarray (true zero-copy shared backing view!)
     SliceFn = fun(This, Args) ->
-        Bin = get_bytes(This),
-        Len = byte_size(Bin),
-        Start = normalize_slice_idx(?H:arg(Args, 0), 0, Len),
-        End = normalize_slice_idx(?H:arg(Args, 1), Len, Len),
-        SubLen = max(0, End - Start),
-        make_shared_slice_view(This, Start, SubLen)
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} ->
+                Start = normalize_slice_idx(?H:arg(Args, 0), 0, Len),
+                End = normalize_slice_idx(?H:arg(Args, 1), Len, Len),
+                SubLen = max(0, End - Start),
+                make_mutbuf_node_buffer(Res, BaseOff + Start, SubLen);
+            none ->
+                Bin = get_bytes(This),
+                Len = byte_size(Bin),
+                Start = normalize_slice_idx(?H:arg(Args, 0), 0, Len),
+                End = normalize_slice_idx(?H:arg(Args, 1), Len, Len),
+                SubLen = max(0, End - Start),
+                make_shared_slice_view(This, Start, SubLen)
+        end
     end,
     ?H:method(Ctor, <<"slice">>, SliceFn),
     ?H:method(Ctor, <<"subarray">>, SliceFn),
 
     %% copy(target, targetStart?, sourceStart?, sourceEnd?)
     ?H:method(Ctor, <<"copy">>, fun(This, Args) ->
-        Src = get_bytes(This),
         Target = ?H:arg(Args, 0),
-        TgtBin = get_bytes(Target),
-        SrcLen = byte_size(Src),
-        TgtLen = byte_size(TgtBin),
-        TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), TgtLen),
-        SrcStart = clamp_index(?H:to_int(?H:arg(Args, 2), 0), SrcLen),
-        SrcEnd = clamp_index(?H:to_int(?H:arg(Args, 3), SrcLen), SrcLen),
-        CopyLen = max(0, min(SrcEnd - SrcStart, TgtLen - TgtStart)),
-        case CopyLen of
-            0 -> 0;
+        case {get_mutbuf_view(This), get_mutbuf_view(Target)} of
+            {{ok, SrcRes, SrcBase, SrcLen}, {ok, DstRes, DstBase, TgtLen}} ->
+                TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), TgtLen),
+                SrcStart = clamp_index(?H:to_int(?H:arg(Args, 2), 0), SrcLen),
+                SrcEnd = clamp_index(?H:to_int(?H:arg(Args, 3), SrcLen), SrcLen),
+                CopyLen = max(0, min(SrcEnd - SrcStart, TgtLen - TgtStart)),
+                case CopyLen of
+                    0 -> 0;
+                    _ -> tsbeam_nif:mutbuf_copy(SrcRes, DstRes, DstBase + TgtStart, SrcBase + SrcStart, SrcBase + SrcStart + CopyLen)
+                end;
             _ ->
-                Chunk = binary:part(Src, SrcStart, CopyLen),
-                NewTgt = patch_bin(TgtBin, TgtStart, Chunk),
-                set_bytes(Target, NewTgt),
-                CopyLen
+                Src = get_bytes(This),
+                TgtBin = get_bytes(Target),
+                SrcLen = byte_size(Src),
+                TgtLen = byte_size(TgtBin),
+                TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), TgtLen),
+                SrcStart = clamp_index(?H:to_int(?H:arg(Args, 2), 0), SrcLen),
+                SrcEnd = clamp_index(?H:to_int(?H:arg(Args, 3), SrcLen), SrcLen),
+                CopyLen = max(0, min(SrcEnd - SrcStart, TgtLen - TgtStart)),
+                case CopyLen of
+                    0 -> 0;
+                    _ ->
+                        Chunk = binary:part(Src, SrcStart, CopyLen),
+                        NewTgt = patch_bin(TgtBin, TgtStart, Chunk),
+                        set_bytes(Target, NewTgt),
+                        CopyLen
+                end
         end
     end),
 
     %% write(string, offset?, length?, encoding?)
     ?H:method(Ctor, <<"write">>, fun(This, Args) ->
-        Bin = get_bytes(This),
-        BinLen = byte_size(Bin),
         Str = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-        {Offset, MaxLen, Enc} = parse_write_args(Args, BinLen),
-        Encoded = ?H:encode_bytes(Str, Enc),
-        Avail = max(0, min(MaxLen, BinLen - Offset)),
-        WriteLen = min(byte_size(Encoded), Avail),
-        case WriteLen of
-            0 -> 0;
-            _ ->
-                Chunk = binary:part(Encoded, 0, WriteLen),
-                set_bytes(This, patch_bin(Bin, Offset, Chunk)),
-                WriteLen
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, BinLen} ->
+                {Offset, MaxLen, Enc} = parse_write_args(Args, BinLen),
+                Encoded = ?H:encode_bytes(Str, Enc),
+                Avail = max(0, min(MaxLen, BinLen - Offset)),
+                WriteLen = min(byte_size(Encoded), Avail),
+                case WriteLen of
+                    0 -> 0;
+                    _ ->
+                        Chunk = if WriteLen =:= byte_size(Encoded) -> Encoded; true -> binary:part(Encoded, 0, WriteLen) end,
+                        tsbeam_nif:mutbuf_write_bytes(Res, BaseOff + Offset, Chunk)
+                end;
+            none ->
+                Bin = get_bytes(This),
+                BinLen = byte_size(Bin),
+                {Offset, MaxLen, Enc} = parse_write_args(Args, BinLen),
+                Encoded = ?H:encode_bytes(Str, Enc),
+                Avail = max(0, min(MaxLen, BinLen - Offset)),
+                WriteLen = min(byte_size(Encoded), Avail),
+                case WriteLen of
+                    0 -> 0;
+                    _ ->
+                        Chunk = binary:part(Encoded, 0, WriteLen),
+                        set_bytes(This, patch_bin(Bin, Offset, Chunk)),
+                        WriteLen
+                end
         end
     end),
 
@@ -382,85 +513,136 @@ install_buffer_methods(Ctor) ->
     ?H:method(Ctor, <<"equals">>, fun(This, Args) ->
         Other = ?H:arg(Args, 0),
         assert_buf_or_u8(<<"otherBuffer">>, Other),
-        get_bytes(This) =:= get_bytes(Other)
+        case {get_mutbuf_view(This), get_mutbuf_view(Other)} of
+            {{ok, R1, O1, L1}, {ok, R2, O2, L2}} ->
+                tsbeam_nif:mutbuf_equals(R1, O1, L1, R2, O2, L2);
+            _ ->
+                get_bytes(This) =:= get_bytes(Other)
+        end
     end),
 
     %% compare(other, targetStart?, targetEnd?, sourceStart?, sourceEnd?)
     ?H:method(Ctor, <<"compare">>, fun(This, Args) ->
         Other = ?H:arg(Args, 0),
         assert_buf_or_u8(<<"target">>, Other),
-        Src = get_bytes(This),
-        Tgt = get_bytes(Other),
-        TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), byte_size(Tgt)),
-        TgtEnd = clamp_index(?H:to_int(?H:arg(Args, 2), byte_size(Tgt)), byte_size(Tgt)),
-        SrcStart = clamp_index(?H:to_int(?H:arg(Args, 3), 0), byte_size(Src)),
-        SrcEnd = clamp_index(?H:to_int(?H:arg(Args, 4), byte_size(Src)), byte_size(Src)),
-        compare_bins(slice_bin(Src, SrcStart, SrcEnd), slice_bin(Tgt, TgtStart, TgtEnd))
+        case {get_mutbuf_view(This), get_mutbuf_view(Other)} of
+            {{ok, R1, O1, L1}, {ok, R2, O2, L2}} ->
+                TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), L2),
+                TgtEnd = clamp_index(?H:to_int(?H:arg(Args, 2), L2), L2),
+                SrcStart = clamp_index(?H:to_int(?H:arg(Args, 3), 0), L1),
+                SrcEnd = clamp_index(?H:to_int(?H:arg(Args, 4), L1), L1),
+                tsbeam_nif:mutbuf_compare(R1, O1 + SrcStart, max(0, SrcEnd - SrcStart), R2, O2 + TgtStart, max(0, TgtEnd - TgtStart));
+            _ ->
+                Src = get_bytes(This),
+                Tgt = get_bytes(Other),
+                TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), byte_size(Tgt)),
+                TgtEnd = clamp_index(?H:to_int(?H:arg(Args, 2), byte_size(Tgt)), byte_size(Tgt)),
+                SrcStart = clamp_index(?H:to_int(?H:arg(Args, 3), 0), byte_size(Src)),
+                SrcEnd = clamp_index(?H:to_int(?H:arg(Args, 4), byte_size(Src)), byte_size(Src)),
+                compare_bins(slice_bin(Src, SrcStart, SrcEnd), slice_bin(Tgt, TgtStart, TgtEnd))
+        end
     end),
 
     %% indexOf / lastIndexOf / includes
     ?H:method(Ctor, <<"indexOf">>, fun(This, Args) ->
-        do_index_of(get_bytes(This), Args, first)
+        do_index_of_obj(This, Args, first)
     end),
     ?H:method(Ctor, <<"lastIndexOf">>, fun(This, Args) ->
         do_index_of(get_bytes(This), Args, last)
     end),
     ?H:method(Ctor, <<"includes">>, fun(This, Args) ->
-        do_index_of(get_bytes(This), Args, first) =/= -1
+        do_index_of_obj(This, Args, first) =/= -1
     end),
 
     %% fill(value, offset?, end?, encoding?)
     ?H:method(Ctor, <<"fill">>, fun(This, Args) ->
-        Bin = get_bytes(This),
-        Len = byte_size(Bin),
         Val = ?H:arg(Args, 0, 0),
-        {Off, End, Enc} = parse_fill_args(Args, Len),
-        NewBin = fill_binary(Bin, Val, Off, End, Enc),
-        set_bytes(This, NewBin),
-        This
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} ->
+                {Off, End, Enc} = parse_fill_args(Args, Len),
+                if
+                    End > Off ->
+                        Pat = fill_pattern_bytes(Val, Enc),
+                        _ = tsbeam_nif:mutbuf_fill(Res, BaseOff + Off, BaseOff + End, Pat),
+                        ok;
+                    true -> ok
+                end,
+                This;
+            none ->
+                Bin = get_bytes(This),
+                Len = byte_size(Bin),
+                {Off, End, Enc} = parse_fill_args(Args, Len),
+                NewBin = fill_binary(Bin, Val, Off, End, Enc),
+                set_bytes(This, NewBin),
+                This
+        end
     end),
 
     %% swap16 / swap32 / swap64
     ?H:method(Ctor, <<"swap16">>, fun(This, _Args) ->
-        Bin = get_bytes(This),
-        case byte_size(Bin) rem 2 of
-            0 ->
-                Swapped = case ?H:nif_loaded() of
-                    true -> tsbeam_nif:buf_swap16(Bin);
-                    false -> <<<<B, A>> || <<A:8, B:8>> <= Bin>>
-                end,
-                set_bytes(This, Swapped),
-                This;
-            _ ->
-                ?H:throw_range_error(<<"Buffer size must be a multiple of 16-bits">>)
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} ->
+                case Len rem 2 of
+                    0 -> _ = tsbeam_nif:mutbuf_swap16(Res, BaseOff, Len), This;
+                    _ -> ?H:throw_range_error(<<"Buffer size must be a multiple of 16-bits">>)
+                end;
+            none ->
+                Bin = get_bytes(This),
+                case byte_size(Bin) rem 2 of
+                    0 ->
+                        Swapped = case ?H:nif_loaded() of
+                            true -> tsbeam_nif:buf_swap16(Bin);
+                            false -> <<<<B, A>> || <<A:8, B:8>> <= Bin>>
+                        end,
+                        set_bytes(This, Swapped),
+                        This;
+                    _ ->
+                        ?H:throw_range_error(<<"Buffer size must be a multiple of 16-bits">>)
+                end
         end
     end),
     ?H:method(Ctor, <<"swap32">>, fun(This, _Args) ->
-        Bin = get_bytes(This),
-        case byte_size(Bin) rem 4 of
-            0 ->
-                Swapped = case ?H:nif_loaded() of
-                    true -> tsbeam_nif:buf_swap32(Bin);
-                    false -> <<<<D, C, B, A>> || <<A:8, B:8, C:8, D:8>> <= Bin>>
-                end,
-                set_bytes(This, Swapped),
-                This;
-            _ ->
-                ?H:throw_range_error(<<"Buffer size must be a multiple of 32-bits">>)
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} ->
+                case Len rem 4 of
+                    0 -> _ = tsbeam_nif:mutbuf_swap32(Res, BaseOff, Len), This;
+                    _ -> ?H:throw_range_error(<<"Buffer size must be a multiple of 32-bits">>)
+                end;
+            none ->
+                Bin = get_bytes(This),
+                case byte_size(Bin) rem 4 of
+                    0 ->
+                        Swapped = case ?H:nif_loaded() of
+                            true -> tsbeam_nif:buf_swap32(Bin);
+                            false -> <<<<D, C, B, A>> || <<A:8, B:8, C:8, D:8>> <= Bin>>
+                        end,
+                        set_bytes(This, Swapped),
+                        This;
+                    _ ->
+                        ?H:throw_range_error(<<"Buffer size must be a multiple of 32-bits">>)
+                end
         end
     end),
     ?H:method(Ctor, <<"swap64">>, fun(This, _Args) ->
-        Bin = get_bytes(This),
-        case byte_size(Bin) rem 8 of
-            0 ->
-                Swapped = case ?H:nif_loaded() of
-                    true -> tsbeam_nif:buf_swap64(Bin);
-                    false -> <<<<H, G, F, E, D, C, B, A>> || <<A:8, B:8, C:8, D:8, E:8, F:8, G:8, H:8>> <= Bin>>
-                end,
-                set_bytes(This, Swapped),
-                This;
-            _ ->
-                ?H:throw_range_error(<<"Buffer size must be a multiple of 64-bits">>)
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} ->
+                case Len rem 8 of
+                    0 -> _ = tsbeam_nif:mutbuf_swap64(Res, BaseOff, Len), This;
+                    _ -> ?H:throw_range_error(<<"Buffer size must be a multiple of 64-bits">>)
+                end;
+            none ->
+                Bin = get_bytes(This),
+                case byte_size(Bin) rem 8 of
+                    0 ->
+                        Swapped = case ?H:nif_loaded() of
+                            true -> tsbeam_nif:buf_swap64(Bin);
+                            false -> <<<<H, G, F, E, D, C, B, A>> || <<A:8, B:8, C:8, D:8, E:8, F:8, G:8, H:8>> <= Bin>>
+                        end,
+                        set_bytes(This, Swapped),
+                        This;
+                    _ ->
+                        ?H:throw_range_error(<<"Buffer size must be a multiple of 64-bits">>)
+                end
         end
     end),
 
@@ -550,8 +732,15 @@ make_buf_view_on_ref(BRef, ByteOffset, Len) ->
 install_numeric_readers(Ctor) ->
     ReadU8 = fun(This, Args) ->
         Off = ?H:to_int(?H:arg(Args, 0), 0),
-        <<Val:8/unsigned>> = read_slice(This, Off, 1),
-        Val
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off < Len ->
+                tsbeam_nif:mutbuf_get_u8(Res, BaseOff + Off);
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+            none ->
+                <<Val:8/unsigned>> = read_slice(This, Off, 1),
+                Val
+        end
     end,
     ?H:method(Ctor, <<"readUInt8">>, ReadU8),
     ?H:method(Ctor, <<"readUint8">>, ReadU8),
@@ -564,16 +753,30 @@ install_numeric_readers(Ctor) ->
 
     ReadU16BE = fun(This, Args) ->
         Off = ?H:to_int(?H:arg(Args, 0), 0),
-        <<Val:16/big-unsigned>> = read_slice(This, Off, 2),
-        Val
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
+                tsbeam_nif:mutbuf_read_u16_be(Res, BaseOff + Off);
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+            none ->
+                <<Val:16/big-unsigned>> = read_slice(This, Off, 2),
+                Val
+        end
     end,
     ?H:method(Ctor, <<"readUInt16BE">>, ReadU16BE),
     ?H:method(Ctor, <<"readUint16BE">>, ReadU16BE),
 
     ReadU16LE = fun(This, Args) ->
         Off = ?H:to_int(?H:arg(Args, 0), 0),
-        <<Val:16/little-unsigned>> = read_slice(This, Off, 2),
-        Val
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
+                tsbeam_nif:mutbuf_read_u16_le(Res, BaseOff + Off);
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+            none ->
+                <<Val:16/little-unsigned>> = read_slice(This, Off, 2),
+                Val
+        end
     end,
     ?H:method(Ctor, <<"readUInt16LE">>, ReadU16LE),
     ?H:method(Ctor, <<"readUint16LE">>, ReadU16LE),
@@ -591,29 +794,57 @@ install_numeric_readers(Ctor) ->
 
     ReadU32BE = fun(This, Args) ->
         Off = ?H:to_int(?H:arg(Args, 0), 0),
-        <<Val:32/big-unsigned>> = read_slice(This, Off, 4),
-        Val
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+                tsbeam_nif:mutbuf_read_u32_be(Res, BaseOff + Off);
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+            none ->
+                <<Val:32/big-unsigned>> = read_slice(This, Off, 4),
+                Val
+        end
     end,
     ?H:method(Ctor, <<"readUInt32BE">>, ReadU32BE),
     ?H:method(Ctor, <<"readUint32BE">>, ReadU32BE),
 
     ReadU32LE = fun(This, Args) ->
         Off = ?H:to_int(?H:arg(Args, 0), 0),
-        <<Val:32/little-unsigned>> = read_slice(This, Off, 4),
-        Val
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+                tsbeam_nif:mutbuf_read_u32_le(Res, BaseOff + Off);
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+            none ->
+                <<Val:32/little-unsigned>> = read_slice(This, Off, 4),
+                Val
+        end
     end,
     ?H:method(Ctor, <<"readUInt32LE">>, ReadU32LE),
     ?H:method(Ctor, <<"readUint32LE">>, ReadU32LE),
 
     ?H:method(Ctor, <<"readInt32BE">>, fun(This, Args) ->
         Off = ?H:to_int(?H:arg(Args, 0), 0),
-        <<Val:32/big-signed>> = read_slice(This, Off, 4),
-        Val
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+                tsbeam_nif:mutbuf_read_i32_be(Res, BaseOff + Off);
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+            none ->
+                <<Val:32/big-signed>> = read_slice(This, Off, 4),
+                Val
+        end
     end),
     ?H:method(Ctor, <<"readInt32LE">>, fun(This, Args) ->
         Off = ?H:to_int(?H:arg(Args, 0), 0),
-        <<Val:32/little-signed>> = read_slice(This, Off, 4),
-        Val
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+                tsbeam_nif:mutbuf_read_i32_le(Res, BaseOff + Off);
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+            none ->
+                <<Val:32/little-signed>> = read_slice(This, Off, 4),
+                Val
+        end
     end),
 
     ReadUBE = fun(This, Args) ->
@@ -700,7 +931,15 @@ install_numeric_writers(Ctor) ->
     WriteU8 = fun(This, Args) ->
         V = ?H:to_int(?H:arg(Args, 0), 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        write_slice(This, Off, <<V:8/unsigned>>)
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off < Len ->
+                _ = tsbeam_nif:mutbuf_set_u8(Res, BaseOff + Off, V band 16#ff),
+                Off + 1;
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to write outside buffer bounds">>);
+            none ->
+                write_slice(This, Off, <<V:8/unsigned>>)
+        end
     end,
     ?H:method(Ctor, <<"writeUInt8">>, WriteU8),
     ?H:method(Ctor, <<"writeUint8">>, WriteU8),
@@ -714,7 +953,15 @@ install_numeric_writers(Ctor) ->
     WriteU16BE = fun(This, Args) ->
         V = ?H:to_int(?H:arg(Args, 0), 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        write_slice(This, Off, <<V:16/big-unsigned>>)
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
+                _ = tsbeam_nif:mutbuf_write_u16_be(Res, BaseOff + Off, V band 16#ffff),
+                Off + 2;
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to write outside buffer bounds">>);
+            none ->
+                write_slice(This, Off, <<V:16/big-unsigned>>)
+        end
     end,
     ?H:method(Ctor, <<"writeUInt16BE">>, WriteU16BE),
     ?H:method(Ctor, <<"writeUint16BE">>, WriteU16BE),
@@ -722,7 +969,15 @@ install_numeric_writers(Ctor) ->
     WriteU16LE = fun(This, Args) ->
         V = ?H:to_int(?H:arg(Args, 0), 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        write_slice(This, Off, <<V:16/little-unsigned>>)
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
+                _ = tsbeam_nif:mutbuf_write_u16_le(Res, BaseOff + Off, V band 16#ffff),
+                Off + 2;
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to write outside buffer bounds">>);
+            none ->
+                write_slice(This, Off, <<V:16/little-unsigned>>)
+        end
     end,
     ?H:method(Ctor, <<"writeUInt16LE">>, WriteU16LE),
     ?H:method(Ctor, <<"writeUint16LE">>, WriteU16LE),
@@ -741,7 +996,15 @@ install_numeric_writers(Ctor) ->
     WriteU32BE = fun(This, Args) ->
         V = ?H:to_int(?H:arg(Args, 0), 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        write_slice(This, Off, <<V:32/big-unsigned>>)
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+                _ = tsbeam_nif:mutbuf_write_u32_be(Res, BaseOff + Off, V band 16#ffffffff),
+                Off + 4;
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to write outside buffer bounds">>);
+            none ->
+                write_slice(This, Off, <<V:32/big-unsigned>>)
+        end
     end,
     ?H:method(Ctor, <<"writeUInt32BE">>, WriteU32BE),
     ?H:method(Ctor, <<"writeUint32BE">>, WriteU32BE),
@@ -749,7 +1012,15 @@ install_numeric_writers(Ctor) ->
     WriteU32LE = fun(This, Args) ->
         V = ?H:to_int(?H:arg(Args, 0), 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        write_slice(This, Off, <<V:32/little-unsigned>>)
+        case get_mutbuf_view(This) of
+            {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+                _ = tsbeam_nif:mutbuf_write_u32_le(Res, BaseOff + Off, V band 16#ffffffff),
+                Off + 4;
+            {ok, _, _, _} ->
+                ?H:throw_range_error(<<"Attempt to write outside buffer bounds">>);
+            none ->
+                write_slice(This, Off, <<V:32/little-unsigned>>)
+        end
     end,
     ?H:method(Ctor, <<"writeUInt32LE">>, WriteU32LE),
     ?H:method(Ctor, <<"writeUint32LE">>, WriteU32LE),
@@ -941,25 +1212,46 @@ blob_part_to_bin(P) ->
 %%====================================================================
 
 read_slice(This, Off, Size) ->
-    Bin = get_bytes(This),
-    Len = byte_size(Bin),
-    if
-        Off < 0; Off + Size > Len ->
-            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
-        true ->
-            binary:part(Bin, Off, Size)
+    case get_mutbuf_view(This) of
+        {ok, Res, BaseOff, Len} ->
+            if
+                Off < 0; Off + Size > Len ->
+                    ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+                true ->
+                    tsbeam_nif:mutbuf_to_bin(Res, BaseOff + Off, Size)
+            end;
+        none ->
+            Bin = get_bytes(This),
+            Len = byte_size(Bin),
+            if
+                Off < 0; Off + Size > Len ->
+                    ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+                true ->
+                    binary:part(Bin, Off, Size)
+            end
     end.
 
 write_slice(This, Off, Chunk) ->
-    Bin = get_bytes(This),
-    Len = byte_size(Bin),
     Size = byte_size(Chunk),
-    if
-        Off < 0; Off + Size > Len ->
-            ?H:throw_range_error(<<"Attempt to write outside buffer bounds">>);
-        true ->
-            set_bytes(This, patch_bin(Bin, Off, Chunk)),
-            Off + Size
+    case get_mutbuf_view(This) of
+        {ok, Res, BaseOff, Len} ->
+            if
+                Off < 0; Off + Size > Len ->
+                    ?H:throw_range_error(<<"Attempt to write outside buffer bounds">>);
+                true ->
+                    _ = tsbeam_nif:mutbuf_write_bytes(Res, BaseOff + Off, Chunk),
+                    Off + Size
+            end;
+        none ->
+            Bin = get_bytes(This),
+            Len = byte_size(Bin),
+            if
+                Off < 0; Off + Size > Len ->
+                    ?H:throw_range_error(<<"Attempt to write outside buffer bounds">>);
+                true ->
+                    set_bytes(This, patch_bin(Bin, Off, Chunk)),
+                    Off + Size
+            end
     end.
 
 patch_bin(Bin, Offset, Chunk) ->
@@ -1034,17 +1326,20 @@ parse_fill_args(Args, Len) ->
             {Off, End, Enc}
     end.
 
-fill_binary(Bin, _Val, Off, End, _Enc) when End =< Off ->
-    Bin;
-fill_binary(Bin, Val, Off, End, Enc) ->
-    FillBytes = case Val of
+fill_pattern_bytes(Val, Enc) ->
+    case Val of
         I when is_integer(I) -> <<(I band 16#ff):8>>;
         F when is_float(F) -> <<(trunc(F) band 16#ff):8>>;
         B when is_binary(B) -> ?H:encode_bytes(B, Enc);
         {ts_buf, _} -> get_bytes(Val);
         {ts_typed_arr, _} -> get_bytes(Val);
         _ -> <<0:8>>
-    end,
+    end.
+
+fill_binary(Bin, _Val, Off, End, _Enc) when End =< Off ->
+    Bin;
+fill_binary(Bin, Val, Off, End, Enc) ->
+    FillBytes = fill_pattern_bytes(Val, Enc),
     Span = End - Off,
     Chunk = case ?H:nif_loaded() of
         true -> tsbeam_nif:buf_fill(Span, FillBytes);
@@ -1057,6 +1352,34 @@ fill_binary(Bin, Val, Off, End, Enc) ->
             end
     end,
     patch_bin(Bin, Off, Chunk).
+
+do_index_of_obj(This, Args, first) ->
+    case get_mutbuf_view(This) of
+        {ok, Res, BaseOff, Len} ->
+            Val = ?H:arg(Args, 0),
+            Arg1 = ?H:arg(Args, 1),
+            Arg2 = ?H:arg(Args, 2),
+            {ByteOffOpt, Enc} = case is_binary(Arg1) of
+                true -> {undefined, Arg1};
+                false -> {Arg1, case ?H:is_nullish(Arg2) of true -> <<"utf8">>; false -> ?H:to_bin(Arg2) end}
+            end,
+            Needle = case Val of
+                I when is_integer(I) -> <<(I band 16#ff):8>>;
+                F when is_float(F) -> <<(trunc(F) band 16#ff):8>>;
+                B when is_binary(B) -> ?H:encode_bytes(B, Enc);
+                {ts_buf, _} -> get_bytes(Val);
+                {ts_typed_arr, _} -> get_bytes(Val);
+                _ -> <<>>
+            end,
+            Start = normalize_slice_idx(ByteOffOpt, 0, Len),
+            case byte_size(Needle) of
+                0 -> Start;
+                NLen when Start + NLen > Len -> -1;
+                _ -> tsbeam_nif:mutbuf_index_of(Res, BaseOff, Len, Needle, Start)
+            end;
+        none ->
+            do_index_of(get_bytes(This), Args, first)
+    end.
 
 do_index_of(Bin, Args, Dir) ->
     Val = ?H:arg(Args, 0),
