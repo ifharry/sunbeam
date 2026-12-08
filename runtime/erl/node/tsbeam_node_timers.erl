@@ -168,11 +168,10 @@ timer_handle_proto() ->
 
 make_timer_handle(TimerId, Kind, Thunk, Ms) ->
     NumId = if is_integer(TimerId) -> TimerId; true -> erlang:unique_integer([positive]) end,
-    Handle = ?H:new_obj([
+    Handle = ?H:new_obj_proto(timer_handle_proto(), [
         {<<"_id">>, NumId},
         {<<"_destroyed">>, false}
     ]),
-    tsbeam_js:set_proto(Handle, timer_handle_proto()),
     ?H:obj_state_put(timer_info, Handle, #{id => TimerId, kind => Kind, thunk => Thunk, ms => Ms, refed => true}),
     ?H:state_put({timer_by_num, NumId}, TimerId),
     Handle.

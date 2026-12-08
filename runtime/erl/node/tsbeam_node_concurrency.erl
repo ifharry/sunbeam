@@ -176,6 +176,17 @@ port_q_clear(PortId) ->
     end,
     ok.
 
+message_port_proto() ->
+    case ?H:pt_get(proto_message_port) of
+        undefined ->
+            Ctor = message_port_ctor(),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            ?H:pt_put(proto_message_port, Proto),
+            Proto;
+        Cached ->
+            Cached
+    end.
+
 message_port_ctor() ->
     case ?H:pt_get(ctor_message_port) of
         undefined ->
@@ -264,6 +275,7 @@ message_port_ctor() ->
                 This
             end),
 
+            ?H:pt_put(proto_message_port, ?H:get(Cls, <<"prototype">>)),
             ?H:pt_put(ctor_message_port, Cls),
             Cls;
         Cached ->
@@ -477,13 +489,12 @@ wt_get_env_data(_This, Args) ->
 %% Worker Class (Real BEAM Process per Worker)
 %%====================================================================
 
-make_worker_ctor(PortCtor) ->
+make_worker_ctor(_PortCtor) ->
     EE = tsbeam_node_events:event_emitter_ctor(),
     EEProto = ?H:get(EE, <<"prototype">>),
     OrigOn = ?H:get(EEProto, <<"on">>),
     OrigOnce = ?H:get(EEProto, <<"once">>),
     Cls = ?H:ctor(<<"Worker">>, fun(This, Args) ->
-        tsbeam_node_events:init_emitter(This),
         Script = ?H:arg(Args, 0),
         Opts = ?H:arg(Args, 1),
         {IsEval, WorkerData, ThreadName} = case ?H:is_nullish(Opts) of
@@ -499,15 +510,25 @@ make_worker_ctor(PortCtor) ->
                 {Ev, WD, TN}
         end,
         ThreadId = next_thread_id(),
-        ?H:set(This, <<"threadId">>, ThreadId),
-        ?H:set(This, <<"threadName">>, ThreadName),
-        ?H:set(This, <<"stdin">>, null),
-        ?H:set(This, <<"stdout">>, null),
-        ?H:set(This, <<"stderr">>, null),
+        ?H:set_props(This, [
+            {<<"threadId">>, ThreadId},
+            {<<"threadName">>, ThreadName},
+            {<<"stdin">>, null},
+            {<<"stdout">>, null},
+            {<<"stderr">>, null}
+        ]),
 
-        %% Create linked ports: Worker itself acts as main-side receiver; ParentPort is worker-side
-        ParentPort = ?H:construct(PortCtor, []),
+        %% Create linked ports in 1 ETS insert each + spawn with Pid known immediately!
+        ParentPort = ?H:new_obj_proto(message_port_proto(), []),
         WorkerPortId = erlang:unique_integer([positive]),
+        ParentPortId = erlang:unique_integer([positive]),
+        RefId = {worker, ThreadId},
+        loop_add_ref(RefId),
+
+        SelfWorker = This,
+        Pid = spawn(fun() ->
+            run_worker_process(SelfWorker, ParentPort, ThreadId, ThreadName, Script, IsEval, WorkerData)
+        end),
         ?H:obj_state_put(msg_port, This, #{
             id => WorkerPortId,
             peer => ParentPort,
@@ -517,30 +538,24 @@ make_worker_ctor(PortCtor) ->
             worker_pid => undefined,
             ref_handle => undefined
         }),
-        ParentSt0 = ?H:obj_state_get(msg_port, ParentPort, #{}),
-        ?H:obj_state_put(msg_port, ParentPort, ParentSt0#{peer => This}),
-
-        RefId = {worker, ThreadId},
-        loop_add_ref(RefId),
+        ?H:obj_state_put(msg_port, ParentPort, #{
+            id => ParentPortId,
+            peer => This,
+            closed => false,
+            started => true,
+            drain_flag => atomics:new(1, [{signed, false}]),
+            worker_pid => Pid,
+            ref_handle => undefined
+        }),
         ?H:obj_state_put(worker_state, This, #{
             thread_id => ThreadId,
             thread_name => ThreadName,
             parent_port => ParentPort,
-            pid => undefined,
+            pid => Pid,
             ref_id => RefId,
             exited => false,
             terminate_resolvers => []
         }),
-
-        SelfWorker = This,
-        Pid = spawn(fun() ->
-            run_worker_process(SelfWorker, ParentPort, ThreadId, ThreadName, Script, IsEval, WorkerData)
-        end),
-        %% Update worker_pid on both worker_state and ParentPort
-        WSt = ?H:obj_state_get(worker_state, This),
-        ?H:obj_state_put(worker_state, This, WSt#{pid => Pid}),
-        PSt = ?H:obj_state_get(msg_port, ParentPort),
-        ?H:obj_state_put(msg_port, ParentPort, PSt#{worker_pid => Pid}),
         Pid ! tsbeam_worker_ready,
         This
     end, EE),
@@ -622,14 +637,20 @@ validate_cloneable({ts_arr, Ref} = Arr, Visited) ->
             V2 = Visited#{Ref => true},
             lists:foreach(fun(E) -> validate_cloneable(E, V2) end, ?H:arr_to_list(Arr))
     end;
-validate_cloneable({ts_obj, Ref} = Obj, Visited) ->
+validate_cloneable({ts_obj, Ref}, Visited) ->
     case maps:is_key(Ref, Visited) of
         true -> ok;
         false ->
             V2 = Visited#{Ref => true},
-            lists:foreach(fun(K) ->
-                validate_cloneable(?H:get(Obj, K), V2)
-            end, ?H:obj_keys(Obj))
+            case tsbeam_js:get_heap(Ref) of
+                #{props := Props} ->
+                    maps:foreach(fun
+                        (_K, {v, Val}) -> validate_cloneable(Val, V2);
+                        (_K, {desc, #{value := Val}}) -> validate_cloneable(Val, V2);
+                        (_K, _) -> ok
+                    end, Props);
+                _ -> ok
+            end
     end;
 validate_cloneable(_, _Visited) ->
     ok.

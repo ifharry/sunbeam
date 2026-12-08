@@ -57,6 +57,8 @@
     map_to_obj/1,
     new_obj/0,
     new_obj/1,
+    new_obj_proto/2,
+    set_props/2,
     get/2,
     get/3,
     set/3,
@@ -423,6 +425,37 @@ new_obj() ->
 
 new_obj(Pairs) ->
     tsbeam_js:new_object(Pairs).
+
+new_obj_proto(Proto, []) ->
+    tsbeam_js:new_object_with_proto(Proto);
+new_obj_proto(Proto, Pairs) when is_list(Pairs) ->
+    tsbeam_js:new_object([{<<"__proto__">>, Proto} | Pairs]).
+
+set_props({ts_obj, Ref}, Pairs) when is_list(Pairs) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{props := Props0, order := Order0} = Entry ->
+            {Props1, RevNew} = set_props_loop(Pairs, Props0, []),
+            Order1 = case RevNew of
+                [] -> Order0;
+                _ -> Order0 ++ lists:reverse(RevNew)
+            end,
+            tsbeam_js:put_heap(Ref, Entry#{props => Props1, order => Order1}),
+            ok;
+        _ ->
+            lists:foreach(fun({K, V}) -> set({ts_obj, Ref}, K, V) end, Pairs),
+            ok
+    end;
+set_props(Obj, Pairs) when is_list(Pairs) ->
+    lists:foreach(fun({K, V}) -> set(Obj, K, V) end, Pairs),
+    ok.
+
+set_props_loop([], Props, RevNew) ->
+    {Props, RevNew};
+set_props_loop([{K, V} | Rest], Props, RevNew) ->
+    case maps:is_key(K, Props) of
+        true -> set_props_loop(Rest, Props#{K => {v, V}}, RevNew);
+        false -> set_props_loop(Rest, Props#{K => {v, V}}, [K | RevNew])
+    end.
 
 get(Obj, Key) ->
     case is_nullish(Obj) of

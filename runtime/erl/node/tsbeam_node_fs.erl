@@ -709,7 +709,7 @@ do_stat(PathVal, Opts, IsLstat) ->
     end.
 
 make_stats_from_nif({_Type, Size, Mode, Uid, Gid, AtimeMs, MtimeMs, CtimeMs, BirthMs, Dev, Ino, Nlink, Rdev, Blksize, Blocks}) ->
-    Obj = ?H:new_obj([
+    ?H:new_obj_proto(stats_proto(), [
         {<<"dev">>, Dev},
         {<<"mode">>, Mode},
         {<<"nlink">>, Nlink},
@@ -724,13 +724,7 @@ make_stats_from_nif({_Type, Size, Mode, Uid, Gid, AtimeMs, MtimeMs, CtimeMs, Bir
         {<<"mtimeMs">>, MtimeMs},
         {<<"ctimeMs">>, CtimeMs},
         {<<"birthtimeMs">>, BirthMs}
-    ]),
-    StatsProto = stats_proto(),
-    case ?H:is_nullish(StatsProto) of
-        false -> tsbeam_js:set_proto(Obj, StatsProto);
-        true -> ok
-    end,
-    Obj.
+    ]).
 
 make_stats(#file_info{
     size = Size,
@@ -763,7 +757,7 @@ make_stats(#file_info{
             Mode0 bor TypeBits;
         _ -> Mode0
     end,
-    Obj = ?H:new_obj([
+    ?H:new_obj_proto(stats_proto(), [
         {<<"dev">>, Dev},
         {<<"mode">>, Mode},
         {<<"nlink">>, Links},
@@ -778,13 +772,7 @@ make_stats(#file_info{
         {<<"mtimeMs">>, MtimeMs},
         {<<"ctimeMs">>, CtimeMs},
         {<<"birthtimeMs">>, BirthMs}
-    ]),
-    StatsProto = stats_proto(),
-    case ?H:is_nullish(StatsProto) of
-        false -> tsbeam_js:set_proto(Obj, StatsProto);
-        true -> ok
-    end,
-    Obj.
+    ]).
 
 posix_to_ms(Sec) when is_integer(Sec) -> Sec * 1000;
 posix_to_ms(Sec) when is_float(Sec) -> Sec * 1000.0;

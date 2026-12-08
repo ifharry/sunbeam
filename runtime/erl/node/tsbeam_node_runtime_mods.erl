@@ -2535,8 +2535,7 @@ make_sqlite_db_ctor() ->
             DbRef ->
                 case tsbeam_nif:sqlite_prepare(DbRef, Sql) of
                     {ok, StmtRef} ->
-                        StmtObj = ?H:new_obj([{<<"sourceSQL">>, Sql}]),
-                        tsbeam_js:set_proto(StmtObj, sqlite_stmt_proto()),
+                        StmtObj = ?H:new_obj_proto(sqlite_stmt_proto(), [{<<"sourceSQL">>, Sql}]),
                         ?H:obj_state_put(sqlite_nif_stmt, StmtObj, {maps:get(open_flag, St), StmtRef, Sql}),
                         StmtObj;
                     {error, Msg} ->

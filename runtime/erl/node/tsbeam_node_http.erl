@@ -466,9 +466,10 @@ http_accept_loop(LSock, ServerObj, true) ->
     end.
 
 handle_http_conn(Sock, Transport, ServerObj) ->
-    handle_http_conn(Sock, Transport, ServerObj, <<>>, 30000).
+    SockInfo = make_http_socket_info(Sock, Transport, self()),
+    handle_http_conn(Sock, Transport, ServerObj, SockInfo, <<>>, 30000).
 
-handle_http_conn(Sock, Transport, ServerObj, InitBuf, RecvTimeout) ->
+handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
     case read_http_request(Sock, Transport, InitBuf, RecvTimeout) of
         {ok, #{method := Method, url := Url, version := Ver, headers := HdrPairs, body := BodyBin, trailing := Trailing}} ->
             ReqConn = find_header_ci(<<"connection">>, HdrPairs),
@@ -480,16 +481,15 @@ handle_http_conn(Sock, Transport, ServerObj, InitBuf, RecvTimeout) ->
             end,
             ConnPid = self(),
             ?H:post_callback(fun() ->
-                {ReqObj, SockInfo} = make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport, ConnPid),
+                ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
                 ResObj = make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive),
-                deliver_incoming_body(ReqObj, BodyBin),
                 ?EV:emit(ServerObj, <<"request">>, [ReqObj, ResObj])
             end),
             receive
                 {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
                     case (try Transport:send(Sock, RawResp) catch _:_ -> {error, closed} end) of
                         ok ->
-                            handle_http_conn(Sock, Transport, ServerObj, Trailing, 5000);
+                            handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
                         {error, _} ->
                             try Transport:close(Sock) catch _:_ -> ok end
                     end;
@@ -556,6 +556,16 @@ incoming_message_ctor() ->
                 ?EV:add_listener(This, <<"newListener">>, im_new_listener_fn()),
                 This
             end, Readable),
+            ?H:class_getter(Ctor, <<"trailers">>, fun(Self, _) ->
+                Obj = ?H:new_obj([]),
+                ?H:set(Self, <<"trailers">>, Obj),
+                Obj
+            end),
+            ?H:class_getter(Ctor, <<"rawTrailers">>, fun(Self, _) ->
+                Arr = ?H:list_to_arr([]),
+                ?H:set(Self, <<"rawTrailers">>, Arr),
+                Arr
+            end),
             ?H:pt_put(proto_incoming_message, ?H:get(Ctor, <<"prototype">>)),
             ?H:pt_put(ctor_incoming_message, Ctor),
             Ctor;
@@ -658,7 +668,7 @@ make_http_socket_info(Sock, Transport, ConnPid) ->
         {ok, {LIp, LPort}} -> {format_ip(LIp), LPort};
         _ -> {<<"127.0.0.1">>, 0}
     end,
-    SockObj = ?H:new_obj([
+    SockObj = ?H:new_obj_proto(http_socket_proto(), [
         {<<"remoteAddress">>, RemoteAddr},
         {<<"remotePort">>, RemotePort},
         {<<"localAddress">>, LocalAddr},
@@ -668,14 +678,17 @@ make_http_socket_info(Sock, Transport, ConnPid) ->
         {<<"readable">>, true},
         {<<"destroyed">>, false}
     ]),
-    tsbeam_js:set_proto(SockObj, http_socket_proto()),
     ?H:obj_state_put(http_sock_conn_pid, SockObj, ConnPid),
     SockObj.
 
-init_im_internal_state(Obj) ->
+init_im_internal_state(Obj, BodyBin) ->
+    BufList = case byte_size(BodyBin) > 0 of
+        true -> [?H:from_bytes(BodyBin)];
+        false -> []
+    end,
     ?H:obj_state_put(readable_state, Obj, #{
-        buffer => [],
-        ended => false,
+        buffer => BufList,
+        ended => true,
         end_emitted => false,
         flowing => false,
         paused => false,
@@ -694,11 +707,10 @@ init_im_internal_state(Obj) ->
     }),
     ok.
 
-make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport, ConnPid) ->
+make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin) ->
     {Maj, Min} = parse_http_version(Ver),
     {HdrObj, RawArr} = build_node_headers(HdrPairs),
-    SockInfo = make_http_socket_info(Sock, Transport, ConnPid),
-    Req = ?H:new_obj([
+    Req = ?H:new_obj_proto(incoming_message_proto(), [
         {<<"readable">>, true},
         {<<"readableEnded">>, false},
         {<<"readableFlowing">>, null},
@@ -712,8 +724,6 @@ make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport, ConnPid) 
         {<<"aborted">>, false},
         {<<"headers">>, HdrObj},
         {<<"rawHeaders">>, RawArr},
-        {<<"trailers">>, ?H:new_obj([])},
-        {<<"rawTrailers">>, ?H:list_to_arr([])},
         {<<"url">>, Url},
         {<<"method">>, Method},
         {<<"statusCode">>, null},
@@ -721,14 +731,13 @@ make_incoming_message_req(Method, Url, Ver, HdrPairs, Sock, Transport, ConnPid) 
         {<<"socket">>, SockInfo},
         {<<"connection">>, SockInfo}
     ]),
-    tsbeam_js:set_proto(Req, incoming_message_proto()),
-    init_im_internal_state(Req),
-    {Req, SockInfo}.
+    init_im_internal_state(Req, BodyBin),
+    Req.
 
-make_incoming_message_res(StatusCode, StatusMsg, Ver, HdrPairs) ->
+make_incoming_message_res(StatusCode, StatusMsg, Ver, HdrPairs, BodyBin) ->
     {Maj, Min} = parse_http_version(Ver),
     {HdrObj, RawArr} = build_node_headers(HdrPairs),
-    Res = ?H:new_obj([
+    Res = ?H:new_obj_proto(incoming_message_proto(), [
         {<<"readable">>, true},
         {<<"readableEnded">>, false},
         {<<"readableFlowing">>, null},
@@ -742,8 +751,6 @@ make_incoming_message_res(StatusCode, StatusMsg, Ver, HdrPairs) ->
         {<<"aborted">>, false},
         {<<"headers">>, HdrObj},
         {<<"rawHeaders">>, RawArr},
-        {<<"trailers">>, ?H:new_obj([])},
-        {<<"rawTrailers">>, ?H:list_to_arr([])},
         {<<"url">>, <<>>},
         {<<"method">>, null},
         {<<"statusCode">>, StatusCode},
@@ -751,19 +758,8 @@ make_incoming_message_res(StatusCode, StatusMsg, Ver, HdrPairs) ->
         {<<"socket">>, null},
         {<<"connection">>, null}
     ]),
-    tsbeam_js:set_proto(Res, incoming_message_proto()),
-    init_im_internal_state(Res),
+    init_im_internal_state(Res, BodyBin),
     Res.
-
-deliver_incoming_body(MsgObj, BodyBin) ->
-    case byte_size(BodyBin) > 0 of
-        true ->
-            ?H:call_method(MsgObj, <<"push">>, [?H:from_bytes(BodyBin)]);
-        false ->
-            ok
-    end,
-    ?H:call_method(MsgObj, <<"push">>, [null]),
-    ok.
 
 get_server_res_state(This) ->
     case ?H:obj_state_get(server_res, This) of
@@ -892,8 +888,11 @@ server_response_ctor() ->
                     true -> {A1, A2};
                     false -> {status_text_for(Status), A1}
                 end,
-                ?H:set(This, <<"statusCode">>, Status),
-                ?H:set(This, <<"statusMessage">>, StatusMsg),
+                ?H:set_props(This, [
+                    {<<"statusCode">>, Status},
+                    {<<"statusMessage">>, StatusMsg},
+                    {<<"headersSent">>, true}
+                ]),
                 case ?H:is_nullish(HdrsArg) of
                     true -> ok;
                     false ->
@@ -909,7 +908,6 @@ server_response_ctor() ->
                         end, Hdrs0, Pairs),
                         ?H:obj_state_put(server_res, This, St#{headers => Hdrs1})
                 end,
-                ?H:set(This, <<"headersSent">>, true),
                 This
             end),
             ?H:method(Ctor, <<"write">>, fun(This, Args) ->
@@ -980,19 +978,31 @@ server_response_ctor() ->
                                 end
                         end,
                         ?H:obj_state_put(server_res, This, St0#{ended => true, chunks => []}),
-                        ?H:set(This, <<"headersSent">>, true),
-                        ?H:set(This, <<"writable">>, false),
-                        ?H:set(This, <<"writableEnded">>, true),
-                        ?H:set(This, <<"writableFinished">>, true),
-                        ?H:set(This, <<"finished">>, true),
-                        ?H:next_tick(fun() ->
-                            case ?H:is_callable(Cb) of
-                                true -> ?H:call(Cb, This, []);
-                                false -> ok
-                            end,
-                            ?EV:emit(This, <<"finish">>, []),
-                            ?EV:emit(This, <<"close">>, [])
-                        end),
+                        ?H:set_props(This, [
+                            {<<"headersSent">>, true},
+                            {<<"writable">>, false},
+                            {<<"writableEnded">>, true},
+                            {<<"writableFinished">>, true},
+                            {<<"finished">>, true}
+                        ]),
+                        HasCb = ?H:is_callable(Cb),
+                        HasListeners = case ?H:obj_state_get(ee_state, This) of
+                            #{listeners := LMap} when map_size(LMap) > 0 -> true;
+                            _ -> false
+                        end,
+                        case HasCb orelse HasListeners of
+                            true ->
+                                ?H:next_tick(fun() ->
+                                    case HasCb of
+                                        true -> ?H:call(Cb, This, []);
+                                        false -> ok
+                                    end,
+                                    ?EV:emit(This, <<"finish">>, []),
+                                    ?EV:emit(This, <<"close">>, [])
+                                end);
+                            false ->
+                                ok
+                        end,
                         This
                 end
             end),
@@ -1032,7 +1042,7 @@ flat_header_pairs([K, V | Rest]) -> [{K, V} | flat_header_pairs(Rest)];
 flat_header_pairs(_) -> [].
 
 make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive) ->
-    Res = ?H:new_obj([
+    Res = ?H:new_obj_proto(server_response_proto(), [
         {<<"req">>, ReqObj},
         {<<"socket">>, SockInfo},
         {<<"connection">>, SockInfo},
@@ -1046,7 +1056,6 @@ make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive) -
         {<<"destroyed">>, false},
         {<<"sendDate">>, true}
     ]),
-    tsbeam_js:set_proto(Res, server_response_proto()),
     ?H:obj_state_put(server_res, Res, #{
         sock => Sock,
         transport => Transport,
@@ -1235,12 +1244,11 @@ client_request_ctor() ->
 
 do_http_request(DefaultTls, Args) ->
     {ReqSpec, Cb} = parse_request_args(DefaultTls, Args),
-    ReqObj = ?H:new_obj([
+    ReqObj = ?H:new_obj_proto(client_request_proto(), [
         {<<"writableEnded">>, false},
         {<<"aborted">>, false},
         {<<"destroyed">>, false}
     ]),
-    tsbeam_js:set_proto(ReqObj, client_request_proto()),
     ?H:obj_state_put(client_req, ReqObj, ReqSpec#{
         chunks => [],
         sent => false
@@ -1263,8 +1271,7 @@ execute_client_request(ReqObj, ReqSpec, BodyBin) ->
                 false ->
                     case Res of
                         {ok, #{status := Status, status_text := StatusText, version := Ver, headers := HdrPairs, body := RespBody}} ->
-                            ResMsg = make_incoming_message_res(Status, StatusText, Ver, HdrPairs),
-                            deliver_incoming_body(ResMsg, RespBody),
+                            ResMsg = make_incoming_message_res(Status, StatusText, Ver, HdrPairs, RespBody),
                             ?EV:emit(ReqObj, <<"response">>, [ResMsg]);
                         {error, Reason} ->
                             Err = ?H:make_sys_error(?H:posix_code(Reason), <<"connect">>, undefined, ?H:posix_message(Reason)),

@@ -225,8 +225,7 @@ hash_compute_final(#{ctx := Ctx}) ->
     crypto:hash_final(Ctx).
 
 make_hash_obj(AlgAtom, InitCtx, InitBuf) ->
-    Obj = ?H:new_obj([]),
-    tsbeam_js:set_proto(Obj, hash_proto()),
+    Obj = ?H:new_obj_proto(hash_proto(), []),
     ?H:obj_state_put(crypto_hash, Obj, #{
         alg => AlgAtom,
         ctx => InitCtx,
@@ -393,8 +392,7 @@ create_hmac(_This, Args) ->
     KeyVal = ?H:arg(Args, 1),
     AlgAtom = parse_hash_alg(AlgVal),
     KeyBin = extract_secret_bytes(KeyVal),
-    Obj = ?H:new_obj([]),
-    tsbeam_js:set_proto(Obj, hmac_proto()),
+    Obj = ?H:new_obj_proto(hmac_proto(), []),
     ?H:obj_state_put(crypto_hmac, Obj, #{
         alg => AlgAtom,
         key => KeyBin,
@@ -715,8 +713,7 @@ make_cipher_obj(Encrypt, Args) ->
         tag_len => AuthTagLen,
         finalized => false
     },
-    Obj = ?H:new_obj([]),
-    tsbeam_js:set_proto(Obj, cipher_proto()),
+    Obj = ?H:new_obj_proto(cipher_proto(), []),
     ?H:obj_state_put(crypto_cipher, Obj, InitState),
     Obj.
 
@@ -1655,6 +1652,12 @@ extract_subtle_hash(AlgObj) ->
 %% Algorithm Parsing & Buffer Utilities
 %%====================================================================
 
+parse_hash_alg(<<"sha256">>) -> sha256;
+parse_hash_alg(<<"sha512">>) -> sha512;
+parse_hash_alg(<<"sha1">>) -> sha;
+parse_hash_alg(<<"md5">>) -> md5;
+parse_hash_alg(<<"sha384">>) -> sha384;
+parse_hash_alg(<<"sha-256">>) -> sha256;
 parse_hash_alg(AlgVal) ->
     Lower = string:lowercase(?H:to_bin(AlgVal)),
     case Lower of
@@ -1690,6 +1693,13 @@ parse_hash_alg(AlgVal) ->
             ?H:throw_error(<<"Error">>, <<"Digest method not supported: ", Other/binary>>)
     end.
 
+parse_cipher_alg(<<"aes-256-gcm">>) -> {aes_256_gcm, true};
+parse_cipher_alg(<<"aes-128-gcm">>) -> {aes_128_gcm, true};
+parse_cipher_alg(<<"aes-192-gcm">>) -> {aes_192_gcm, true};
+parse_cipher_alg(<<"aes-256-cbc">>) -> {aes_256_cbc, false};
+parse_cipher_alg(<<"aes-128-cbc">>) -> {aes_128_cbc, false};
+parse_cipher_alg(<<"aes-256-ctr">>) -> {aes_256_ctr, false};
+parse_cipher_alg(<<"chacha20-poly1305">>) -> {chacha20_poly1305, true};
 parse_cipher_alg(AlgVal) ->
     Lower = string:lowercase(?H:to_bin(AlgVal)),
     case Lower of
