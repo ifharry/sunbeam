@@ -1,0 +1,1064 @@
+%%%-------------------------------------------------------------------
+%%% @doc Main runtime entrypoint, VM lifecycle, module system, closures,
+%%% exceptions, async/await, and generators for tsbeam on OTP 29.
+%%%-------------------------------------------------------------------
+-module(tsbeam_rt).
+
+%% VM lifecycle
+-export([
+    init/0,
+    reset/0,
+    run_entry/1,
+    run_entry_no_halt/1
+]).
+
+%% Module system
+-export([
+    module_exports/1,
+    module_object/1,
+    finish_module/1,
+    import_mod/1,
+    import_node/1,
+    import_otp/1,
+    import_extern/1,
+    dynamic_import/2,
+    require/2,
+    reexport_all/2,
+    meta_url/1,
+    register_module_alias/2
+]).
+
+%% Globals
+-export([
+    global_this/0,
+    get_global/1,
+    set_global/2,
+    typeof_global/1
+]).
+
+%% Mutable closure cells
+-export([
+    cell_new/1,
+    cell_get/1,
+    cell_set/2
+]).
+
+%% Functions, calls, construction, super
+-export([
+    make_fn/2,
+    make_fn/3,
+    make_fn/4,
+    make_fn_mfa/6,
+    make_native_fn/3,
+    make_native_ctor/3,
+    call/3,
+    call_method/3,
+    construct/2,
+    construct_super/3,
+    call_super_method/4,
+    get_super_prop/3,
+    set_super_prop/4,
+    bind/3,
+    apply_fn/3,
+    make_arguments/1,
+    arg_at/2,
+    rest_args/2,
+    new_target/0
+]).
+
+%% Exceptions
+-export([
+    throw_js/1,
+    is_js_throw/1,
+    unwrap_throw/1,
+    catch_error/3,
+    rethrow/3,
+    make_error/2,
+    format_exception/1
+]).
+
+%% Async / Await / Generators
+-export([
+    async_spawn/1,
+    await/1,
+    gen_create/1,
+    async_gen_create/1,
+    gen_yield/1,
+    gen_yield_star/1,
+    gen_next/2,
+    gen_return/2,
+    gen_throw/2
+]).
+
+%% Internal ETS state helpers
+-export([
+    get_state/1,
+    get_state/2,
+    put_state/2
+]).
+
+%%====================================================================
+%% VM Lifecycle
+%%====================================================================
+
+init() ->
+    ensure_ets_tables(),
+    tsbeam_event_loop:ensure_started(),
+    tsbeam_builtins:ensure_promise_mgr(),
+    case ets:lookup(tsbeam_state, initialized) of
+        [{initialized, true}] ->
+            ok;
+        [] ->
+            ets:insert(tsbeam_state, {initialized, initializing}),
+            GlobalObj = tsbeam_js:new_object(),
+            ets:insert(tsbeam_state, {global_this, GlobalObj}),
+            tsbeam_builtins:install_globals(GlobalObj),
+            %% Optionally install Node.js globals if runtime/erl/node is compiled & present
+            case code:ensure_loaded(tsbeam_node_registry) of
+                {module, tsbeam_node_registry} ->
+                    tsbeam_node_registry:install_globals(GlobalObj);
+                _ ->
+                    ok
+            end,
+            ets:insert(tsbeam_state, {initialized, true}),
+            ok
+    end.
+
+%% Reset runtime state (primarily for tests)
+reset() ->
+    ensure_ets_tables(),
+    tsbeam_event_loop:reset(),
+    ets:delete_all_objects(tsbeam_heap),
+    ets:delete_all_objects(tsbeam_modules),
+    ets:delete_all_objects(tsbeam_state),
+    init().
+
+ensure_ets_tables() ->
+    case whereis(tsbeam_ets_owner) of
+        undefined ->
+            Self = self(),
+            Tag = make_ref(),
+            Pid = spawn(fun() -> ets_owner_loop(Self, Tag) end),
+            receive
+                {ets_ready, Tag} -> ok
+            after 5000 ->
+                error(tsbeam_ets_init_timeout)
+            end,
+            _ = Pid,
+            ok;
+        _Pid ->
+            ok
+    end.
+
+ets_owner_loop(Caller, Tag) ->
+    try register(tsbeam_ets_owner, self()) of
+        true ->
+            Opts = [named_table, public, set, {read_concurrency, true}, {write_concurrency, true}],
+            _ = ets:new(tsbeam_heap, Opts),
+            _ = ets:new(tsbeam_modules, Opts),
+            _ = ets:new(tsbeam_state, Opts),
+            Caller ! {ets_ready, Tag},
+            ets_owner_wait()
+    catch
+        error:badarg ->
+            %% Lost race with another process initializing ETS tables
+            wait_for_tables(50),
+            Caller ! {ets_ready, Tag}
+    end.
+
+wait_for_tables(0) -> ok;
+wait_for_tables(N) ->
+    case ets:info(tsbeam_state) of
+        undefined ->
+            timer:sleep(1),
+            wait_for_tables(N - 1);
+        _ ->
+            ok
+    end.
+
+ets_owner_wait() ->
+    receive
+        stop -> ok;
+        _ -> ets_owner_wait()
+    end.
+
+get_state(Key) ->
+    case ets:lookup(tsbeam_state, Key) of
+        [{Key, Val}] -> {ok, Val};
+        [] -> undefined
+    end.
+
+get_state(Key, Default) ->
+    case ets:lookup(tsbeam_state, Key) of
+        [{Key, Val}] -> Val;
+        [] -> Default
+    end.
+
+put_state(Key, Val) ->
+    ets:insert(tsbeam_state, {Key, Val}),
+    ok.
+
+run_entry(ModAtom) ->
+    try
+        init(),
+        _ = import_mod(ModAtom),
+        tsbeam_event_loop:drain(),
+        %% Respect process.exitCode if set by Node process module
+        ExitCode = get_state(exit_code, 0),
+        erlang:halt(ExitCode)
+    catch
+        throw:{ts_throw, ErrVal} ->
+            io:put_chars(standard_error, format_exception(ErrVal)),
+            io:put_chars(standard_error, "\n"),
+            erlang:halt(1);
+        Class:Reason:Stack ->
+            ErrVal = catch_error(Class, Reason, Stack),
+            io:put_chars(standard_error, format_exception(ErrVal)),
+            io:put_chars(standard_error, "\n"),
+            erlang:halt(1)
+    end.
+
+run_entry_no_halt(ModAtom) ->
+    init(),
+    Exports = import_mod(ModAtom),
+    tsbeam_event_loop:drain(),
+    Exports.
+
+%%====================================================================
+%% Module System
+%%====================================================================
+
+module_exports(ModAtom) ->
+    case ets:lookup(tsbeam_modules, ModAtom) of
+        [{ModAtom, _State, ExportsObj, _ModObj}] ->
+            ExportsObj;
+        [] ->
+            ExportsObj = tsbeam_js:new_object(),
+            ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}]),
+            ets:insert(tsbeam_modules, {ModAtom, loading, ExportsObj, ModuleObj}),
+            ExportsObj
+    end.
+
+module_object(ModAtom) ->
+    case ets:lookup(tsbeam_modules, ModAtom) of
+        [{ModAtom, _State, _ExportsObj, ModuleObj}] ->
+            ModuleObj;
+        [] ->
+            ExportsObj = tsbeam_js:new_object(),
+            ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}]),
+            ets:insert(tsbeam_modules, {ModAtom, loading, ExportsObj, ModuleObj}),
+            ModuleObj
+    end.
+
+finish_module(ModAtom) ->
+    case ets:lookup(tsbeam_modules, ModAtom) of
+        [{ModAtom, _State, _ExportsObj, ModuleObj}] ->
+            FinalExports = tsbeam_js:get_prop(ModuleObj, <<"exports">>),
+            ets:insert(tsbeam_modules, {ModAtom, loaded, FinalExports, ModuleObj}),
+            FinalExports;
+        [] ->
+            ExportsObj = tsbeam_js:new_object(),
+            ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}]),
+            ets:insert(tsbeam_modules, {ModAtom, loaded, ExportsObj, ModuleObj}),
+            ExportsObj
+    end.
+
+import_mod(ModAtom) when is_atom(ModAtom) ->
+    case ets:lookup(tsbeam_modules, ModAtom) of
+        [{ModAtom, _State, ExportsObj, _ModObj}] ->
+            ExportsObj;
+        [] ->
+            ExportsObj = tsbeam_js:new_object(),
+            ModuleObj = tsbeam_js:new_object([{<<"exports">>, ExportsObj}]),
+            ets:insert(tsbeam_modules, {ModAtom, loading, ExportsObj, ModuleObj}),
+            case code:ensure_loaded(ModAtom) of
+                {module, ModAtom} ->
+                    _ = ModAtom:'__tsbeam_init'(),
+                    finish_module(ModAtom);
+                {error, Reason} ->
+                    ets:delete(tsbeam_modules, ModAtom),
+                    throw_js(make_error(<<"Error">>, iolist_to_binary(
+                        io_lib:format("Cannot find module '~p': ~p", [ModAtom, Reason])
+                    )))
+            end
+    end.
+
+import_node(SpecBin) when is_binary(SpecBin) ->
+    Normalized = strip_node_prefix(SpecBin),
+    case code:ensure_loaded(tsbeam_node_registry) of
+        {module, tsbeam_node_registry} ->
+            tsbeam_node_registry:import_node(Normalized);
+        _ ->
+            throw_js(make_error(<<"Error">>, <<"Node.js stdlib module not loaded: ", Normalized/binary>>))
+    end;
+import_node(Spec) ->
+    import_node(tsbeam_js:to_string(Spec)).
+
+import_otp(ModAtom) when is_atom(ModAtom) ->
+    tsbeam_otp:import_otp(ModAtom);
+import_otp(SpecBin) when is_binary(SpecBin) ->
+    tsbeam_otp:import_otp(binary_to_atom(SpecBin, utf8)).
+
+import_extern(ModAtom) when is_atom(ModAtom) ->
+    tsbeam_otp:import_extern(ModAtom);
+import_extern(SpecBin) when is_binary(SpecBin) ->
+    tsbeam_otp:import_extern(binary_to_atom(SpecBin, utf8)).
+
+dynamic_import(SpecVal, ImporterMod) ->
+    async_spawn(fun() ->
+        require(SpecVal, ImporterMod)
+    end).
+
+require(SpecVal, _ImporterMod) ->
+    SpecBin = tsbeam_js:to_string(SpecVal),
+    case SpecBin of
+        <<"otp:", Rest/binary>> ->
+            import_otp(binary_to_atom(Rest, utf8));
+        <<"node:", Rest/binary>> ->
+            import_node(Rest);
+        _ ->
+            case is_node_builtin(SpecBin) of
+                true ->
+                    import_node(SpecBin);
+                false ->
+                    case get_state({mod_alias, SpecBin}) of
+                        {ok, ModAtom} ->
+                            import_mod(ModAtom);
+                        undefined ->
+                            require_fallback(SpecBin)
+                    end
+            end
+    end.
+
+require_fallback(SpecBin) ->
+    %% Check if SpecBin is directly a BEAM module atom
+    ModAtom = try binary_to_existing_atom(SpecBin, utf8) catch _:_ -> undefined end,
+    case ModAtom of
+        undefined ->
+            require_json_or_error(SpecBin);
+        Atom ->
+            case code:ensure_loaded(Atom) of
+                {module, Atom} ->
+                    case erlang:function_exported(Atom, '__tsbeam_init', 0) of
+                        true -> import_mod(Atom);
+                        false -> import_extern(Atom)
+                    end;
+                _ ->
+                    require_json_or_error(SpecBin)
+            end
+    end.
+
+require_json_or_error(SpecBin) ->
+    case binary:longest_common_suffix([SpecBin, <<".json">>]) =:= 5 of
+        true ->
+            case file:read_file(SpecBin) of
+                {ok, Bin} -> tsbeam_builtins:json_parse(Bin, undefined);
+                {error, _} ->
+                    throw_js(make_error(<<"Error">>, <<"Cannot find module '", SpecBin/binary, "'">>))
+            end;
+        false ->
+            throw_js(make_error(<<"Error">>, <<"Cannot find module '", SpecBin/binary, "'">>))
+    end.
+
+register_module_alias(SpecBin, ModAtom) ->
+    put_state({mod_alias, SpecBin}, ModAtom).
+
+reexport_all(TargetExports, SourceExports) ->
+    Keys = tsbeam_js:own_enumerable_keys(SourceExports),
+    lists:foreach(
+        fun(Key) ->
+            case Key of
+                <<"default">> -> ok;
+                <<"__esModule">> -> ok;
+                _ ->
+                    Val = tsbeam_js:get_prop(SourceExports, Key),
+                    tsbeam_js:set_prop(TargetExports, Key, Val)
+            end
+        end,
+        Keys
+    ),
+    ok.
+
+meta_url(PathBin) when is_binary(PathBin) ->
+    case PathBin of
+        <<"file://", _/binary>> -> PathBin;
+        <<"/", _/binary>> -> <<"file://", PathBin/binary>>;
+        _ ->
+            {ok, Cwd} = file:get_cwd(),
+            CwdBin = unicode:characters_to_binary(Cwd),
+            <<"file://", CwdBin/binary, "/", PathBin/binary>>
+    end.
+
+strip_node_prefix(<<"node:", Rest/binary>>) -> Rest;
+strip_node_prefix(Other) -> Other.
+
+is_node_builtin(SpecBin) ->
+    case code:ensure_loaded(tsbeam_node_registry) of
+        {module, tsbeam_node_registry} ->
+            tsbeam_node_registry:is_builtin(SpecBin);
+        _ ->
+            false
+    end.
+
+%%====================================================================
+%% Globals
+%%====================================================================
+
+global_this() ->
+    case ets:lookup(tsbeam_state, global_this) of
+        [{global_this, Obj}] -> Obj;
+        [] ->
+            init(),
+            [{global_this, Obj}] = ets:lookup(tsbeam_state, global_this),
+            Obj
+    end.
+
+get_global(NameBin) when is_binary(NameBin) ->
+    Global = global_this(),
+    case tsbeam_js:has_prop(NameBin, Global) of
+        true ->
+            tsbeam_js:get_prop(Global, NameBin);
+        false ->
+            throw_js(make_error(<<"ReferenceError">>, <<NameBin/binary, " is not defined">>))
+    end.
+
+set_global(NameBin, Val) when is_binary(NameBin) ->
+    tsbeam_js:set_prop(global_this(), NameBin, Val).
+
+typeof_global(NameBin) when is_binary(NameBin) ->
+    Global = global_this(),
+    case tsbeam_js:has_prop(NameBin, Global) of
+        true -> tsbeam_js:typeof(tsbeam_js:get_prop(Global, NameBin));
+        false -> <<"undefined">>
+    end.
+
+%%====================================================================
+%% Mutable Closure Cells
+%%====================================================================
+
+cell_new(InitVal) ->
+    Ref = erlang:unique_integer([positive]),
+    ets:insert(tsbeam_heap, {Ref, cell, InitVal}),
+    {ts_cell, Ref}.
+
+cell_get({ts_cell, Ref}) ->
+    ets:lookup_element(tsbeam_heap, Ref, 3).
+
+cell_set({ts_cell, Ref}, Val) ->
+    ets:update_element(tsbeam_heap, Ref, {3, Val}),
+    Val.
+
+%%====================================================================
+%% Functions, Calls, Construction, Super
+%%====================================================================
+
+make_fn(BeamFun2, NameBin) ->
+    make_fn(BeamFun2, NameBin, 0, regular).
+
+make_fn(BeamFun2, NameBin, Arity) ->
+    make_fn(BeamFun2, NameBin, Arity, regular).
+
+make_fn(BeamFun2, NameBin, Arity, Kind) ->
+    make_fn_internal({fun2, BeamFun2}, NameBin, Arity, Kind).
+
+make_fn_mfa(Mod, Fun, Env, NameBin, Arity, Kind) ->
+    make_fn_internal({mfa, Mod, Fun, Env}, NameBin, Arity, Kind).
+
+make_native_fn(NativeFun, NameBin, Arity) ->
+    make_fn_internal({native, NativeFun}, NameBin, Arity, method).
+
+make_native_ctor(NativeCtorFun, NameBin, Arity) ->
+    make_fn_internal({native_ctor, NativeCtorFun}, NameBin, Arity, regular).
+
+make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
+    Ref = erlang:unique_integer([positive]),
+    Name = if is_binary(NameBin) -> NameBin; true -> tsbeam_js:to_string(NameBin) end,
+    FnProto = get_state({proto, function}, undefined),
+    Props = #{
+        <<"name">> => {desc, #{value => Name, writable => false, enumerable => false, configurable => true}},
+        <<"length">> => {desc, #{value => Arity, writable => false, enumerable => false, configurable => true}}
+    },
+    Order = [<<"length">>, <<"name">>],
+    Entry = #{
+        type => fn,
+        call => CallSpec,
+        name => Name,
+        arity => Arity,
+        kind => Kind,
+        props => Props,
+        order => Order,
+        proto => FnProto,
+        extensible => true
+    },
+    ets:insert(tsbeam_heap, {Ref, Entry}),
+    {ts_fn, Ref}.
+
+call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, Entry}] ->
+            invoke_entry(Entry, ThisVal, ArgsList, false);
+        [] ->
+            throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call({ts_proxy, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{revoked := true}}] ->
+            throw_js(make_error(<<"TypeError">>, <<"Cannot perform 'apply' on a proxy that has been revoked">>));
+        [{Ref, #{target := Target, handler := Handler}}] ->
+            case tsbeam_js:get_prop(Handler, <<"apply">>) of
+                undefined -> call(Target, ThisVal, ArgsList);
+                null -> call(Target, ThisVal, ArgsList);
+                Trap -> call(Trap, Handler, [Target, ThisVal, tsbeam_js:new_array(ArgsList)])
+            end
+    end;
+call(Fun, ThisVal, ArgsList) when is_function(Fun, 2), is_list(ArgsList) ->
+    Fun(ThisVal, ArgsList);
+call(Fun, _ThisVal, ArgsList) when is_function(Fun), is_list(ArgsList) ->
+    erlang:apply(Fun, ArgsList);
+call(Other, _ThisVal, _ArgsList) ->
+    TypeStr = tsbeam_js:typeof(Other),
+    throw_js(make_error(<<"TypeError">>, <<TypeStr/binary, " is not a function">>)).
+
+invoke_entry(#{kind := class}, _ThisVal, _ArgsList, false) ->
+    throw_js(make_error(<<"TypeError">>, <<"Class constructor cannot be invoked without 'new'">>));
+invoke_entry(#{kind := async} = Entry, ThisVal, ArgsList, _IsCtor) ->
+    async_spawn(fun() -> invoke_sync(Entry, ThisVal, ArgsList) end);
+invoke_entry(#{kind := generator} = Entry, ThisVal, ArgsList, _IsCtor) ->
+    gen_create(fun() -> invoke_sync(Entry, ThisVal, ArgsList) end);
+invoke_entry(#{kind := async_generator} = Entry, ThisVal, ArgsList, _IsCtor) ->
+    async_gen_create(fun() -> invoke_sync(Entry, ThisVal, ArgsList) end);
+invoke_entry(Entry, ThisVal, ArgsList, _IsCtor) ->
+    invoke_sync(Entry, ThisVal, ArgsList).
+
+invoke_sync(#{call := {fun2, BeamFun2}}, ThisVal, ArgsList) ->
+    BeamFun2(ThisVal, ArgsList);
+invoke_sync(#{call := {mfa, Mod, Fun, Env}}, ThisVal, ArgsList) ->
+    Mod:Fun(ThisVal, ArgsList, Env);
+invoke_sync(#{call := {native, NativeFun}}, ThisVal, ArgsList) ->
+    NativeFun(ThisVal, ArgsList);
+invoke_sync(#{call := {native_ctor, CtorFun}}, ThisVal, ArgsList) ->
+    CtorFun(ThisVal, ArgsList);
+invoke_sync(#{call := {bound, TargetFn, BoundThis, BoundArgs}}, _ThisVal, ArgsList) ->
+    call(TargetFn, BoundThis, BoundArgs ++ ArgsList);
+invoke_sync(#{call := {class, CtorFn, _SuperClass}}, ThisVal, ArgsList) ->
+    case CtorFn of
+        undefined -> ThisVal;
+        {ts_fn, CRef} ->
+            [{CRef, CEntry}] = ets:lookup(tsbeam_heap, CRef),
+            invoke_sync(CEntry, ThisVal, ArgsList);
+        _ ->
+            call(CtorFn, ThisVal, ArgsList)
+    end.
+
+call_method(ObjVal, KeyVal, ArgsList) ->
+    FnVal = tsbeam_js:get_prop(ObjVal, KeyVal),
+    call(FnVal, ObjVal, ArgsList).
+
+construct({ts_proxy, Ref}, ArgsList) when is_list(ArgsList) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{revoked := true}}] ->
+            throw_js(make_error(<<"TypeError">>, <<"Cannot perform 'construct' on a proxy that has been revoked">>));
+        [{Ref, #{target := Target, handler := Handler}}] ->
+            case tsbeam_js:get_prop(Handler, <<"construct">>) of
+                undefined -> construct(Target, ArgsList);
+                null -> construct(Target, ArgsList);
+                Trap -> call(Trap, Handler, [Target, tsbeam_js:new_array(ArgsList), {ts_proxy, Ref}])
+            end
+    end;
+construct({ts_fn, Ref} = CtorVal, ArgsList) when is_list(ArgsList) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{kind := Kind}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+            throw_js(make_error(<<"TypeError">>, <<"Value is not a constructor">>));
+        [{Ref, #{call := {bound, TargetFn, _BoundThis, BoundArgs}}}] ->
+            construct(TargetFn, BoundArgs ++ ArgsList);
+        [{Ref, #{call := {native_ctor, CtorFun}}}] ->
+            PrevNT = put(tsbeam_new_target, CtorVal),
+            try
+                Proto = get_ctor_proto(CtorVal),
+                Instance = tsbeam_js:new_object_with_proto(Proto),
+                Ret = CtorFun(Instance, ArgsList),
+                case tsbeam_js:is_object_like(Ret) of
+                    true -> Ret;
+                    false -> Instance
+                end
+            after
+                restore_new_target(PrevNT)
+            end;
+        [{Ref, Entry}] ->
+            PrevNT = put(tsbeam_new_target, CtorVal),
+            try
+                Proto = get_ctor_proto(CtorVal),
+                Instance = tsbeam_js:new_object_with_proto(Proto),
+                Ret = invoke_sync(Entry, Instance, ArgsList),
+                case tsbeam_js:is_object_like(Ret) of
+                    true -> Ret;
+                    false -> Instance
+                end
+            after
+                restore_new_target(PrevNT)
+            end;
+        [] ->
+            throw_js(make_error(<<"TypeError">>, <<"Constructor not found">>))
+    end;
+construct(Other, _ArgsList) ->
+    TypeStr = tsbeam_js:typeof(Other),
+    throw_js(make_error(<<"TypeError">>, <<TypeStr/binary, " is not a constructor">>)).
+
+construct_super(SuperCtor, ThisVal, ArgsList) when is_list(ArgsList) ->
+    case SuperCtor of
+        {ts_fn, Ref} ->
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, #{call := {native_ctor, CtorFun}}}] ->
+                    Ret = CtorFun(ThisVal, ArgsList),
+                    case tsbeam_js:is_object_like(Ret) of
+                        true ->
+                            %% Preserve subclass prototype when native ctor creates a specialized heap tag (like ts_err, ts_arr, ts_map)
+                            case Ret =:= ThisVal of
+                                true -> ThisVal;
+                                false ->
+                                    SubProto = tsbeam_js:get_proto(ThisVal),
+                                    tsbeam_js:set_proto(Ret, SubProto),
+                                    Ret
+                            end;
+                        false ->
+                            ThisVal
+                    end;
+                [{Ref, Entry}] ->
+                    Ret = invoke_sync(Entry, ThisVal, ArgsList),
+                    case tsbeam_js:is_object_like(Ret) of
+                        true -> Ret;
+                        false -> ThisVal
+                    end;
+                [] ->
+                    throw_js(make_error(<<"TypeError">>, <<"Super constructor not found">>))
+            end;
+        null ->
+            ThisVal;
+        undefined ->
+            ThisVal;
+        _ ->
+            throw_js(make_error(<<"TypeError">>, <<"Super expression must either be null or a function">>))
+    end.
+
+get_super_prop(SuperClass, ThisVal, KeyVal) ->
+    case SuperClass of
+        null -> undefined;
+        undefined -> undefined;
+        _ ->
+            SuperProto = tsbeam_js:get_prop(SuperClass, <<"prototype">>),
+            tsbeam_js:get_prop_with_receiver(SuperProto, KeyVal, ThisVal)
+    end.
+
+set_super_prop(SuperClass, ThisVal, KeyVal, Val) ->
+    case SuperClass of
+        null ->
+            tsbeam_js:set_prop(ThisVal, KeyVal, Val);
+        undefined ->
+            tsbeam_js:set_prop(ThisVal, KeyVal, Val);
+        _ ->
+            SuperProto = tsbeam_js:get_prop(SuperClass, <<"prototype">>),
+            tsbeam_js:set_prop_with_receiver(SuperProto, KeyVal, Val, ThisVal)
+    end.
+
+call_super_method(SuperClass, ThisVal, KeyVal, ArgsList) ->
+    Fn = get_super_prop(SuperClass, ThisVal, KeyVal),
+    call(Fn, ThisVal, ArgsList).
+
+bind(FnVal, ThisArg, BoundArgs) when is_list(BoundArgs) ->
+    OrigName = case tsbeam_js:get_prop(FnVal, <<"name">>) of
+        B when is_binary(B) -> <<"bound ", B/binary>>;
+        _ -> <<"bound ">>
+    end,
+    OrigLen = case tsbeam_js:get_prop(FnVal, <<"length">>) of
+        L when is_integer(L) -> max(0, L - length(BoundArgs));
+        _ -> 0
+    end,
+    make_fn_internal({bound, FnVal, ThisArg, BoundArgs}, OrigName, OrigLen, regular).
+
+apply_fn(FnVal, ThisArg, ArgsArg) ->
+    ArgsList = case ArgsArg of
+        undefined -> [];
+        null -> [];
+        L when is_list(L) -> L;
+        {ts_arr, _} -> tsbeam_js:array_to_list(ArgsArg);
+        _ ->
+            Len = trunc(tsbeam_js:to_number_raw(tsbeam_js:get_prop(ArgsArg, <<"length">>))),
+            [tsbeam_js:get_prop(ArgsArg, I) || I <- lists:seq(0, max(0, Len) - 1)]
+    end,
+    call(FnVal, ThisArg, ArgsList).
+
+make_arguments(ArgsList) when is_list(ArgsList) ->
+    Pairs = lists:zip(
+        [integer_to_binary(I) || I <- lists:seq(0, length(ArgsList) - 1)],
+        ArgsList
+    ),
+    Obj = tsbeam_js:new_object(Pairs),
+    tsbeam_js:define_property(Obj, <<"length">>, #{
+        value => length(ArgsList),
+        writable => true,
+        enumerable => false,
+        configurable => true
+    }),
+    IterSym = tsbeam_builtins:well_known_symbol(iterator),
+    IterFn = make_native_fn(fun(This, _Args) ->
+        tsbeam_js:make_array_like_iterator(This)
+    end, <<"values">>, 0),
+    tsbeam_js:define_property(Obj, IterSym, #{
+        value => IterFn,
+        writable => true,
+        enumerable => false,
+        configurable => true
+    }),
+    Obj.
+
+arg_at([], _Idx) -> undefined;
+arg_at([H | _], 0) -> H;
+arg_at([_ | T], Idx) when Idx > 0 -> arg_at(T, Idx - 1);
+arg_at(_, _) -> undefined.
+
+rest_args(ArgsList, StartIdx) when is_list(ArgsList), is_integer(StartIdx), StartIdx >= 0 ->
+    Rest = drop_n(StartIdx, ArgsList),
+    tsbeam_js:new_array(Rest).
+
+drop_n(0, L) -> L;
+drop_n(_, []) -> [];
+drop_n(N, [_ | T]) -> drop_n(N - 1, T).
+
+new_target() ->
+    case get(tsbeam_new_target) of
+        undefined -> undefined;
+        Val -> Val
+    end.
+
+restore_new_target(undefined) -> erase(tsbeam_new_target);
+restore_new_target(Prev) -> put(tsbeam_new_target, Prev).
+
+get_ctor_proto(CtorVal) ->
+    case tsbeam_js:get_prop(CtorVal, <<"prototype">>) of
+        P when is_tuple(P) ->
+            case tsbeam_js:is_object_like(P) of
+                true -> P;
+                false -> get_state({proto, object}, null)
+            end;
+        _ ->
+            get_state({proto, object}, null)
+    end.
+
+%%====================================================================
+%% Exceptions
+%%====================================================================
+
+throw_js(Val) ->
+    erlang:throw({ts_throw, Val}).
+
+is_js_throw({ts_throw, _}) -> true;
+is_js_throw(_) -> false.
+
+unwrap_throw({ts_throw, Val}) -> Val;
+unwrap_throw(Other) -> Other.
+
+catch_error(throw, {ts_gen_return, _} = GenRet, _Stack) ->
+    %% Never let JS catch blocks swallow generator.return(); let finally run!
+    erlang:throw(GenRet);
+catch_error(throw, {ts_throw, Val}, _Stack) ->
+    Val;
+catch_error(error, badarith, Stack) ->
+    tsbeam_builtins:new_error(<<"RangeError">>, <<"Arithmetic error">>, format_stack(Stack));
+catch_error(error, undef, Stack) ->
+    tsbeam_builtins:new_error(<<"ReferenceError">>, <<"Undefined function">>, format_stack(Stack));
+catch_error(Class, Reason, Stack) ->
+    Msg = iolist_to_binary(io_lib:format("Erlang ~p: ~p", [Class, Reason])),
+    tsbeam_builtins:new_error(<<"Error">>, Msg, format_stack(Stack)).
+
+rethrow(Class, Reason, Stack) ->
+    erlang:raise(Class, Reason, Stack).
+
+make_error(TypeBin, MsgBin) ->
+    tsbeam_builtins:new_error(TypeBin, MsgBin).
+
+format_stack(Stack) when is_list(Stack) ->
+    Lines = lists:map(
+        fun
+            ({M, F, A, Info}) when is_integer(A) ->
+                Line = proplists:get_value(line, Info, 0),
+                io_lib:format("    at ~s.~s (~p:~p)", [M, F, M, Line]);
+            ({M, F, Args, Info}) when is_list(Args) ->
+                Line = proplists:get_value(line, Info, 0),
+                io_lib:format("    at ~s.~s (~p:~p)", [M, F, M, Line]);
+            (Other) ->
+                io_lib:format("    at ~p", [Other])
+        end,
+        lists:sublist(Stack, 15)
+    ),
+    iolist_to_binary(lists:join("\n", Lines));
+format_stack(_) ->
+    <<>>.
+
+format_exception({ts_err, _} = Err) ->
+    case tsbeam_js:get_prop(Err, <<"stack">>) of
+        Stack when is_binary(Stack), byte_size(Stack) > 0 ->
+            Stack;
+        _ ->
+            Name = tsbeam_js:to_string(tsbeam_js:get_prop(Err, <<"name">>)),
+            Msg = tsbeam_js:to_string(tsbeam_js:get_prop(Err, <<"message">>)),
+            case Msg of
+                <<>> -> Name;
+                _ -> <<Name/binary, ": ", Msg/binary>>
+            end
+    end;
+format_exception(Val) ->
+    <<"Uncaught ", (tsbeam_js:to_string(Val))/binary>>.
+
+%%====================================================================
+%% Async / Await
+%%====================================================================
+
+%% Executes Thunk inside a lightweight BEAM process, running synchronously
+%% until the first await (or completion) so JS sync-prefix ordering holds!
+async_spawn(Thunk) when is_function(Thunk, 0) ->
+    Promise = tsbeam_builtins:promise_new(),
+    Caller = self(),
+    Tag = make_ref(),
+    Pid = spawn(fun() ->
+        receive
+            go -> ok
+        end,
+        put(tsbeam_async_caller, {Caller, Tag}),
+        try
+            Val = Thunk(),
+            notify_async_caller(),
+            tsbeam_builtins:promise_resolve(Promise, Val)
+        catch
+            throw:{ts_throw, Err} ->
+                notify_async_caller(),
+                tsbeam_builtins:promise_reject(Promise, Err);
+            Class:Reason:Stack ->
+                notify_async_caller(),
+                tsbeam_builtins:promise_reject(Promise, catch_error(Class, Reason, Stack))
+        after
+            tsbeam_event_loop:async_finished(self())
+        end
+    end),
+    tsbeam_event_loop:async_started(Pid),
+    MRef = erlang:monitor(process, Pid),
+    Pid ! go,
+    receive
+        {tsbeam_async_yielded, Tag} ->
+            erlang:demonitor(MRef, [flush]),
+            Promise;
+        {'DOWN', MRef, process, Pid, _Reason} ->
+            Promise
+    end.
+
+notify_async_caller() ->
+    case erase(tsbeam_async_caller) of
+        {Caller, Tag} ->
+            Caller ! {tsbeam_async_yielded, Tag},
+            ok;
+        undefined ->
+            ok
+    end.
+
+await({ts_promise, _} = Promise) ->
+    %% If this is the first await in an async function, yield control back to caller
+    %% and schedule a microtask tick if already settled, or park until settled.
+    notify_async_caller(),
+    tsbeam_builtins:promise_await(Promise);
+await(Val) ->
+    notify_async_caller(),
+    case tsbeam_js:is_object_like(Val) of
+        true ->
+            case tsbeam_js:get_prop(Val, <<"then">>) of
+                ThenFn when is_tuple(ThenFn), element(1, ThenFn) =:= ts_fn ->
+                    P = tsbeam_builtins:promise_new(),
+                    ResolveFn = make_native_fn(fun(_, Args) ->
+                        tsbeam_builtins:promise_resolve(P, arg_at(Args, 0)),
+                        undefined
+                    end, <<"resolve">>, 1),
+                    RejectFn = make_native_fn(fun(_, Args) ->
+                        tsbeam_builtins:promise_reject(P, arg_at(Args, 0)),
+                        undefined
+                    end, <<"reject">>, 1),
+                    try
+                        call(ThenFn, Val, [ResolveFn, RejectFn])
+                    catch
+                        throw:{ts_throw, E} ->
+                            tsbeam_builtins:promise_reject(P, E)
+                    end,
+                    tsbeam_builtins:promise_await(P);
+                _ ->
+                    await_microtask_tick(Val)
+            end;
+        false ->
+            await_microtask_tick(Val)
+    end.
+
+await_microtask_tick(Val) ->
+    Self = self(),
+    Tag = make_ref(),
+    tsbeam_event_loop:async_parked(Self),
+    tsbeam_event_loop:queue_microtask(fun() ->
+        Self ! {tsbeam_tick, Tag}
+    end),
+    receive
+        {tsbeam_tick, Tag} ->
+            tsbeam_event_loop:async_resumed(Self),
+            Val
+    end.
+
+%%====================================================================
+%% Generators & Async Generators
+%%====================================================================
+
+gen_create(Thunk) when is_function(Thunk, 0) ->
+    make_generator(Thunk, false).
+
+async_gen_create(Thunk) when is_function(Thunk, 0) ->
+    make_generator(Thunk, true).
+
+make_generator(Thunk, IsAsync) ->
+    Pid = spawn(fun() -> gen_proc_start(Thunk) end),
+    Ref = erlang:unique_integer([positive]),
+    ProtoKey = case IsAsync of
+        true -> async_generator;
+        false -> generator
+    end,
+    Proto = get_state({proto, ProtoKey}, undefined),
+    Entry = #{
+        type => gen,
+        pid => Pid,
+        async => IsAsync,
+        state => suspended_start,
+        props => #{},
+        order => [],
+        proto => Proto,
+        extensible => true
+    },
+    ets:insert(tsbeam_heap, {Ref, Entry}),
+    {ts_gen, Ref}.
+
+gen_proc_start(Thunk) ->
+    receive
+        {gen_cmd, Caller, Tag, {next, _InitialArg}} ->
+            put(tsbeam_gen_caller, {Caller, Tag}),
+            gen_proc_run(Thunk);
+        {gen_cmd, Caller, Tag, {return, RetVal}} ->
+            Caller ! {gen_res, Tag, {done, RetVal}},
+            ok;
+        {gen_cmd, Caller, Tag, {throw, ErrVal}} ->
+            Caller ! {gen_res, Tag, {error, ErrVal}},
+            ok
+    end.
+
+gen_proc_run(Thunk) ->
+    try Thunk() of
+        RetVal ->
+            {Caller, Tag} = get(tsbeam_gen_caller),
+            Caller ! {gen_res, Tag, {done, RetVal}}
+    catch
+        throw:{ts_gen_return, GenRetVal} ->
+            {Caller1, Tag1} = get(tsbeam_gen_caller),
+            Caller1 ! {gen_res, Tag1, {done, GenRetVal}};
+        throw:{ts_throw, ErrVal} ->
+            {Caller2, Tag2} = get(tsbeam_gen_caller),
+            Caller2 ! {gen_res, Tag2, {error, ErrVal}};
+        Class:Reason:Stack ->
+            {Caller3, Tag3} = get(tsbeam_gen_caller),
+            Caller3 ! {gen_res, Tag3, {error, catch_error(Class, Reason, Stack)}}
+    end.
+
+gen_yield(Val) ->
+    case get(tsbeam_gen_caller) of
+        {Caller, Tag} ->
+            Caller ! {gen_res, Tag, {yield, Val}},
+            receive
+                {gen_cmd, NextCaller, NextTag, {next, Arg}} ->
+                    put(tsbeam_gen_caller, {NextCaller, NextTag}),
+                    Arg;
+                {gen_cmd, NextCaller, NextTag, {return, RetVal}} ->
+                    put(tsbeam_gen_caller, {NextCaller, NextTag}),
+                    erlang:throw({ts_gen_return, RetVal});
+                {gen_cmd, NextCaller, NextTag, {throw, ErrVal}} ->
+                    put(tsbeam_gen_caller, {NextCaller, NextTag}),
+                    throw_js(ErrVal)
+            end;
+        undefined ->
+            throw_js(make_error(<<"TypeError">>, <<"yield called outside of generator">>))
+    end.
+
+gen_yield_star(Iterable) ->
+    Iter = tsbeam_js:get_iterator(Iterable),
+    gen_yield_star_loop(Iter, undefined).
+
+gen_yield_star_loop(Iter, SentVal) ->
+    case tsbeam_js:iter_next_with_arg(Iter, SentVal) of
+        {more, Val} ->
+            NextSent = try
+                gen_yield(Val)
+            catch
+                throw:{ts_gen_return, RetVal} ->
+                    tsbeam_js:iter_close(Iter),
+                    erlang:throw({ts_gen_return, RetVal})
+            end,
+            gen_yield_star_loop(Iter, NextSent);
+        {done, RetVal} ->
+            RetVal;
+        done ->
+            undefined
+    end.
+
+gen_next({ts_gen, Ref}, Arg) ->
+    gen_send_cmd(Ref, {next, Arg}).
+
+gen_return({ts_gen, Ref}, Val) ->
+    gen_send_cmd(Ref, {return, Val}).
+
+gen_throw({ts_gen, Ref}, Err) ->
+    gen_send_cmd(Ref, {throw, Err}).
+
+gen_send_cmd(Ref, Cmd) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{async := true} = Entry}] ->
+            async_spawn(fun() -> gen_send_cmd_sync(Ref, Entry, Cmd) end);
+        [{Ref, Entry}] ->
+            gen_send_cmd_sync(Ref, Entry, Cmd);
+        [] ->
+            throw_js(make_error(<<"TypeError">>, <<"Invalid generator">>))
+    end.
+
+gen_send_cmd_sync(_Ref, #{state := completed}, {next, _}) ->
+    make_iter_result(undefined, true);
+gen_send_cmd_sync(_Ref, #{state := completed}, {return, Val}) ->
+    make_iter_result(Val, true);
+gen_send_cmd_sync(_Ref, #{state := completed}, {throw, Err}) ->
+    throw_js(Err);
+gen_send_cmd_sync(Ref, #{pid := Pid} = Entry, Cmd) ->
+    case is_process_alive(Pid) of
+        false ->
+            ets:insert(tsbeam_heap, {Ref, Entry#{state => completed}}),
+            gen_send_cmd_sync(Ref, Entry#{state => completed}, Cmd);
+        true ->
+            Tag = make_ref(),
+            MRef = erlang:monitor(process, Pid),
+            Pid ! {gen_cmd, self(), Tag, Cmd},
+            receive
+                {gen_res, Tag, {yield, Val}} ->
+                    erlang:demonitor(MRef, [flush]),
+                    ets:insert(tsbeam_heap, {Ref, Entry#{state => suspended_yield}}),
+                    make_iter_result(Val, false);
+                {gen_res, Tag, {done, Val}} ->
+                    erlang:demonitor(MRef, [flush]),
+                    ets:insert(tsbeam_heap, {Ref, Entry#{state => completed}}),
+                    make_iter_result(Val, true);
+                {gen_res, Tag, {error, Err}} ->
+                    erlang:demonitor(MRef, [flush]),
+                    ets:insert(tsbeam_heap, {Ref, Entry#{state => completed}}),
+                    throw_js(Err);
+                {'DOWN', MRef, process, Pid, _Reason} ->
+                    ets:insert(tsbeam_heap, {Ref, Entry#{state => completed}}),
+                    make_iter_result(undefined, true)
+            end
+    end.
+
+make_iter_result(Val, Done) ->
+    tsbeam_js:new_object([{<<"value">>, Val}, {<<"done">>, Done}]).

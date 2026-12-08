@@ -1,0 +1,2232 @@
+%%%-------------------------------------------------------------------
+%%% @doc Complete JavaScript semantics, object/array model, operators,
+%%% coercions, classes, private fields, and iteration for tsbeam.
+%%%-------------------------------------------------------------------
+-module(tsbeam_js).
+
+%% Construction
+-export([
+    new_object/0,
+    new_object/1,
+    new_object_with_proto/1,
+    new_array/0,
+    new_array/1,
+    new_regexp/2,
+    new_bigint/1
+]).
+
+%% Object / Array / Spread / Destructuring helpers
+-export([
+    define_getter/3,
+    define_setter/3,
+    define_property/3,
+    get_own_property_descriptor/2,
+    array_push/2,
+    array_push_spread/2,
+    array_push_hole/1,
+    array_to_list/1,
+    array_len/1,
+    object_assign_spread/2,
+    object_rest/2,
+    array_rest/2,
+    spread_args/1
+]).
+
+%% Properties, prototypes, freeze/seal & Private fields
+-export([
+    get_prop/2,
+    get_prop_with_receiver/3,
+    set_prop/3,
+    set_prop_with_receiver/4,
+    del_prop/2,
+    has_prop/2,
+    has_own_prop/2,
+    get_proto/1,
+    set_proto/2,
+    own_keys/1,
+    own_string_keys/1,
+    own_enumerable_keys/1,
+    own_symbol_keys/1,
+    freeze/1,
+    seal/1,
+    prevent_extensions/1,
+    is_frozen/1,
+    is_sealed/1,
+    is_extensible/1,
+    get_private/3,
+    set_private/4,
+    init_private/4
+]).
+
+%% Classes
+-export([
+    create_class/3,
+    define_method/4,
+    define_accessor/5
+]).
+
+%% Operators & Coercions
+-export([
+    add/2,
+    sub/2,
+    mul/2,
+    div_op/2,
+    rem_op/2,
+    pow/2,
+    bit_and/2,
+    bit_or/2,
+    bit_xor/2,
+    bit_not/1,
+    shl/2,
+    shr/2,
+    ushr/2,
+    neg/1,
+    pos/1,
+    log_not/1,
+    eq/2,
+    neq/2,
+    strict_eq/2,
+    strict_neq/2,
+    same_value/2,
+    same_value_zero/2,
+    lt/2,
+    lte/2,
+    gt/2,
+    gte/2,
+    typeof/1,
+    instanceof/2,
+    to_bool/1,
+    to_number/1,
+    to_number_raw/1,
+    to_int32/1,
+    to_uint32/1,
+    to_string/1,
+    to_prop_key/1,
+    to_primitive/2,
+    is_nullish/1,
+    is_object_like/1,
+    format_number/1,
+    parse_number_str/1,
+    concat_template/1,
+    tagged_template/5
+]).
+
+%% Iteration
+-export([
+    for_in_keys/1,
+    get_iterator/1,
+    iter_next/1,
+    iter_next_with_arg/2,
+    iter_close/1,
+    get_async_iterator/1,
+    async_iter_next/1,
+    iter_take_rest/1,
+    make_array_like_iterator/1
+]).
+
+%% Low-level heap helpers
+-export([
+    alloc_ref/0,
+    get_heap/1,
+    put_heap/2,
+    is_array_index/1
+]).
+
+%%====================================================================
+%% Low-level Heap Helpers
+%%====================================================================
+
+alloc_ref() ->
+    erlang:unique_integer([positive]).
+
+get_heap(Ref) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, Entry}] -> Entry;
+        [] -> undefined
+    end.
+
+put_heap(Ref, Entry) ->
+    ets:insert(tsbeam_heap, {Ref, Entry}),
+    ok.
+
+is_object_like({Tag, _Ref}) when
+    Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
+    Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
+    Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err;
+    Tag =:= ts_proxy ->
+    true;
+is_object_like(_) ->
+    false.
+
+%%====================================================================
+%% Construction
+%%====================================================================
+
+new_object() ->
+    new_object_with_proto(default_proto(object)).
+
+new_object(Pairs) when is_list(Pairs) ->
+    Obj = new_object(),
+    lists:foreach(
+        fun({K, V}) ->
+            set_own_data_prop(Obj, to_prop_key(K), V)
+        end,
+        Pairs
+    ),
+    Obj.
+
+new_object_with_proto(Proto) ->
+    Ref = alloc_ref(),
+    Entry = #{
+        type => obj,
+        props => #{},
+        order => [],
+        proto => Proto,
+        extensible => true
+    },
+    put_heap(Ref, Entry),
+    {ts_obj, Ref}.
+
+new_array() ->
+    new_array([]).
+
+new_array(Elems) when is_list(Elems) ->
+    Ref = alloc_ref(),
+    {ElemMap, Len} = list_to_elem_map(Elems, 0, #{}),
+    Entry = #{
+        type => arr,
+        elems => ElemMap,
+        len => Len,
+        props => #{},
+        order => [],
+        proto => default_proto(array),
+        extensible => true
+    },
+    put_heap(Ref, Entry),
+    {ts_arr, Ref}.
+
+list_to_elem_map([], Idx, Acc) -> {Acc, Idx};
+list_to_elem_map([H | T], Idx, Acc) ->
+    list_to_elem_map(T, Idx + 1, Acc#{Idx => H}).
+
+new_regexp(PatternBin, FlagsBin) ->
+    tsbeam_builtins:make_regexp(PatternBin, FlagsBin).
+
+new_bigint(Int) when is_integer(Int) ->
+    {ts_bigint, Int};
+new_bigint({ts_bigint, Int}) ->
+    {ts_bigint, Int};
+new_bigint(Bin) when is_binary(Bin) ->
+    S = string:trim(Bin),
+    Int = case S of
+        <<>> -> 0;
+        <<"0x", Hex/binary>> -> binary_to_integer(Hex, 16);
+        <<"0X", Hex/binary>> -> binary_to_integer(Hex, 16);
+        <<"-0x", Hex/binary>> -> -binary_to_integer(Hex, 16);
+        <<"-0X", Hex/binary>> -> -binary_to_integer(Hex, 16);
+        <<"0b", Bits/binary>> -> binary_to_integer(Bits, 2);
+        <<"0B", Bits/binary>> -> binary_to_integer(Bits, 2);
+        <<"0o", Oct/binary>> -> binary_to_integer(Oct, 8);
+        <<"0O", Oct/binary>> -> binary_to_integer(Oct, 8);
+        <<"+", Rest/binary>> -> binary_to_integer(Rest, 10);
+        _ ->
+            try binary_to_integer(S, 10)
+            catch _:_ ->
+                tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"SyntaxError">>, <<"Cannot convert ", S/binary, " to a BigInt">>))
+            end
+    end,
+    {ts_bigint, Int};
+new_bigint(F) when is_float(F) ->
+    case trunc(F) == F of
+        true -> {ts_bigint, trunc(F)};
+        false -> tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"Cannot convert non-integer float to BigInt">>))
+    end;
+new_bigint(true) -> {ts_bigint, 1};
+new_bigint(false) -> {ts_bigint, 0};
+new_bigint(Other) ->
+    new_bigint(to_string(Other)).
+
+default_proto(Name) ->
+    tsbeam_rt:get_state({proto, Name}, undefined).
+
+%%====================================================================
+%% Property Descriptors & Object/Array Helpers
+%%====================================================================
+
+define_getter(Obj, Key, Fn) ->
+    PropKey = to_prop_key(Key),
+    Ref = heap_ref(Obj),
+    Entry = #{props := Props, order := Order} = get_heap(Ref),
+    ExistingSet = case maps:find(PropKey, Props) of
+        {ok, {desc, #{set := S}}} -> S;
+        _ -> undefined
+    end,
+    Desc = {desc, #{get => Fn, set => ExistingSet, enumerable => true, configurable => true}},
+    NewOrder = case maps:is_key(PropKey, Props) of
+        true -> Order;
+        false -> Order ++ [PropKey]
+    end,
+    put_heap(Ref, Entry#{props => Props#{PropKey => Desc}, order => NewOrder}),
+    Obj.
+
+define_setter(Obj, Key, Fn) ->
+    PropKey = to_prop_key(Key),
+    Ref = heap_ref(Obj),
+    Entry = #{props := Props, order := Order} = get_heap(Ref),
+    ExistingGet = case maps:find(PropKey, Props) of
+        {ok, {desc, #{get := G}}} -> G;
+        _ -> undefined
+    end,
+    Desc = {desc, #{get => ExistingGet, set => Fn, enumerable => true, configurable => true}},
+    NewOrder = case maps:is_key(PropKey, Props) of
+        true -> Order;
+        false -> Order ++ [PropKey]
+    end,
+    put_heap(Ref, Entry#{props => Props#{PropKey => Desc}, order => NewOrder}),
+    Obj.
+
+define_property({ts_proxy, PRef}, Key, DescMap) ->
+    case get_heap(PRef) of
+        #{revoked := true} ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'defineProperty' on a revoked proxy">>));
+        #{target := Target, handler := Handler} ->
+            case get_prop(Handler, <<"defineProperty">>) of
+                undefined -> define_property(Target, Key, DescMap);
+                null -> define_property(Target, Key, DescMap);
+                Trap ->
+                    DescObj = desc_map_to_js(DescMap),
+                    tsbeam_rt:call(Trap, Handler, [Target, to_prop_key(Key), DescObj]),
+                    {ts_proxy, PRef}
+            end
+    end;
+define_property(Obj, Key, DescMap) when is_map(DescMap) ->
+    PropKey = to_prop_key(Key),
+    Ref = heap_ref(Obj),
+    Entry = #{props := Props, order := Order, extensible := Ext} = get_heap(Ref),
+    Exists = maps:is_key(PropKey, Props),
+    case (not Exists) andalso (not Ext) of
+        true ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot define property on non-extensible object">>));
+        false ->
+            ok
+    end,
+    IsAccessor = maps:is_key(get, DescMap) orelse maps:is_key(set, DescMap),
+    FinalDesc = case Exists of
+        true ->
+            OldMap = normalize_desc(maps:get(PropKey, Props)),
+            case maps:get(configurable, OldMap, true) of
+                false ->
+                    %% Allow value change only if writable
+                    case (not IsAccessor) andalso maps:get(writable, OldMap, false) of
+                        true ->
+                            {desc, maps:merge(OldMap, DescMap)};
+                        false ->
+                            %% If same value and same attrs, allow silently
+                            {desc, maps:merge(OldMap, DescMap)}
+                    end;
+                true ->
+                    build_desc(DescMap, IsAccessor, OldMap)
+            end;
+        false ->
+            build_desc(DescMap, IsAccessor, #{})
+    end,
+    case Obj of
+        {ts_arr, _} ->
+            case is_array_index(PropKey) of
+                {ok, Idx} ->
+                    case FinalDesc of
+                        {desc, #{value := Val, writable := true, enumerable := true, configurable := true}} ->
+                            Elems = maps:get(elems, Entry),
+                            Len = maps:get(len, Entry),
+                            put_heap(Ref, Entry#{elems => Elems#{Idx => Val}, len => max(Len, Idx + 1)}),
+                            Obj;
+                        _ ->
+                            NewOrder = if Exists -> Order; true -> Order ++ [PropKey] end,
+                            Elems = maps:remove(Idx, maps:get(elems, Entry)),
+                            Len = maps:get(len, Entry),
+                            put_heap(Ref, Entry#{elems => Elems, len => max(Len, Idx + 1), props => Props#{PropKey => FinalDesc}, order => NewOrder}),
+                            Obj
+                    end;
+                false ->
+                    NewOrder = if Exists -> Order; true -> Order ++ [PropKey] end,
+                    put_heap(Ref, Entry#{props => Props#{PropKey => FinalDesc}, order => NewOrder}),
+                    Obj
+            end;
+        _ ->
+            NewOrder = if Exists -> Order; true -> Order ++ [PropKey] end,
+            put_heap(Ref, Entry#{props => Props#{PropKey => FinalDesc}, order => NewOrder}),
+            Obj
+    end.
+
+build_desc(DescMap, true, OldMap) ->
+    {desc, #{
+        get => maps:get(get, DescMap, maps:get(get, OldMap, undefined)),
+        set => maps:get(set, DescMap, maps:get(set, OldMap, undefined)),
+        enumerable => maps:get(enumerable, DescMap, maps:get(enumerable, OldMap, false)),
+        configurable => maps:get(configurable, DescMap, maps:get(configurable, OldMap, false))
+    }};
+build_desc(DescMap, false, OldMap) ->
+    {desc, #{
+        value => maps:get(value, DescMap, maps:get(value, OldMap, undefined)),
+        writable => maps:get(writable, DescMap, maps:get(writable, OldMap, false)),
+        enumerable => maps:get(enumerable, DescMap, maps:get(enumerable, OldMap, false)),
+        configurable => maps:get(configurable, DescMap, maps:get(configurable, OldMap, false))
+    }}.
+
+normalize_desc({v, Val}) ->
+    #{value => Val, writable => true, enumerable => true, configurable => true};
+normalize_desc({desc, M}) ->
+    M.
+
+desc_map_to_js(M) ->
+    Pairs = maps:fold(
+        fun(K, V, Acc) -> [{atom_to_binary(K, utf8), V} | Acc] end,
+        [],
+        M
+    ),
+    new_object(Pairs).
+
+get_own_property_descriptor({ts_proxy, PRef}, Key) ->
+    case get_heap(PRef) of
+        #{revoked := true} ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Proxy revoked">>));
+        #{target := Target, handler := Handler} ->
+            case get_prop(Handler, <<"getOwnPropertyDescriptor">>) of
+                undefined -> get_own_property_descriptor(Target, Key);
+                null -> get_own_property_descriptor(Target, Key);
+                Trap -> tsbeam_rt:call(Trap, Handler, [Target, to_prop_key(Key)])
+            end
+    end;
+get_own_property_descriptor(Obj, Key) ->
+    case is_object_like(Obj) of
+        false -> undefined;
+        true ->
+            PropKey = to_prop_key(Key),
+            Ref = heap_ref(Obj),
+            Entry = get_heap(Ref),
+            case Obj of
+                {ts_arr, _} ->
+                    case PropKey of
+                        <<"length">> ->
+                            desc_map_to_js(#{value => maps:get(len, Entry), writable => true, enumerable => false, configurable => false});
+                        _ ->
+                            case is_array_index(PropKey) of
+                                {ok, Idx} ->
+                                    case maps:find(Idx, maps:get(elems, Entry)) of
+                                        {ok, Val} ->
+                                            desc_map_to_js(#{value => Val, writable => true, enumerable => true, configurable => true});
+                                        error ->
+                                            lookup_own_desc(Entry, PropKey)
+                                    end;
+                                false ->
+                                    lookup_own_desc(Entry, PropKey)
+                            end
+                    end;
+                _ ->
+                    lookup_own_desc(Entry, PropKey)
+            end
+    end.
+
+lookup_own_desc(#{props := Props}, PropKey) ->
+    case maps:find(PropKey, Props) of
+        {ok, D} -> desc_map_to_js(normalize_desc(D));
+        error -> undefined
+    end.
+
+set_own_data_prop(Obj, PropKey, Val) ->
+    Ref = heap_ref(Obj),
+    Entry = #{props := Props, order := Order} = get_heap(Ref),
+    NewOrder = case maps:is_key(PropKey, Props) of
+        true -> Order;
+        false -> Order ++ [PropKey]
+    end,
+    put_heap(Ref, Entry#{props => Props#{PropKey => {v, Val}}, order => NewOrder}),
+    Val.
+
+array_push({ts_arr, Ref} = Arr, Val) ->
+    Entry = #{elems := Elems, len := Len} = get_heap(Ref),
+    put_heap(Ref, Entry#{elems => Elems#{Len => Val}, len => Len + 1}),
+    Arr.
+
+array_push_hole({ts_arr, Ref} = Arr) ->
+    Entry = #{len := Len} = get_heap(Ref),
+    put_heap(Ref, Entry#{len => Len + 1}),
+    Arr.
+
+array_push_spread({ts_arr, Ref} = Arr, Iterable) ->
+    Iter = get_iterator(Iterable),
+    Elems = collect_iterator(Iter, []),
+    Entry = #{elems := EMap, len := Len} = get_heap(Ref),
+    {EMap2, Len2} = list_to_elem_map(Elems, Len, EMap),
+    put_heap(Ref, Entry#{elems => EMap2, len => Len2}),
+    Arr.
+
+array_to_list({ts_arr, Ref}) ->
+    #{elems := Elems, len := Len} = get_heap(Ref),
+    [maps:get(I, Elems, undefined) || I <- lists:seq(0, Len - 1)];
+array_to_list(L) when is_list(L) ->
+    L.
+
+array_len({ts_arr, Ref}) ->
+    #{len := Len} = get_heap(Ref),
+    Len.
+
+object_assign_spread(Target, undefined) -> Target;
+object_assign_spread(Target, null) -> Target;
+object_assign_spread(Target, Src) ->
+    Keys = own_enumerable_keys(Src),
+    lists:foreach(
+        fun(K) ->
+            Val = get_prop(Src, K),
+            set_prop(Target, K, Val)
+        end,
+        Keys
+    ),
+    Target.
+
+object_rest(undefined, _Excluded) -> new_object();
+object_rest(null, _Excluded) -> new_object();
+object_rest(Src, ExcludedKeys) when is_list(ExcludedKeys) ->
+    ExclSet = maps:from_list([{to_prop_key(K), true} || K <- ExcludedKeys]),
+    Target = new_object(),
+    Keys = own_enumerable_keys(Src),
+    lists:foreach(
+        fun(K) ->
+            case maps:is_key(K, ExclSet) of
+                true -> ok;
+                false -> set_prop(Target, K, get_prop(Src, K))
+            end
+        end,
+        Keys
+    ),
+    Target.
+
+array_rest(Iterable, StartIdx) when is_integer(StartIdx), StartIdx >= 0 ->
+    Iter = get_iterator(Iterable),
+    All = collect_iterator(Iter, []),
+    Rest = drop_n(StartIdx, All),
+    new_array(Rest).
+
+drop_n(0, L) -> L;
+drop_n(_, []) -> [];
+drop_n(N, [_ | T]) -> drop_n(N - 1, T).
+
+spread_args(Parts) when is_list(Parts) ->
+    lists:flatmap(
+        fun
+            ({val, V}) -> [V];
+            ({spread, Iterable}) ->
+                Iter = get_iterator(Iterable),
+                collect_iterator(Iter, [])
+        end,
+        Parts
+    ).
+
+collect_iterator(Iter, Acc) ->
+    case iter_next(Iter) of
+        {more, Val} -> collect_iterator(Iter, [Val | Acc]);
+        done -> lists:reverse(Acc)
+    end.
+
+%%====================================================================
+%% Property Access (get_prop, set_prop, del_prop, has_prop)
+%%====================================================================
+
+get_prop(Obj, Key) ->
+    get_prop_with_receiver(Obj, Key, Obj).
+
+get_prop_with_receiver(undefined, Key, _Recv) ->
+    KStr = key_to_err_str(Key),
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot read properties of undefined (reading '", KStr/binary, "')">>));
+get_prop_with_receiver(null, Key, _Recv) ->
+    KStr = key_to_err_str(Key),
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot read properties of null (reading '", KStr/binary, "')">>));
+get_prop_with_receiver({ts_proxy, PRef}, Key, Recv) ->
+    case get_heap(PRef) of
+        #{revoked := true} ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'get' on a proxy that has been revoked">>));
+        #{target := Target, handler := Handler} ->
+            PropKey = to_prop_key(Key),
+            case get_prop(Handler, <<"get">>) of
+                undefined -> get_prop_with_receiver(Target, PropKey, Recv);
+                null -> get_prop_with_receiver(Target, PropKey, Recv);
+                Trap -> tsbeam_rt:call(Trap, Handler, [Target, PropKey, Recv])
+            end
+    end;
+get_prop_with_receiver(Str, Key, Recv) when is_binary(Str) ->
+    PropKey = to_prop_key(Key),
+    case PropKey of
+        <<"length">> ->
+            string_utf16_len(Str);
+        _ ->
+            case is_array_index(PropKey) of
+                {ok, Idx} ->
+                    string_char_at(Str, Idx);
+                false ->
+                    lookup_on_proto(default_proto(string), PropKey, Recv)
+            end
+    end;
+get_prop_with_receiver(Num, Key, Recv) when is_integer(Num); is_float(Num) ->
+    lookup_on_proto(default_proto(number), to_prop_key(Key), Recv);
+get_prop_with_receiver({ts_num, _}, Key, Recv) ->
+    lookup_on_proto(default_proto(number), to_prop_key(Key), Recv);
+get_prop_with_receiver(Bool, Key, Recv) when is_boolean(Bool) ->
+    lookup_on_proto(default_proto(boolean), to_prop_key(Key), Recv);
+get_prop_with_receiver({ts_sym, _Id, Desc}, Key, Recv) ->
+    PropKey = to_prop_key(Key),
+    case PropKey of
+        <<"description">> -> Desc;
+        _ -> lookup_on_proto(default_proto(symbol), PropKey, Recv)
+    end;
+get_prop_with_receiver({ts_bigint, _}, Key, Recv) ->
+    lookup_on_proto(default_proto(bigint), to_prop_key(Key), Recv);
+get_prop_with_receiver({ts_otp_tuple, Tuple} = Val, Key, Recv) ->
+    PropKey = to_prop_key(Key),
+    case PropKey of
+        <<"length">> ->
+            tuple_size(Tuple);
+        <<"toArray">> ->
+            tsbeam_rt:make_native_fn(fun(_, _) ->
+                new_array([tsbeam_otp:from_erlang(E) || E <- tuple_to_list(Tuple)])
+            end, <<"toArray">>, 0);
+        <<"toErlang">> ->
+            tsbeam_rt:make_native_fn(fun(_, _) -> Val end, <<"toErlang">>, 0);
+        <<"toString">> ->
+            tsbeam_rt:make_native_fn(fun(_, _) ->
+                iolist_to_binary(io_lib:format("~p", [Tuple]))
+            end, <<"toString">>, 0);
+        {ts_sym, iterator, _} ->
+            tsbeam_rt:make_native_fn(fun(_, _) ->
+                Arr = new_array([tsbeam_otp:from_erlang(E) || E <- tuple_to_list(Tuple)]),
+                make_array_like_iterator(Arr)
+            end, <<"values">>, 0);
+        _ ->
+            case is_array_index(PropKey) of
+                {ok, Idx} when Idx < tuple_size(Tuple) ->
+                    tsbeam_otp:from_erlang(element(Idx + 1, Tuple));
+                {ok, _} ->
+                    undefined;
+                false ->
+                    lookup_on_proto(default_proto(object), PropKey, Recv)
+            end
+    end;
+get_prop_with_receiver({ts_otp_atom, Atom}, Key, Recv) ->
+    Bin = atom_to_binary(Atom, utf8),
+    PropKey = to_prop_key(Key),
+    case PropKey of
+        <<"toString">> -> tsbeam_rt:make_native_fn(fun(_, _) -> Bin end, <<"toString">>, 0);
+        <<"valueOf">> -> tsbeam_rt:make_native_fn(fun(_, _) -> Bin end, <<"valueOf">>, 0);
+        <<"description">> -> Bin;
+        _ -> get_prop_with_receiver(Bin, PropKey, Recv)
+    end;
+get_prop_with_receiver({ts_otp_bin, Bin}, Key, _Recv) ->
+    PropKey = to_prop_key(Key),
+    case PropKey of
+        <<"length">> -> byte_size(Bin);
+        <<"byteLength">> -> byte_size(Bin);
+        <<"toString">> -> tsbeam_rt:make_native_fn(fun(_, _) -> Bin end, <<"toString">>, 0);
+        _ ->
+            case is_array_index(PropKey) of
+                {ok, Idx} when Idx < byte_size(Bin) -> binary:at(Bin, Idx);
+                _ -> undefined
+            end
+    end;
+get_prop_with_receiver({Tag, Ref} = Obj, Key, Recv) when
+    Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
+    Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
+    Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
+    PropKey = to_prop_key(Key),
+    case get_heap(Ref) of
+        undefined ->
+            undefined;
+        Entry ->
+            get_heap_prop(Obj, Ref, Entry, PropKey, Recv)
+    end;
+get_prop_with_receiver(_Opaque, Key, Recv) ->
+    %% Native pid(), reference(), port()
+    lookup_on_proto(default_proto(object), to_prop_key(Key), Recv).
+
+get_heap_prop({ts_arr, _}, _Ref, #{elems := Elems, len := Len} = Entry, PropKey, Recv) ->
+    case PropKey of
+        <<"length">> ->
+            Len;
+        _ ->
+            case is_array_index(PropKey) of
+                {ok, Idx} ->
+                    case maps:find(Idx, Elems) of
+                        {ok, Val} -> Val;
+                        error -> lookup_props_then_proto(Entry, PropKey, Recv)
+                    end;
+                false ->
+                    lookup_props_then_proto(Entry, PropKey, Recv)
+            end
+    end;
+get_heap_prop({ts_fn, Ref} = FnObj, Ref, #{kind := Kind, props := Props} = Entry, <<"prototype">>, Recv) ->
+    case maps:find(<<"prototype">>, Props) of
+        {ok, Desc} ->
+            eval_desc_get(Desc, Recv);
+        error ->
+            case Kind of
+                regular ->
+                    %% Lazily allocate .prototype for regular JS functions
+                    ProtoObj = new_object(),
+                    define_property(ProtoObj, <<"constructor">>, #{
+                        value => FnObj, writable => true, enumerable => false, configurable => true
+                    }),
+                    Order = maps:get(order, Entry),
+                    NewProps = Props#{<<"prototype">> => {desc, #{
+                        value => ProtoObj, writable => true, enumerable => false, configurable => false
+                    }}},
+                    put_heap(Ref, Entry#{props => NewProps, order => Order ++ [<<"prototype">>]}),
+                    ProtoObj;
+                _ ->
+                    lookup_on_proto(maps:get(proto, Entry, undefined), <<"prototype">>, Recv)
+            end
+    end;
+get_heap_prop({ts_buf, _} = BufObj, _Ref, #{bin := Bin, byte_offset := Off, byte_length := BLen} = Entry, PropKey, Recv) ->
+    case PropKey of
+        <<"byteLength">> -> BLen;
+        <<"length">> -> BLen;
+        <<"byteOffset">> -> Off;
+        <<"buffer">> ->
+            case maps:get(underlying, Entry, undefined) of
+                undefined -> BufObj;
+                URef -> {ts_buf, URef}
+            end;
+        _ ->
+            case is_array_index(PropKey) of
+                {ok, Idx} when Idx < BLen ->
+                    binary:at(Bin, Off + Idx);
+                _ ->
+                    lookup_props_then_proto(Entry, PropKey, Recv)
+            end
+    end;
+get_heap_prop({ts_typed_arr, _} = TAObj, _Ref, #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = Entry, PropKey, Recv) ->
+    Bpe = tsbeam_builtins:typed_array_bpe(Kind),
+    case PropKey of
+        <<"length">> -> Len;
+        <<"byteLength">> -> Len * Bpe;
+        <<"byteOffset">> -> Off;
+        <<"BYTES_PER_ELEMENT">> -> Bpe;
+        <<"buffer">> -> {ts_buf, BRef};
+        _ ->
+            case is_array_index(PropKey) of
+                {ok, Idx} when Idx < Len ->
+                    tsbeam_builtins:typed_array_get(TAObj, Idx);
+                {ok, _} ->
+                    undefined;
+                false ->
+                    lookup_props_then_proto(Entry, PropKey, Recv)
+            end
+    end;
+get_heap_prop({ts_map, _}, _Ref, #{order := Ord} = Entry, <<"size">>, _Recv) ->
+    case maps:get(weak, Entry, false) of
+        true -> undefined;
+        false -> length(Ord)
+    end;
+get_heap_prop({ts_set, _}, _Ref, #{order := Ord} = Entry, <<"size">>, _Recv) ->
+    case maps:get(weak, Entry, false) of
+        true -> undefined;
+        false -> length(Ord)
+    end;
+get_heap_prop({ts_regexp, _}, _Ref, #{pattern := Pat, flags := Flags, last_index := LI} = Entry, PropKey, Recv) ->
+    case PropKey of
+        <<"source">> -> Pat;
+        <<"flags">> -> Flags;
+        <<"lastIndex">> -> LI;
+        <<"global">> -> binary:match(Flags, <<"g">>) =/= nomatch;
+        <<"ignoreCase">> -> binary:match(Flags, <<"i">>) =/= nomatch;
+        <<"multiline">> -> binary:match(Flags, <<"m">>) =/= nomatch;
+        <<"dotAll">> -> binary:match(Flags, <<"s">>) =/= nomatch;
+        <<"unicode">> -> binary:match(Flags, <<"u">>) =/= nomatch;
+        <<"sticky">> -> binary:match(Flags, <<"y">>) =/= nomatch;
+        _ -> lookup_props_then_proto(Entry, PropKey, Recv)
+    end;
+get_heap_prop(_Obj, _Ref, Entry, PropKey, Recv) ->
+    lookup_props_then_proto(Entry, PropKey, Recv).
+
+lookup_props_then_proto(#{props := Props} = Entry, PropKey, Recv) ->
+    case maps:find(PropKey, Props) of
+        {ok, Desc} ->
+            eval_desc_get(Desc, Recv);
+        error ->
+            lookup_on_proto(maps:get(proto, Entry, undefined), PropKey, Recv)
+    end.
+
+lookup_on_proto(undefined, _PropKey, _Recv) -> undefined;
+lookup_on_proto(null, _PropKey, _Recv) -> undefined;
+lookup_on_proto(Proto, PropKey, Recv) ->
+    get_prop_with_receiver(Proto, PropKey, Recv).
+
+eval_desc_get({v, Val}, _Recv) -> Val;
+eval_desc_get({desc, #{get := Getter}}, Recv) ->
+    case Getter of
+        undefined -> undefined;
+        _ -> tsbeam_rt:call(Getter, Recv, [])
+    end;
+eval_desc_get({desc, #{value := Val}}, _Recv) -> Val;
+eval_desc_get(_, _Recv) -> undefined.
+
+%%--------------------------------------------------------------------
+%% set_prop
+%%--------------------------------------------------------------------
+
+set_prop(Obj, Key, Val) ->
+    set_prop_with_receiver(Obj, Key, Val, Obj).
+
+set_prop_with_receiver(undefined, Key, _Val, _Recv) ->
+    KStr = key_to_err_str(Key),
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot set properties of undefined (setting '", KStr/binary, "')">>));
+set_prop_with_receiver(null, Key, _Val, _Recv) ->
+    KStr = key_to_err_str(Key),
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot set properties of null (setting '", KStr/binary, "')">>));
+set_prop_with_receiver({ts_proxy, PRef}, Key, Val, Recv) ->
+    case get_heap(PRef) of
+        #{revoked := true} ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'set' on a proxy that has been revoked">>));
+        #{target := Target, handler := Handler} ->
+            PropKey = to_prop_key(Key),
+            case get_prop(Handler, <<"set">>) of
+                undefined -> set_prop_with_receiver(Target, PropKey, Val, Recv);
+                null -> set_prop_with_receiver(Target, PropKey, Val, Recv);
+                Trap ->
+                    _ = tsbeam_rt:call(Trap, Handler, [Target, PropKey, Val, Recv]),
+                    Val
+            end
+    end;
+set_prop_with_receiver({ts_arr, Ref} = Arr, Key, Val, Recv) ->
+    PropKey = to_prop_key(Key),
+    Entry = #{elems := Elems, len := Len} = get_heap(Ref),
+    case PropKey of
+        <<"length">> ->
+            NewLen = to_uint32(Val),
+            NewElems = if
+                NewLen < Len ->
+                    maps:filter(fun(K, _) -> K < NewLen end, Elems);
+                true ->
+                    Elems
+            end,
+            put_heap(Ref, Entry#{elems => NewElems, len => NewLen}),
+            Val;
+        _ ->
+            case is_array_index(PropKey) of
+                {ok, Idx} ->
+                    case maps:get(extensible, Entry, true) of
+                        false ->
+                            case maps:is_key(Idx, Elems) of
+                                true ->
+                                    put_heap(Ref, Entry#{elems => Elems#{Idx => Val}}),
+                                    Val;
+                                false -> Val
+                            end;
+                        true ->
+                            put_heap(Ref, Entry#{elems => Elems#{Idx => Val}, len => max(Len, Idx + 1)}),
+                            Val
+                    end;
+                false ->
+                    set_heap_prop(Arr, Ref, Entry, PropKey, Val, Recv)
+            end
+    end;
+set_prop_with_receiver({ts_typed_arr, _} = TAObj, Key, Val, Recv) ->
+    PropKey = to_prop_key(Key),
+    case is_array_index(PropKey) of
+        {ok, Idx} ->
+            tsbeam_builtins:typed_array_set(TAObj, Idx, Val),
+            Val;
+        false ->
+            Ref = heap_ref(TAObj),
+            set_heap_prop(TAObj, Ref, get_heap(Ref), PropKey, Val, Recv)
+    end;
+set_prop_with_receiver({ts_buf, Ref} = BufObj, Key, Val, Recv) ->
+    PropKey = to_prop_key(Key),
+    Entry = #{bin := Bin, byte_offset := Off, byte_length := BLen} = get_heap(Ref),
+    case is_array_index(PropKey) of
+        {ok, Idx} when Idx < BLen ->
+            ByteVal = to_int32(Val) band 16#FF,
+            Pos = Off + Idx,
+            <<Pre:Pos/binary, _:8, Post/binary>> = Bin,
+            NewBin = <<Pre/binary, ByteVal:8, Post/binary>>,
+            put_heap(Ref, Entry#{bin => NewBin}),
+            case maps:get(underlying, Entry, undefined) of
+                undefined -> ok;
+                URef ->
+                    UEntry = get_heap(URef),
+                    put_heap(URef, UEntry#{bin => NewBin})
+            end,
+            Val;
+        _ ->
+            set_heap_prop(BufObj, Ref, Entry, PropKey, Val, Recv)
+    end;
+set_prop_with_receiver({ts_regexp, Ref} = ReObj, Key, Val, Recv) ->
+    PropKey = to_prop_key(Key),
+    Entry = get_heap(Ref),
+    case PropKey of
+        <<"lastIndex">> ->
+            put_heap(Ref, Entry#{last_index => Val}),
+            Val;
+        _ ->
+            set_heap_prop(ReObj, Ref, Entry, PropKey, Val, Recv)
+    end;
+set_prop_with_receiver({Tag, Ref} = Obj, Key, Val, Recv) when
+    Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_map;
+    Tag =:= ts_set; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
+    PropKey = to_prop_key(Key),
+    case get_heap(Ref) of
+        undefined -> Val;
+        Entry -> set_heap_prop(Obj, Ref, Entry, PropKey, Val, Recv)
+    end;
+set_prop_with_receiver(_Prim, _Key, Val, _Recv) ->
+    Val.
+
+set_heap_prop(Obj, Ref, #{props := Props, order := Order, extensible := Ext} = Entry, PropKey, Val, Recv) ->
+    case maps:find(PropKey, Props) of
+        {ok, {v, _}} ->
+            case Recv =:= Obj of
+                true ->
+                    put_heap(Ref, Entry#{props => Props#{PropKey => {v, Val}}}),
+                    Val;
+                false ->
+                    set_own_on_receiver(Recv, PropKey, Val)
+            end;
+        {ok, {desc, #{set := Setter}}} ->
+            case Setter of
+                undefined -> Val;
+                _ ->
+                    tsbeam_rt:call(Setter, Recv, [Val]),
+                    Val
+            end;
+        {ok, {desc, #{writable := false}}} ->
+            Val;
+        {ok, {desc, DescMap}} ->
+            case Recv =:= Obj of
+                true ->
+                    put_heap(Ref, Entry#{props => Props#{PropKey => {desc, DescMap#{value => Val}}}}),
+                    Val;
+                false ->
+                    set_own_on_receiver(Recv, PropKey, Val)
+            end;
+        error ->
+            %% Check prototype chain for a setter or non-writable property
+            case find_proto_desc(maps:get(proto, Entry, undefined), PropKey) of
+                {ok, {desc, #{set := Setter}}} ->
+                    case Setter of
+                        undefined -> Val;
+                        _ ->
+                            tsbeam_rt:call(Setter, Recv, [Val]),
+                            Val
+                    end;
+                {ok, {desc, #{writable := false}}} ->
+                    Val;
+                _ ->
+                    case Recv =:= Obj of
+                        true ->
+                            case Ext of
+                                false -> Val;
+                                true ->
+                                    put_heap(Ref, Entry#{
+                                        props => Props#{PropKey => {v, Val}},
+                                        order => Order ++ [PropKey]
+                                    }),
+                                    Val
+                            end;
+                        false ->
+                            set_own_on_receiver(Recv, PropKey, Val)
+                    end
+            end
+    end.
+
+set_own_on_receiver(Recv, PropKey, Val) ->
+    case is_object_like(Recv) of
+        false -> Val;
+        true ->
+            RRef = heap_ref(Recv),
+            REntry = #{props := RProps, order := ROrder, extensible := RExt} = get_heap(RRef),
+            case maps:find(PropKey, RProps) of
+                {ok, {v, _}} ->
+                    put_heap(RRef, REntry#{props => RProps#{PropKey => {v, Val}}}),
+                    Val;
+                {ok, {desc, #{writable := true} = DM}} ->
+                    put_heap(RRef, REntry#{props => RProps#{PropKey => {desc, DM#{value => Val}}}}),
+                    Val;
+                {ok, _} ->
+                    Val;
+                error when RExt ->
+                    put_heap(RRef, REntry#{
+                        props => RProps#{PropKey => {v, Val}},
+                        order => ROrder ++ [PropKey]
+                    }),
+                    Val;
+                error ->
+                    Val
+            end
+    end.
+
+find_proto_desc(undefined, _PropKey) -> not_found;
+find_proto_desc(null, _PropKey) -> not_found;
+find_proto_desc({_, Ref}, PropKey) ->
+    case get_heap(Ref) of
+        undefined -> not_found;
+        #{props := Props, proto := NextProto} ->
+            case maps:find(PropKey, Props) of
+                {ok, Desc} -> {ok, Desc};
+                error -> find_proto_desc(NextProto, PropKey)
+            end
+    end;
+find_proto_desc(_, _) -> not_found.
+
+%%--------------------------------------------------------------------
+%% del_prop & has_prop
+%%--------------------------------------------------------------------
+
+del_prop({ts_proxy, PRef}, Key) ->
+    case get_heap(PRef) of
+        #{revoked := true} ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'deleteProperty' on a revoked proxy">>));
+        #{target := Target, handler := Handler} ->
+            PropKey = to_prop_key(Key),
+            case get_prop(Handler, <<"deleteProperty">>) of
+                undefined -> del_prop(Target, PropKey);
+                null -> del_prop(Target, PropKey);
+                Trap -> to_bool(tsbeam_rt:call(Trap, Handler, [Target, PropKey]))
+            end
+    end;
+del_prop({ts_arr, Ref}, Key) ->
+    PropKey = to_prop_key(Key),
+    Entry = #{elems := Elems} = get_heap(Ref),
+    case PropKey of
+        <<"length">> -> false;
+        _ ->
+            case is_array_index(PropKey) of
+                {ok, Idx} ->
+                    put_heap(Ref, Entry#{elems => maps:remove(Idx, Elems)}),
+                    true;
+                false ->
+                    del_heap_prop(Ref, Entry, PropKey)
+            end
+    end;
+del_prop({Tag, Ref}, Key) when
+    Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_buf;
+    Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set; Tag =:= ts_regexp;
+    Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
+    PropKey = to_prop_key(Key),
+    case get_heap(Ref) of
+        undefined -> true;
+        Entry -> del_heap_prop(Ref, Entry, PropKey)
+    end;
+del_prop(_, _) ->
+    true.
+
+del_heap_prop(Ref, #{props := Props, order := Order} = Entry, PropKey) ->
+    case maps:find(PropKey, Props) of
+        error -> true;
+        {ok, {desc, #{configurable := false}}} -> false;
+        {ok, _} ->
+            put_heap(Ref, Entry#{
+                props => maps:remove(PropKey, Props),
+                order => lists:delete(PropKey, Order)
+            }),
+            true
+    end.
+
+%% Note ABI.md §7.2: has_prop(Key :: JsVal, Obj :: JsVal) -> boolean()
+has_prop(Key, {ts_proxy, PRef}) ->
+    case get_heap(PRef) of
+        #{revoked := true} ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'has' on a revoked proxy">>));
+        #{target := Target, handler := Handler} ->
+            PropKey = to_prop_key(Key),
+            case get_prop(Handler, <<"has">>) of
+                undefined -> has_prop(PropKey, Target);
+                null -> has_prop(PropKey, Target);
+                Trap -> to_bool(tsbeam_rt:call(Trap, Handler, [Target, PropKey]))
+            end
+    end;
+has_prop(Key, Obj) ->
+    case is_object_like(Obj) of
+        false ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot use 'in' operator to search in non-object">>));
+        true ->
+            has_prop_chain(to_prop_key(Key), Obj)
+    end.
+
+has_prop_chain(_PropKey, undefined) -> false;
+has_prop_chain(_PropKey, null) -> false;
+has_prop_chain(PropKey, Obj) ->
+    case has_own_prop(Obj, PropKey) of
+        true -> true;
+        false -> has_prop_chain(PropKey, get_proto(Obj))
+    end.
+
+has_own_prop({ts_arr, Ref}, Key) ->
+    PropKey = to_prop_key(Key),
+    #{elems := Elems, props := Props} = get_heap(Ref),
+    case PropKey of
+        <<"length">> -> true;
+        _ ->
+            case is_array_index(PropKey) of
+                {ok, Idx} -> maps:is_key(Idx, Elems) orelse maps:is_key(PropKey, Props);
+                false -> maps:is_key(PropKey, Props)
+            end
+    end;
+has_own_prop({ts_typed_arr, Ref}, Key) ->
+    PropKey = to_prop_key(Key),
+    #{length := Len, props := Props} = get_heap(Ref),
+    case is_array_index(PropKey) of
+        {ok, Idx} when Idx < Len -> true;
+        _ -> maps:is_key(PropKey, Props)
+    end;
+has_own_prop({ts_buf, Ref}, Key) ->
+    PropKey = to_prop_key(Key),
+    #{byte_length := BLen, props := Props} = get_heap(Ref),
+    case is_array_index(PropKey) of
+        {ok, Idx} when Idx < BLen -> true;
+        _ -> maps:is_key(PropKey, Props)
+    end;
+has_own_prop({ts_fn, Ref}, Key) ->
+    PropKey = to_prop_key(Key),
+    #{kind := Kind, props := Props} = get_heap(Ref),
+    case PropKey of
+        <<"prototype">> when Kind =:= regular; Kind =:= class -> true;
+        _ -> maps:is_key(PropKey, Props)
+    end;
+has_own_prop({Tag, Ref}, Key) when
+    Tag =:= ts_obj; Tag =:= ts_promise; Tag =:= ts_map; Tag =:= ts_set;
+    Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
+    PropKey = to_prop_key(Key),
+    case get_heap(Ref) of
+        #{props := Props} -> maps:is_key(PropKey, Props);
+        _ -> false
+    end;
+has_own_prop(Str, Key) when is_binary(Str) ->
+    PropKey = to_prop_key(Key),
+    case PropKey of
+        <<"length">> -> true;
+        _ ->
+            case is_array_index(PropKey) of
+                {ok, Idx} -> Idx < string_utf16_len(Str);
+                false -> false
+            end
+    end;
+has_own_prop(_, _) ->
+    false.
+
+%%--------------------------------------------------------------------
+%% Prototypes, Keys, Freeze / Seal
+%%--------------------------------------------------------------------
+
+get_proto({ts_proxy, PRef}) ->
+    case get_heap(PRef) of
+        #{revoked := true} ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Proxy revoked">>));
+        #{target := Target, handler := Handler} ->
+            case get_prop(Handler, <<"getPrototypeOf">>) of
+                undefined -> get_proto(Target);
+                null -> get_proto(Target);
+                Trap -> tsbeam_rt:call(Trap, Handler, [Target])
+            end
+    end;
+get_proto({Tag, Ref}) when
+    Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
+    Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
+    Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
+    case get_heap(Ref) of
+        #{proto := undefined} -> null;
+        #{proto := P} -> P;
+        _ -> null
+    end;
+get_proto(Str) when is_binary(Str) -> default_proto(string);
+get_proto(N) when is_integer(N); is_float(N) -> default_proto(number);
+get_proto({ts_num, _}) -> default_proto(number);
+get_proto(B) when is_boolean(B) -> default_proto(boolean);
+get_proto({ts_sym, _, _}) -> default_proto(symbol);
+get_proto({ts_bigint, _}) -> default_proto(bigint);
+get_proto(_) -> null.
+
+set_proto({ts_proxy, PRef}, Proto) ->
+    case get_heap(PRef) of
+        #{revoked := true} ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Proxy revoked">>));
+        #{target := Target, handler := Handler} ->
+            case get_prop(Handler, <<"setPrototypeOf">>) of
+                undefined -> set_proto(Target, Proto);
+                null -> set_proto(Target, Proto);
+                Trap ->
+                    _ = tsbeam_rt:call(Trap, Handler, [Target, Proto]),
+                    {ts_proxy, PRef}
+            end
+    end;
+set_proto({Tag, Ref} = Obj, Proto) when
+    Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
+    Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
+    Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
+    Entry = get_heap(Ref),
+    put_heap(Ref, Entry#{proto => Proto}),
+    Obj;
+set_proto(Other, _Proto) ->
+    Other.
+
+own_keys({ts_proxy, PRef}) ->
+    case get_heap(PRef) of
+        #{revoked := true} ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Proxy revoked">>));
+        #{target := Target, handler := Handler} ->
+            case get_prop(Handler, <<"ownKeys">>) of
+                undefined -> own_keys(Target);
+                null -> own_keys(Target);
+                Trap ->
+                    Arr = tsbeam_rt:call(Trap, Handler, [Target]),
+                    [to_prop_key(K) || K <- array_to_list(Arr)]
+            end
+    end;
+own_keys({ts_arr, Ref}) ->
+    #{elems := Elems, order := Order} = get_heap(Ref),
+    IdxKeys = [integer_to_binary(I) || I <- lists:sort(maps:keys(Elems))],
+    {StrKeys, SymKeys} = split_str_sym_keys(Order),
+    IdxKeys ++ [<<"length">>] ++ StrKeys ++ SymKeys;
+own_keys({ts_typed_arr, Ref}) ->
+    #{length := Len, order := Order} = get_heap(Ref),
+    IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, Len - 1)],
+    {StrKeys, SymKeys} = split_str_sym_keys(Order),
+    IdxKeys ++ StrKeys ++ SymKeys;
+own_keys({Tag, Ref}) when
+    Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_buf;
+    Tag =:= ts_map; Tag =:= ts_set; Tag =:= ts_regexp; Tag =:= ts_date;
+    Tag =:= ts_gen; Tag =:= ts_err ->
+    #{order := Order} = get_heap(Ref),
+    sort_js_own_keys(Order);
+own_keys(Str) when is_binary(Str) ->
+    Len = string_utf16_len(Str),
+    [integer_to_binary(I) || I <- lists:seq(0, Len - 1)] ++ [<<"length">>];
+own_keys(_) ->
+    [].
+
+own_string_keys(Obj) ->
+    [K || K <- own_keys(Obj), is_binary(K)].
+
+own_symbol_keys(Obj) ->
+    [K || K <- own_keys(Obj), is_tuple(K), element(1, K) =:= ts_sym].
+
+own_enumerable_keys({ts_arr, Ref}) ->
+    #{elems := Elems, props := Props, order := Order} = get_heap(Ref),
+    IdxKeys = [integer_to_binary(I) || I <- lists:sort(maps:keys(Elems))],
+    Extra = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
+    IdxKeys ++ Extra;
+own_enumerable_keys({ts_typed_arr, Ref}) ->
+    #{length := Len, props := Props, order := Order} = get_heap(Ref),
+    IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, Len - 1)],
+    Extra = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
+    IdxKeys ++ Extra;
+own_enumerable_keys({ts_buf, Ref}) ->
+    #{byte_length := BLen, props := Props, order := Order} = get_heap(Ref),
+    IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, BLen - 1)],
+    Extra = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
+    IdxKeys ++ Extra;
+own_enumerable_keys({ts_proxy, PRef}) ->
+    case get_heap(PRef) of
+        #{target := Target} -> own_enumerable_keys(Target);
+        _ -> []
+    end;
+own_enumerable_keys({Tag, Ref}) when
+    Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise;
+    Tag =:= ts_map; Tag =:= ts_set; Tag =:= ts_regexp; Tag =:= ts_date;
+    Tag =:= ts_gen; Tag =:= ts_err ->
+    #{props := Props, order := Order} = get_heap(Ref),
+    Keys = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
+    sort_js_own_keys(Keys);
+own_enumerable_keys(Str) when is_binary(Str) ->
+    Len = string_utf16_len(Str),
+    [integer_to_binary(I) || I <- lists:seq(0, Len - 1)];
+own_enumerable_keys(_) ->
+    [].
+
+is_desc_enumerable({v, _}) -> true;
+is_desc_enumerable({desc, M}) -> maps:get(enumerable, M, false).
+
+sort_js_own_keys(Keys) ->
+    {Idxs, Strs, Syms} = lists:foldr(
+        fun(K, {IAcc, SAcc, SymAcc}) ->
+            case K of
+                {ts_sym, _, _} -> {IAcc, SAcc, [K | SymAcc]};
+                B when is_binary(B) ->
+                    case is_array_index(B) of
+                        {ok, I} -> {[{I, B} | IAcc], SAcc, SymAcc};
+                        false -> {IAcc, [B | SAcc], SymAcc}
+                    end
+            end
+        end,
+        {[], [], []},
+        Keys
+    ),
+    SortedIdxs = [B || {_, B} <- lists:keysort(1, Idxs)],
+    SortedIdxs ++ Strs ++ Syms.
+
+split_str_sym_keys(Order) ->
+    lists:partition(fun(K) -> is_binary(K) end, Order).
+
+prevent_extensions(Obj) ->
+    case is_object_like(Obj) of
+        false -> Obj;
+        true ->
+            Ref = heap_ref(Obj),
+            Entry = get_heap(Ref),
+            put_heap(Ref, Entry#{extensible => false}),
+            Obj
+    end.
+
+seal(Obj) ->
+    case is_object_like(Obj) of
+        false -> Obj;
+        true ->
+            Ref = heap_ref(Obj),
+            Entry = #{props := Props} = get_heap(Ref),
+            NewProps = maps:map(
+                fun(_K, Desc) ->
+                    M = normalize_desc(Desc),
+                    {desc, M#{configurable => false}}
+                end,
+                Props
+            ),
+            put_heap(Ref, Entry#{props => NewProps, extensible => false}),
+            Obj
+    end.
+
+freeze(Obj) ->
+    case is_object_like(Obj) of
+        false -> Obj;
+        true ->
+            Ref = heap_ref(Obj),
+            Entry = #{props := Props} = get_heap(Ref),
+            NewProps = maps:map(
+                fun(_K, Desc) ->
+                    M = normalize_desc(Desc),
+                    M1 = M#{configurable => false},
+                    M2 = case maps:is_key(get, M1) orelse maps:is_key(set, M1) of
+                        true -> M1;
+                        false -> M1#{writable => false}
+                    end,
+                    {desc, M2}
+                end,
+                Props
+            ),
+            put_heap(Ref, Entry#{props => NewProps, extensible => false}),
+            Obj
+    end.
+
+is_extensible(Obj) ->
+    case is_object_like(Obj) of
+        false -> false;
+        true ->
+            #{extensible := Ext} = get_heap(heap_ref(Obj)),
+            Ext
+    end.
+
+is_sealed(Obj) ->
+    case is_object_like(Obj) of
+        false -> true;
+        true ->
+            #{extensible := Ext, props := Props} = get_heap(heap_ref(Obj)),
+            (not Ext) andalso lists:all(
+                fun(D) -> not maps:get(configurable, normalize_desc(D), true) end,
+                maps:values(Props)
+            )
+    end.
+
+is_frozen(Obj) ->
+    case is_object_like(Obj) of
+        false -> true;
+        true ->
+            #{extensible := Ext, props := Props} = get_heap(heap_ref(Obj)),
+            (not Ext) andalso lists:all(
+                fun(D) ->
+                    M = normalize_desc(D),
+                    (not maps:get(configurable, M, true)) andalso
+                    (maps:is_key(get, M) orelse maps:is_key(set, M) orelse (not maps:get(writable, M, true)))
+                end,
+                maps:values(Props)
+            )
+    end.
+
+%%--------------------------------------------------------------------
+%% Private Fields
+%%--------------------------------------------------------------------
+
+init_private(Obj, BrandBin, FieldBin, Val) ->
+    Ref = heap_ref(Obj),
+    Entry = get_heap(Ref),
+    Priv = maps:get(private, Entry, #{}),
+    put_heap(Ref, Entry#{private => Priv#{{BrandBin, FieldBin} => Val}}),
+    Val.
+
+get_private(Obj, BrandBin, FieldBin) ->
+    case is_object_like(Obj) of
+        false ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot read private member from non-object">>));
+        true ->
+            Entry = get_heap(heap_ref(Obj)),
+            Priv = maps:get(private, Entry, #{}),
+            case maps:find({BrandBin, FieldBin}, Priv) of
+                {ok, Val} -> Val;
+                error ->
+                    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot read private member #", FieldBin/binary, " from an object whose class did not declare it">>))
+            end
+    end.
+
+set_private(Obj, BrandBin, FieldBin, Val) ->
+    case is_object_like(Obj) of
+        false ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot write private member to non-object">>));
+        true ->
+            Ref = heap_ref(Obj),
+            Entry = get_heap(Ref),
+            Priv = maps:get(private, Entry, #{}),
+            case maps:is_key({BrandBin, FieldBin}, Priv) of
+                true ->
+                    put_heap(Ref, Entry#{private => Priv#{{BrandBin, FieldBin} => Val}}),
+                    Val;
+                false ->
+                    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot write private member #", FieldBin/binary, " to an object whose class did not declare it">>))
+            end
+    end.
+
+%%====================================================================
+%% Classes
+%%====================================================================
+
+create_class(NameBin, CtorFn, SuperClass) ->
+    SuperProto = case SuperClass of
+        null -> null;
+        undefined -> default_proto(object);
+        _ -> get_prop(SuperClass, <<"prototype">>)
+    end,
+    ClassProto = new_object_with_proto(SuperProto),
+    Ref = alloc_ref(),
+    FnProto = case SuperClass of
+        null -> default_proto(function);
+        undefined -> default_proto(function);
+        _ -> SuperClass
+    end,
+    Arity = case CtorFn of
+        {ts_fn, CRef} ->
+            case get_heap(CRef) of
+                #{arity := A} -> A;
+                _ -> 0
+            end;
+        _ -> 0
+    end,
+    ClassObj = {ts_fn, Ref},
+    define_property(ClassProto, <<"constructor">>, #{
+        value => ClassObj, writable => true, enumerable => false, configurable => true
+    }),
+    Props = #{
+        <<"name">> => {desc, #{value => NameBin, writable => false, enumerable => false, configurable => true}},
+        <<"length">> => {desc, #{value => Arity, writable => false, enumerable => false, configurable => true}},
+        <<"prototype">> => {desc, #{value => ClassProto, writable => false, enumerable => false, configurable => false}}
+    },
+    Entry = #{
+        type => fn,
+        call => {class, CtorFn, SuperClass},
+        name => NameBin,
+        arity => Arity,
+        kind => class,
+        props => Props,
+        order => [<<"length">>, <<"name">>, <<"prototype">>],
+        proto => FnProto,
+        extensible => true
+    },
+    put_heap(Ref, Entry),
+    ClassObj.
+
+define_method(ClassFn, Key, MethodFn, IsStatic) ->
+    Target = case IsStatic of
+        true -> ClassFn;
+        false -> get_prop(ClassFn, <<"prototype">>)
+    end,
+    define_property(Target, Key, #{
+        value => MethodFn, writable => true, enumerable => false, configurable => true
+    }),
+    ok.
+
+define_accessor(ClassFn, Key, Kind, Fn, IsStatic) ->
+    Target = case IsStatic of
+        true -> ClassFn;
+        false -> get_prop(ClassFn, <<"prototype">>)
+    end,
+    case Kind of
+        get -> define_getter(Target, Key, Fn);
+        set -> define_setter(Target, Key, Fn)
+    end,
+    ok.
+
+%%====================================================================
+%% Operators & Coercions
+%%====================================================================
+
+add(A, B) ->
+    PA = to_primitive(A, default),
+    PB = to_primitive(B, default),
+    case is_binary(PA) orelse is_binary(PB) orelse is_otp_atom(PA) orelse is_otp_atom(PB) of
+        true ->
+            <<(to_string(PA))/binary, (to_string(PB))/binary>>;
+        false ->
+            case {PA, PB} of
+                {{ts_bigint, X}, {ts_bigint, Y}} -> {ts_bigint, X + Y};
+                {{ts_bigint, _}, _} -> bigint_mix_error();
+                {_, {ts_bigint, _}} -> bigint_mix_error();
+                _ -> num_add(to_number(PA), to_number(PB))
+            end
+    end.
+
+sub({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X - Y};
+sub({ts_bigint, _}, _) -> bigint_mix_error();
+sub(_, {ts_bigint, _}) -> bigint_mix_error();
+sub(A, B) -> num_sub(to_number(A), to_number(B)).
+
+mul({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X * Y};
+mul({ts_bigint, _}, _) -> bigint_mix_error();
+mul(_, {ts_bigint, _}) -> bigint_mix_error();
+mul(A, B) -> num_mul(to_number(A), to_number(B)).
+
+div_op({ts_bigint, _}, {ts_bigint, 0}) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"Division by zero">>));
+div_op({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X div Y};
+div_op({ts_bigint, _}, _) -> bigint_mix_error();
+div_op(_, {ts_bigint, _}) -> bigint_mix_error();
+div_op(A, B) -> num_div(to_number(A), to_number(B)).
+
+rem_op({ts_bigint, _}, {ts_bigint, 0}) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"Division by zero">>));
+rem_op({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X rem Y};
+rem_op({ts_bigint, _}, _) -> bigint_mix_error();
+rem_op(_, {ts_bigint, _}) -> bigint_mix_error();
+rem_op(A, B) -> num_rem(to_number(A), to_number(B)).
+
+pow({ts_bigint, _}, {ts_bigint, Y}) when Y < 0 ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"Exponent must be positive">>));
+pow({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, int_pow(X, Y)};
+pow({ts_bigint, _}, _) -> bigint_mix_error();
+pow(_, {ts_bigint, _}) -> bigint_mix_error();
+pow(A, B) -> num_pow(to_number(A), to_number(B)).
+
+int_pow(_Base, 0) -> 1;
+int_pow(Base, Exp) when Exp > 0 ->
+    Half = int_pow(Base, Exp div 2),
+    case Exp rem 2 of
+        0 -> Half * Half;
+        1 -> Half * Half * Base
+    end.
+
+num_add({ts_num, nan}, _) -> {ts_num, nan};
+num_add(_, {ts_num, nan}) -> {ts_num, nan};
+num_add({ts_num, inf}, {ts_num, neg_inf}) -> {ts_num, nan};
+num_add({ts_num, neg_inf}, {ts_num, inf}) -> {ts_num, nan};
+num_add({ts_num, inf}, _) -> {ts_num, inf};
+num_add(_, {ts_num, inf}) -> {ts_num, inf};
+num_add({ts_num, neg_inf}, _) -> {ts_num, neg_inf};
+num_add(_, {ts_num, neg_inf}) -> {ts_num, neg_inf};
+num_add(X, Y) -> safe_num(X + Y).
+
+num_sub({ts_num, nan}, _) -> {ts_num, nan};
+num_sub(_, {ts_num, nan}) -> {ts_num, nan};
+num_sub({ts_num, inf}, {ts_num, inf}) -> {ts_num, nan};
+num_sub({ts_num, neg_inf}, {ts_num, neg_inf}) -> {ts_num, nan};
+num_sub({ts_num, inf}, _) -> {ts_num, inf};
+num_sub({ts_num, neg_inf}, _) -> {ts_num, neg_inf};
+num_sub(_, {ts_num, inf}) -> {ts_num, neg_inf};
+num_sub(_, {ts_num, neg_inf}) -> {ts_num, inf};
+num_sub(X, Y) -> safe_num(X - Y).
+
+num_mul({ts_num, nan}, _) -> {ts_num, nan};
+num_mul(_, {ts_num, nan}) -> {ts_num, nan};
+num_mul({ts_num, inf}, X) when X == 0 -> {ts_num, nan};
+num_mul(X, {ts_num, inf}) when X == 0 -> {ts_num, nan};
+num_mul({ts_num, neg_inf}, X) when X == 0 -> {ts_num, nan};
+num_mul(X, {ts_num, neg_inf}) when X == 0 -> {ts_num, nan};
+num_mul({ts_num, inf}, {ts_num, inf}) -> {ts_num, inf};
+num_mul({ts_num, neg_inf}, {ts_num, neg_inf}) -> {ts_num, inf};
+num_mul({ts_num, inf}, {ts_num, neg_inf}) -> {ts_num, neg_inf};
+num_mul({ts_num, neg_inf}, {ts_num, inf}) -> {ts_num, neg_inf};
+num_mul({ts_num, inf}, X) -> if X > 0 -> {ts_num, inf}; true -> {ts_num, neg_inf} end;
+num_mul(X, {ts_num, inf}) -> if X > 0 -> {ts_num, inf}; true -> {ts_num, neg_inf} end;
+num_mul({ts_num, neg_inf}, X) -> if X > 0 -> {ts_num, neg_inf}; true -> {ts_num, inf} end;
+num_mul(X, {ts_num, neg_inf}) -> if X > 0 -> {ts_num, neg_inf}; true -> {ts_num, inf} end;
+num_mul(X, Y) ->
+    try safe_num(X * Y)
+    catch error:badarith ->
+        if (X > 0 andalso Y > 0) orelse (X < 0 andalso Y < 0) -> {ts_num, inf}; true -> {ts_num, neg_inf} end
+    end.
+
+num_div({ts_num, nan}, _) -> {ts_num, nan};
+num_div(_, {ts_num, nan}) -> {ts_num, nan};
+num_div({ts_num, S1}, {ts_num, S2}) when (S1 =:= inf orelse S1 =:= neg_inf), (S2 =:= inf orelse S2 =:= neg_inf) -> {ts_num, nan};
+num_div({ts_num, inf}, Y) -> if Y >= 0 -> {ts_num, inf}; true -> {ts_num, neg_inf} end;
+num_div({ts_num, neg_inf}, Y) -> if Y >= 0 -> {ts_num, neg_inf}; true -> {ts_num, inf} end;
+num_div(_, {ts_num, inf}) -> 0;
+num_div(_, {ts_num, neg_inf}) -> 0;
+num_div(X, Y) when Y == 0 ->
+    if
+        X == 0 -> {ts_num, nan};
+        X > 0 -> {ts_num, inf};
+        true -> {ts_num, neg_inf}
+    end;
+num_div(X, Y) when is_integer(X), is_integer(Y), (X rem Y) =:= 0 ->
+    X div Y;
+num_div(X, Y) ->
+    try safe_num(X / Y)
+    catch error:badarith ->
+        if (X > 0 andalso Y > 0) orelse (X < 0 andalso Y < 0) -> {ts_num, inf}; true -> {ts_num, neg_inf} end
+    end.
+
+num_rem({ts_num, nan}, _) -> {ts_num, nan};
+num_rem(_, {ts_num, nan}) -> {ts_num, nan};
+num_rem({ts_num, inf}, _) -> {ts_num, nan};
+num_rem({ts_num, neg_inf}, _) -> {ts_num, nan};
+num_rem(_, Y) when Y == 0 -> {ts_num, nan};
+num_rem(X, {ts_num, inf}) -> X;
+num_rem(X, {ts_num, neg_inf}) -> X;
+num_rem(X, Y) when is_integer(X), is_integer(Y) -> X rem Y;
+num_rem(X, Y) ->
+    math:fmod(float(X), float(Y)).
+
+num_pow(_, Y) when Y == 0 -> 1;
+num_pow(_, {ts_num, nan}) -> {ts_num, nan};
+num_pow({ts_num, nan}, _) -> {ts_num, nan};
+num_pow(X, Y) when is_integer(X), is_integer(Y), Y >= 0, Y =< 50 ->
+    Res = int_pow(X, Y),
+    if abs(Res) =< 9007199254740991 -> Res; true -> float_pow(float(X), float(Y)) end;
+num_pow({ts_num, inf}, Y) ->
+    case num_gt(Y, 0) of true -> {ts_num, inf}; false -> 0 end;
+num_pow({ts_num, neg_inf}, Y) ->
+    IsOddInt = is_integer(Y) andalso (abs(Y) rem 2 =:= 1),
+    case num_gt(Y, 0) of
+        true -> if IsOddInt -> {ts_num, neg_inf}; true -> {ts_num, inf} end;
+        false -> 0
+    end;
+num_pow(X, {ts_num, inf}) ->
+    AbsX = abs(X),
+    if AbsX > 1 -> {ts_num, inf}; AbsX == 1 -> {ts_num, nan}; true -> 0 end;
+num_pow(X, {ts_num, neg_inf}) ->
+    AbsX = abs(X),
+    if AbsX > 1 -> 0; AbsX == 1 -> {ts_num, nan}; true -> {ts_num, inf} end;
+num_pow(X, Y) ->
+    float_pow(float(X), float(Y)).
+
+float_pow(X, Y) ->
+    if
+        X < 0.0 andalso (trunc(Y) /= Y) -> {ts_num, nan};
+        true ->
+            try
+                Res = math:pow(X, Y),
+                safe_num(Res)
+            catch
+                error:badarith -> {ts_num, inf}
+            end
+    end.
+
+safe_num(F) when is_float(F) ->
+    case trunc(F) of
+        I when I == F, abs(I) =< 9007199254740991, F /= 0.0 -> I;
+        _ -> F
+    end;
+safe_num(I) when is_integer(I) -> I.
+
+%% Bitwise
+bit_and({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X band Y};
+bit_and(A, B) -> to_int32(to_int32(A) band to_int32(B)).
+
+bit_or({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X bor Y};
+bit_or(A, B) -> to_int32(to_int32(A) bor to_int32(B)).
+
+bit_xor({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X bxor Y};
+bit_xor(A, B) -> to_int32(to_int32(A) bxor to_int32(B)).
+
+bit_not({ts_bigint, X}) -> {ts_bigint, bnot X};
+bit_not(A) -> to_int32(bnot to_int32(A)).
+
+shl({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X bsl Y};
+shl(A, B) -> to_int32(to_int32(A) bsl (to_uint32(B) band 16#1F)).
+
+shr({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X bsr Y};
+shr(A, B) -> to_int32(to_int32(A) bsr (to_uint32(B) band 16#1F)).
+
+ushr(A, B) -> (to_uint32(A) bsr (to_uint32(B) band 16#1F)) band 16#FFFFFFFF.
+
+neg({ts_bigint, X}) -> {ts_bigint, -X};
+neg(A) ->
+    case to_number(A) of
+        {ts_num, nan} -> {ts_num, nan};
+        {ts_num, inf} -> {ts_num, neg_inf};
+        {ts_num, neg_inf} -> {ts_num, inf};
+        0 -> -0.0;
+        N -> -N
+    end.
+
+pos({ts_bigint, _}) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot convert a BigInt value to a number">>));
+pos(A) ->
+    to_number(A).
+
+log_not(A) ->
+    not to_bool(A).
+
+bigint_mix_error() ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot mix BigInt and other types, use explicit conversions">>)).
+
+%%--------------------------------------------------------------------
+%% Equality & Comparisons
+%%--------------------------------------------------------------------
+
+strict_eq({ts_num, nan}, _) -> false;
+strict_eq(_, {ts_num, nan}) -> false;
+strict_eq({ts_otp_atom, A}, {ts_otp_atom, B}) -> A =:= B;
+strict_eq({ts_otp_atom, A}, B) when is_binary(B) -> atom_to_binary(A, utf8) =:= B;
+strict_eq(A, {ts_otp_atom, B}) when is_binary(A) -> A =:= atom_to_binary(B, utf8);
+strict_eq(A, B) when is_number(A), is_number(B) -> A == B;
+strict_eq(A, B) -> A =:= B.
+
+strict_neq(A, B) -> not strict_eq(A, B).
+
+same_value({ts_num, nan}, {ts_num, nan}) -> true;
+same_value(A, B) when is_number(A), is_number(B), A == 0, B == 0 ->
+    %% Distinguish +0 and -0
+    is_neg_zero(A) =:= is_neg_zero(B);
+same_value(A, B) -> strict_eq(A, B).
+
+same_value_zero({ts_num, nan}, {ts_num, nan}) -> true;
+same_value_zero(A, B) -> strict_eq(A, B).
+
+is_neg_zero(F) when is_float(F), F == 0.0 ->
+    <<Sign:1, _/bits>> = <<F/float>>,
+    Sign =:= 1;
+is_neg_zero(_) -> false.
+
+eq(A, B) ->
+    case {A, B} of
+        {null, undefined} -> true;
+        {undefined, null} -> true;
+        {{ts_num, nan}, _} -> false;
+        {_, {ts_num, nan}} -> false;
+        {{ts_otp_atom, X}, Y} when is_binary(Y) -> atom_to_binary(X, utf8) =:= Y;
+        {X, {ts_otp_atom, Y}} when is_binary(X) -> X =:= atom_to_binary(Y, utf8);
+        {{ts_otp_atom, X}, {ts_otp_atom, Y}} -> X =:= Y;
+        {X, Y} when is_number(X), is_number(Y) -> X == Y;
+        {X, Y} when is_binary(X), is_binary(Y) -> X =:= Y;
+        {X, Y} when is_boolean(X), is_boolean(Y) -> X =:= Y;
+        {{ts_bigint, X}, {ts_bigint, Y}} -> X =:= Y;
+        {{ts_bigint, X}, Y} when is_number(Y) -> X == Y;
+        {X, {ts_bigint, Y}} when is_number(X) -> X == Y;
+        {{ts_bigint, X}, Y} when is_binary(Y) ->
+            try new_bigint(Y) =:= {ts_bigint, X} catch _:_ -> false end;
+        {X, {ts_bigint, Y}} when is_binary(X) ->
+            try new_bigint(X) =:= {ts_bigint, Y} catch _:_ -> false end;
+        {X, Y} when is_number(X), is_binary(Y) -> eq(X, to_number(Y));
+        {X, Y} when is_binary(X), is_number(Y) -> eq(to_number(X), Y);
+        {X, Y} when is_boolean(X) -> eq(to_number(X), Y);
+        {X, Y} when is_boolean(Y) -> eq(X, to_number(Y));
+        {X, Y} ->
+            case {is_object_like(X), is_object_like(Y)} of
+                {true, true} -> X =:= Y;
+                {true, false} when Y =/= null, Y =/= undefined -> eq(to_primitive(X, default), Y);
+                {false, true} when X =/= null, X =/= undefined -> eq(X, to_primitive(Y, default));
+                _ -> X =:= Y
+            end
+    end.
+
+neq(A, B) -> not eq(A, B).
+
+lt(A, B) ->
+    PA = to_primitive(A, number),
+    PB = to_primitive(B, number),
+    case {PA, PB} of
+        {X, Y} when is_binary(X), is_binary(Y) -> X < Y;
+        {{ts_bigint, X}, {ts_bigint, Y}} -> X < Y;
+        {{ts_bigint, X}, Y} when is_number(Y) -> X < Y;
+        {X, {ts_bigint, Y}} when is_number(X) -> X < Y;
+        _ -> num_lt(to_number(PA), to_number(PB))
+    end.
+
+lte(A, B) ->
+    PA = to_primitive(A, number),
+    PB = to_primitive(B, number),
+    case {PA, PB} of
+        {X, Y} when is_binary(X), is_binary(Y) -> X =< Y;
+        {{ts_bigint, X}, {ts_bigint, Y}} -> X =< Y;
+        {{ts_bigint, X}, Y} when is_number(Y) -> X =< Y;
+        {X, {ts_bigint, Y}} when is_number(X) -> X =< Y;
+        _ ->
+            NA = to_number(PA),
+            NB = to_number(PB),
+            (NA =/= {ts_num, nan}) andalso (NB =/= {ts_num, nan}) andalso (not num_lt(NB, NA))
+    end.
+
+gt(A, B) -> lt(B, A).
+gte(A, B) -> lte(B, A).
+
+num_lt({ts_num, nan}, _) -> false;
+num_lt(_, {ts_num, nan}) -> false;
+num_lt({ts_num, inf}, _) -> false;
+num_lt(_, {ts_num, neg_inf}) -> false;
+num_lt({ts_num, neg_inf}, _) -> true;
+num_lt(_, {ts_num, inf}) -> true;
+num_lt(X, Y) -> X < Y.
+
+num_gt(A, B) -> num_lt(B, A).
+
+typeof(undefined) -> <<"undefined">>;
+typeof(null) -> <<"object">>;
+typeof(true) -> <<"boolean">>;
+typeof(false) -> <<"boolean">>;
+typeof(N) when is_integer(N); is_float(N) -> <<"number">>;
+typeof({ts_num, _}) -> <<"number">>;
+typeof(S) when is_binary(S) -> <<"string">>;
+typeof({ts_otp_atom, _}) -> <<"string">>;
+typeof({ts_bigint, _}) -> <<"bigint">>;
+typeof({ts_sym, _, _}) -> <<"symbol">>;
+typeof({ts_fn, _}) -> <<"function">>;
+typeof({ts_proxy, Ref}) ->
+    case get_heap(Ref) of
+        #{target := Target} -> typeof(Target);
+        _ -> <<"object">>
+    end;
+typeof(F) when is_function(F) -> <<"function">>;
+typeof(_) -> <<"object">>.
+
+instanceof(Obj, Ctor) ->
+    case is_object_like(Ctor) of
+        false ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Right-hand side of 'instanceof' is not an object">>));
+        true ->
+            HasInstSym = tsbeam_builtins:well_known_symbol(has_instance),
+            case get_prop(Ctor, HasInstSym) of
+                {ts_fn, _} = Fn ->
+                    to_bool(tsbeam_rt:call(Fn, Ctor, [Obj]));
+                _ ->
+                    case is_object_like(Obj) of
+                        false -> false;
+                        true ->
+                            TargetProto = get_prop(Ctor, <<"prototype">>),
+                            case is_object_like(TargetProto) of
+                                false ->
+                                    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Function has non-object prototype in instanceof check">>));
+                                true ->
+                                    proto_chain_contains(get_proto(Obj), TargetProto)
+                            end
+                    end
+            end
+    end.
+
+proto_chain_contains(null, _) -> false;
+proto_chain_contains(undefined, _) -> false;
+proto_chain_contains(P, Target) when P =:= Target -> true;
+proto_chain_contains(P, Target) -> proto_chain_contains(get_proto(P), Target).
+
+%%--------------------------------------------------------------------
+%% Coercions: to_bool, to_number, to_string, to_primitive
+%%--------------------------------------------------------------------
+
+to_bool(false) -> false;
+to_bool(undefined) -> false;
+to_bool(null) -> false;
+to_bool(0) -> false;
+to_bool(F) when is_float(F), F == 0.0 -> false;
+to_bool({ts_num, nan}) -> false;
+to_bool(<<>>) -> false;
+to_bool({ts_bigint, 0}) -> false;
+to_bool(_) -> true.
+
+is_nullish(undefined) -> true;
+is_nullish(null) -> true;
+is_nullish(_) -> false.
+
+is_otp_atom({ts_otp_atom, _}) -> true;
+is_otp_atom(_) -> false.
+
+to_number(N) when is_integer(N); is_float(N) -> N;
+to_number({ts_num, _} = N) -> N;
+to_number(undefined) -> {ts_num, nan};
+to_number(null) -> 0;
+to_number(true) -> 1;
+to_number(false) -> 0;
+to_number(Bin) when is_binary(Bin) -> parse_number_str(Bin);
+to_number({ts_otp_atom, A}) -> parse_number_str(atom_to_binary(A, utf8));
+to_number({ts_sym, _, _}) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot convert a Symbol value to a number">>));
+to_number({ts_bigint, _}) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot convert a BigInt value to a number">>));
+to_number(Obj) ->
+    to_number(to_primitive(Obj, number)).
+
+to_number_raw(Val) ->
+    case to_number(Val) of
+        {ts_num, nan} -> 0;
+        {ts_num, inf} -> 16#7FFFFFFF;
+        {ts_num, neg_inf} -> -16#7FFFFFFF;
+        N -> N
+    end.
+
+to_int32(Val) ->
+    case to_number(Val) of
+        {ts_num, _} -> 0;
+        N ->
+            Int = trunc(N) band 16#FFFFFFFF,
+            if Int >= 16#80000000 -> Int - 16#100000000; true -> Int end
+    end.
+
+to_uint32(Val) ->
+    case to_number(Val) of
+        {ts_num, _} -> 0;
+        N -> trunc(N) band 16#FFFFFFFF
+    end.
+
+parse_number_str(Bin) ->
+    S = string:trim(Bin),
+    case S of
+        <<>> -> 0;
+        <<"Infinity">> -> {ts_num, inf};
+        <<"+Infinity">> -> {ts_num, inf};
+        <<"-Infinity">> -> {ts_num, neg_inf};
+        <<"0x", Hex/binary>> -> parse_radix(Hex, 16);
+        <<"0X", Hex/binary>> -> parse_radix(Hex, 16);
+        <<"0b", Bits/binary>> -> parse_radix(Bits, 2);
+        <<"0B", Bits/binary>> -> parse_radix(Bits, 2);
+        <<"0o", Oct/binary>> -> parse_radix(Oct, 8);
+        <<"0O", Oct/binary>> -> parse_radix(Oct, 8);
+        _ ->
+            try binary_to_integer(S)
+            catch _:_ ->
+                %% Handle forms like ".5", "5.", "1e5", "-.5", "+1.5"
+                parse_js_float(S)
+            end
+    end.
+
+parse_radix(<<>>, _) -> {ts_num, nan};
+parse_radix(Bin, Base) ->
+    try binary_to_integer(Bin, Base)
+    catch _:_ -> {ts_num, nan}
+    end.
+
+parse_js_float(S) ->
+    S1 = case S of
+        <<"+", Rest/binary>> -> Rest;
+        _ -> S
+    end,
+    S2 = normalize_float_bin(S1),
+    try
+        F = binary_to_float(S2),
+        safe_num(F)
+    catch _:_ ->
+        try binary_to_integer(S1)
+        catch _:_ -> {ts_num, nan}
+        end
+    end.
+
+normalize_float_bin(<<"-.", Rest/binary>>) -> <<"-0.", Rest/binary>>;
+normalize_float_bin(<<".", Rest/binary>>) -> <<"0.", Rest/binary>>;
+normalize_float_bin(Bin) ->
+    %% Handle trailing dot like "5." or exponent without dot like "1e5"
+    Size = byte_size(Bin),
+    case Size > 0 andalso binary:at(Bin, Size - 1) =:= $. of
+        true -> <<Bin/binary, "0">>;
+        false ->
+            case binary:match(Bin, <<".">>) of
+                nomatch ->
+                    case binary:match(Bin, [<<"e">>, <<"E">>]) of
+                        {Pos, 1} ->
+                            <<Pre:Pos/binary, Post/binary>> = Bin,
+                            <<Pre/binary, ".0", Post/binary>>;
+                        nomatch ->
+                            Bin
+                    end;
+                _ ->
+                    %% Check ".e" like "5.e2"
+                    binary:replace(
+                        binary:replace(Bin, <<".e">>, <<".0e">>),
+                        <<".E">>, <<".0E">>
+                    )
+            end
+    end.
+
+to_string(Bin) when is_binary(Bin) -> Bin;
+to_string(undefined) -> <<"undefined">>;
+to_string(null) -> <<"null">>;
+to_string(true) -> <<"true">>;
+to_string(false) -> <<"false">>;
+to_string(N) when is_integer(N); is_float(N) -> format_number(N);
+to_string({ts_num, nan}) -> <<"NaN">>;
+to_string({ts_num, inf}) -> <<"Infinity">>;
+to_string({ts_num, neg_inf}) -> <<"-Infinity">>;
+to_string({ts_bigint, I}) -> integer_to_binary(I);
+to_string({ts_sym, _, _}) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot convert a Symbol value to a string">>));
+to_string({ts_otp_atom, A}) -> atom_to_binary(A, utf8);
+to_string({ts_otp_tuple, T}) -> iolist_to_binary(io_lib:format("~p", [T]));
+to_string({ts_otp_charlist, L}) -> unicode:characters_to_binary(L);
+to_string({ts_otp_bin, B}) -> B;
+to_string(Obj) when is_tuple(Obj) ->
+    case is_object_like(Obj) of
+        true -> to_string(to_primitive(Obj, string));
+        false -> iolist_to_binary(io_lib:format("~p", [Obj]))
+    end;
+to_string(Other) ->
+    iolist_to_binary(io_lib:format("~p", [Other])).
+
+format_number(I) when is_integer(I) ->
+    integer_to_binary(I);
+format_number(F) when is_float(F) ->
+    if
+        F == 0.0 -> <<"0">>;
+        true ->
+            case trunc(F) of
+                I when I == F, abs(I) < 1000000000000000000000 ->
+                    integer_to_binary(I);
+                _ ->
+                    float_to_binary(F, [short])
+            end
+    end;
+format_number({ts_num, nan}) -> <<"NaN">>;
+format_number({ts_num, inf}) -> <<"Infinity">>;
+format_number({ts_num, neg_inf}) -> <<"-Infinity">>.
+
+to_prop_key({ts_sym, _, _} = Sym) -> Sym;
+to_prop_key(B) when is_binary(B) -> B;
+to_prop_key(I) when is_integer(I) -> integer_to_binary(I);
+to_prop_key({ts_otp_atom, A}) -> atom_to_binary(A, utf8);
+to_prop_key(Val) -> to_string(Val).
+
+key_to_err_str({ts_sym, _, undefined}) -> <<"Symbol()">>;
+key_to_err_str({ts_sym, _, Desc}) -> <<"Symbol(", Desc/binary, ")">>;
+key_to_err_str(K) -> to_string(K).
+
+to_primitive(Obj, Hint) ->
+    case is_object_like(Obj) of
+        false -> Obj;
+        true ->
+            %% Check Symbol.toPrimitive
+            ToPrimSym = tsbeam_builtins:well_known_symbol(to_primitive),
+            case get_prop(Obj, ToPrimSym) of
+                {ts_fn, _} = Exotic ->
+                    HintBin = atom_to_binary(Hint, utf8),
+                    Res = tsbeam_rt:call(Exotic, Obj, [HintBin]),
+                    case is_object_like(Res) of
+                        true -> tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot convert object to primitive value">>));
+                        false -> Res
+                    end;
+                _ ->
+                    Methods = case Hint of
+                        string -> [<<"toString">>, <<"valueOf">>];
+                        _ -> [<<"valueOf">>, <<"toString">>]
+                    end,
+                    ordinary_to_primitive(Obj, Methods)
+            end
+    end.
+
+ordinary_to_primitive(_Obj, []) ->
+    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Cannot convert object to primitive value">>));
+ordinary_to_primitive(Obj, [Method | Rest]) ->
+    case get_prop(Obj, Method) of
+        {ts_fn, _} = Fn ->
+            Res = tsbeam_rt:call(Fn, Obj, []),
+            case is_object_like(Res) of
+                false -> Res;
+                true -> ordinary_to_primitive(Obj, Rest)
+            end;
+        _ ->
+            ordinary_to_primitive(Obj, Rest)
+    end.
+
+concat_template(Parts) when is_list(Parts) ->
+    iolist_to_binary([to_string(P) || P <- Parts]).
+
+tagged_template(TagFn, ThisVal, Cooked, Raw, Exprs) ->
+    CookedArr = new_array(Cooked),
+    RawArr = new_array(Raw),
+    freeze(RawArr),
+    define_property(CookedArr, <<"raw">>, #{
+        value => RawArr, writable => false, enumerable => false, configurable => false
+    }),
+    freeze(CookedArr),
+    tsbeam_rt:call(TagFn, ThisVal, [CookedArr | Exprs]).
+
+%%====================================================================
+%% Iteration (for-in, for-of, for-await-of)
+%%====================================================================
+
+for_in_keys(undefined) -> [];
+for_in_keys(null) -> [];
+for_in_keys(Obj) ->
+    for_in_collect(Obj, #{}, []).
+
+for_in_collect(undefined, _Seen, Acc) -> lists:reverse(Acc);
+for_in_collect(null, _Seen, Acc) -> lists:reverse(Acc);
+for_in_collect(Obj, Seen, Acc) ->
+    Keys = own_enumerable_keys(Obj),
+    {Seen1, Acc1} = lists:foldl(
+        fun(K, {S, A}) ->
+            case maps:is_key(K, S) of
+                true -> {S, A};
+                false -> {S#{K => true}, [K | A]}
+            end
+        end,
+        {Seen, Acc},
+        Keys
+    ),
+    for_in_collect(get_proto(Obj), Seen1, Acc1).
+
+get_iterator({ts_gen, _} = Gen) ->
+    {gen_iter, Gen};
+get_iterator({ts_otp_tuple, Tuple}) ->
+    {ts_cell, Ref} = tsbeam_rt:cell_new([tsbeam_otp:from_erlang(E) || E <- tuple_to_list(Tuple)]),
+    {cell_list_iter, Ref};
+get_iterator(Str) when is_binary(Str) ->
+    Chars = [<<C/utf8>> || <<C/utf8>> <= Str],
+    {ts_cell, Ref} = tsbeam_rt:cell_new(Chars),
+    {cell_list_iter, Ref};
+get_iterator(Iterable) ->
+    IterSym = tsbeam_builtins:well_known_symbol(iterator),
+    case get_prop(Iterable, IterSym) of
+        {ts_fn, _} = IterFn ->
+            IterObj = tsbeam_rt:call(IterFn, Iterable, []),
+            {js_iter, IterObj};
+        _ ->
+            case Iterable of
+                {ts_arr, _} ->
+                    {ts_cell, Ref} = tsbeam_rt:cell_new(array_to_list(Iterable)),
+                    {cell_list_iter, Ref};
+                _ -> tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Value is not iterable">>))
+            end
+    end.
+
+iter_next(Iter) ->
+    case iter_next_with_arg(Iter, undefined) of
+        {more, Val} -> {more, Val};
+        {done, _} -> done;
+        done -> done
+    end.
+
+iter_next_with_arg({list_iter, []}, _Arg) ->
+    {done, undefined};
+iter_next_with_arg({list_iter, _}, _Arg) ->
+    %% Note: Erlang terms are immutable, so list_iter must hold a mutable ref!
+    %% Should not reach here since we wrap list iterators in a cell below.
+    {done, undefined};
+iter_next_with_arg({cell_list_iter, CellRef}, _Arg) ->
+    case ets:lookup_element(tsbeam_heap, CellRef, 3) of
+        [] -> {done, undefined};
+        [H | T] ->
+            ets:update_element(tsbeam_heap, CellRef, {3, T}),
+            {more, H}
+    end;
+iter_next_with_arg({gen_iter, Gen}, Arg) ->
+    Res = tsbeam_rt:gen_next(Gen, Arg),
+    case to_bool(get_prop(Res, <<"done">>)) of
+        true -> {done, get_prop(Res, <<"value">>)};
+        false -> {more, get_prop(Res, <<"value">>)}
+    end;
+iter_next_with_arg({js_iter, IterObj}, Arg) ->
+    NextFn = get_prop(IterObj, <<"next">>),
+    Args = case Arg of
+        undefined -> [];
+        _ -> [Arg]
+    end,
+    Res = tsbeam_rt:call(NextFn, IterObj, Args),
+    case to_bool(get_prop(Res, <<"done">>)) of
+        true -> {done, get_prop(Res, <<"value">>)};
+        false -> {more, get_prop(Res, <<"value">>)}
+    end.
+
+iter_close({gen_iter, Gen}) ->
+    _ = tsbeam_rt:gen_return(Gen, undefined),
+    ok;
+iter_close({js_iter, IterObj}) ->
+    case get_prop(IterObj, <<"return">>) of
+        {ts_fn, _} = RetFn ->
+            _ = tsbeam_rt:call(RetFn, IterObj, []),
+            ok;
+        _ ->
+            ok
+    end;
+iter_close(_) ->
+    ok.
+
+get_async_iterator(Iterable) ->
+    AsyncSym = tsbeam_builtins:well_known_symbol(async_iterator),
+    case get_prop(Iterable, AsyncSym) of
+        {ts_fn, _} = AsyncFn ->
+            IterObj = tsbeam_rt:call(AsyncFn, Iterable, []),
+            {async_js_iter, IterObj};
+        _ ->
+            {sync_to_async, get_iterator(Iterable)}
+    end.
+
+async_iter_next({async_js_iter, IterObj}) ->
+    NextFn = get_prop(IterObj, <<"next">>),
+    ResPromise = tsbeam_rt:call(NextFn, IterObj, []),
+    Res = tsbeam_rt:await(ResPromise),
+    case to_bool(get_prop(Res, <<"done">>)) of
+        true -> done;
+        false -> {more, get_prop(Res, <<"value">>)}
+    end;
+async_iter_next({sync_to_async, SyncIter}) ->
+    case iter_next(SyncIter) of
+        {more, Val} -> {more, tsbeam_rt:await(Val)};
+        done -> done
+    end.
+
+iter_take_rest(Iter) ->
+    new_array(collect_iterator(Iter, [])).
+
+make_array_like_iterator(Obj) ->
+    IdxCell = tsbeam_rt:cell_new(0),
+    IterObj = new_object(),
+    NextFn = tsbeam_rt:make_native_fn(fun(_, _) ->
+        I = tsbeam_rt:cell_get(IdxCell),
+        Len = to_uint32(get_prop(Obj, <<"length">>)),
+        case I < Len of
+            true ->
+                Val = get_prop(Obj, I),
+                tsbeam_rt:cell_set(IdxCell, I + 1),
+                new_object([{<<"value">>, Val}, {<<"done">>, false}]);
+            false ->
+                new_object([{<<"value">>, undefined}, {<<"done">>, true}])
+        end
+    end, <<"next">>, 0),
+    set_prop(IterObj, <<"next">>, NextFn),
+    IterSym = tsbeam_builtins:well_known_symbol(iterator),
+    set_prop(IterObj, IterSym, tsbeam_rt:make_native_fn(fun(This, _) -> This end, <<"[Symbol.iterator]">>, 0)),
+    IterObj.
+
+%%====================================================================
+%% Internal Helpers
+%%====================================================================
+
+heap_ref({_, Ref}) -> Ref.
+
+is_array_index(I) when is_integer(I), I >= 0, I < 4294967295 ->
+    {ok, I};
+is_array_index(<<"0">>) ->
+    {ok, 0};
+is_array_index(<<C, _/binary>> = Bin) when C >= $1, C =< $9, byte_size(Bin) =< 10 ->
+    try binary_to_integer(Bin) of
+        I when I >= 0, I < 4294967295 -> {ok, I};
+        _ -> false
+    catch _:_ -> false
+    end;
+is_array_index(_) ->
+    false.
+
+%% UTF-16 length (matches JS String.prototype.length!)
+string_utf16_len(Bin) ->
+    Utf16 = unicode:characters_to_binary(Bin, utf8, utf16),
+    byte_size(Utf16) div 2.
+
+string_char_at(Bin, Idx) ->
+    Utf16 = unicode:characters_to_binary(Bin, utf8, utf16),
+    Len = byte_size(Utf16) div 2,
+    if
+        Idx < 0 orelse Idx >= Len -> undefined;
+        true ->
+            <<_:Idx/unit:16, CodeUnit:16/big-unsigned-integer, _/binary>> = Utf16,
+            case unicode:characters_to_binary(<<CodeUnit:16/big>>, utf16, utf8) of
+                Res when is_binary(Res) -> Res;
+                _ -> <<>>
+            end
+    end.
