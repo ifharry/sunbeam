@@ -1,0 +1,817 @@
+//! Lexical scope stack, variable resolution, closure capture propagation, and
+//! post-lowering mutable-cell promotion for `tsbeam-frontend`.
+
+use std::collections::{HashMap, HashSet};
+
+use tsbeam_ir::{
+    CaptureId, CaptureSource, FunctionKind, IrArrayElem, IrAssignTarget, IrCallArg, IrCapture,
+    IrCatchClause, IrExpr, IrExprKind, IrFunction, IrLocal, IrObjProp, IrOptionalOp, IrParam,
+    IrStmt, IrStmtKind, LocalId, SpanInfo,
+};
+
+/// How an identifier resolves within the active function stack.
+#[derive(Debug, Clone)]
+pub enum BindingResolution {
+    /// Local variable in the current function.
+    Local { id: LocalId, is_cell: bool },
+    /// Variable captured from an enclosing function into the current function's `EnvTuple`.
+    Capture { id: CaptureId, is_cell: bool },
+    /// Live ESM named import: `(module_namespace_binding, exported_prop_name)`.
+    ImportedNamed {
+        module_binding: Box<BindingResolution>,
+        export_name: String,
+    },
+    /// Live ESM default import with CJS/Node/OTP fallback: `("default" in mod) ? mod.default : mod`.
+    ImportedDefault {
+        module_binding: Box<BindingResolution>,
+    },
+    /// Free global identifier (e.g. `console`, `Math`, `Promise`, `undefined`).
+    Global(String),
+}
+
+/// Entry stored inside a lexical block scope.
+#[derive(Debug, Clone)]
+pub enum ScopeEntry {
+    Local(LocalId),
+    ImportedNamed {
+        module_local: LocalId,
+        export_name: String,
+    },
+    ImportedDefault {
+        module_local: LocalId,
+    },
+}
+
+/// Active class compilation context for resolving `super` and `#private` members.
+#[derive(Debug, Clone)]
+pub struct ClassContext {
+    /// Unique brand identifier for `#private` fields on this class.
+    pub brand: String,
+    /// Optional local slot holding the evaluated `super_class` expression.
+    pub super_local: Option<(usize, LocalId)>,
+    /// Names of private methods declared on this class (so `obj.#m()` preserves `this`).
+    pub private_methods: HashSet<String>,
+}
+
+/// Builder state for a single function currently being lowered.
+#[derive(Debug)]
+pub struct FuncBuilder {
+    pub id: tsbeam_ir::FuncId,
+    pub beam_name: String,
+    pub js_name: String,
+    pub arity: u32,
+    pub kind: FunctionKind,
+    pub is_strict: bool,
+    pub is_arrow: bool,
+    pub params: Vec<IrParam>,
+    pub locals: Vec<IrLocal>,
+    pub captures: Vec<IrCapture>,
+    /// Deduplication map for captures in this function: `CaptureSource -> CaptureId`.
+    pub capture_map: HashMap<CaptureSource, CaptureId>,
+    /// Lexical block scopes inside this function (index 0 is the function/module root scope).
+    pub scopes: Vec<HashMap<String, ScopeEntry>>,
+    /// Locals declared in this function that are exported from the module (`local -> export names`).
+    pub exported_locals: HashMap<LocalId, Vec<String>>,
+    /// Locals whose initial `VarDecl(undefined)` was already emitted at scope entry (Pass 2.5)
+    /// so closures created before their initializer share the exact same heap cell.
+    pub predeclared_locals: HashSet<LocalId>,
+    /// Counter for compiler-generated temporary locals.
+    pub temp_counter: u32,
+    pub uses_arguments: bool,
+    pub uses_this: bool,
+    /// Optional hidden local holding `arguments` for inner arrow functions to capture.
+    pub arguments_local: Option<LocalId>,
+    pub span: SpanInfo,
+}
+
+impl FuncBuilder {
+    pub fn new(
+        id: tsbeam_ir::FuncId,
+        beam_name: String,
+        js_name: String,
+        kind: FunctionKind,
+        is_arrow: bool,
+        is_strict: bool,
+        span: SpanInfo,
+    ) -> Self {
+        Self {
+            id,
+            beam_name,
+            js_name,
+            arity: 0,
+            kind,
+            is_strict,
+            is_arrow,
+            params: Vec::new(),
+            locals: Vec::new(),
+            captures: Vec::new(),
+            capture_map: HashMap::new(),
+            scopes: vec![HashMap::new()],
+            exported_locals: HashMap::new(),
+            predeclared_locals: HashSet::new(),
+            temp_counter: 0,
+            uses_arguments: false,
+            uses_this: false,
+            arguments_local: None,
+            span,
+        }
+    }
+
+    pub fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    pub fn pop_scope(&mut self) {
+        if self.scopes.len() > 1 {
+            self.scopes.pop();
+        }
+    }
+
+    /// Allocate a brand-new `LocalId` slot (not yet bound to any scope name).
+    pub fn alloc_local(&mut self, name: impl Into<String>, is_cell: bool) -> LocalId {
+        let id = LocalId(self.locals.len() as u32);
+        self.locals.push(IrLocal {
+            id,
+            name: name.into(),
+            is_cell,
+        });
+        id
+    }
+
+    /// Allocate a unique compiler temporary local slot.
+    pub fn alloc_temp(&mut self, prefix: &str) -> LocalId {
+        let n = self.temp_counter;
+        self.temp_counter += 1;
+        self.alloc_local(format!("__tsb_{prefix}_{n}"), false)
+    }
+
+    /// Declare a lexical binding in the current innermost block scope.
+    pub fn declare_block(&mut self, name: &str) -> LocalId {
+        if let Some(ScopeEntry::Local(existing)) = self.scopes.last().and_then(|s| s.get(name)) {
+            return *existing;
+        }
+        let id = self.alloc_local(name, false);
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), ScopeEntry::Local(id));
+        }
+        id
+    }
+
+    /// Declare a `var` / hoisted binding in the function's root scope (index 0).
+    pub fn declare_hoisted(&mut self, name: &str) -> LocalId {
+        if let Some(ScopeEntry::Local(existing)) = self.scopes[0].get(name) {
+            return *existing;
+        }
+        let id = self.alloc_local(name, false);
+        self.scopes[0].insert(name.to_string(), ScopeEntry::Local(id));
+        id
+    }
+
+    /// Bind an existing `LocalId` under `name` in the current innermost block scope.
+    pub fn bind_in_current_scope(&mut self, name: &str, entry: ScopeEntry) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), entry);
+        }
+    }
+
+    /// Bind an existing `LocalId` under `name` in the function's root scope.
+    pub fn bind_in_root_scope(&mut self, name: &str, entry: ScopeEntry) {
+        self.scopes[0].insert(name.to_string(), entry);
+    }
+
+    /// Lookup a name in this function's lexical scopes (innermost to outermost).
+    pub fn lookup_local(&self, name: &str) -> Option<&ScopeEntry> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(entry) = scope.get(name) {
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Ensure a `CaptureSource` is present in `self.captures`, returning its `CaptureId`.
+    pub fn ensure_capture(&mut self, name: &str, source: CaptureSource, is_cell: bool) -> CaptureId {
+        if let Some(&cid) = self.capture_map.get(&source) {
+            if is_cell {
+                self.captures[cid.0 as usize].is_cell = true;
+            }
+            return cid;
+        }
+        let cid = CaptureId(self.captures.len() as u32);
+        self.captures.push(IrCapture {
+            id: cid,
+            name: name.to_string(),
+            source,
+            is_cell,
+        });
+        self.capture_map.insert(source, cid);
+        cid
+    }
+
+    /// Finalize this function builder into an `IrFunction`, promoting any locals
+    /// that were captured by inner closures to mutable heap cells (`is_cell = true`).
+    pub fn finish(mut self, mut body: Vec<IrStmt>) -> IrFunction {
+        let cell_locals: HashSet<LocalId> = self
+            .locals
+            .iter()
+            .filter(|l| l.is_cell)
+            .map(|l| l.id)
+            .collect();
+
+        if !cell_locals.is_empty() {
+            for param in &mut self.params {
+                if cell_locals.contains(&param.local) {
+                    param.is_cell = true;
+                }
+                if let Some(default_expr) = &mut param.default {
+                    promote_expr(default_expr, &cell_locals);
+                }
+            }
+            for stmt in &mut body {
+                promote_stmt(stmt, &cell_locals);
+            }
+        }
+
+        IrFunction {
+            id: self.id,
+            beam_name: self.beam_name,
+            js_name: self.js_name,
+            arity: self.arity,
+            kind: self.kind,
+            is_strict: self.is_strict,
+            params: self.params,
+            locals: self.locals,
+            captures: self.captures,
+            uses_arguments: self.uses_arguments,
+            uses_this: self.uses_this,
+            body,
+            span: self.span,
+        }
+    }
+}
+
+/// Resolve a name across the active function stack, automatically creating
+/// cell captures through any intervening closures.
+pub fn resolve_name(stack: &mut [FuncBuilder], name: &str) -> BindingResolution {
+    let cur = stack.len() - 1;
+
+    // 1. Check current function's scopes first.
+    if let Some(entry) = stack[cur].lookup_local(name).cloned() {
+        return match entry {
+            ScopeEntry::Local(id) => BindingResolution::Local {
+                id,
+                is_cell: stack[cur].locals[id.0 as usize].is_cell,
+            },
+            ScopeEntry::ImportedNamed {
+                module_local,
+                export_name,
+            } => BindingResolution::ImportedNamed {
+                module_binding: Box::new(BindingResolution::Local {
+                    id: module_local,
+                    is_cell: stack[cur].locals[module_local.0 as usize].is_cell,
+                }),
+                export_name,
+            },
+            ScopeEntry::ImportedDefault { module_local } => BindingResolution::ImportedDefault {
+                module_binding: Box::new(BindingResolution::Local {
+                    id: module_local,
+                    is_cell: stack[cur].locals[module_local.0 as usize].is_cell,
+                }),
+            },
+        };
+    }
+
+    // 2. Walk ancestor functions outward.
+    for owner in (0..cur).rev() {
+        if let Some(entry) = stack[owner].lookup_local(name).cloned() {
+            return match entry {
+                ScopeEntry::Local(owner_local) => {
+                    let cap_id = capture_local_from(stack, owner, owner_local, name, true);
+                    BindingResolution::Capture {
+                        id: cap_id,
+                        is_cell: true,
+                    }
+                }
+                ScopeEntry::ImportedNamed {
+                    module_local,
+                    export_name,
+                } => {
+                    let cap_id = capture_local_from(stack, owner, module_local, "__mod", false);
+                    BindingResolution::ImportedNamed {
+                        module_binding: Box::new(BindingResolution::Capture {
+                            id: cap_id,
+                            is_cell: stack[owner].locals[module_local.0 as usize].is_cell,
+                        }),
+                        export_name,
+                    }
+                }
+                ScopeEntry::ImportedDefault { module_local } => {
+                    let cap_id = capture_local_from(stack, owner, module_local, "__mod", false);
+                    BindingResolution::ImportedDefault {
+                        module_binding: Box::new(BindingResolution::Capture {
+                            id: cap_id,
+                            is_cell: stack[owner].locals[module_local.0 as usize].is_cell,
+                        }),
+                    }
+                }
+            };
+        }
+    }
+
+    BindingResolution::Global(name.to_string())
+}
+
+/// Capture `owner_local` from `stack[owner]` down to the top of `stack`, returning the
+/// `CaptureId` in the innermost function.
+pub fn capture_local_from(
+    stack: &mut [FuncBuilder],
+    owner: usize,
+    owner_local: LocalId,
+    name: &str,
+    mark_as_cell: bool,
+) -> CaptureId {
+    if mark_as_cell {
+        stack[owner].locals[owner_local.0 as usize].is_cell = true;
+    }
+    let is_cell = stack[owner].locals[owner_local.0 as usize].is_cell;
+
+    let mut source = CaptureSource::ParentLocal(owner_local);
+    let mut last_cid = CaptureId(0);
+    for depth in (owner + 1)..stack.len() {
+        let cid = stack[depth].ensure_capture(name, source, is_cell);
+        source = CaptureSource::ParentCapture(cid);
+        last_cid = cid;
+    }
+    last_cid
+}
+
+/// Resolve `this` in the current function.
+///
+/// - In a non-arrow function, returns `IrExprKind::This` and marks `uses_this = true`.
+/// - In an arrow function (or nested arrows), walks up to the nearest non-arrow function,
+///   marks `uses_this = true` on it, and captures `ParentThis` down the arrow chain.
+pub fn resolve_this(stack: &mut [FuncBuilder]) -> IrExprKind {
+    let cur = stack.len() - 1;
+    if !stack[cur].is_arrow {
+        stack[cur].uses_this = true;
+        return IrExprKind::This;
+    }
+
+    // Find nearest enclosing non-arrow function.
+    let mut owner = cur;
+    while owner > 0 && stack[owner].is_arrow {
+        owner -= 1;
+    }
+    stack[owner].uses_this = true;
+
+    let mut source = CaptureSource::ParentThis;
+    let mut last_cid = CaptureId(0);
+    for depth in (owner + 1)..=cur {
+        let cid = stack[depth].ensure_capture("this", source, false);
+        source = CaptureSource::ParentCapture(cid);
+        last_cid = cid;
+    }
+    IrExprKind::Capture(last_cid)
+}
+
+/// Resolve `arguments` in the current function.
+///
+/// - In a non-arrow function (not `ModuleInit`), returns `IrExprKind::Arguments`.
+/// - In an arrow function, captures the nearest enclosing non-arrow function's `arguments`.
+pub fn resolve_arguments(stack: &mut [FuncBuilder]) -> IrExprKind {
+    let cur = stack.len() - 1;
+    if !stack[cur].is_arrow {
+        if stack[cur].kind == FunctionKind::ModuleInit {
+            return IrExprKind::Global("arguments".to_string());
+        }
+        stack[cur].uses_arguments = true;
+        return IrExprKind::Arguments;
+    }
+
+    // Walk up to nearest non-arrow function.
+    let mut owner = cur;
+    while owner > 0 && stack[owner].is_arrow {
+        owner -= 1;
+    }
+    if stack[owner].kind == FunctionKind::ModuleInit {
+        return IrExprKind::Global("arguments".to_string());
+    }
+    stack[owner].uses_arguments = true;
+    let arg_local = match stack[owner].arguments_local {
+        Some(id) => id,
+        None => {
+            let id = stack[owner].alloc_local("__tsb_arguments", false);
+            stack[owner].arguments_local = Some(id);
+            id
+        }
+    };
+    let cid = capture_local_from(stack, owner, arg_local, "arguments", false);
+    IrExprKind::Capture(cid)
+}
+
+/// Resolve a `LocalId` living in `owner_depth` (such as a class's `__super_N` local)
+/// into an `IrExprKind` usable in the current function.
+pub fn load_from_depth(
+    stack: &mut [FuncBuilder],
+    owner_depth: usize,
+    owner_local: LocalId,
+    name: &str,
+) -> IrExprKind {
+    let cur = stack.len() - 1;
+    if owner_depth == cur {
+        let is_cell = stack[cur].locals[owner_local.0 as usize].is_cell;
+        if is_cell {
+            IrExprKind::CellLocal(owner_local)
+        } else {
+            IrExprKind::Local(owner_local)
+        }
+    } else {
+        let cid = capture_local_from(stack, owner_depth, owner_local, name, false);
+        let is_cell = stack[owner_depth].locals[owner_local.0 as usize].is_cell;
+        if is_cell {
+            IrExprKind::CellCapture(cid)
+        } else {
+            IrExprKind::Capture(cid)
+        }
+    }
+}
+
+/// Check if an exported local in `stack[cur]` has module export names to sync on mutation.
+pub fn find_export_names_for_local(stack: &[FuncBuilder], name: &str) -> Vec<String> {
+    let cur = stack.len() - 1;
+    for depth in (0..=cur).rev() {
+        if let Some(ScopeEntry::Local(local_id)) = stack[depth].lookup_local(name) {
+            return stack[depth]
+                .exported_locals
+                .get(local_id)
+                .cloned()
+                .unwrap_or_default();
+        }
+    }
+    Vec::new()
+}
+
+// ============================================================================
+// Post-pass: promote captured locals (`Local` -> `CellLocal`, `is_cell = true`)
+// ============================================================================
+
+fn promote_stmt(stmt: &mut IrStmt, cells: &HashSet<LocalId>) {
+    match &mut stmt.kind {
+        IrStmtKind::Empty | IrStmtKind::Break(_) | IrStmtKind::Continue(_) | IrStmtKind::Debugger => {}
+        IrStmtKind::Expr(e) | IrStmtKind::Throw(e) | IrStmtKind::ExportDefault { value: e } => {
+            promote_expr(e, cells);
+        }
+        IrStmtKind::ExportNamed { value, .. } => promote_expr(value, cells),
+        IrStmtKind::ExportAll { .. } => {}
+        IrStmtKind::Block(stmts) => {
+            for s in stmts {
+                promote_stmt(s, cells);
+            }
+        }
+        IrStmtKind::VarDecl {
+            local,
+            init,
+            is_cell,
+        } => {
+            if cells.contains(local) {
+                *is_cell = true;
+            }
+            if let Some(e) = init {
+                promote_expr(e, cells);
+            }
+        }
+        IrStmtKind::Return(opt) => {
+            if let Some(e) = opt {
+                promote_expr(e, cells);
+            }
+        }
+        IrStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            promote_expr(cond, cells);
+            for s in then_branch {
+                promote_stmt(s, cells);
+            }
+            for s in else_branch {
+                promote_stmt(s, cells);
+            }
+        }
+        IrStmtKind::While { cond, body, .. } | IrStmtKind::DoWhile { body, cond, .. } => {
+            promote_expr(cond, cells);
+            for s in body {
+                promote_stmt(s, cells);
+            }
+        }
+        IrStmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+            ..
+        } => {
+            for s in init {
+                promote_stmt(s, cells);
+            }
+            if let Some(e) = cond {
+                promote_expr(e, cells);
+            }
+            if let Some(e) = update {
+                promote_expr(e, cells);
+            }
+            for s in body {
+                promote_stmt(s, cells);
+            }
+        }
+        IrStmtKind::ForIn {
+            target,
+            object,
+            body,
+            ..
+        } => {
+            promote_target(target, cells);
+            promote_expr(object, cells);
+            for s in body {
+                promote_stmt(s, cells);
+            }
+        }
+        IrStmtKind::ForOf {
+            target,
+            iterable,
+            body,
+            ..
+        } => {
+            promote_target(target, cells);
+            promote_expr(iterable, cells);
+            for s in body {
+                promote_stmt(s, cells);
+            }
+        }
+        IrStmtKind::Switch {
+            discriminant,
+            cases,
+            ..
+        } => {
+            promote_expr(discriminant, cells);
+            for c in cases {
+                if let Some(t) = &mut c.test {
+                    promote_expr(t, cells);
+                }
+                for s in &mut c.consequent {
+                    promote_stmt(s, cells);
+                }
+            }
+        }
+        IrStmtKind::Labeled { body, .. } => promote_stmt(body, cells),
+        IrStmtKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            for s in body {
+                promote_stmt(s, cells);
+            }
+            if let Some(IrCatchClause {
+                binding,
+                is_cell,
+                body,
+            }) = catch
+            {
+                if let Some(lid) = binding
+                    && cells.contains(lid)
+                {
+                    *is_cell = true;
+                }
+                for s in body {
+                    promote_stmt(s, cells);
+                }
+            }
+            if let Some(fin) = finally {
+                for s in fin {
+                    promote_stmt(s, cells);
+                }
+            }
+        }
+    }
+}
+
+fn promote_target(target: &mut IrAssignTarget, cells: &HashSet<LocalId>) {
+    match target {
+        IrAssignTarget::Local(id) if cells.contains(id) => {
+            *target = IrAssignTarget::CellLocal(*id);
+        }
+        IrAssignTarget::Member { object, property } => {
+            promote_expr(object, cells);
+            promote_expr(property, cells);
+        }
+        IrAssignTarget::PrivateMember { object, .. } => {
+            promote_expr(object, cells);
+        }
+        IrAssignTarget::SuperMember {
+            super_class,
+            property,
+        } => {
+            promote_expr(super_class, cells);
+            promote_expr(property, cells);
+        }
+        _ => {}
+    }
+}
+
+fn promote_call_args(args: &mut [IrCallArg], cells: &HashSet<LocalId>) {
+    for arg in args {
+        match arg {
+            IrCallArg::Expr(e) | IrCallArg::Spread(e) => promote_expr(e, cells),
+        }
+    }
+}
+
+fn promote_expr(expr: &mut IrExpr, cells: &HashSet<LocalId>) {
+    match &mut expr.kind {
+        IrExprKind::Local(id) if cells.contains(id) => {
+            expr.kind = IrExprKind::CellLocal(*id);
+        }
+        IrExprKind::Undefined
+        | IrExprKind::Null
+        | IrExprKind::Bool(_)
+        | IrExprKind::Int(_)
+        | IrExprKind::Float(_)
+        | IrExprKind::String(_)
+        | IrExprKind::BigInt(_)
+        | IrExprKind::RegExp { .. }
+        | IrExprKind::This
+        | IrExprKind::NewTarget
+        | IrExprKind::Arguments
+        | IrExprKind::ImportMetaUrl
+        | IrExprKind::ModuleObject
+        | IrExprKind::ExportsObject
+        | IrExprKind::Local(_)
+        | IrExprKind::CellLocal(_)
+        | IrExprKind::Capture(_)
+        | IrExprKind::CellCapture(_)
+        | IrExprKind::Global(_)
+        | IrExprKind::TypeofGlobal(_)
+        | IrExprKind::Import(_)
+        | IrExprKind::MakeClosure { .. } => {}
+
+        IrExprKind::DynamicImport(e)
+        | IrExprKind::Require(e)
+        | IrExprKind::Await(e)
+        | IrExprKind::Unary { operand: e, .. }
+        | IrExprKind::ArrayRest { iterable: e, .. } => promote_expr(e, cells),
+
+        IrExprKind::Yield { value, .. } => {
+            if let Some(e) = value {
+                promote_expr(e, cells);
+            }
+        }
+        IrExprKind::Class {
+            super_class,
+            members,
+            ..
+        } => {
+            if let Some(sc) = super_class {
+                promote_expr(sc, cells);
+            }
+            for m in members {
+                promote_expr(&mut m.key, cells);
+                promote_expr(&mut m.func, cells);
+            }
+        }
+        IrExprKind::Array(elems) => {
+            for elem in elems {
+                match elem {
+                    IrArrayElem::Expr(e) | IrArrayElem::Spread(e) => promote_expr(e, cells),
+                    IrArrayElem::Hole => {}
+                }
+            }
+        }
+        IrExprKind::Object(props) => {
+            for p in props {
+                match p {
+                    IrObjProp::KeyValue { key, value } => {
+                        promote_expr(key, cells);
+                        promote_expr(value, cells);
+                    }
+                    IrObjProp::Getter { key, func } | IrObjProp::Setter { key, func } => {
+                        promote_expr(key, cells);
+                        promote_expr(func, cells);
+                    }
+                    IrObjProp::Spread(e) => promote_expr(e, cells),
+                }
+            }
+        }
+        IrExprKind::TemplateLiteral { exprs, .. } => {
+            for e in exprs {
+                promote_expr(e, cells);
+            }
+        }
+        IrExprKind::TaggedTemplate {
+            tag,
+            this_expr,
+            exprs,
+            ..
+        } => {
+            promote_expr(tag, cells);
+            if let Some(t) = this_expr {
+                promote_expr(t, cells);
+            }
+            for e in exprs {
+                promote_expr(e, cells);
+            }
+        }
+        IrExprKind::Member { object, property }
+        | IrExprKind::Delete { object, property } => {
+            promote_expr(object, cells);
+            promote_expr(property, cells);
+        }
+        IrExprKind::PrivateMember { object, .. } => promote_expr(object, cells),
+        IrExprKind::InitPrivate { object, value, .. } => {
+            promote_expr(object, cells);
+            promote_expr(value, cells);
+        }
+        IrExprKind::SuperMember {
+            super_class,
+            property,
+        } => {
+            promote_expr(super_class, cells);
+            promote_expr(property, cells);
+        }
+        IrExprKind::Call { callee, args } | IrExprKind::New { callee, args } => {
+            promote_expr(callee, cells);
+            promote_call_args(args, cells);
+        }
+        IrExprKind::MethodCall {
+            object,
+            property,
+            args,
+        } => {
+            promote_expr(object, cells);
+            promote_expr(property, cells);
+            promote_call_args(args, cells);
+        }
+        IrExprKind::SuperCall { super_class, args } => {
+            promote_expr(super_class, cells);
+            promote_call_args(args, cells);
+        }
+        IrExprKind::SuperMethodCall {
+            super_class,
+            property,
+            args,
+        } => {
+            promote_expr(super_class, cells);
+            promote_expr(property, cells);
+            promote_call_args(args, cells);
+        }
+        IrExprKind::OptionalChain { base, chain } => {
+            promote_expr(base, cells);
+            for op in chain {
+                match op {
+                    IrOptionalOp::Member { property, .. } => promote_expr(property, cells),
+                    IrOptionalOp::Call { args, .. } => promote_call_args(args, cells),
+                }
+            }
+        }
+        IrExprKind::Binary { left, right, .. } | IrExprKind::Logical { left, right, .. } => {
+            promote_expr(left, cells);
+            promote_expr(right, cells);
+        }
+        IrExprKind::Conditional {
+            cond,
+            consequent,
+            alternate,
+        } => {
+            promote_expr(cond, cells);
+            promote_expr(consequent, cells);
+            promote_expr(alternate, cells);
+        }
+        IrExprKind::Assign { target, value }
+        | IrExprKind::CompoundAssign { target, value, .. }
+        | IrExprKind::LogicalAssign { target, value, .. } => {
+            promote_target(target, cells);
+            promote_expr(value, cells);
+        }
+        IrExprKind::Update { target, .. } => promote_target(target, cells),
+        IrExprKind::Sequence(exprs) => {
+            for e in exprs {
+                promote_expr(e, cells);
+            }
+        }
+        IrExprKind::ObjectRest {
+            source,
+            excluded_keys,
+        } => {
+            promote_expr(source, cells);
+            for k in excluded_keys {
+                promote_expr(k, cells);
+            }
+        }
+        IrExprKind::BlockExpr { stmts, result } => {
+            for s in stmts {
+                promote_stmt(s, cells);
+            }
+            promote_expr(result, cells);
+        }
+    }
+}

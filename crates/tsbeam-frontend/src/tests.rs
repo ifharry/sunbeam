@@ -1,0 +1,1282 @@
+//! Comprehensive unit tests for `tsbeam-frontend`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tsbeam_ir::{
+    BinaryOp, CaptureSource, ClassMemberKind, FunctionKind, ImportSource, IrArrayElem,
+    IrAssignTarget, IrExpr, IrExprKind, IrFunction, IrObjProp, IrOptionalOp, IrStmt, IrStmtKind,
+    LogicalOp, ModuleFormat, UnaryOp, UpdateOp, validate_module,
+};
+
+use crate::{
+    FrontendOptions, NODE_BUILTINS, TsConfig, compile_project, compile_source,
+    compile_source_with_options, extract_erl_module_name, is_node_builtin,
+    normalize_node_specifier, strip_jsonc,
+};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "tsbeam_frontend_test_{prefix}_{}_{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn write(&self, rel: &str, content: &str) -> PathBuf {
+        let full = self.path.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(&full, content).expect("write file");
+        full
+    }
+
+    #[allow(dead_code)]
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn contains_expr(stmts: &[IrStmt], pred: &dyn Fn(&IrExprKind) -> bool) -> bool {
+    stmts.iter().any(|s| stmt_contains_expr(s, pred))
+}
+
+fn stmt_contains_expr(stmt: &IrStmt, pred: &dyn Fn(&IrExprKind) -> bool) -> bool {
+    match &stmt.kind {
+        IrStmtKind::Expr(e)
+        | IrStmtKind::Throw(e)
+        | IrStmtKind::ExportDefault { value: e }
+        | IrStmtKind::ExportNamed { value: e, .. } => expr_contains(e, pred),
+        IrStmtKind::VarDecl { init: Some(e), .. } | IrStmtKind::Return(Some(e)) => {
+            expr_contains(e, pred)
+        }
+        IrStmtKind::Block(ss) => contains_expr(ss, pred),
+        IrStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_contains(cond, pred)
+                || contains_expr(then_branch, pred)
+                || contains_expr(else_branch, pred)
+        }
+        IrStmtKind::While { cond, body, .. } | IrStmtKind::DoWhile { cond, body, .. } => {
+            expr_contains(cond, pred) || contains_expr(body, pred)
+        }
+        IrStmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+            ..
+        } => {
+            contains_expr(init, pred)
+                || cond.as_ref().is_some_and(|e| expr_contains(e, pred))
+                || update.as_ref().is_some_and(|e| expr_contains(e, pred))
+                || contains_expr(body, pred)
+        }
+        IrStmtKind::ForIn { object, body, .. } => {
+            expr_contains(object, pred) || contains_expr(body, pred)
+        }
+        IrStmtKind::ForOf { iterable, body, .. } => {
+            expr_contains(iterable, pred) || contains_expr(body, pred)
+        }
+        IrStmtKind::Switch {
+            discriminant,
+            cases,
+            ..
+        } => {
+            expr_contains(discriminant, pred)
+                || cases.iter().any(|c| {
+                    c.test.as_ref().is_some_and(|e| expr_contains(e, pred))
+                        || contains_expr(&c.consequent, pred)
+                })
+        }
+        IrStmtKind::Labeled { body, .. } => stmt_contains_expr(body, pred),
+        IrStmtKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            contains_expr(body, pred)
+                || catch
+                    .as_ref()
+                    .is_some_and(|c| contains_expr(&c.body, pred))
+                || finally.as_ref().is_some_and(|f| contains_expr(f, pred))
+        }
+        _ => false,
+    }
+}
+
+fn expr_contains(expr: &IrExpr, pred: &dyn Fn(&IrExprKind) -> bool) -> bool {
+    if pred(&expr.kind) {
+        return true;
+    }
+    match &expr.kind {
+        IrExprKind::DynamicImport(e)
+        | IrExprKind::Require(e)
+        | IrExprKind::Await(e)
+        | IrExprKind::Unary { operand: e, .. }
+        | IrExprKind::ArrayRest { iterable: e, .. }
+        | IrExprKind::PrivateMember { object: e, .. } => expr_contains(e, pred),
+        IrExprKind::Yield { value, .. } => value.as_ref().is_some_and(|e| expr_contains(e, pred)),
+        IrExprKind::InitPrivate { object, value, .. } => {
+            expr_contains(object, pred) || expr_contains(value, pred)
+        }
+        IrExprKind::Member { object, property } | IrExprKind::Delete { object, property } => {
+            expr_contains(object, pred) || expr_contains(property, pred)
+        }
+        IrExprKind::SuperMember {
+            super_class,
+            property,
+        } => expr_contains(super_class, pred) || expr_contains(property, pred),
+        IrExprKind::Call { callee, args } | IrExprKind::New { callee, args } => {
+            expr_contains(callee, pred)
+                || args.iter().any(|a| match a {
+                    tsbeam_ir::IrCallArg::Expr(e) | tsbeam_ir::IrCallArg::Spread(e) => {
+                        expr_contains(e, pred)
+                    }
+                })
+        }
+        IrExprKind::MethodCall {
+            object,
+            property,
+            args,
+        } => {
+            expr_contains(object, pred)
+                || expr_contains(property, pred)
+                || args.iter().any(|a| match a {
+                    tsbeam_ir::IrCallArg::Expr(e) | tsbeam_ir::IrCallArg::Spread(e) => {
+                        expr_contains(e, pred)
+                    }
+                })
+        }
+        IrExprKind::SuperCall { super_class, args } => {
+            expr_contains(super_class, pred)
+                || args.iter().any(|a| match a {
+                    tsbeam_ir::IrCallArg::Expr(e) | tsbeam_ir::IrCallArg::Spread(e) => {
+                        expr_contains(e, pred)
+                    }
+                })
+        }
+        IrExprKind::SuperMethodCall {
+            super_class,
+            property,
+            args,
+        } => {
+            expr_contains(super_class, pred)
+                || expr_contains(property, pred)
+                || args.iter().any(|a| match a {
+                    tsbeam_ir::IrCallArg::Expr(e) | tsbeam_ir::IrCallArg::Spread(e) => {
+                        expr_contains(e, pred)
+                    }
+                })
+        }
+        IrExprKind::OptionalChain { base, chain } => {
+            expr_contains(base, pred)
+                || chain.iter().any(|op| match op {
+                    IrOptionalOp::Member { property, .. } => expr_contains(property, pred),
+                    IrOptionalOp::Call { args, .. } => args.iter().any(|a| match a {
+                        tsbeam_ir::IrCallArg::Expr(e) | tsbeam_ir::IrCallArg::Spread(e) => {
+                            expr_contains(e, pred)
+                        }
+                    }),
+                })
+        }
+        IrExprKind::Binary { left, right, .. } | IrExprKind::Logical { left, right, .. } => {
+            expr_contains(left, pred) || expr_contains(right, pred)
+        }
+        IrExprKind::Conditional {
+            cond,
+            consequent,
+            alternate,
+        } => {
+            expr_contains(cond, pred)
+                || expr_contains(consequent, pred)
+                || expr_contains(alternate, pred)
+        }
+        IrExprKind::Assign { target, value }
+        | IrExprKind::CompoundAssign { target, value, .. }
+        | IrExprKind::LogicalAssign { target, value, .. } => {
+            target_contains(target, pred) || expr_contains(value, pred)
+        }
+        IrExprKind::Update { target, .. } => target_contains(target, pred),
+        IrExprKind::Sequence(list) | IrExprKind::TemplateLiteral { exprs: list, .. } => {
+            list.iter().any(|e| expr_contains(e, pred))
+        }
+        IrExprKind::TaggedTemplate {
+            tag,
+            this_expr,
+            exprs,
+            ..
+        } => {
+            expr_contains(tag, pred)
+                || this_expr.as_ref().is_some_and(|e| expr_contains(e, pred))
+                || exprs.iter().any(|e| expr_contains(e, pred))
+        }
+        IrExprKind::Array(elems) => elems.iter().any(|el| match el {
+            IrArrayElem::Expr(e) | IrArrayElem::Spread(e) => expr_contains(e, pred),
+            IrArrayElem::Hole => false,
+        }),
+        IrExprKind::Object(props) => props.iter().any(|p| match p {
+            IrObjProp::KeyValue { key, value } => {
+                expr_contains(key, pred) || expr_contains(value, pred)
+            }
+            IrObjProp::Getter { key, func } | IrObjProp::Setter { key, func } => {
+                expr_contains(key, pred) || expr_contains(func, pred)
+            }
+            IrObjProp::Spread(e) => expr_contains(e, pred),
+        }),
+        IrExprKind::Class {
+            super_class,
+            members,
+            ..
+        } => {
+            super_class.as_ref().is_some_and(|e| expr_contains(e, pred))
+                || members
+                    .iter()
+                    .any(|m| expr_contains(&m.key, pred) || expr_contains(&m.func, pred))
+        }
+        IrExprKind::ObjectRest {
+            source,
+            excluded_keys,
+        } => expr_contains(source, pred) || excluded_keys.iter().any(|e| expr_contains(e, pred)),
+        IrExprKind::BlockExpr { stmts, result } => {
+            contains_expr(stmts, pred) || expr_contains(result, pred)
+        }
+        _ => false,
+    }
+}
+
+fn target_contains(target: &IrAssignTarget, pred: &dyn Fn(&IrExprKind) -> bool) -> bool {
+    match target {
+        IrAssignTarget::Member { object, property } => {
+            expr_contains(object, pred) || expr_contains(property, pred)
+        }
+        IrAssignTarget::PrivateMember { object, .. } => expr_contains(object, pred),
+        IrAssignTarget::SuperMember {
+            super_class,
+            property,
+        } => expr_contains(super_class, pred) || expr_contains(property, pred),
+        _ => false,
+    }
+}
+
+fn find_fn<'a>(module: &'a tsbeam_ir::IrModule, name: &str) -> &'a IrFunction {
+    module
+        .functions
+        .iter()
+        .find(|f| f.js_name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "function '{name}' not found; available: {:?}",
+                module
+                    .functions
+                    .iter()
+                    .map(|f| (&f.beam_name, &f.js_name, f.kind))
+                    .collect::<Vec<_>>()
+            )
+        })
+}
+
+// ============================================================================
+// 1. tsconfig.json & JSONC tests
+// ============================================================================
+
+#[test]
+fn test_strip_jsonc_and_tsconfig_extends() {
+    let jsonc = r#"{
+        // single line comment
+        "compilerOptions": {
+            "baseUrl": ".", /* block comment */
+            "paths": {
+                "@/*": ["src/*"], // trailing comma inside array & object
+                "url-with-slashes": ["https://example.com/*"],
+            },
+            "jsx": "react",
+            "jsxFactory": "h",
+        },
+        "include": ["src/**/*",],
+    }"#;
+    let stripped = strip_jsonc(jsonc);
+    let parsed: serde_json::Value = serde_json::from_str(&stripped).expect("valid json");
+    assert_eq!(
+        parsed["compilerOptions"]["paths"]["url-with-slashes"][0],
+        "https://example.com/*"
+    );
+
+    let tmp = TempDir::new("tsconfig_extends");
+    tmp.write(
+        "tsconfig.base.json",
+        r#"{
+            // base config
+            "compilerOptions": {
+                "strict": true,
+                "jsx": "react",
+                "jsxFactory": "createElement",
+                "baseUrl": ".",
+                "paths": {
+                    "@shared/*": ["shared/*"]
+                }
+            }
+        }"#,
+    );
+    let leaf = tmp.write(
+        "tsconfig.json",
+        r#"{
+            "extends": "./tsconfig.base.json",
+            "compilerOptions": {
+                "outDir": "dist",
+                "paths": {
+                    "@app/*": ["src/*"]
+                }
+            },
+            "include": ["src"],
+            "exclude": ["node_modules"]
+        }"#,
+    );
+
+    let cfg = TsConfig::load(&leaf).expect("load tsconfig");
+    assert_eq!(cfg.compiler_options.strict, Some(true));
+    assert_eq!(cfg.compiler_options.jsx.as_deref(), Some("react"));
+    assert_eq!(
+        cfg.compiler_options.jsx_factory.as_deref(),
+        Some("createElement")
+    );
+    assert_eq!(cfg.compiler_options.out_dir.as_deref(), Some("dist"));
+    assert!(cfg.compiler_options.paths.contains_key("@shared/*"));
+    assert!(cfg.compiler_options.paths.contains_key("@app/*"));
+
+    let resolved = cfg.resolve_path_alias("@app/utils/math");
+    assert_eq!(resolved.len(), 1);
+    assert!(resolved[0].ends_with("src/utils/math"));
+}
+
+// ============================================================================
+// 2. Resolver tests: Node builtins, OTP, .erl externs, ESM .js->.ts, circular
+// ============================================================================
+
+#[test]
+fn test_node_builtins_classification() {
+    for &name in NODE_BUILTINS {
+        assert!(is_node_builtin(name), "bare {name} must be builtin");
+        let prefixed = format!("node:{name}");
+        assert!(is_node_builtin(&prefixed), "{prefixed} must be builtin");
+        assert_eq!(normalize_node_specifier(name), Some(name.to_string()));
+        assert_eq!(normalize_node_specifier(&prefixed), Some(name.to_string()));
+    }
+    assert!(is_node_builtin("node:sqlite"));
+    assert!(is_node_builtin("sqlite"));
+    assert!(is_node_builtin("fs/promises"));
+    assert!(is_node_builtin("node:fs/promises"));
+    assert!(is_node_builtin("assert/strict"));
+    assert!(is_node_builtin("timers/promises"));
+    assert!(is_node_builtin("readline/promises"));
+    assert!(!is_node_builtin("./fs"));
+    assert!(!is_node_builtin("lodash"));
+}
+
+#[test]
+fn test_extract_erl_module_name() {
+    let src1 = "% comment -module(fake).\n-module(kv_server).\n-export([start/0]).\n";
+    assert_eq!(
+        extract_erl_module_name(src1, Path::new("other.erl")),
+        "kv_server"
+    );
+
+    let src2 = "  - module ( 'my_quoted_mod' ) .\n";
+    assert_eq!(
+        extract_erl_module_name(src2, Path::new("other.erl")),
+        "my_quoted_mod"
+    );
+
+    let src3 = "% no module attribute here\n";
+    assert_eq!(
+        extract_erl_module_name(src3, Path::new("/a/b/fallback_math.erl")),
+        "fallback_math"
+    );
+}
+
+#[test]
+fn test_project_resolution_all_four_categories_and_circular_imports() {
+    let tmp = TempDir::new("full_graph");
+    tmp.write(
+        "tsconfig.json",
+        r#"{
+            "compilerOptions": {
+                "baseUrl": ".",
+                "paths": {
+                    "@lib/*": ["src/lib/*"]
+                }
+            }
+        }"#,
+    );
+    tmp.write(
+        "package.json",
+        r#"{ "name": "demo", "type": "module" }"#,
+    );
+    tmp.write(
+        "src/erl/math_extern.erl",
+        "% Math helper\n-module(custom_math_ext).\n-export([add/2]).\nadd(A, B) -> A + B.\n",
+    );
+    tmp.write(
+        "src/lib/b.ts",
+        r#"
+        import { fromA } from "../a.js"; // TS ESM .js -> .ts remapping + circular!
+        export function fromB(x: number): number { return x > 0 ? fromA(x - 1) : 0; }
+        "#,
+    );
+    tmp.write(
+        "src/a.ts",
+        r#"
+        import { fromB } from "@lib/b";
+        export function fromA(x: number): number { return x > 0 ? fromB(x - 1) : 1; }
+        "#,
+    );
+    tmp.write(
+        "node_modules/mini-pkg/package.json",
+        r#"{ "name": "mini-pkg", "exports": { ".": "./index.mjs" } }"#,
+    );
+    tmp.write(
+        "node_modules/mini-pkg/index.mjs",
+        r#"export const VERSION = "1.0.0";"#,
+    );
+    tmp.write("src/data.json", r#"{ "hello": "beam", "n": 7 }"#);
+
+    let entry = tmp.write(
+        "src/index.ts",
+        r#"
+        import fs from "node:fs";
+        import * as path from "path";
+        import * as lists from "otp:lists";
+        import * as ets from "otp:ets";
+        import * as mathExt from "./erl/math_extern.erl";
+        import * as kv from "erl:kv_server";
+        import { fromA } from "./a.js";
+        import { VERSION } from "mini-pkg";
+        import data from "./data.json";
+        import type { NonExistentTypeOnly } from "./does-not-exist-type-only";
+
+        export const out = [fs, path, lists, ets, mathExt, kv, fromA(4), VERSION, data];
+        "#,
+    );
+
+    let project = compile_project(&entry, &FrontendOptions::default()).expect("compile project");
+
+    // Entry + a.ts + b.ts + mini-pkg/index.mjs + data.json = 5 compiled modules
+    assert_eq!(project.modules.len(), 5, "modules: {:?}", project.modules.iter().map(|m| &m.source_path).collect::<Vec<_>>());
+    for m in &project.modules {
+        assert_eq!(validate_module(m), Ok(()));
+    }
+
+    // `.erl` extern file discovered and `-module(custom_math_ext).` extracted!
+    assert_eq!(project.erl_externs.len(), 1);
+    assert_eq!(project.erl_externs[0].module_atom, "custom_math_ext");
+    assert!(project.erl_externs[0].source_path.ends_with("math_extern.erl"));
+
+    // Verify all 4 import categories present on entry module
+    let entry_mod = project
+        .modules
+        .iter()
+        .find(|m| m.module_atom == project.entry_module)
+        .expect("entry module");
+
+    assert!(entry_mod.imports.iter().any(|i| matches!(
+        &i.source,
+        ImportSource::NodeBuiltin { specifier } if specifier == "fs"
+    )));
+    assert!(entry_mod.imports.iter().any(|i| matches!(
+        &i.source,
+        ImportSource::NodeBuiltin { specifier } if specifier == "path"
+    )));
+    assert!(entry_mod.imports.iter().any(|i| matches!(
+        &i.source,
+        ImportSource::OtpModule { module_atom } if module_atom == "lists"
+    )));
+    assert!(entry_mod.imports.iter().any(|i| matches!(
+        &i.source,
+        ImportSource::OtpModule { module_atom } if module_atom == "ets"
+    )));
+    assert!(entry_mod.imports.iter().any(|i| matches!(
+        &i.source,
+        ImportSource::ErlExtern { module_atom, source_path: Some(_) } if module_atom == "custom_math_ext"
+    )));
+    assert!(entry_mod.imports.iter().any(|i| matches!(
+        &i.source,
+        ImportSource::ErlExtern { module_atom, source_path: None } if module_atom == "kv_server"
+    )));
+}
+
+// ============================================================================
+// 3. TypeScript syntax stripping, enums, namespaces, parameter properties, JSX
+// ============================================================================
+
+#[test]
+fn test_typescript_stripping_enums_namespaces_param_props() {
+    let src = r#"
+        interface Greeter {
+            greet(name: string): string;
+        }
+        type Id<T> = T;
+        declare const ambientVal: number;
+
+        function overload(x: number): number;
+        function overload(x: string): string;
+        function overload(x: number | string): number | string {
+            return x;
+        }
+
+        export enum Direction {
+            Up = 1,
+            Down,
+            Left,
+            Right,
+        }
+
+        export enum Color {
+            Red = "RED",
+            Blue = "BLUE",
+        }
+
+        export const enum Flags {
+            Read = 1,
+            Write = 2,
+        }
+
+        export namespace MathNS {
+            export function square(n: number): number {
+                return n * n;
+            }
+        }
+        export namespace MathNS {
+            export const PI: number = 3.14159;
+        }
+
+        abstract class Base {
+            abstract label(): string;
+        }
+
+        export class User extends Base implements Greeter {
+            override label(): string {
+                return this.name;
+            }
+            constructor(public name: string, private readonly age: number) {
+                super();
+            }
+            greet(who: string): string {
+                const n = (this.age as number) satisfies number;
+                const forced = who!;
+                return `${this.name} (${n}) greets ${forced}`;
+            }
+        }
+
+        export const testVal: Id<number> = overload(Direction.Down + Flags.Write) as number;
+    "#;
+
+    let module = compile_source(src, "src/ts_features.ts").expect("compile TS features");
+    assert_eq!(validate_module(&module), Ok(()));
+
+    let init = &module.functions[module.init_fn.0 as usize];
+    // Verify exports for Direction, Color, Flags, MathNS, User, testVal
+    let export_names: Vec<&str> = init
+        .body
+        .iter()
+        .filter_map(|s| match &s.kind {
+            IrStmtKind::ExportNamed { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    for expected in ["Direction", "Color", "Flags", "MathNS", "User", "testVal"] {
+        assert!(
+            export_names.contains(&expected),
+            "missing export {expected} in {export_names:?}"
+        );
+    }
+
+    // Verify User constructor initializes parameter properties `this.name = name`, `this.age = age`
+    let ctor = module
+        .functions
+        .iter()
+        .find(|f| f.kind == FunctionKind::ClassConstructor && f.js_name == "User")
+        .expect("User constructor");
+    assert!(contains_expr(&ctor.body, &|k| matches!(
+        k,
+        IrExprKind::Assign {
+            target: IrAssignTarget::Member { property, .. },
+            ..
+        } if matches!(&property.kind, IrExprKind::String(s) if s == "name")
+    )));
+    assert!(contains_expr(&ctor.body, &|k| matches!(
+        k,
+        IrExprKind::SuperCall { .. }
+    )));
+}
+
+#[test]
+fn test_tsx_classic_and_custom_factory() {
+    let src = r#"
+        function h(tag: any, props: any, ...children: any[]) {
+            return { tag, props, children };
+        }
+        const Frag = Symbol("Frag");
+
+        interface Props { title: string; count: number; }
+        function Card({ title, count }: Props) {
+            return (
+                <>
+                    <div className="card" data-n={count}>
+                        <h1>{title}</h1>
+                    </div>
+                </>
+            );
+        }
+        export const el = <Card title="hi" count={3} />;
+    "#;
+
+    let mut cfg = TsConfig::default();
+    cfg.compiler_options.jsx = Some("react".into());
+    cfg.compiler_options.jsx_factory = Some("h".into());
+    cfg.compiler_options.jsx_fragment_factory = Some("Frag".into());
+
+    let module = compile_source_with_options(
+        src,
+        "src/App.tsx",
+        &FrontendOptions {
+            tsconfig: Some(cfg),
+            ..Default::default()
+        },
+    )
+    .expect("compile TSX");
+    assert_eq!(validate_module(&module), Ok(()));
+
+    let card = find_fn(&module, "Card");
+    // `h` should be called (captured from module scope) with "div" and "h1"
+    assert!(contains_expr(&card.body, &|k| matches!(
+        k,
+        IrExprKind::String(s) if s == "div"
+    )));
+    assert!(contains_expr(&card.body, &|k| matches!(
+        k,
+        IrExprKind::String(s) if s == "h1"
+    )));
+}
+
+#[test]
+fn test_parse_error_reports_file_line_column() {
+    let err = compile_source("const x = 1;\nconst y = (;\n", "src/broken.ts")
+        .expect_err("should fail parse");
+    let msg = err.to_string();
+    assert!(msg.contains("src/broken.ts"), "msg: {msg}");
+    assert!(msg.contains(":2:"), "expected line 2 in msg: {msg}");
+}
+
+// ============================================================================
+// 4. Closures, mutable cells, hoisting, `this`, `arguments`, `for (let)`
+// ============================================================================
+
+#[test]
+fn test_closure_mutable_cell_and_multi_level_capture() {
+    let src = r#"
+        export function makeCounter(start: number) {
+            let count = start;
+            return () => {
+                return () => ++count;
+            };
+        }
+    "#;
+
+    let module = compile_source(src, "counter.ts").expect("compile");
+    let outer = find_fn(&module, "makeCounter");
+    // `count` must be promoted to a mutable cell!
+    let count_local = outer
+        .locals
+        .iter()
+        .find(|l| l.name == "count")
+        .expect("count local");
+    assert!(count_local.is_cell, "captured `count` must have is_cell=true");
+
+    // Inner-most arrow must capture `count` as CellCapture and update it via CellCapture!
+    let innermost = module
+        .functions
+        .iter()
+        .find(|f| {
+            f.kind == FunctionKind::Arrow
+                && contains_expr(&f.body, &|k| {
+                    matches!(
+                        k,
+                        IrExprKind::Update {
+                            op: UpdateOp::Increment,
+                            prefix: true,
+                            target: IrAssignTarget::CellCapture(_)
+                        }
+                    )
+                })
+        })
+        .expect("innermost arrow updating CellCapture");
+    assert_eq!(innermost.captures.len(), 1);
+    assert!(innermost.captures[0].is_cell);
+    assert!(matches!(
+        innermost.captures[0].source,
+        CaptureSource::ParentCapture(_)
+    ));
+}
+
+#[test]
+fn test_for_let_per_iteration_capture() {
+    let src = r#"
+        export function makeFns() {
+            const fns: Array<() => number> = [];
+            for (let i = 0; i < 3; i++) {
+                fns.push(() => i);
+            }
+            return fns;
+        }
+    "#;
+
+    let module = compile_source(src, "for_let.ts").expect("compile");
+    let f = find_fn(&module, "makeFns");
+    let i_local = f.locals.iter().find(|l| l.name == "i").expect("i local");
+    assert!(i_local.is_cell);
+
+    // Must have lowered to a While loop with a per-iteration VarDecl re-allocating the cell!
+    let has_per_iter_while = f.body.iter().any(|s| match &s.kind {
+        IrStmtKind::Block(stmts) => stmts.iter().any(|inner| {
+            matches!(&inner.kind, IrStmtKind::While { body, .. } if body.iter().any(|bs| {
+                matches!(&bs.kind, IrStmtKind::If { then_branch, .. } if then_branch.iter().any(|ts| {
+                    matches!(&ts.kind, IrStmtKind::VarDecl { local, is_cell: true, .. } if *local == i_local.id)
+                }))
+            }))
+        }),
+        _ => false,
+    });
+    assert!(
+        has_per_iter_while,
+        "expected per-iteration fresh cell re-binding in for(let) loop"
+    );
+}
+
+#[test]
+fn test_lexical_this_in_sync_and_async_arrows_and_arguments() {
+    let src = r#"
+        export function outer() {
+            const syncArrow = () => this.x + arguments.length;
+            const asyncArrow = async () => await Promise.resolve(this.y);
+            return [syncArrow, asyncArrow];
+        }
+    "#;
+
+    let module = compile_source(src, "this_args.ts").expect("compile");
+    let outer = find_fn(&module, "outer");
+    assert!(outer.uses_this);
+    assert!(outer.uses_arguments);
+
+    // Sync arrow captures ParentThis
+    let sync_arrow = module
+        .functions
+        .iter()
+        .find(|f| f.kind == FunctionKind::Arrow)
+        .expect("sync arrow");
+    assert!(sync_arrow
+        .captures
+        .iter()
+        .any(|c| c.source == CaptureSource::ParentThis && !c.is_cell));
+
+    // Async arrow has kind=Async AND ALSO captures ParentThis!
+    let async_arrow = module
+        .functions
+        .iter()
+        .find(|f| f.kind == FunctionKind::Async)
+        .expect("async arrow");
+    assert!(async_arrow
+        .captures
+        .iter()
+        .any(|c| c.source == CaptureSource::ParentThis && !c.is_cell));
+}
+
+#[test]
+fn test_hoisting_var_and_functions() {
+    let src = r#"
+        export function run() {
+            const early = helper(3);
+            var hoisted = 10;
+            function helper(n: number) {
+                return n + (hoisted || 1);
+            }
+            return early + hoisted;
+        }
+    "#;
+
+    let module = compile_source(src, "hoist.ts").expect("compile");
+    let run = find_fn(&module, "run");
+    // `var hoisted` and `function helper` must both be initialized BEFORE `helper(3)` is called!
+    let closure_pos = run
+        .body
+        .iter()
+        .position(|s| {
+            matches!(
+                s.kind,
+                IrStmtKind::VarDecl {
+                    init: Some(IrExpr {
+                        kind: IrExprKind::MakeClosure { .. },
+                        ..
+                    }),
+                    ..
+                }
+            )
+        })
+        .expect("hoisted MakeClosure");
+    let call_pos = run
+        .body
+        .iter()
+        .position(|s| stmt_contains_expr(s, &|k| matches!(k, IrExprKind::Call { .. })))
+        .expect("call to helper(3)");
+    assert!(closure_pos < call_pos, "function helper must hoist above call");
+}
+
+#[test]
+fn test_forward_class_and_mutual_recursion_cell_capture() {
+    let src = r#"
+        export function makeWidget() {
+            return new Widget(7);
+        }
+        class Widget {
+            constructor(public val: number) {}
+        }
+        export const isEven = (n: number): boolean => (n === 0 ? true : isOdd(n - 1));
+        export const isOdd = (n: number): boolean => (n === 0 ? false : isEven(n - 1));
+    "#;
+    let module = compile_source(src, "mutual.ts").expect("compile mutual");
+    assert_eq!(validate_module(&module), Ok(()));
+
+    let init = &module.functions[module.init_fn.0 as usize];
+    // Widget, isEven, isOdd must all be pre-allocated as mutable cells!
+    for name in ["Widget", "isEven", "isOdd"] {
+        let loc = init
+            .locals
+            .iter()
+            .find(|l| l.name == name)
+            .unwrap_or_else(|| panic!("missing local {name}"));
+        assert!(loc.is_cell, "{name} must be promoted to cell");
+        // Verify pre-declaration VarDecl with is_cell=true exists
+        assert!(init.body.iter().any(|s| matches!(
+            s.kind,
+            IrStmtKind::VarDecl {
+                local,
+                is_cell: true,
+                ..
+            } if local == loc.id
+        )));
+    }
+}
+
+#[test]
+fn test_block_shadowing_and_named_fn_expr_and_dynamic_import() {
+    let src = r#"
+        export async function testAll(dynPath: string) {
+            let x = 1;
+            {
+                let x = 2;
+                x += 10;
+            }
+            const fact = function f(n: number): number {
+                return n <= 1 ? 1 : n * f(n - 1);
+            };
+            const m1 = await import("otp:lists");
+            const m2 = await import(dynPath);
+            return [x, fact(5), m1, m2];
+        }
+    "#;
+    let module = compile_source(src, "shadow_dyn.ts").expect("compile");
+    assert_eq!(validate_module(&module), Ok(()));
+    assert!(module.imports.iter().any(|i| matches!(
+        &i.source,
+        ImportSource::OtpModule { module_atom } if module_atom == "lists"
+    )));
+    let f = find_fn(&module, "testAll");
+    // Two distinct locals named "x"
+    let x_count = f.locals.iter().filter(|l| l.name == "x").count();
+    assert_eq!(x_count, 2, "expected 2 distinct locals for shadowed x");
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::DynamicImport(_))));
+}
+
+#[test]
+fn test_for_of_destructuring_capture_and_private_in() {
+    let src = r#"
+        export class Box {
+            #val: number;
+            constructor(v: number) { this.#val = v; }
+            static hasVal(obj: any) { return #val in obj; }
+            static maybeVal(obj: any) { return obj?.#val; }
+        }
+        export function captureEntries(entries: [string, number][]) {
+            const fns: Array<() => any> = [];
+            for (const [k, v] of entries) {
+                fns.push(() => `${k}=${v}`);
+            }
+            return fns;
+        }
+    "#;
+    let module = compile_source(src, "forof_priv.ts").expect("compile");
+    assert_eq!(validate_module(&module), Ok(()));
+    let cap = find_fn(&module, "captureEntries");
+    assert!(cap.locals.iter().any(|l| l.name == "k" && l.is_cell));
+    assert!(cap.locals.iter().any(|l| l.name == "v" && l.is_cell));
+}
+
+#[test]
+fn test_dts_file_compiles_cleanly() {
+    let src = r#"
+        export interface Foo { bar: string; }
+        export declare function baz(x: number): void;
+        export type Qux = Foo | number;
+    "#;
+    let module = compile_source(src, "types.d.ts").expect("compile .d.ts");
+    assert_eq!(validate_module(&module), Ok(()));
+}
+
+// ============================================================================
+// 5. Classes: fields, #private, getters/setters, static blocks, super, decorators
+// ============================================================================
+
+#[test]
+fn test_classes_private_fields_super_static_and_decorators() {
+    let src = r#"
+        function sealed(cls: any) { return cls; }
+
+        class Animal {
+            kind = "animal";
+            constructor(public name: string) {}
+            speak() { return this.name; }
+        }
+
+        @sealed
+        export class Dog extends Animal {
+            #secret = 42;
+            static count = 0;
+            static {
+                this.count += 1;
+            }
+            #doubleSecret() {
+                return this.#secret * 2;
+            }
+            constructor(name: string) {
+                super(name);
+            }
+            get info() {
+                return `${super.speak()}:${this.#doubleSecret()}`;
+            }
+            set secret(v: number) {
+                this.#secret = v;
+            }
+        }
+    "#;
+
+    let module = compile_source(src, "classes.ts").expect("compile");
+    assert_eq!(validate_module(&module), Ok(()));
+
+    let init = &module.functions[module.init_fn.0 as usize];
+    // Find Dog class expression
+    let found_dog = contains_expr(&init.body, &|k| {
+        if let IrExprKind::Class {
+            name,
+            super_class,
+            members,
+            static_init,
+            ..
+        } = k
+            && name == "Dog"
+        {
+            assert!(super_class.is_some());
+            assert!(static_init.is_some());
+            assert!(members
+                .iter()
+                .any(|m| m.kind == ClassMemberKind::Getter));
+            assert!(members
+                .iter()
+                .any(|m| m.kind == ClassMemberKind::Setter));
+            return true;
+        }
+        false
+    });
+    assert!(found_dog, "Dog class IR not found");
+
+    // Verify Dog constructor initializes #secret AFTER super(name)
+    let dog_ctor = module
+        .functions
+        .iter()
+        .find(|f| f.kind == FunctionKind::ClassConstructor && f.js_name == "Dog")
+        .expect("Dog ctor");
+    let super_pos = dog_ctor
+        .body
+        .iter()
+        .position(|s| stmt_contains_expr(s, &|k| matches!(k, IrExprKind::SuperCall { .. })))
+        .expect("super() in Dog ctor");
+    let priv_pos = dog_ctor
+        .body
+        .iter()
+        .position(|s| {
+            stmt_contains_expr(s, &|k| {
+                matches!(k, IrExprKind::InitPrivate { field, .. } if field == "secret")
+            })
+        })
+        .expect("InitPrivate #secret in Dog ctor");
+    assert!(
+        priv_pos > super_pos,
+        "#secret must initialize after super()"
+    );
+
+    // Verify getter uses SuperMethodCall and PrivateMember
+    let info_fn = find_fn(&module, "info");
+    assert!(contains_expr(&info_fn.body, &|k| matches!(
+        k,
+        IrExprKind::SuperMethodCall { .. }
+    )));
+    assert!(contains_expr(&info_fn.body, &|k| matches!(
+        k,
+        IrExprKind::PrivateMember { field, .. } if field == "doubleSecret"
+    )));
+}
+
+// ============================================================================
+// 6. All expressions, operators, destructuring, control flow, async, generators
+// ============================================================================
+
+#[test]
+fn test_all_expressions_and_operators() {
+    let src = r#"
+        export function exprs(obj: any, arr: any[], tag: any) {
+            const negZero = -0;
+            const pi = 3.14159;
+            const big = 123456789012345678901234567890n;
+            const re = /foo\d+/gi;
+            const tpl = `a=${1 + 2}`;
+            const tagged = tag`raw\n${42}`;
+            const methodTagged = obj.tag`x${1}`;
+            const holes = [1, , ...arr, 4];
+            const o = { a: 1, [tpl]: 2, ...obj, get g() { return 1; }, set g(v) {} };
+            const opt = obj?.a?.b?.[0]?.(1, ...arr);
+            const coal = opt ?? "fallback";
+            const tUndef = typeof neverDeclaredAnywhere;
+            const tVal = typeof obj;
+            const has = "a" in o;
+            const inst = o instanceof Object;
+            const del = delete o.a;
+            const delOpt = delete obj?.b;
+            const v = void 0;
+            let x = 1;
+            x += 2;
+            x &&= 3;
+            x ||= 4;
+            x ??= 5;
+            const seq = (x++, x--, ++x, --x, x ? 1 : 2);
+            const nt = new.target;
+            const url = import.meta.url;
+            return [negZero, pi, big, re, tpl, tagged, methodTagged, holes, o, coal, tUndef, tVal, has, inst, del, delOpt, v, seq, nt, url];
+        }
+    "#;
+
+    let module = compile_source(src, "exprs.ts").expect("compile exprs");
+    assert_eq!(validate_module(&module), Ok(()));
+    let f = find_fn(&module, "exprs");
+
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::Unary { op: UnaryOp::Neg, operand } if matches!(operand.kind, IrExprKind::Int(0)))));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::Float(v) if (*v - 3.14159).abs() < 1e-6)));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::BigInt(s) if s == "123456789012345678901234567890")));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::RegExp { pattern, flags } if pattern == r"foo\d+" && flags == "gi")));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::TemplateLiteral { .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::TaggedTemplate { this_expr: None, .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::TaggedTemplate { this_expr: Some(_), .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::OptionalChain { chain, .. } if chain.len() == 4)));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::Logical { op: LogicalOp::NullishCoalesce, .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::TypeofGlobal(n) if n == "neverDeclaredAnywhere")));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::Unary { op: UnaryOp::Typeof, .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::Binary { op: BinaryOp::In, .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::Binary { op: BinaryOp::Instanceof, .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::Delete { .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::Unary { op: UnaryOp::Void, .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::CompoundAssign { op: BinaryOp::Add, .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::LogicalAssign { op: LogicalOp::And, .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::LogicalAssign { op: LogicalOp::Or, .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::LogicalAssign { op: LogicalOp::NullishCoalesce, .. })));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::Sequence(_))));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::NewTarget)));
+    assert!(contains_expr(&f.body, &|k| matches!(k, IrExprKind::ImportMetaUrl)));
+}
+
+#[test]
+fn test_destructuring_params_statements_async_and_generators() {
+    let src = r#"
+        export async function processAll(
+            { a, b: [c, , d = 10, ...restArr], ...restObj }: any,
+            scale: number = 2,
+            ...extras: number[]
+        ) {
+            let x = 0, y = 0;
+            [x, y = 5] = [1, undefined];
+            ({ a: x, ...restObj } = { a: 9, z: 1 });
+
+            outer: for (let i = 0; i < 5; i++) {
+                for (const k in restObj) {
+                    if (k === "skip") continue outer;
+                }
+                for await (const chunk of extras as any) {
+                    switch (chunk) {
+                        case 1:
+                        case 2:
+                            x += chunk;
+                            break;
+                        default:
+                            break outer;
+                    }
+                }
+            }
+
+            let n = 0;
+            while (n < 2) { n++; }
+            do { n--; } while (n > 0);
+
+            try {
+                if (x < 0) throw new Error("neg");
+                return await Promise.resolve(a + c + d + scale + restArr.length + y);
+            } catch ({ message }: any) {
+                return message;
+            } finally {
+                debugger;
+            }
+        }
+
+        export function* gen(xs: number[]) {
+            yield 1;
+            yield* xs;
+            return "done";
+        }
+
+        export async function* asyncGen(xs: Promise<number>[]) {
+            for (const p of xs) {
+                yield await p;
+            }
+        }
+    "#;
+
+    let module = compile_source(src, "control_async_gen.ts").expect("compile");
+    assert_eq!(validate_module(&module), Ok(()));
+
+    let proc_fn = find_fn(&module, "processAll");
+    assert_eq!(proc_fn.kind, FunctionKind::Async);
+    assert_eq!(proc_fn.arity, 1); // 1 param before `scale = 2`
+    assert_eq!(proc_fn.params.len(), 3);
+    assert!(proc_fn.params[2].is_rest);
+    assert!(contains_expr(&proc_fn.body, &|k| matches!(k, IrExprKind::Await(_))));
+    assert!(contains_expr(&proc_fn.body, &|k| matches!(k, IrExprKind::ObjectRest { .. })));
+    assert!(contains_expr(&proc_fn.body, &|k| matches!(k, IrExprKind::ArrayRest { .. })));
+
+    let gen_fn = find_fn(&module, "gen");
+    assert_eq!(gen_fn.kind, FunctionKind::Generator);
+    assert!(contains_expr(&gen_fn.body, &|k| matches!(k, IrExprKind::Yield { delegate: false, .. })));
+    assert!(contains_expr(&gen_fn.body, &|k| matches!(k, IrExprKind::Yield { delegate: true, .. })));
+
+    let agen_fn = find_fn(&module, "asyncGen");
+    assert_eq!(agen_fn.kind, FunctionKind::AsyncGenerator);
+    assert!(contains_expr(&agen_fn.body, &|k| matches!(k, IrExprKind::Await(_))));
+    assert!(contains_expr(&agen_fn.body, &|k| matches!(k, IrExprKind::Yield { .. })));
+}
+
+#[test]
+fn test_commonjs_require_module_exports_and_live_esm_exports() {
+    let cjs_src = r#"
+        const fs = require("node:fs");
+        const lists = require("otp:lists");
+        function dyn(name) { return require(name); }
+        exports.foo = 1;
+        module.exports = { fs, lists, dyn, file: __filename, dir: __dirname };
+    "#;
+    let cjs_mod = compile_source(cjs_src, "src/legacy.cjs").expect("compile CJS");
+    assert_eq!(cjs_mod.format, ModuleFormat::Cjs);
+    assert!(cjs_mod.imports.iter().any(|i| matches!(
+        &i.source,
+        ImportSource::NodeBuiltin { specifier } if specifier == "fs"
+    )));
+    assert!(cjs_mod.imports.iter().any(|i| matches!(
+        &i.source,
+        ImportSource::OtpModule { module_atom } if module_atom == "lists"
+    )));
+    let dyn_fn = find_fn(&cjs_mod, "dyn");
+    assert!(contains_expr(&dyn_fn.body, &|k| matches!(k, IrExprKind::Require(_))));
+    let init = &cjs_mod.functions[cjs_mod.init_fn.0 as usize];
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::ModuleObject)));
+    assert!(contains_expr(&init.body, &|k| matches!(k, IrExprKind::ExportsObject)));
+
+    // Live ESM export mutation syncing: `export let count = 0; export function inc() { count++; }`
+    let esm_src = r#"
+        export let count = 0;
+        export function inc() {
+            count++;
+            return count;
+        }
+        export { count as total };
+    "#;
+    let esm_mod = compile_source(esm_src, "src/live.ts").expect("compile live ESM");
+    let inc_fn = find_fn(&esm_mod, "inc");
+    // `inc` must emit ExportNamed syncing both "count" and "total" when mutating `count`!
+    let has_sync_count = inc_fn.body.iter().any(|s| {
+        stmt_contains_expr(s, &|k| {
+            matches!(k, IrExprKind::BlockExpr { stmts, .. } if stmts.iter().any(|bs| {
+                matches!(&bs.kind, IrStmtKind::ExportNamed { name, .. } if name == "count")
+            }) && stmts.iter().any(|bs| {
+                matches!(&bs.kind, IrStmtKind::ExportNamed { name, .. } if name == "total")
+            }))
+        })
+    });
+    assert!(has_sync_count, "expected live export sync in inc()");
+}
+
+#[test]
+fn test_reexports_and_barrel_modules() {
+    let tmp = TempDir::new("barrel");
+    tmp.write("src/leaf.ts", "export const a = 1; export const b = 2; export default 99;");
+    tmp.write(
+        "src/barrel.ts",
+        r#"
+        export { a, b as beta, default as defVal } from "./leaf";
+        export * from "./leaf";
+        export * as ns from "./leaf";
+        "#,
+    );
+    let entry = tmp.write(
+        "src/main.ts",
+        r#"
+        import { a, beta, defVal, ns } from "./barrel";
+        export const sum = a + beta + defVal + ns.a;
+        "#,
+    );
+
+    let project = compile_project(&entry, &FrontendOptions::default()).expect("compile barrel");
+    assert_eq!(project.modules.len(), 3);
+    let barrel = project
+        .modules
+        .iter()
+        .find(|m| m.source_path.ends_with("barrel.ts"))
+        .expect("barrel module");
+    let init = &barrel.functions[barrel.init_fn.0 as usize];
+    assert!(init.body.iter().any(|s| matches!(s.kind, IrStmtKind::ExportAll { .. })));
+    assert!(init.body.iter().any(|s| matches!(&s.kind, IrStmtKind::ExportNamed { name, .. } if name == "beta")));
+    assert!(init.body.iter().any(|s| matches!(&s.kind, IrStmtKind::ExportNamed { name, .. } if name == "ns")));
+}
