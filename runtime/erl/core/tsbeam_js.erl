@@ -276,7 +276,7 @@ define_getter(Obj, Key, Fn) ->
         _ -> undefined
     end,
     Desc = {desc, #{get => Fn, set => ExistingSet, enumerable => true, configurable => true}},
-    NewOrder = case maps:is_key(PropKey, Props) of
+    NewOrder = case maps:is_key(PropKey, Props) orelse is_collection_entry(Entry) of
         true -> Order;
         false -> Order ++ [PropKey]
     end,
@@ -292,7 +292,7 @@ define_setter(Obj, Key, Fn) ->
         _ -> undefined
     end,
     Desc = {desc, #{get => ExistingGet, set => Fn, enumerable => true, configurable => true}},
-    NewOrder = case maps:is_key(PropKey, Props) of
+    NewOrder = case maps:is_key(PropKey, Props) orelse is_collection_entry(Entry) of
         true -> Order;
         false -> Order ++ [PropKey]
     end,
@@ -367,7 +367,7 @@ define_property(Obj, Key, DescMap) when is_map(DescMap) ->
                     Obj
             end;
         _ ->
-            NewOrder = if Exists -> Order; true -> Order ++ [PropKey] end,
+            NewOrder = if Exists orelse (element(1, Obj) =:= ts_map) orelse (element(1, Obj) =:= ts_set) -> Order; true -> Order ++ [PropKey] end,
             put_heap(Ref, Entry#{props => Props#{PropKey => FinalDesc}, order => NewOrder}),
             Obj
     end.
@@ -937,9 +937,13 @@ set_heap_prop(Obj, Ref, #{props := Props, order := Order, extensible := Ext} = E
                             case Ext of
                                 false -> Val;
                                 true ->
+                                    NewOrder = case is_collection_entry(Entry) of
+                                        true -> Order;
+                                        false -> Order ++ [PropKey]
+                                    end,
                                     put_heap(Ref, Entry#{
                                         props => Props#{PropKey => {v, Val}},
-                                        order => Order ++ [PropKey]
+                                        order => NewOrder
                                     }),
                                     Val
                             end;
@@ -1053,12 +1057,20 @@ del_heap_prop(Ref, #{props := Props, order := Order} = Entry, PropKey) ->
         error -> true;
         {ok, {desc, #{configurable := false}}} -> false;
         {ok, _} ->
+            NewOrder = case is_collection_entry(Entry) of
+                true -> Order;
+                false -> lists:delete(PropKey, Order)
+            end,
             put_heap(Ref, Entry#{
                 props => maps:remove(PropKey, Props),
-                order => lists:delete(PropKey, Order)
+                order => NewOrder
             }),
             true
     end.
+
+is_collection_entry(#{type := map}) -> true;
+is_collection_entry(#{type := set}) -> true;
+is_collection_entry(_) -> false.
 
 %% Note ABI.md §7.2: has_prop(Key :: JsVal, Obj :: JsVal) -> boolean()
 has_prop(Key, {ts_proxy, PRef}) ->
@@ -1220,10 +1232,12 @@ own_keys({ts_typed_arr, Ref}) ->
     IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, Len - 1)],
     {StrKeys, SymKeys} = split_str_sym_keys(Order),
     IdxKeys ++ StrKeys ++ SymKeys;
+own_keys({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
+    #{props := Props} = get_heap(Ref),
+    sort_js_own_keys(maps:keys(Props));
 own_keys({Tag, Ref}) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_buf;
-    Tag =:= ts_map; Tag =:= ts_set; Tag =:= ts_regexp; Tag =:= ts_date;
-    Tag =:= ts_gen; Tag =:= ts_err ->
+    Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     #{order := Order} = get_heap(Ref),
     sort_js_own_keys(Order);
 own_keys(Str) when is_binary(Str) ->
@@ -1258,9 +1272,13 @@ own_enumerable_keys({ts_proxy, PRef}) ->
         #{target := Target} -> own_enumerable_keys(Target);
         _ -> []
     end;
+own_enumerable_keys({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
+    #{props := Props} = get_heap(Ref),
+    Keys = [K || {K, D} <- maps:to_list(Props), is_binary(K), is_desc_enumerable(D)],
+    sort_js_own_keys(Keys);
 own_enumerable_keys({Tag, Ref}) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise;
-    Tag =:= ts_map; Tag =:= ts_set; Tag =:= ts_regexp; Tag =:= ts_date;
+    Tag =:= ts_regexp; Tag =:= ts_date;
     Tag =:= ts_gen; Tag =:= ts_err ->
     #{props := Props, order := Order} = get_heap(Ref),
     Keys = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
