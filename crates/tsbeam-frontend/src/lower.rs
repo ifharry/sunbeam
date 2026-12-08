@@ -57,6 +57,9 @@ pub struct ModuleLowerer<'a> {
     import_seen: HashSet<(ImportSource, bool)>,
     require_map: Vec<(String, ImportSource)>,
     require_map_seen: HashSet<String>,
+    /// Local variable names initialized via `createRequire(...)` so static string-literal
+    /// calls like `req('./index.js')` in ESM `.mjs` files are discovered in the project graph.
+    create_require_bindings: HashSet<String>,
     discovered_files: Vec<PathBuf>,
 
     /// Map from module specifier string -> local holding the evaluated import namespace object.
@@ -92,6 +95,7 @@ impl<'a> ModuleLowerer<'a> {
             import_seen: HashSet::new(),
             require_map: Vec::new(),
             require_map_seen: HashSet::new(),
+            create_require_bindings: HashSet::new(),
             discovered_files: Vec::new(),
             imported_mod_locals: HashMap::new(),
             module_export_map: HashMap::new(),
@@ -1022,6 +1026,12 @@ impl<'a> ModuleLowerer<'a> {
         }
         let is_var = decl.kind == VariableDeclarationKind::Var;
         for declarator in &decl.declarations {
+            if let Some(init_ast) = &declarator.init
+                && is_create_require_call(init_ast)
+                && let BindingPattern::BindingIdentifier(id) = &declarator.id
+            {
+                self.create_require_bindings.insert(id.name.to_string());
+            }
             let span = self.span_of(declarator.span);
             let init_expr = match &declarator.init {
                 Some(e) => Some(self.lower_expr(e)?),
@@ -3383,6 +3393,44 @@ impl<'a> ModuleLowerer<'a> {
             }
         }
 
+        // 2c. ESM `createRequire(import.meta.url)` static dependency discovery:
+        // When an ESM `.mjs` file binds `const require = createRequire(...)` (or `const req = ...`)
+        // or invokes `createRequire(...)('./index.js')` directly, discover static string-literal
+        // dependencies into `imports` & `require_map` while still emitting the normal JS Call.
+        let is_local_require_call = match callee {
+            Expression::Identifier(id) => {
+                let name = id.name.as_str();
+                name == "require" || self.create_require_bindings.contains(name)
+            }
+            other => is_create_require_call(other),
+        };
+        if is_local_require_call
+            && call.arguments.len() == 1
+            && let Some(arg_expr) = call.arguments[0].as_expression()
+            && let Expression::StringLiteral(s) = unwrap_parens(arg_expr)
+        {
+            let spec = js_str!(s.value);
+            if let Ok(resolved) = self.resolver.resolve_cjs(self.file_path, &spec) {
+                self.record_import(&resolved, false);
+                self.record_require_map(spec, resolved.source);
+            }
+        }
+        // Similarly record `req.resolve('./foo')` for `createRequire` locals.
+        if let Expression::StaticMemberExpression(sm) = callee
+            && sm.property.name.as_str() == "resolve"
+            && let Expression::Identifier(id) = unwrap_parens(&sm.object)
+            && (id.name.as_str() == "require"
+                || self.create_require_bindings.contains(id.name.as_str()))
+            && !call.arguments.is_empty()
+            && let Some(arg_expr) = call.arguments[0].as_expression()
+            && let Expression::StringLiteral(s) = unwrap_parens(arg_expr)
+        {
+            let spec = js_str!(s.value);
+            if let Ok(resolved) = self.resolver.resolve_cjs(self.file_path, &spec) {
+                self.record_require_map(spec, resolved.source);
+            }
+        }
+
         // 3. `super.method(...)` / `super[expr](...)`
         if let Expression::StaticMemberExpression(sm) = callee
             && matches!(unwrap_parens(&sm.object), Expression::Super(_))
@@ -4812,6 +4860,17 @@ fn format_regexp_flags(flags: RegExpFlags) -> String {
         s.push('y');
     }
     s
+}
+
+fn is_create_require_call(expr: &Expression<'_>) -> bool {
+    let Expression::CallExpression(call) = unwrap_parens(expr) else {
+        return false;
+    };
+    match unwrap_parens(&call.callee) {
+        Expression::Identifier(id) => id.name.as_str() == "createRequire",
+        Expression::StaticMemberExpression(sm) => sm.property.name.as_str() == "createRequire",
+        _ => false,
+    }
 }
 
 fn unwrap_parens<'a>(mut expr: &'a Expression<'a>) -> &'a Expression<'a> {

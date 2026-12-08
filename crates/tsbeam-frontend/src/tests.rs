@@ -1183,6 +1183,60 @@ fn test_cjs_reassigned_exports_binding_debug_idiom() {
 }
 
 #[test]
+fn test_esm_create_require_discovers_cjs_dependencies() {
+    let tmp = TempDir::new("esm_create_require");
+    tmp.write("common/sub.js", "module.exports = { v: 42 };");
+    tmp.write(
+        "common/index.js",
+        "const sub = require('./sub.js'); module.exports = { sub };",
+    );
+    tmp.write(
+        "common/index.mjs",
+        r#"
+        import { createRequire } from 'module';
+        const require = createRequire(import.meta.url);
+        const common = require('./index.js');
+        export { common };
+        "#,
+    );
+    tmp.write("common/direct.cjs", "module.exports = { direct: true };");
+    let entry = tmp.write(
+        "test-esm.mjs",
+        r#"
+        import { common } from './common/index.mjs';
+        import { createRequire } from 'node:module';
+        const req = createRequire(import.meta.url);
+        const d = req('./common/direct.cjs');
+        export const out = [common, d];
+        "#,
+    );
+
+    let project = compile_project(&entry, &FrontendOptions::default()).expect("compile esm createRequire");
+    // Must discover: test-esm.mjs + common/index.mjs + common/index.js + common/sub.js + common/direct.cjs = 5 modules!
+    assert_eq!(
+        project.modules.len(),
+        5,
+        "modules: {:?}",
+        project.modules.iter().map(|m| &m.source_path).collect::<Vec<_>>()
+    );
+    let idx_mjs = project
+        .modules
+        .iter()
+        .find(|m| m.source_path.ends_with("common/index.mjs"))
+        .expect("common/index.mjs");
+    assert!(idx_mjs.require_map.iter().any(|(s, _)| s == "./index.js"));
+    let entry_mod = project
+        .modules
+        .iter()
+        .find(|m| m.module_atom == project.entry_module)
+        .expect("entry module");
+    assert!(entry_mod
+        .require_map
+        .iter()
+        .any(|(s, _)| s == "./common/direct.cjs"));
+}
+
+#[test]
 fn test_real_express_api_project_compiles_cleanly_if_installed() {
     let express_entry =
         PathBuf::from("/home/harry/development/tsbeam/examples/express-api/src/index.ts");
