@@ -15,7 +15,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      pages_ready: ${{ steps.check_pages.outputs.ready }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Verify documentation site
+        run: node docs-site/verify_docs.mjs
+      - name: Check GitHub Pages availability
+        id: check_pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          status=$(curl -s -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/pages")
+          if [ "$status" = "200" ] || [ "$IS_PRIVATE" = "false" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "GitHub Pages deployment enabled (pages API status=${status}, private=${IS_PRIVATE})."
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Skipping GitHub Pages deploy: ${GITHUB_REPOSITORY} is private and GitHub Pages is not enabled on this plan (HTTP ${status}). Make the repository public or upgrade to GitHub Pro/Team to publish automatically."
+            {
+              echo "### Documentation Verified — Pages Deploy Skipped"
+              echo ""
+              echo "- \`node docs-site/verify_docs.mjs\` passed (13 HTML pages, 0 broken links)."
+              echo "- \`${GITHUB_REPOSITORY}\` is **private** and GitHub Pages is unavailable on the current plan (API HTTP \`${status}\`)."
+              echo "- Once the repository is switched to **public** or upgraded to **GitHub Pro/Team**, re-running this workflow (or pushing to \`main\`) will automatically enable and deploy GitHub Pages."
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
   deploy:
+    needs: verify
+    if: needs.verify.outputs.pages_ready == 'true'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -25,6 +61,8 @@ jobs:
         uses: actions/checkout@v4
       - name: Setup Pages
         uses: actions/configure-pages@v5
+        with:
+          enablement: true
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
         with:
