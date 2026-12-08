@@ -1598,7 +1598,7 @@ define_accessor(ClassFn, Key, Kind, Fn, IsStatic) ->
 %% Operators & Coercions
 %%====================================================================
 
-add(A, B) when is_integer(A), is_integer(B) -> A + B;
+add(A, B) when is_integer(A), is_integer(B), A >= -4503599627370495, A =< 4503599627370495, B >= -4503599627370495, B =< 4503599627370495 -> A + B;
 add(A, B) when is_binary(A), is_binary(B) -> concat_wtf8(A, B);
 add(A, B) when is_number(A), is_number(B) -> safe_num(A + B);
 add(A, B) ->
@@ -1616,7 +1616,7 @@ add(A, B) ->
             end
     end.
 
-sub(A, B) when is_integer(A), is_integer(B) -> A - B;
+sub(A, B) when is_integer(A), is_integer(B), A >= -4503599627370495, A =< 4503599627370495, B >= -4503599627370495, B =< 4503599627370495 -> A - B;
 sub(A, B) when is_number(A), is_number(B) -> safe_num(A - B);
 sub({ts_bigint, X}, {ts_bigint, Y}) -> {ts_bigint, X - Y};
 sub({ts_bigint, _}, _) -> bigint_mix_error();
@@ -1776,7 +1776,12 @@ safe_num(F) when is_float(F) ->
         I when I == F, abs(I) =< 9007199254740991, F /= 0.0 -> I;
         _ -> F
     end;
-safe_num(I) when is_integer(I) -> I.
+safe_num(I) when is_integer(I), I >= -9007199254740991, I =< 9007199254740991 -> I;
+safe_num(I) when is_integer(I) ->
+    try float(I)
+    catch error:badarith ->
+        if I > 0 -> {ts_num, inf}; true -> {ts_num, neg_inf} end
+    end.
 
 %% Bitwise
 bit_and(A, B) when is_integer(A), is_integer(B), A >= -2147483648, A =< 2147483647, B >= -2147483648, B =< 2147483647 -> A band B;

@@ -95,6 +95,8 @@ operators_and_coercions_test() ->
     ?assertEqual({ts_num, nan}, tsbeam_js:div_op(0, 0)),
     ?assertEqual(1, tsbeam_js:rem_op(7, 3)),
     ?assertEqual(8, tsbeam_js:pow(2, 3)),
+    %% IEEE-754 >53-bit float64 rounding parity with JS/Node/Bun (e.g. FNV-1a)
+    ?assertEqual(84696352, tsbeam_js:bit_or(tsbeam_js:mul(2166136261, 16777619), 0)),
 
     %% Bitwise
     ?assertEqual(1, tsbeam_js:bit_and(5, 3)),
