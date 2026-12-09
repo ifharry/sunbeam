@@ -900,4 +900,18 @@ wave2_perf_correctness_test() ->
     ?assertEqual(<<"café"/utf8>>, tsbeam_rt:call_method(<<"CAFÉ"/utf8>>, <<"toLowerCase">>, [])),
     ?assertEqual(97, tsbeam_rt:call_method(<<"abc">>, <<"charCodeAt">>, [0])),
     ?assertEqual({ts_num, nan}, tsbeam_rt:call_method(<<"abc">>, <<"charCodeAt">>, [5])),
-    ?assertEqual(<<>>, tsbeam_rt:call_method(<<"abc">>, <<"charAt">>, [-1])).
+    ?assertEqual(<<>>, tsbeam_rt:call_method(<<"abc">>, <<"charAt">>, [-1])),
+
+    %% 4. RegExp negated surrogate class & DataView bounds checks
+    ReNegSurr = tsbeam_js:new_regexp(<<"[^\\uD800-\\uDFFF]+">>, <<>>),
+    ?assertEqual(true, tsbeam_rt:call_method(ReNegSurr, <<"test">>, [<<"hello">>])),
+    ?assertEqual(true, tsbeam_rt:call_method(ReNegSurr, <<"test">>, [<<"123\n456">>])),
+    ABCtor = tsbeam_rt:get_global(<<"ArrayBuffer">>),
+    DVCtor = tsbeam_rt:get_global(<<"DataView">>),
+    Ab = tsbeam_rt:construct(ABCtor, [4]),
+    Dv = tsbeam_rt:construct(DVCtor, [Ab]),
+    tsbeam_rt:call_method(Dv, <<"setUint32">>, [0, 16#01020304, false]),
+    ?assertEqual(16#01020304, tsbeam_rt:call_method(Dv, <<"getUint32">>, [0, false])),
+    ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_rt:call_method(Dv, <<"getUint32">>, [1, false])),
+    ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_rt:call_method(Dv, <<"getUint8">>, [-1])),
+    ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_rt:call_method(Dv, <<"setUint32">>, [2, 0, false])).

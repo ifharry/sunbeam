@@ -1478,7 +1478,7 @@ compile_pcre_with_fallback(PcrePat, Opts) ->
                     %% UTF-16 surrogates (0xD800-0xDFFF) cannot occur in UTF-8 strings;
                     %% replace negated surrogate classes with [\s\S], pure surrogate classes with (?!),
                     %% and strip surrogate ranges from mixed classes.
-                    S0 = re:replace(PcrePat, <<"\\[\\^\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?\\]">>, <<"[\\s\\S]">>, [global, {return, binary}]),
+                    S0 = re:replace(PcrePat, <<"\\[\\^\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?\\]">>, <<"[\\\\s\\\\S]">>, [global, {return, binary}]),
                     S1 = re:replace(S0, <<"\\[\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?\\]">>, <<"(?!)">>, [global, {return, binary}]),
                     S2 = re:replace(S1, <<"\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?">>, <<>>, [global, {return, binary}]),
                     re:compile(S2, Opts)
