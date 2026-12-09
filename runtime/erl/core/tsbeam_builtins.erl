@@ -689,6 +689,21 @@ collect_iterable(Iterable) ->
     Iter = tsbeam_js:get_iterator(Iterable),
     collect_iter_loop(Iter, []).
 
+collect_iterable_or_array_like(Src) ->
+    IterSym = well_known_symbol(iterator),
+    case Src of
+        Str when is_binary(Str) ->
+            collect_iterable(Str);
+        _ ->
+            case tsbeam_js:get_prop(Src, IterSym) of
+                {ts_fn, _} ->
+                    collect_iterable(Src);
+                _ ->
+                    Len = tsbeam_js:to_uint32(tsbeam_js:get_prop(Src, <<"length">>)),
+                    [tsbeam_js:get_prop(Src, I) || I <- lists:seq(0, Len - 1)]
+            end
+    end.
+
 collect_iter_loop(Iter, Acc) ->
     case tsbeam_js:iter_next(Iter) of
         {more, V} -> collect_iter_loop(Iter, [V | Acc]);
@@ -1461,8 +1476,10 @@ compile_pcre_with_fallback(PcrePat, Opts) ->
                     {error, {ErrStr, 0}};
                 _ ->
                     %% UTF-16 surrogates (0xD800-0xDFFF) cannot occur in UTF-8 strings;
-                    %% replace pure surrogate classes with (?!) and strip surrogate ranges from mixed classes.
-                    S1 = re:replace(PcrePat, <<"\\[\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?\\]">>, <<"(?!)">>, [global, {return, binary}]),
+                    %% replace negated surrogate classes with [\s\S], pure surrogate classes with (?!),
+                    %% and strip surrogate ranges from mixed classes.
+                    S0 = re:replace(PcrePat, <<"\\[\\^\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?\\]">>, <<"[\\s\\S]">>, [global, {return, binary}]),
+                    S1 = re:replace(S0, <<"\\[\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?\\]">>, <<"(?!)">>, [global, {return, binary}]),
                     S2 = re:replace(S1, <<"\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?">>, <<>>, [global, {return, binary}]),
                     re:compile(S2, Opts)
             end;
@@ -2682,6 +2699,34 @@ install_binary_data(GlobalObj) ->
     end),
     def_fn(TAProto, IterSym, 0, fun(This, _) -> tsbeam_js:make_array_like_iterator(This) end),
     def_fn(TAProto, <<"values">>, 0, fun(This, _) -> tsbeam_js:make_array_like_iterator(This) end),
+    tsbeam_js:define_getter(TAProto, <<"buffer">>, tsbeam_rt:make_native_fn(fun
+        ({ts_typed_arr, Ref}, _) ->
+            #{buf_ref := BRef} = tsbeam_js:get_heap(Ref),
+            {ts_buf, BRef};
+        (_, _) ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Method get %TypedArray%.prototype.buffer called on incompatible receiver">>))
+    end, <<"get buffer">>, 0)),
+    tsbeam_js:define_getter(TAProto, <<"byteLength">>, tsbeam_rt:make_native_fn(fun
+        ({ts_typed_arr, Ref}, _) ->
+            #{kind := Kind, length := Len} = tsbeam_js:get_heap(Ref),
+            Len * typed_array_bpe(Kind);
+        (_, _) ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Method get %TypedArray%.prototype.byteLength called on incompatible receiver">>))
+    end, <<"get byteLength">>, 0)),
+    tsbeam_js:define_getter(TAProto, <<"byteOffset">>, tsbeam_rt:make_native_fn(fun
+        ({ts_typed_arr, Ref}, _) ->
+            #{byte_offset := Off} = tsbeam_js:get_heap(Ref),
+            Off;
+        (_, _) ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Method get %TypedArray%.prototype.byteOffset called on incompatible receiver">>))
+    end, <<"get byteOffset">>, 0)),
+    tsbeam_js:define_getter(TAProto, <<"length">>, tsbeam_rt:make_native_fn(fun
+        ({ts_typed_arr, Ref}, _) ->
+            #{length := Len} = tsbeam_js:get_heap(Ref),
+            Len;
+        (_, _) ->
+            tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"TypeError">>, <<"Method get %TypedArray%.prototype.length called on incompatible receiver">>))
+    end, <<"get length">>, 0)),
 
     TypedArrays = [
         {<<"Uint8Array">>, uint8}, {<<"Int8Array">>, int8}, {<<"Uint8ClampedArray">>, uint8_clamped},
@@ -2704,7 +2749,20 @@ install_binary_data(GlobalObj) ->
             def_const(Ctor, <<"BYTES_PER_ELEMENT">>, Bpe),
             def_prop(SubProto, <<"constructor">>, Ctor),
             def_fn(Ctor, <<"from">>, 1, fun(_, Args) ->
-                Items = collect_iterable(arg(Args, 0)),
+                Src = arg(Args, 0),
+                MapFn = arg(Args, 1),
+                ThisArg = arg(Args, 2),
+                RawItems = collect_iterable_or_array_like(Src),
+                Items = case MapFn of
+                    undefined -> RawItems;
+                    _ ->
+                        {Mapped, _} = lists:mapfoldl(
+                            fun(E, I) -> {tsbeam_rt:call(MapFn, ThisArg, [E, I]), I + 1} end,
+                            0,
+                            RawItems
+                        ),
+                        Mapped
+                end,
                 TA = typed_array_new(Kind, length(Items)),
                 lists:foldl(fun(V, I) -> typed_array_set(TA, I, V), I + 1 end, 0, Items),
                 TA
@@ -2756,8 +2814,13 @@ install_dataview_methods(DVProto) ->
     lists:foreach(
         fun({Name, Size, Dec}) ->
             def_fn(DVProto, Name, 1, fun({ts_buf, Ref}, Args) ->
-                #{byte_offset := BaseOff, underlying := URef} = tsbeam_js:get_heap(Ref),
-                Off = BaseOff + trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
+                #{byte_offset := BaseOff, byte_length := ViewLen, underlying := URef} = tsbeam_js:get_heap(Ref),
+                RelOff = trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
+                if RelOff < 0 orelse RelOff + Size > ViewLen ->
+                    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"Offset is outside the bounds of the DataView">>));
+                   true -> ok
+                end,
+                Off = BaseOff + RelOff,
                 LE = tsbeam_js:to_bool(arg(Args, 1, false)),
                 Slice = case tsbeam_js:get_heap(URef) of
                     #{mutbuf := Res} -> tsbeam_nif:mutbuf_to_bin(Res, Off, Size);
@@ -2784,8 +2847,13 @@ install_dataview_methods(DVProto) ->
     lists:foreach(
         fun({Name, Size, Enc}) ->
             def_fn(DVProto, Name, 2, fun({ts_buf, Ref}, Args) ->
-                Entry = #{byte_offset := BaseOff, underlying := URef} = tsbeam_js:get_heap(Ref),
-                Off = BaseOff + trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
+                Entry = #{byte_offset := BaseOff, byte_length := ViewLen, underlying := URef} = tsbeam_js:get_heap(Ref),
+                RelOff = trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
+                if RelOff < 0 orelse RelOff + Size > ViewLen ->
+                    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"Offset is outside the bounds of the DataView">>));
+                   true -> ok
+                end,
+                Off = BaseOff + RelOff,
                 Bytes = Enc(arg(Args, 1), tsbeam_js:to_bool(arg(Args, 2, false))),
                 case tsbeam_js:get_heap(URef) of
                     #{mutbuf := Res} ->

@@ -266,5 +266,57 @@ await check('generators, yield*, async generators, for await', async () => {
   assert.deepStrictEqual(out, ['x', 'y', 'z']);
 });
 
+await check('object spread, rest, and Object.assign copy enumerable Symbol keys', () => {
+  const sym = Symbol('tag');
+  const hidden = Symbol('hidden');
+  const proto = {
+    a: 1,
+    [sym]: 42,
+    [Symbol.iterator]() {
+      return [10, 20][Symbol.iterator]();
+    },
+  };
+  Object.defineProperty(proto, hidden, { value: 99, enumerable: false });
+
+  const spread = { ...proto };
+  assert.strictEqual(spread.a, 1);
+  assert.strictEqual(spread[sym], 42);
+  assert.strictEqual(spread[hidden], undefined);
+  assert.deepStrictEqual([...spread], [10, 20]);
+
+  const { a: _omit, ...rest } = proto;
+  assert.strictEqual(rest[sym], 42);
+  assert.strictEqual(rest[hidden], undefined);
+
+  const assigned = Object.assign({}, proto);
+  assert.strictEqual(assigned[sym], 42);
+  assert.strictEqual(assigned[hidden], undefined);
+});
+
+await check('TypedArray.from (array-like + mapFn) and %TypedArray%.prototype getters', () => {
+  const fromArrayLike = Uint8Array.from({ length: 4 }, (_, i) => i * 10);
+  assert.deepStrictEqual(Array.from(fromArrayLike), [0, 10, 20, 30]);
+
+  const fromStr = Uint8Array.from('abc', (c) => c.charCodeAt(0));
+  assert.deepStrictEqual(Array.from(fromStr), [97, 98, 99]);
+
+  const taProto = Object.getPrototypeOf(Uint8Array.prototype);
+  const getBuf = Object.getOwnPropertyDescriptor(taProto, 'buffer')?.get;
+  const getByteLen = Object.getOwnPropertyDescriptor(taProto, 'byteLength')?.get;
+  const getByteOff = Object.getOwnPropertyDescriptor(taProto, 'byteOffset')?.get;
+  const getLen = Object.getOwnPropertyDescriptor(taProto, 'length')?.get;
+
+  assert.strictEqual(typeof getBuf, 'function');
+  assert.strictEqual(typeof getByteLen, 'function');
+  assert.strictEqual(typeof getByteOff, 'function');
+  assert.strictEqual(typeof getLen, 'function');
+
+  const slice = new Uint16Array(new ArrayBuffer(16), 4, 3);
+  assert.strictEqual(getBuf.call(slice).byteLength, 16);
+  assert.strictEqual(getByteLen.call(slice), 6);
+  assert.strictEqual(getByteOff.call(slice), 4);
+  assert.strictEqual(getLen.call(slice), 3);
+});
+
 console.log(`18-js-es2024-semantics: ${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

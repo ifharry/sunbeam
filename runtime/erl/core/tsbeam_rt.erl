@@ -287,6 +287,7 @@ snapshot_init_caches({ts_obj, GlobalRef}) ->
         #{props := GProps} -> extract_plain_props(GProps);
         _ -> #{}
     end,
+    tsbeam_js:mark_watched(GlobalRef),
     persistent_term:put({tsbeam_pt, global_ref}, GlobalRef),
     persistent_term:put({tsbeam_pt, global_snap}, GlobalSnap),
 
@@ -444,7 +445,7 @@ promote_fn({ts_fn, Ref}) ->
     case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
         undefined -> ok;
         Atomics ->
-            case atomics:get(Atomics, 8) < 4096 of
+            case atomics:get(Atomics, 8) < 16384 of
                 true ->
                     case ets:lookup(tsbeam_fn_call, Ref) of
                         [{Ref, Kind, CallSpec}] ->
@@ -476,6 +477,7 @@ promote_static({Tag, Ref}) when Tag =:= ts_obj; Tag =:= ts_fn ->
                         #{props := Props} ->
                             Flat = extract_static_slots(Props),
                             ets:insert(tsbeam_promoted_refs, {{static, Ref}, true}),
+                            tsbeam_js:mark_watched(Ref),
                             persistent_term:put({tsbeam_pt, {sc, Ref}}, Flat),
                             maps:foreach(
                                 fun
@@ -496,7 +498,7 @@ promote_proto({Tag, PRef}) when Tag =:= ts_obj; Tag =:= ts_fn ->
     case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
         undefined -> ok;
         Atomics ->
-            case atomics:get(Atomics, 3) =:= 0 andalso atomics:get(Atomics, 7) < 256 of
+            case atomics:get(Atomics, 3) =:= 0 andalso atomics:get(Atomics, 7) < 1024 of
                 true ->
                     case ets:insert_new(tsbeam_promoted_protos, {{pc, PRef}, true}) of
                         true ->
@@ -504,7 +506,10 @@ promote_proto({Tag, PRef}) when Tag =:= ts_obj; Tag =:= ts_fn ->
                                 {ok, ChainMap, VisitedRefs} ->
                                     _ = atomics:add_get(Atomics, 7, 1),
                                     maps:foreach(
-                                        fun(VRef, _) -> ets:insert(tsbeam_promoted_refs, {{proto, VRef}, true}) end,
+                                        fun(VRef, _) ->
+                                            ets:insert(tsbeam_promoted_refs, {{proto, VRef}, true}),
+                                            tsbeam_js:mark_watched(VRef)
+                                        end,
                                         VisitedRefs
                                     ),
                                     persistent_term:put({tsbeam_pt, {pc, PRef}}, ChainMap),
@@ -695,6 +700,7 @@ cjs_finish(ModAtom) ->
             tsbeam_js:set_prop(ModuleObj, <<"loaded">>, true),
             FinalExports = tsbeam_js:get_prop(ModuleObj, <<"exports">>),
             ets:insert(tsbeam_modules, {ModAtom, loaded, FinalExports, ModuleObj}),
+            promote_static(FinalExports),
             FinalExports;
         [] ->
             ExportsObj = tsbeam_js:new_object(),
@@ -1479,6 +1485,17 @@ dispatch_fn_call(method, {mfa, Mod, Fun, Env}, ThisVal, ArgsList) ->
         PrevNT ->
             erase(tsbeam_new_target),
             try Mod:Fun(ThisVal, ArgsList, Env)
+            after put(tsbeam_new_target, PrevNT)
+            end
+    end;
+dispatch_fn_call(arrow, {native, NativeFun}, ThisVal, ArgsList) ->
+    NativeFun(ThisVal, ArgsList);
+dispatch_fn_call(regular, {native, NativeFun}, ThisVal, ArgsList) ->
+    case get(tsbeam_new_target) of
+        undefined -> NativeFun(ThisVal, ArgsList);
+        PrevNT ->
+            erase(tsbeam_new_target),
+            try NativeFun(ThisVal, ArgsList)
             after put(tsbeam_new_target, PrevNT)
             end
     end;

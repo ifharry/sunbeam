@@ -137,6 +137,7 @@
     get_heap/1,
     put_heap/2,
     put_heap_new/2,
+    mark_watched/1,
     invalidate_proto_cache/1,
     is_array_index/1,
     string_utf16_len/1
@@ -155,17 +156,26 @@ get_heap(Ref) ->
         [] -> undefined
     end.
 
-put_heap(Ref, #{type := Type} = Entry) when Type =/= obj, Type =/= fn ->
+put_heap(Ref, #{watched := true} = Entry) ->
+    invalidate_proto_cache(Ref),
     ets:insert(tsbeam_heap, {Ref, Entry}),
     ok;
 put_heap(Ref, Entry) ->
-    invalidate_proto_cache(Ref),
     ets:insert(tsbeam_heap, {Ref, Entry}),
     ok.
 
 put_heap_new(Ref, Entry) ->
     ets:insert(tsbeam_heap, {Ref, Entry}),
     ok.
+
+mark_watched(Ref) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{watched := true}}] -> ok;
+        [{Ref, Entry}] ->
+            ets:insert(tsbeam_heap, {Ref, Entry#{watched => true}}),
+            ok;
+        [] -> ok
+    end.
 
 invalidate_proto_cache(Ref) ->
     case ets:member(tsbeam_promoted_refs, {proto, Ref}) of
@@ -672,7 +682,7 @@ array_len({ts_arr, Ref}) ->
 object_assign_spread(Target, undefined) -> Target;
 object_assign_spread(Target, null) -> Target;
 object_assign_spread(Target, Src) ->
-    Keys = own_enumerable_keys(Src),
+    Keys = own_enumerable_keys(Src) ++ own_enumerable_symbols(Src),
     lists:foreach(
         fun(K) ->
             Val = get_prop(Src, K),
@@ -687,7 +697,7 @@ object_rest(null, _Excluded) -> new_object();
 object_rest(Src, ExcludedKeys) when is_list(ExcludedKeys) ->
     ExclSet = maps:from_list([{to_prop_key(K), true} || K <- ExcludedKeys]),
     Target = new_object(),
-    Keys = own_enumerable_keys(Src),
+    Keys = own_enumerable_keys(Src) ++ own_enumerable_symbols(Src),
     lists:foreach(
         fun(K) ->
             case maps:is_key(K, ExclSet) of
@@ -1079,15 +1089,15 @@ resolve_and_cache_proto(RootRef, RootProto, PropKey, Recv) ->
     _ = tsbeam_rt:promote_proto(RootProto),
     case walk_proto_chain(RootProto, PropKey, []) of
         {found_val, Val, VisitedRefs} ->
-            lists:foreach(fun(R) -> ets:insert(tsbeam_cached_protos, {R, true}) end, VisitedRefs),
+            lists:foreach(fun(R) -> ets:insert(tsbeam_cached_protos, {R, true}), mark_watched(R) end, VisitedRefs),
             ets:insert(tsbeam_proto_cache, {{RootRef, PropKey}, {v, Val}}),
             Val;
         {found_get, Getter, VisitedRefs} ->
-            lists:foreach(fun(R) -> ets:insert(tsbeam_cached_protos, {R, true}) end, VisitedRefs),
+            lists:foreach(fun(R) -> ets:insert(tsbeam_cached_protos, {R, true}), mark_watched(R) end, VisitedRefs),
             ets:insert(tsbeam_proto_cache, {{RootRef, PropKey}, {get, Getter}}),
             tsbeam_rt:call(Getter, Recv, []);
         {miss, VisitedRefs} ->
-            lists:foreach(fun(R) -> ets:insert(tsbeam_cached_protos, {R, true}) end, VisitedRefs),
+            lists:foreach(fun(R) -> ets:insert(tsbeam_cached_protos, {R, true}), mark_watched(R) end, VisitedRefs),
             ets:insert(tsbeam_proto_cache, {{RootRef, PropKey}, miss}),
             undefined;
         uncacheable ->
@@ -1145,7 +1155,10 @@ set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
         [{Ref, #{props := Props} = Entry}] ->
             case maps:find(Key, Props) of
                 {ok, {v, _}} ->
-                    invalidate_prop_write(Ref, Key),
+                    case maps:is_key(watched, Entry) of
+                        true -> invalidate_prop_write(Ref, Key);
+                        false -> ok
+                    end,
                     ets:insert(tsbeam_heap, {Ref, Entry#{props => Props#{Key => {v, Val}}}}),
                     Val;
                 _ ->
@@ -1365,7 +1378,10 @@ set_heap_prop(Obj, Ref, #{props := Props, order := Order, extensible := Ext} = E
                                         true -> Order;
                                         false -> Order ++ [PropKey]
                                     end,
-                                    invalidate_prop_write(Ref, PropKey),
+                                    case maps:is_key(watched, Entry) of
+                                        true -> invalidate_prop_write(Ref, PropKey);
+                                        false -> ok
+                                    end,
                                     ets:insert(tsbeam_heap, {Ref, Entry#{
                                         props => Props#{PropKey => {v, Val}},
                                         order => NewOrder
@@ -1425,6 +1441,18 @@ set_own_on_receiver(Recv, PropKey, Val) ->
 find_proto_desc(undefined, _PropKey) -> not_found;
 find_proto_desc(null, _PropKey) -> not_found;
 find_proto_desc({_, Ref}, PropKey) ->
+    case persistent_term:get({tsbeam_pt, {pc, Ref}}, undefined) of
+        undefined ->
+            find_proto_desc_ets(Ref, PropKey);
+        ChainMap ->
+            case maps:is_key(PropKey, ChainMap) of
+                false -> not_found;
+                true -> find_proto_desc_ets(Ref, PropKey)
+            end
+    end;
+find_proto_desc(_, _) -> not_found.
+
+find_proto_desc_ets(Ref, PropKey) ->
     case get_heap(Ref) of
         undefined -> not_found;
         #{props := Props, proto := NextProto} ->
@@ -1432,8 +1460,7 @@ find_proto_desc({_, Ref}, PropKey) ->
                 {ok, Desc} -> {ok, Desc};
                 error -> find_proto_desc(NextProto, PropKey)
             end
-    end;
-find_proto_desc(_, _) -> not_found.
+    end.
 
 %%--------------------------------------------------------------------
 %% del_prop & has_prop
@@ -1772,6 +1799,23 @@ own_enumerable_keys(Str) when is_binary(Str) ->
     Len = string_utf16_len(Str),
     [integer_to_binary(I) || I <- lists:seq(0, Len - 1)];
 own_enumerable_keys(_) ->
+    [].
+
+own_enumerable_symbols({ts_proxy, PRef}) ->
+    case get_heap(PRef) of
+        #{target := Target} -> own_enumerable_symbols(Target);
+        _ -> []
+    end;
+own_enumerable_symbols({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
+    #{props := Props} = get_heap(Ref),
+    [K || {K, D} <- maps:to_list(Props), is_tuple(K), element(1, K) =:= ts_sym, is_desc_enumerable(D)];
+own_enumerable_symbols({Tag, Ref}) when
+    Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_arr;
+    Tag =:= ts_typed_arr; Tag =:= ts_buf; Tag =:= ts_regexp; Tag =:= ts_date;
+    Tag =:= ts_gen; Tag =:= ts_err ->
+    #{props := Props, order := Order} = get_heap(Ref),
+    [K || K <- Order, is_tuple(K), element(1, K) =:= ts_sym, is_desc_enumerable(maps:get(K, Props))];
+own_enumerable_symbols(_) ->
     [].
 
 is_desc_enumerable({v, _}) -> true;
@@ -2828,15 +2872,33 @@ is_array_index(<<C, _/binary>> = Bin) when C >= $1, C =< $9, byte_size(Bin) =< 1
 is_array_index(_) ->
     false.
 
-%% UTF-16 length (AVX2 NIF fast path -> SWAR 8-byte ASCII fast path -> WTF-8 slow path!)
+%% UTF-16 length (AVX2 NIF fast path -> 1-slot process-dict cache for refc binaries -> SWAR/WTF-8)
 string_utf16_len(<<>>) -> 0;
 string_utf16_len(Bin) ->
     try tsbeam_nif:utf16_len(Bin)
     catch _:_ ->
-        case is_ascii_swar(Bin) of
-            true -> byte_size(Bin);
-            false -> byte_size(wtf8_to_utf16(Bin)) div 2
+        case cached_utf16_rep(Bin) of
+            ascii -> byte_size(Bin);
+            {utf16, U16} -> byte_size(U16) div 2
         end
+    end.
+
+cached_utf16_rep(Bin) when byte_size(Bin) >= 64 ->
+    case erlang:get('$tsbeam_u16_cache') of
+        {CachedBin, Rep} when CachedBin =:= Bin ->
+            Rep;
+        _ ->
+            Rep = case is_ascii_swar(Bin) of
+                      true -> ascii;
+                      false -> {utf16, wtf8_to_utf16(Bin)}
+                  end,
+            erlang:put('$tsbeam_u16_cache', {Bin, Rep}),
+            Rep
+    end;
+cached_utf16_rep(Bin) ->
+    case is_ascii_swar(Bin) of
+        true -> ascii;
+        false -> {utf16, wtf8_to_utf16(Bin)}
     end.
 
 is_ascii_swar(<<W:64/native-unsigned, Rest/binary>>) when (W band 16#8080808080808080) =:= 0 ->
@@ -2855,14 +2917,13 @@ string_char_at(Bin, Idx) ->
         <<>> -> undefined;
         Ch -> Ch
     catch _:_ ->
-        case is_ascii_swar(Bin) of
-            true ->
+        case cached_utf16_rep(Bin) of
+            ascii ->
                 case Idx >= 0 andalso Idx < byte_size(Bin) of
                     true -> binary:part(Bin, Idx, 1);
                     false -> undefined
                 end;
-            false ->
-                Utf16 = wtf8_to_utf16(Bin),
+            {utf16, Utf16} ->
                 Len = byte_size(Utf16) div 2,
                 if
                     Idx < 0 orelse Idx >= Len -> undefined;

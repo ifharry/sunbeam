@@ -2608,7 +2608,11 @@ fetch_fn() ->
                     HandleId = {web_fetch, erlang:unique_integer([positive])},
                     ?H:event_loop_ref(HandleId),
                     spawn(fun() ->
-                        Res = do_fetch_with_redirects(Url, Method, HdrsMap, BodyBin, RedirectMode, 0, false),
+                        Res = try do_fetch_with_redirects(Url, Method, HdrsMap, BodyBin, RedirectMode, 0, false)
+                              catch
+                                  throw:{ts_throw, E} -> {error, E};
+                                  _:R -> {error, R}
+                              end,
                         ?H:post_callback(fun() ->
                             ?H:event_loop_unref(HandleId),
                             case is_signal_aborted(Signal) of
