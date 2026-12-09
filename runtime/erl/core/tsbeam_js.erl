@@ -2872,15 +2872,33 @@ is_array_index(<<C, _/binary>> = Bin) when C >= $1, C =< $9, byte_size(Bin) =< 1
 is_array_index(_) ->
     false.
 
-%% UTF-16 length (AVX2 NIF fast path -> SWAR 8-byte ASCII fast path -> WTF-8 slow path!)
+%% UTF-16 length (AVX2 NIF fast path -> 1-slot process-dict cache for refc binaries -> SWAR/WTF-8)
 string_utf16_len(<<>>) -> 0;
 string_utf16_len(Bin) ->
     try tsbeam_nif:utf16_len(Bin)
     catch _:_ ->
-        case is_ascii_swar(Bin) of
-            true -> byte_size(Bin);
-            false -> byte_size(wtf8_to_utf16(Bin)) div 2
+        case cached_utf16_rep(Bin) of
+            ascii -> byte_size(Bin);
+            {utf16, U16} -> byte_size(U16) div 2
         end
+    end.
+
+cached_utf16_rep(Bin) when byte_size(Bin) >= 64 ->
+    case erlang:get('$tsbeam_u16_cache') of
+        {CachedBin, Rep} when CachedBin =:= Bin ->
+            Rep;
+        _ ->
+            Rep = case is_ascii_swar(Bin) of
+                      true -> ascii;
+                      false -> {utf16, wtf8_to_utf16(Bin)}
+                  end,
+            erlang:put('$tsbeam_u16_cache', {Bin, Rep}),
+            Rep
+    end;
+cached_utf16_rep(Bin) ->
+    case is_ascii_swar(Bin) of
+        true -> ascii;
+        false -> {utf16, wtf8_to_utf16(Bin)}
     end.
 
 is_ascii_swar(<<W:64/native-unsigned, Rest/binary>>) when (W band 16#8080808080808080) =:= 0 ->
@@ -2899,14 +2917,13 @@ string_char_at(Bin, Idx) ->
         <<>> -> undefined;
         Ch -> Ch
     catch _:_ ->
-        case is_ascii_swar(Bin) of
-            true ->
+        case cached_utf16_rep(Bin) of
+            ascii ->
                 case Idx >= 0 andalso Idx < byte_size(Bin) of
                     true -> binary:part(Bin, Idx, 1);
                     false -> undefined
                 end;
-            false ->
-                Utf16 = wtf8_to_utf16(Bin),
+            {utf16, Utf16} ->
                 Len = byte_size(Utf16) div 2,
                 if
                     Idx < 0 orelse Idx >= Len -> undefined;

@@ -1476,8 +1476,10 @@ compile_pcre_with_fallback(PcrePat, Opts) ->
                     {error, {ErrStr, 0}};
                 _ ->
                     %% UTF-16 surrogates (0xD800-0xDFFF) cannot occur in UTF-8 strings;
-                    %% replace pure surrogate classes with (?!) and strip surrogate ranges from mixed classes.
-                    S1 = re:replace(PcrePat, <<"\\[\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?\\]">>, <<"(?!)">>, [global, {return, binary}]),
+                    %% replace negated surrogate classes with [\s\S], pure surrogate classes with (?!),
+                    %% and strip surrogate ranges from mixed classes.
+                    S0 = re:replace(PcrePat, <<"\\[\\^\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?\\]">>, <<"[\\s\\S]">>, [global, {return, binary}]),
+                    S1 = re:replace(S0, <<"\\[\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?\\]">>, <<"(?!)">>, [global, {return, binary}]),
                     S2 = re:replace(S1, <<"\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\}(?:-\\\\x\\{[dD][89a-fA-F][0-9a-fA-F]{2}\\})?">>, <<>>, [global, {return, binary}]),
                     re:compile(S2, Opts)
             end;
@@ -2812,8 +2814,13 @@ install_dataview_methods(DVProto) ->
     lists:foreach(
         fun({Name, Size, Dec}) ->
             def_fn(DVProto, Name, 1, fun({ts_buf, Ref}, Args) ->
-                #{byte_offset := BaseOff, underlying := URef} = tsbeam_js:get_heap(Ref),
-                Off = BaseOff + trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
+                #{byte_offset := BaseOff, byte_length := ViewLen, underlying := URef} = tsbeam_js:get_heap(Ref),
+                RelOff = trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
+                if RelOff < 0 orelse RelOff + Size > ViewLen ->
+                    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"Offset is outside the bounds of the DataView">>));
+                   true -> ok
+                end,
+                Off = BaseOff + RelOff,
                 LE = tsbeam_js:to_bool(arg(Args, 1, false)),
                 Slice = case tsbeam_js:get_heap(URef) of
                     #{mutbuf := Res} -> tsbeam_nif:mutbuf_to_bin(Res, Off, Size);
@@ -2840,8 +2847,13 @@ install_dataview_methods(DVProto) ->
     lists:foreach(
         fun({Name, Size, Enc}) ->
             def_fn(DVProto, Name, 2, fun({ts_buf, Ref}, Args) ->
-                Entry = #{byte_offset := BaseOff, underlying := URef} = tsbeam_js:get_heap(Ref),
-                Off = BaseOff + trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
+                Entry = #{byte_offset := BaseOff, byte_length := ViewLen, underlying := URef} = tsbeam_js:get_heap(Ref),
+                RelOff = trunc(tsbeam_js:to_number_raw(arg(Args, 0, 0))),
+                if RelOff < 0 orelse RelOff + Size > ViewLen ->
+                    tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"RangeError">>, <<"Offset is outside the bounds of the DataView">>));
+                   true -> ok
+                end,
+                Off = BaseOff + RelOff,
                 Bytes = Enc(arg(Args, 1), tsbeam_js:to_bool(arg(Args, 2, false))),
                 case tsbeam_js:get_heap(URef) of
                     #{mutbuf := Res} ->

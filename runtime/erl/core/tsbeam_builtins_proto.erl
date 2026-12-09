@@ -1447,13 +1447,12 @@ utf16_char_code_at(Bin, Idx) ->
         CU -> CU
     catch
         error:_ ->
-            case is_ascii_bin(Bin) of
-                true ->
+            case cached_utf16_rep(Bin) of
+                ascii ->
                     if Idx >= byte_size(Bin) -> {ts_num, nan};
                        true -> binary:at(Bin, Idx)
                     end;
-                false ->
-                    U16 = wtf8_to_utf16(Bin),
+                {utf16, U16} ->
                     Len = byte_size(U16) div 2,
                     if Idx >= Len -> {ts_num, nan};
                        true ->
@@ -1461,6 +1460,28 @@ utf16_char_code_at(Bin, Idx) ->
                            CU
                     end
             end
+    end.
+
+%% 1-slot process-dictionary cache for repeated charCodeAt/slice scans over the
+%% same refc binary (e.g. `for (let i = 0; i < s.length; i++) s.charCodeAt(i)`).
+%% Refc binary identity (`=:=`) is O(1) pointer equality in ERTS, turning O(N^2)
+%% scans into O(N).
+cached_utf16_rep(Bin) when byte_size(Bin) >= 64 ->
+    case erlang:get('$tsbeam_u16_cache') of
+        {CachedBin, Rep} when CachedBin =:= Bin ->
+            Rep;
+        _ ->
+            Rep = case is_ascii_bin(Bin) of
+                      true -> ascii;
+                      false -> {utf16, wtf8_to_utf16(Bin)}
+                  end,
+            erlang:put('$tsbeam_u16_cache', {Bin, Rep}),
+            Rep
+    end;
+cached_utf16_rep(Bin) ->
+    case is_ascii_bin(Bin) of
+        true -> ascii;
+        false -> {utf16, wtf8_to_utf16(Bin)}
     end.
 
 utf16_slice(Bin, Start, End) ->
