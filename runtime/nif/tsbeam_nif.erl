@@ -126,6 +126,8 @@
     mutbuf_read_i32_le/2,
     mutbuf_write_u32_be/3,
     mutbuf_write_u32_le/3,
+    mutbuf_write_i32_be/3,
+    mutbuf_write_i32_le/3,
     mutbuf_read_f64_be/2,
     mutbuf_read_f64_le/2,
     mutbuf_write_f64_be/3,
@@ -145,7 +147,24 @@
     %% 8. Zero-Copy HTTP/1.1 Head Parsers & Wire Builder
     http_parse_request/1,
     http_parse_response/1,
-    http_build_response/4
+    http_build_response/4,
+
+    %% 9. Native OpenSSL 3.5.5 TLS 1.3 Memory-BIO NIFs
+    tls_ctx_new/2,
+    tls_client_ctx_new/0,
+    tls_new/1,
+    tls_new_client/1,
+    tls_feed_and_read/2,
+    tls_write/2,
+    tls_shutdown/1,
+    tls_version/1,
+
+    %% 10. AVX2 WebSocket RFC 6455 Unmasking & Framing NIFs
+    ws_unmask/2,
+    ws_unmask_mutbuf/4,
+    ws_frame_encode/2,
+    ws_frame_encode/3,
+    ws_parse_frames/1
 ]).
 
 %%====================================================================
@@ -308,6 +327,8 @@ mutbuf_read_i32_be(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
 mutbuf_read_i32_le(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
 mutbuf_write_u32_be(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
 mutbuf_write_u32_le(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
+mutbuf_write_i32_be(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
+mutbuf_write_i32_le(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
 mutbuf_read_f64_be(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
 mutbuf_read_f64_le(_Res, _Off) -> erlang:nif_error(nif_not_loaded).
 mutbuf_write_f64_be(_Res, _Off, _Val) -> erlang:nif_error(nif_not_loaded).
@@ -327,3 +348,18 @@ mutbuf_b64_encode(_Res, _Off, _Len, _UrlSafeBool) -> erlang:nif_error(nif_not_lo
 http_parse_request(_RawBin) -> erlang:nif_error(nif_not_loaded).
 http_parse_response(_RawBin) -> erlang:nif_error(nif_not_loaded).
 http_build_response(_StatusCode, _StatusMsg, _HeadersList, _BodyBin) -> erlang:nif_error(nif_not_loaded).
+
+tls_ctx_new(_CertPemBin, _KeyPemBin) -> erlang:nif_error(nif_not_loaded).
+tls_client_ctx_new() -> erlang:nif_error(nif_not_loaded).
+tls_new(_CtxRes) -> erlang:nif_error(nif_not_loaded).
+tls_new_client(_CtxRes) -> erlang:nif_error(nif_not_loaded).
+tls_feed_and_read(_SslRes, _CiphertextInBin) -> erlang:nif_error(nif_not_loaded).
+tls_write(_SslRes, _PlaintextIolist) -> erlang:nif_error(nif_not_loaded).
+tls_shutdown(_SslRes) -> erlang:nif_error(nif_not_loaded).
+tls_version(_SslRes) -> erlang:nif_error(nif_not_loaded).
+
+ws_unmask(_PayloadBin, _MaskKey4Bin) -> erlang:nif_error(nif_not_loaded).
+ws_unmask_mutbuf(_Res, _Off, _Len, _MaskKey4Bin) -> erlang:nif_error(nif_not_loaded).
+ws_frame_encode(_Opcode, _PayloadBin) -> erlang:nif_error(nif_not_loaded).
+ws_frame_encode(_Opcode, _PayloadBin, _FinBool) -> erlang:nif_error(nif_not_loaded).
+ws_parse_frames(_RawBin) -> erlang:nif_error(nif_not_loaded).

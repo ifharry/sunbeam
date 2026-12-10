@@ -64,7 +64,7 @@ if [[ "$NEED_SO" -eq 1 ]]; then
     fi
 
     EXTRA_CFLAGS=""
-    EXTRA_LIBS="-lcrypto -lz"
+    EXTRA_LIBS="-lssl -lcrypto -lz"
     if command -v pkg-config >/dev/null 2>&1; then
         PKG_CFLAGS="$(pkg-config --cflags openssl zlib 2>/dev/null || true)"
         PKG_LIBS="$(pkg-config --libs openssl zlib 2>/dev/null || true)"

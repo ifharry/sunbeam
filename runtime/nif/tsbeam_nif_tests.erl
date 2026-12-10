@@ -658,6 +658,120 @@ wave10_fused_crypto_http_qs_sqlite_test() ->
                  tsbeam_nif:sqlite_all_vals(Sel, [])),
     ok = tsbeam_nif:sqlite_close(Db).
 
+tls13_memory_bio_test() ->
+    %% Generate ephemeral self-signed ECDSA P-256 cert/key via openssl CLI
+    Uid = integer_to_list(erlang:unique_integer([positive])),
+    CertPath = "/tmp/tsbeam_nif_tls_cert_" ++ Uid ++ ".pem",
+    KeyPath = "/tmp/tsbeam_nif_tls_key_" ++ Uid ++ ".pem",
+    Cmd = "openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=localhost -keyout "
+          ++ KeyPath ++ " -out " ++ CertPath ++ " 2>/dev/null",
+    _ = os:cmd(Cmd),
+    try
+        {ok, CertPem} = file:read_file(CertPath),
+        {ok, KeyPem} = file:read_file(KeyPath),
+        {ok, SrvCtx} = tsbeam_nif:tls_ctx_new(CertPem, KeyPem),
+        {ok, CliCtx} = tsbeam_nif:tls_client_ctx_new(),
+        {ok, SrvSsl} = tsbeam_nif:tls_new(SrvCtx),
+        {ok, CliSsl} = tsbeam_nif:tls_new_client(CliCtx),
+
+        %% Drive full in-memory TLS 1.3 handshake between CliSsl and SrvSsl
+        tls_handshake_loop(CliSsl, SrvSsl, <<>>, false, false, 16),
+        ?assertEqual(<<"TLSv1.3">>, tsbeam_nif:tls_version(SrvSsl)),
+        ?assertEqual(<<"TLSv1.3">>, tsbeam_nif:tls_version(CliSsl)),
+
+        %% Bidirectional HTTP/1.1 request + response over TLS 1.3
+        Req = <<"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n">>,
+        {ok, C1} = tsbeam_nif:tls_write(CliSsl, Req),
+        {ok, SrvPt, SrvOut1, true} = tsbeam_nif:tls_feed_and_read(SrvSsl, C1),
+        ?assertEqual(Req, SrvPt),
+        case SrvOut1 of
+            <<>> -> ok;
+            _ -> {ok, _, _, true} = tsbeam_nif:tls_feed_and_read(CliSsl, SrvOut1)
+        end,
+
+        Resp = tsbeam_nif:http_build_response(200, <<"OK">>, [{<<"Content-Type">>, <<"text/plain">>}], <<"Hello World!">>),
+        {ok, C2} = tsbeam_nif:tls_write(SrvSsl, Resp),
+        {ok, CliPt, _, true} = tsbeam_nif:tls_feed_and_read(CliSsl, C2),
+        ?assertEqual(Resp, CliPt),
+
+        %% Large 96KB payload roundtrip
+        Big = tsbeam_nif:buf_fill(96 * 1024, <<"TLS13-GCM-NI-DATA!">>),
+        {ok, C3} = tsbeam_nif:tls_write(SrvSsl, Big),
+        {ok, BigOut, _, true} = tsbeam_nif:tls_feed_and_read(CliSsl, C3),
+        ?assertEqual(Big, BigOut),
+
+        %% Graceful close_notify shutdown
+        {ok, CloseNotify} = tsbeam_nif:tls_shutdown(CliSsl),
+        ?assert(byte_size(CloseNotify) > 0),
+        {closed, <<>>, _} = tsbeam_nif:tls_feed_and_read(SrvSsl, CloseNotify),
+
+        %% Bad PEM returns {error, _}
+        ?assertMatch({error, _}, tsbeam_nif:tls_ctx_new(<<"not a cert">>, <<"not a key">>))
+    after
+        _ = file:delete(CertPath),
+        _ = file:delete(KeyPath)
+    end.
+
+tls_handshake_loop(_Cli, _Srv, _ToSrv, true, true, _Left) ->
+    ok;
+tls_handshake_loop(_Cli, _Srv, _ToSrv, _C, _S, 0) ->
+    error(tls_handshake_did_not_converge);
+tls_handshake_loop(Cli, Srv, ToSrv, CliDone0, SrvDone0, Left) ->
+    {CliDone1, ToSrv1} = case CliDone0 of
+        true -> {true, ToSrv};
+        false ->
+            {ok, <<>>, OutC, D} = tsbeam_nif:tls_feed_and_read(Cli, <<>>),
+            {D, <<ToSrv/binary, OutC/binary>>}
+    end,
+    {SrvDone1, ToCli} = case ToSrv1 of
+        <<>> when SrvDone0 -> {true, <<>>};
+        _ ->
+            {ok, <<>>, OutS, D2} = tsbeam_nif:tls_feed_and_read(Srv, ToSrv1),
+            {D2, OutS}
+    end,
+    {CliDone2, ToSrv2} = case ToCli of
+        <<>> -> {CliDone1, <<>>};
+        _ ->
+            {ok, <<>>, OutC2, D3} = tsbeam_nif:tls_feed_and_read(Cli, ToCli),
+            {D3, OutC2}
+    end,
+    tls_handshake_loop(Cli, Srv, ToSrv2, CliDone2, SrvDone1, Left - 1).
+
+ws_avx2_framing_test() ->
+    Mask = <<16#37, 16#FA, 16#21, 16#3D>>,
+    %% Small, medium (200B, 16-bit len), and large (70KB, 64-bit len) payloads
+    Small = <<"Hello WebSocket!">>,
+    Med = tsbeam_nif:buf_fill(200, <<"ws-medium-frame-">>),
+    Large = tsbeam_nif:buf_fill(70000, <<"AVX2-WebSocket-Broadcast-Payload!">>),
+
+    %% ws_unmask involution + mutbuf in-place unmask
+    lists:foreach(fun(P) ->
+        Masked = tsbeam_nif:ws_unmask(P, Mask),
+        ?assertEqual(P, tsbeam_nif:ws_unmask(Masked, Mask)),
+        Mb = tsbeam_nif:mutbuf_from_bin(Masked),
+        ok = tsbeam_nif:ws_unmask_mutbuf(Mb, 0, byte_size(Masked), Mask),
+        ?assertEqual(P, tsbeam_nif:mutbuf_to_bin(Mb))
+    end, [<<>>, Small, Med, Large]),
+
+    %% Unmasked server frame encode + parse
+    F1 = tsbeam_nif:ws_frame_encode(1, Small),
+    F2 = tsbeam_nif:ws_frame_encode(2, Med, false),
+    F3 = tsbeam_nif:ws_frame_encode(2, Large, true),
+    %% Manually construct a masked client frame for Small
+    MaskedSmall = tsbeam_nif:ws_unmask(Small, Mask),
+    ClientFrame = <<16#81, (16#80 bor byte_size(Small)), Mask/binary, MaskedSmall/binary>>,
+    Partial = <<16#81, 10, "abc">>,
+
+    Combined = <<F1/binary, F2/binary, ClientFrame/binary, F3/binary, Partial/binary>>,
+    {Frames, Rest} = tsbeam_nif:ws_parse_frames(Combined),
+    ?assertEqual([
+        {true, 1, Small},
+        {false, 2, Med},
+        {true, 1, Small},
+        {true, 2, Large}
+    ], Frames),
+    ?assertEqual(Partial, Rest).
+
 %%====================================================================
 %% 6. 16-Core Parallel Concurrency Stress Test
 %%====================================================================
@@ -813,6 +927,19 @@ bench() ->
 
     T_shx = time_loop(100000, fun() -> tsbeam_nif:crypto_sha256_hex(<<"payload-benchmark-message-123456">>) end),
     io:format("crypto_sha256_hex (100k):            ~.2fms (~.1f ns/op)~n", [T_shx, T_shx * 10.0]),
+
+    %% 9. AVX2 WebSocket unmask (64KB x 1k) + frame parse/encode (100k)
+    WsMask = <<16#AA, 16#BB, 16#CC, 16#DD>>,
+    T_wsu = time_loop(1000, fun() -> tsbeam_nif:ws_unmask(Data64K, WsMask) end),
+    io:format("ws_unmask (64KB x 1k, AVX2):         ~.2fms (~.1f GB/s)~n",
+              [T_wsu, (64.0 * 1000.0) / max(T_wsu * 1024.0, 0.001)]),
+    WsMsg = <<"{\"user\":\"alice\",\"msg\":\"hello broadcast world!\"}">>,
+    WsFrm = tsbeam_nif:ws_frame_encode(1, WsMsg),
+    T_wsf = time_loop(100000, fun() ->
+        _ = tsbeam_nif:ws_frame_encode(1, WsMsg),
+        _ = tsbeam_nif:ws_parse_frames(WsFrm)
+    end),
+    io:format("ws_frame_encode+parse (100k):        ~.2fms (~.1f ns/op)~n", [T_wsf, T_wsf * 10.0]),
 
     _ = file:delete(TmpStr),
     ok.

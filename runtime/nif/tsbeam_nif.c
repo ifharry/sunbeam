@@ -29,8 +29,11 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
+#include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <pthread.h>
 #include <zlib.h>
 #ifdef __AVX2__
@@ -178,6 +181,8 @@ static struct {
     ERL_NIF_TERM blob;
     ERL_NIF_TERM named;
     ERL_NIF_TERM incomplete;
+    ERL_NIF_TERM closed;
+    ERL_NIF_TERM protocol_error;
 
     /* File types */
     ERL_NIF_TERM regular;
@@ -268,6 +273,8 @@ static void init_atoms(ErlNifEnv *env) {
     ATOM(blob, "blob");
     ATOM(named, "named");
     ATOM(incomplete, "incomplete");
+    ATOM(closed, "closed");
+    ATOM(protocol_error, "protocol_error");
 
     ATOM(regular, "regular");
     ATOM(directory, "directory");
@@ -4084,6 +4091,8 @@ static struct {
 static ErlNifResourceType *g_sqlite_db_rt = NULL;
 static ErlNifResourceType *g_sqlite_stmt_rt = NULL;
 static ErlNifResourceType *g_mutbuf_rt = NULL;
+static ErlNifResourceType *g_tls_ctx_rt = NULL;
+static ErlNifResourceType *g_tls_ssl_rt = NULL;
 
 typedef struct {
     sqlite3 *db;
@@ -6202,6 +6211,637 @@ static ERL_NIF_TERM nif_http_build_response(ErlNifEnv *env, int argc, const ERL_
 }
 
 /* =========================================================================
+ * 10. Native OpenSSL 3.5.5 TLS 1.3 Memory-BIO NIF (tls_*)
+ *     Non-blocking, zero-process-overhead TLS 1.2/1.3 across all BEAM cores!
+ * ========================================================================= */
+
+typedef struct {
+    SSL_CTX *ctx;
+} TlsCtxRes;
+
+typedef struct {
+    SSL *ssl;
+    BIO *rbio;
+    BIO *wbio;
+    pthread_mutex_t mu;
+    bool closed;
+} TlsSslRes;
+
+static void tls_ctx_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    TlsCtxRes *r = (TlsCtxRes *)obj;
+    if (r->ctx) {
+        SSL_CTX_free(r->ctx);
+        r->ctx = NULL;
+    }
+}
+
+static void tls_ssl_dtor(ErlNifEnv *env, void *obj) {
+    (void)env;
+    TlsSslRes *r = (TlsSslRes *)obj;
+    pthread_mutex_lock(&r->mu);
+    if (r->ssl) {
+        SSL_free(r->ssl);
+        r->ssl = NULL;
+        r->rbio = NULL;
+        r->wbio = NULL;
+    }
+    r->closed = true;
+    pthread_mutex_unlock(&r->mu);
+    pthread_mutex_destroy(&r->mu);
+}
+
+static ERL_NIF_TERM tls_last_err(ErlNifEnv *env, const char *fallback) {
+    unsigned long e = ERR_get_error();
+    if (e == 0) {
+        return make_err(env, make_bin_copy(env, fallback, strlen(fallback)));
+    }
+    char buf[256];
+    ERR_error_string_n(e, buf, sizeof(buf));
+    ERR_clear_error();
+    return make_err(env, make_bin_copy(env, buf, strlen(buf)));
+}
+
+static ERL_NIF_TERM tls_drain_wbio(ErlNifEnv *env, BIO *wbio) {
+    int pending = BIO_pending(wbio);
+    if (pending <= 0) {
+        return make_empty_bin(env);
+    }
+    ERL_NIF_TERM term;
+    unsigned char *out = enif_make_new_binary(env, (size_t)pending, &term);
+    int n = BIO_read(wbio, out, pending);
+    if (n <= 0) {
+        return make_empty_bin(env);
+    }
+    if (n < pending) {
+        return enif_make_sub_binary(env, term, 0, (size_t)n);
+    }
+    return term;
+}
+
+/*
+ * tls_ctx_new(CertPemBin, KeyPemBin) -> {ok, CtxRes} | {error, ReasonBin}
+ */
+static ERL_NIF_TERM nif_tls_ctx_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary cert_pem, key_pem;
+    if (!enif_inspect_binary(env, argv[0], &cert_pem) ||
+        !enif_inspect_binary(env, argv[1], &key_pem) ||
+        cert_pem.size == 0 || key_pem.size == 0 ||
+        cert_pem.size > (size_t)INT_MAX || key_pem.size > (size_t)INT_MAX) {
+        return enif_make_badarg(env);
+    }
+
+    ERR_clear_error();
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    if (!ctx) return tls_last_err(env, "SSL_CTX_new failed");
+
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_options(ctx, SSL_OP_NO_COMPRESSION | SSL_OP_CIPHER_SERVER_PREFERENCE);
+    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_SERVER);
+    static const unsigned char sid_ctx[] = "sunbeam-tls-v1";
+    SSL_CTX_set_session_id_context(ctx, sid_ctx, (unsigned int)(sizeof(sid_ctx) - 1));
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_RELEASE_BUFFERS);
+
+    /* Load certificate chain from memory PEM */
+    BIO *cbio = BIO_new_mem_buf(cert_pem.data, (int)cert_pem.size);
+    if (!cbio) {
+        SSL_CTX_free(ctx);
+        return tls_last_err(env, "BIO_new_mem_buf(cert) failed");
+    }
+    X509 *cert = PEM_read_bio_X509_AUX(cbio, NULL, NULL, NULL);
+    if (!cert) {
+        BIO_free(cbio);
+        SSL_CTX_free(ctx);
+        return tls_last_err(env, "failed to parse PEM certificate");
+    }
+    if (SSL_CTX_use_certificate(ctx, cert) != 1) {
+        X509_free(cert);
+        BIO_free(cbio);
+        SSL_CTX_free(ctx);
+        return tls_last_err(env, "SSL_CTX_use_certificate failed");
+    }
+    X509_free(cert);
+
+    /* Load optional intermediate chain certificates */
+    X509 *ca = NULL;
+    while ((ca = PEM_read_bio_X509(cbio, NULL, NULL, NULL)) != NULL) {
+        if (SSL_CTX_add_extra_chain_cert(ctx, ca) != 1) {
+            X509_free(ca);
+            BIO_free(cbio);
+            SSL_CTX_free(ctx);
+            return tls_last_err(env, "SSL_CTX_add_extra_chain_cert failed");
+        }
+    }
+    ERR_clear_error(); /* Clear expected PEM_R_NO_START_LINE at EOF */
+    BIO_free(cbio);
+
+    /* Load private key from memory PEM */
+    BIO *kbio = BIO_new_mem_buf(key_pem.data, (int)key_pem.size);
+    if (!kbio) {
+        SSL_CTX_free(ctx);
+        return tls_last_err(env, "BIO_new_mem_buf(key) failed");
+    }
+    EVP_PKEY *pkey = PEM_read_bio_PrivateKey(kbio, NULL, NULL, NULL);
+    BIO_free(kbio);
+    if (!pkey) {
+        SSL_CTX_free(ctx);
+        return tls_last_err(env, "failed to parse PEM private key");
+    }
+    if (SSL_CTX_use_PrivateKey(ctx, pkey) != 1) {
+        EVP_PKEY_free(pkey);
+        SSL_CTX_free(ctx);
+        return tls_last_err(env, "SSL_CTX_use_PrivateKey failed");
+    }
+    EVP_PKEY_free(pkey);
+
+    if (SSL_CTX_check_private_key(ctx) != 1) {
+        SSL_CTX_free(ctx);
+        return tls_last_err(env, "private key does not match certificate");
+    }
+
+    TlsCtxRes *r = (TlsCtxRes *)enif_alloc_resource(g_tls_ctx_rt, sizeof(TlsCtxRes));
+    if (!r) {
+        SSL_CTX_free(ctx);
+        return make_err(env, A.enomem);
+    }
+    r->ctx = ctx;
+    ERL_NIF_TERM term = enif_make_resource(env, r);
+    enif_release_resource(r);
+    return make_ok(env, term);
+}
+
+/*
+ * tls_client_ctx_new() -> {ok, CtxRes} | {error, ReasonBin}
+ */
+static ERL_NIF_TERM nif_tls_client_ctx_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc; (void)argv;
+    ERR_clear_error();
+    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+    if (!ctx) return tls_last_err(env, "SSL_CTX_new(client) failed");
+
+    SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+    SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+    SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER | SSL_MODE_RELEASE_BUFFERS);
+
+    TlsCtxRes *r = (TlsCtxRes *)enif_alloc_resource(g_tls_ctx_rt, sizeof(TlsCtxRes));
+    if (!r) {
+        SSL_CTX_free(ctx);
+        return make_err(env, A.enomem);
+    }
+    r->ctx = ctx;
+    ERL_NIF_TERM term = enif_make_resource(env, r);
+    enif_release_resource(r);
+    return make_ok(env, term);
+}
+
+static ERL_NIF_TERM tls_new_impl(ErlNifEnv *env, ERL_NIF_TERM ctx_term, bool is_server) {
+    TlsCtxRes *ctx_res = NULL;
+    if (!enif_get_resource(env, ctx_term, g_tls_ctx_rt, (void **)&ctx_res) || !ctx_res->ctx) {
+        return enif_make_badarg(env);
+    }
+
+    ERR_clear_error();
+    SSL *ssl = SSL_new(ctx_res->ctx);
+    if (!ssl) return tls_last_err(env, "SSL_new failed");
+
+    BIO *rbio = BIO_new(BIO_s_mem());
+    BIO *wbio = BIO_new(BIO_s_mem());
+    if (!rbio || !wbio) {
+        if (rbio) BIO_free(rbio);
+        if (wbio) BIO_free(wbio);
+        SSL_free(ssl);
+        return make_err(env, A.enomem);
+    }
+    BIO_set_mem_eof_return(rbio, -1);
+    BIO_set_mem_eof_return(wbio, -1);
+    SSL_set_bio(ssl, rbio, wbio);
+    if (is_server) {
+        SSL_set_accept_state(ssl);
+    } else {
+        SSL_set_connect_state(ssl);
+    }
+
+    TlsSslRes *r = (TlsSslRes *)enif_alloc_resource(g_tls_ssl_rt, sizeof(TlsSslRes));
+    if (!r) {
+        SSL_free(ssl);
+        return make_err(env, A.enomem);
+    }
+    r->ssl = ssl;
+    r->rbio = rbio;
+    r->wbio = wbio;
+    r->closed = false;
+    pthread_mutex_init(&r->mu, NULL);
+
+    ERL_NIF_TERM term = enif_make_resource(env, r);
+    enif_release_resource(r);
+    return make_ok(env, term);
+}
+
+static ERL_NIF_TERM nif_tls_new(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return tls_new_impl(env, argv[0], true);
+}
+
+static ERL_NIF_TERM nif_tls_new_client(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return tls_new_impl(env, argv[0], false);
+}
+
+/*
+ * tls_feed_and_read(SslRes, CiphertextInBin) ->
+ *   {ok, PlaintextOutBin, CiphertextToSendBin, HandshakeDoneBool}
+ * | {closed, PlaintextOutBin, CiphertextToSendBin}
+ * | {error, ReasonBin}
+ */
+static ERL_NIF_TERM nif_tls_feed_and_read(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    TlsSslRes *r = NULL;
+    ErlNifBinary in;
+    if (!enif_get_resource(env, argv[0], g_tls_ssl_rt, (void **)&r) ||
+        !enif_inspect_iolist_as_binary(env, argv[1], &in)) {
+        return enif_make_badarg(env);
+    }
+
+    pthread_mutex_lock(&r->mu);
+    if (!r->ssl || r->closed) {
+        pthread_mutex_unlock(&r->mu);
+        return enif_make_tuple3(env, A.closed, make_empty_bin(env), make_empty_bin(env));
+    }
+
+    ERR_clear_error();
+
+    /* Feed incoming ciphertext bytes into OpenSSL rbio */
+    size_t fed = 0;
+    while (fed < in.size) {
+        size_t rem = in.size - fed;
+        int chunk = rem > (size_t)INT_MAX ? INT_MAX : (int)rem;
+        int w = BIO_write(r->rbio, in.data + fed, chunk);
+        if (w <= 0) {
+            ERL_NIF_TERM err = tls_last_err(env, "BIO_write failed");
+            pthread_mutex_unlock(&r->mu);
+            return err;
+        }
+        fed += (size_t)w;
+    }
+
+    /* Drive TLS handshake if not yet complete */
+    if (!SSL_is_init_finished(r->ssl)) {
+        int hrc = SSL_do_handshake(r->ssl);
+        if (hrc <= 0) {
+            int ssl_err = SSL_get_error(r->ssl, hrc);
+            if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+                ERL_NIF_TERM out_c = tls_drain_wbio(env, r->wbio);
+                pthread_mutex_unlock(&r->mu);
+                return enif_make_tuple4(env, A.ok, make_empty_bin(env), out_c, A.a_false);
+            }
+            if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+                r->closed = true;
+                ERL_NIF_TERM out_c = tls_drain_wbio(env, r->wbio);
+                pthread_mutex_unlock(&r->mu);
+                return enif_make_tuple3(env, A.closed, make_empty_bin(env), out_c);
+            }
+            ERL_NIF_TERM err = tls_last_err(env, "TLS handshake failed");
+            pthread_mutex_unlock(&r->mu);
+            return err;
+        }
+    }
+
+    /* Handshake finished: drain all decrypted plaintext */
+    unsigned char stack_pt[16384];
+    unsigned char *pt_buf = stack_pt;
+    size_t pt_cap = sizeof(stack_pt);
+    size_t pt_len = 0;
+    bool peer_closed = false;
+
+    for (;;) {
+        if (pt_cap - pt_len < 4096) {
+            size_t new_cap = pt_cap * 2;
+            unsigned char *nb = (pt_buf == stack_pt)
+                ? (unsigned char *)enif_alloc(new_cap)
+                : (unsigned char *)enif_realloc(pt_buf, new_cap);
+            if (!nb) {
+                if (pt_buf != stack_pt) enif_free(pt_buf);
+                pthread_mutex_unlock(&r->mu);
+                return make_err(env, A.enomem);
+            }
+            if (pt_buf == stack_pt && pt_len > 0) {
+                memcpy(nb, stack_pt, pt_len);
+            }
+            pt_buf = nb;
+            pt_cap = new_cap;
+        }
+        size_t avail = pt_cap - pt_len;
+        int want = avail > (size_t)INT_MAX ? INT_MAX : (int)avail;
+        int n = SSL_read(r->ssl, pt_buf + pt_len, want);
+        if (n > 0) {
+            pt_len += (size_t)n;
+            continue;
+        }
+        int ssl_err = SSL_get_error(r->ssl, n);
+        if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+            break;
+        }
+        if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+            peer_closed = true;
+            r->closed = true;
+            break;
+        }
+        if (pt_buf != stack_pt) enif_free(pt_buf);
+        ERL_NIF_TERM err = tls_last_err(env, "SSL_read failed");
+        pthread_mutex_unlock(&r->mu);
+        return err;
+    }
+
+    ERL_NIF_TERM plain_t = (pt_len > 0) ? make_bin_copy(env, pt_buf, pt_len) : make_empty_bin(env);
+    if (pt_buf != stack_pt) enif_free(pt_buf);
+    ERL_NIF_TERM out_c = tls_drain_wbio(env, r->wbio);
+    bool hs_done = (SSL_is_init_finished(r->ssl) != 0);
+    pthread_mutex_unlock(&r->mu);
+
+    if (peer_closed) {
+        return enif_make_tuple3(env, A.closed, plain_t, out_c);
+    }
+    return enif_make_tuple4(env, A.ok, plain_t, out_c, hs_done ? A.a_true : A.a_false);
+}
+
+/*
+ * tls_write(SslRes, PlaintextIolist) -> {ok, CiphertextToSendBin} | {error, ReasonBin}
+ */
+static ERL_NIF_TERM nif_tls_write(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    TlsSslRes *r = NULL;
+    ErlNifBinary in;
+    if (!enif_get_resource(env, argv[0], g_tls_ssl_rt, (void **)&r) ||
+        !enif_inspect_iolist_as_binary(env, argv[1], &in)) {
+        return enif_make_badarg(env);
+    }
+
+    pthread_mutex_lock(&r->mu);
+    if (!r->ssl || r->closed) {
+        pthread_mutex_unlock(&r->mu);
+        return make_err(env, A.closed);
+    }
+
+    ERR_clear_error();
+    size_t written = 0;
+    while (written < in.size) {
+        size_t rem = in.size - written;
+        int chunk = rem > (size_t)INT_MAX ? INT_MAX : (int)rem;
+        int n = SSL_write(r->ssl, in.data + written, chunk);
+        if (n > 0) {
+            written += (size_t)n;
+            continue;
+        }
+        int ssl_err = SSL_get_error(r->ssl, n);
+        if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+            break;
+        }
+        ERL_NIF_TERM err = tls_last_err(env, "SSL_write failed");
+        pthread_mutex_unlock(&r->mu);
+        return err;
+    }
+
+    ERL_NIF_TERM out_c = tls_drain_wbio(env, r->wbio);
+    pthread_mutex_unlock(&r->mu);
+    return make_ok(env, out_c);
+}
+
+/*
+ * tls_shutdown(SslRes) -> {ok, CiphertextToSendBin}
+ */
+static ERL_NIF_TERM nif_tls_shutdown(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    TlsSslRes *r = NULL;
+    if (!enif_get_resource(env, argv[0], g_tls_ssl_rt, (void **)&r)) {
+        return enif_make_badarg(env);
+    }
+    pthread_mutex_lock(&r->mu);
+    ERL_NIF_TERM out_c;
+    if (r->ssl && !r->closed) {
+        ERR_clear_error();
+        (void)SSL_shutdown(r->ssl);
+        r->closed = true;
+        out_c = tls_drain_wbio(env, r->wbio);
+    } else {
+        out_c = make_empty_bin(env);
+    }
+    pthread_mutex_unlock(&r->mu);
+    return make_ok(env, out_c);
+}
+
+/*
+ * tls_version(SslRes) -> VersionBin (e.g. <<"TLSv1.3">>)
+ */
+static ERL_NIF_TERM nif_tls_version(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    TlsSslRes *r = NULL;
+    if (!enif_get_resource(env, argv[0], g_tls_ssl_rt, (void **)&r)) {
+        return enif_make_badarg(env);
+    }
+    pthread_mutex_lock(&r->mu);
+    const char *ver = r->ssl ? SSL_get_version(r->ssl) : "";
+    ERL_NIF_TERM res = make_bin_copy(env, ver ? ver : "", ver ? strlen(ver) : 0);
+    pthread_mutex_unlock(&r->mu);
+    return res;
+}
+
+/* =========================================================================
+ * 11. AVX2 WebSocket RFC 6455 Unmasking & Framing NIF (ws_*)
+ * ========================================================================= */
+
+static void ws_xor_mask_bytes(unsigned char *dst, const unsigned char *src, size_t n, const unsigned char mask[4]) {
+    uint32_t m32;
+    memcpy(&m32, mask, 4);
+    size_t i = 0;
+
+#ifdef __AVX2__
+    if (n >= 32) {
+        __m256i vm = _mm256_set1_epi32((int)m32);
+        for (; i + 32 <= n; i += 32) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(src + i));
+            _mm256_storeu_si256((__m256i *)(dst + i), _mm256_xor_si256(v, vm));
+        }
+    }
+#endif
+
+    uint64_t m64 = ((uint64_t)m32 << 32) | (uint64_t)m32;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t v;
+        memcpy(&v, src + i, 8);
+        v ^= m64;
+        memcpy(dst + i, &v, 8);
+    }
+    for (; i < n; i++) {
+        dst[i] = src[i] ^ mask[i & 3];
+    }
+}
+
+static ERL_NIF_TERM nif_ws_unmask(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary payload, mask;
+    if (!enif_inspect_binary(env, argv[0], &payload) ||
+        !enif_inspect_binary(env, argv[1], &mask) ||
+        mask.size != 4) {
+        return enif_make_badarg(env);
+    }
+    if (payload.size == 0) {
+        return make_empty_bin(env);
+    }
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, payload.size, &res);
+    ws_xor_mask_bytes(out, payload.data, payload.size, mask.data);
+    return res;
+}
+
+static ERL_NIF_TERM nif_ws_unmask_mutbuf(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, len = 0;
+    ErlNifBinary mask;
+    if (!enif_get_resource(env, argv[0], g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, argv[1], &off) ||
+        !enif_get_int64(env, argv[2], &len) ||
+        !enif_inspect_binary(env, argv[3], &mask) ||
+        mask.size != 4 ||
+        off < 0 || len < 0 || (size_t)off > r->len || (size_t)len > r->len - (size_t)off) {
+        return enif_make_badarg(env);
+    }
+    if (len > 0) {
+        unsigned char *p = r->data + (size_t)off;
+        ws_xor_mask_bytes(p, p, (size_t)len, mask.data);
+    }
+    return A.ok;
+}
+
+static ERL_NIF_TERM ws_frame_encode_impl(ErlNifEnv *env, int opcode, ErlNifBinary payload, bool fin) {
+    size_t plen = payload.size;
+    size_t hdr_len = (plen < 126) ? 2 : (plen <= 65535 ? 4 : 10);
+
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, hdr_len + plen, &res);
+    out[0] = (unsigned char)((fin ? 0x80 : 0x00) | (opcode & 0x0F));
+    if (plen < 126) {
+        out[1] = (unsigned char)plen;
+    } else if (plen <= 65535) {
+        out[1] = 126;
+        out[2] = (unsigned char)(plen >> 8);
+        out[3] = (unsigned char)(plen & 0xFF);
+    } else {
+        out[1] = 127;
+        uint64_t l64 = (uint64_t)plen;
+        uint64_t be = __builtin_bswap64(l64);
+        memcpy(out + 2, &be, 8);
+    }
+    if (plen > 0) {
+        memcpy(out + hdr_len, payload.data, plen);
+    }
+    return res;
+}
+
+static ERL_NIF_TERM nif_ws_frame_encode2(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    int opcode = 0;
+    ErlNifBinary payload;
+    if (!enif_get_int(env, argv[0], &opcode) || opcode < 0 || opcode > 15 ||
+        !enif_inspect_iolist_as_binary(env, argv[1], &payload)) {
+        return enif_make_badarg(env);
+    }
+    return ws_frame_encode_impl(env, opcode, payload, true);
+}
+
+static ERL_NIF_TERM nif_ws_frame_encode3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    int opcode = 0;
+    ErlNifBinary payload;
+    bool fin = true;
+    if (!enif_get_int(env, argv[0], &opcode) || opcode < 0 || opcode > 15 ||
+        !enif_inspect_iolist_as_binary(env, argv[1], &payload) ||
+        !get_bool_arg(argv[2], &fin)) {
+        return enif_make_badarg(env);
+    }
+    return ws_frame_encode_impl(env, opcode, payload, fin);
+}
+
+/*
+ * ws_parse_frames(RawBin) -> {[{FinBool, OpcodeInt, PayloadBin}], RestBin}
+ *
+ * Parses all complete RFC 6455 frames from RawBin in a single pass with AVX2 unmasking.
+ * Returns zero-copy sub-binaries for unmasked payloads and trailing RestBin.
+ */
+static ERL_NIF_TERM nif_ws_parse_frames(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[0], &in)) {
+        return enif_make_badarg(env);
+    }
+    const unsigned char *s = in.data;
+    size_t n = in.size;
+    size_t pos = 0;
+
+    ERL_NIF_TERM rev = enif_make_list(env, 0);
+    while (pos + 2 <= n) {
+        unsigned char b0 = s[pos];
+        unsigned char b1 = s[pos + 1];
+        bool fin = (b0 & 0x80) != 0;
+        int opcode = b0 & 0x0F;
+        bool masked = (b1 & 0x80) != 0;
+        uint64_t plen = b1 & 0x7F;
+        size_t hdr = 2;
+
+        if (plen == 126) {
+            if (pos + 4 > n) break;
+            plen = ((uint64_t)s[pos + 2] << 8) | (uint64_t)s[pos + 3];
+            hdr = 4;
+        } else if (plen == 127) {
+            if (pos + 10 > n) break;
+            uint64_t be;
+            memcpy(&be, s + pos + 2, 8);
+            plen = __builtin_bswap64(be);
+            if (plen & (1ULL << 63)) {
+                return make_err(env, A.protocol_error);
+            }
+            hdr = 10;
+        }
+
+        size_t mask_off = pos + hdr;
+        if (masked) hdr += 4;
+        if (pos + hdr > n) break;
+        if (plen > (uint64_t)(n - (pos + hdr))) break;
+
+        size_t pay_off = pos + hdr;
+        size_t pay_len = (size_t)plen;
+        ERL_NIF_TERM pay_t;
+        if (pay_len == 0) {
+            pay_t = make_empty_bin(env);
+        } else if (masked) {
+            unsigned char *out = enif_make_new_binary(env, pay_len, &pay_t);
+            ws_xor_mask_bytes(out, s + pay_off, pay_len, s + mask_off);
+        } else {
+            pay_t = enif_make_sub_binary(env, argv[0], pay_off, pay_len);
+        }
+
+        ERL_NIF_TERM frame_t = enif_make_tuple3(
+            env,
+            fin ? A.a_true : A.a_false,
+            enif_make_int(env, opcode),
+            pay_t
+        );
+        rev = enif_make_list_cell(env, frame_t, rev);
+        pos = pay_off + pay_len;
+    }
+
+    ERL_NIF_TERM frames;
+    enif_make_reverse_list(env, rev, &frames);
+    ERL_NIF_TERM rest_t = (pos == n)
+        ? make_empty_bin(env)
+        : (pos == 0 ? argv[0] : enif_make_sub_binary(env, argv[0], pos, n - pos));
+    return enif_make_tuple2(env, frames, rest_t);
+}
+
+/* =========================================================================
  * NIF Module Registration
  * ========================================================================= */
 
@@ -6219,7 +6859,15 @@ static int init_resources(ErlNifEnv *env) {
         env, NULL, "tsbeam_mutbuf", mutbuf_dtor,
         ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, &tried
     );
-    if (!g_sqlite_db_rt || !g_sqlite_stmt_rt || !g_mutbuf_rt) return -1;
+    g_tls_ctx_rt = enif_open_resource_type(
+        env, NULL, "tsbeam_tls_ctx", tls_ctx_dtor,
+        ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, &tried
+    );
+    g_tls_ssl_rt = enif_open_resource_type(
+        env, NULL, "tsbeam_tls_ssl", tls_ssl_dtor,
+        ERL_NIF_RT_CREATE | ERL_NIF_RT_TAKEOVER, &tried
+    );
+    if (!g_sqlite_db_rt || !g_sqlite_stmt_rt || !g_mutbuf_rt || !g_tls_ctx_rt || !g_tls_ssl_rt) return -1;
     init_libdeflate_dl();
     init_sqlite3_dl();
     return 0;
@@ -6356,6 +7004,8 @@ static ErlNifFunc nif_funcs[] = {
     {"mutbuf_read_i32_le",   2, nif_mutbuf_read_i32_le,   0},
     {"mutbuf_write_u32_be",  3, nif_mutbuf_write_u32_be,  0},
     {"mutbuf_write_u32_le",  3, nif_mutbuf_write_u32_le,  0},
+    {"mutbuf_write_i32_be",  3, nif_mutbuf_write_u32_be,  0},
+    {"mutbuf_write_i32_le",  3, nif_mutbuf_write_u32_le,  0},
     {"mutbuf_read_f64_be",   2, nif_mutbuf_read_f64_be,   0},
     {"mutbuf_read_f64_le",   2, nif_mutbuf_read_f64_le,   0},
     {"mutbuf_write_f64_be",  3, nif_mutbuf_write_f64_be,  0},
@@ -6375,7 +7025,24 @@ static ErlNifFunc nif_funcs[] = {
     /* Zero-Copy HTTP/1.1 Head Parsers & Wire Builder */
     {"http_parse_request",   1, nif_http_parse_request,   0},
     {"http_parse_response",  1, nif_http_parse_response,  0},
-    {"http_build_response",  4, nif_http_build_response,  0}
+    {"http_build_response",  4, nif_http_build_response,  0},
+
+    /* Native OpenSSL 3.5.5 TLS 1.3 Memory-BIO NIFs */
+    {"tls_ctx_new",          2, nif_tls_ctx_new,          0},
+    {"tls_client_ctx_new",   0, nif_tls_client_ctx_new,   0},
+    {"tls_new",              1, nif_tls_new,              0},
+    {"tls_new_client",       1, nif_tls_new_client,       0},
+    {"tls_feed_and_read",    2, nif_tls_feed_and_read,    0},
+    {"tls_write",            2, nif_tls_write,            0},
+    {"tls_shutdown",         1, nif_tls_shutdown,         0},
+    {"tls_version",          1, nif_tls_version,          0},
+
+    /* AVX2 WebSocket RFC 6455 Unmasking & Framing NIFs */
+    {"ws_unmask",            2, nif_ws_unmask,            0},
+    {"ws_unmask_mutbuf",     4, nif_ws_unmask_mutbuf,     0},
+    {"ws_frame_encode",      2, nif_ws_frame_encode2,     0},
+    {"ws_frame_encode",      3, nif_ws_frame_encode3,     0},
+    {"ws_parse_frames",      1, nif_ws_parse_frames,      0}
 };
 
 ERL_NIF_INIT(tsbeam_nif, nif_funcs, nif_load, NULL, nif_upgrade, NULL)
