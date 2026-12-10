@@ -12,14 +12,22 @@ BENCH_TIMEOUT="${BENCH_TIMEOUT:-120}"
 BUILD_ROOT="${BENCH_BUILD_DIR:-/tmp/tsbeam-bench-build}"
 TSBEAM_ERL_FLAGS="${TSBEAM_ERL_FLAGS:-+P 1048576 +SDio 32}"
 
-if [[ -n "${TSBEAM_BIN:-}" ]]; then
+if [[ -n "${SUNBEAM_BIN:-}" ]]; then
+  TSBEAM="$SUNBEAM_BIN"
+elif [[ -n "${TSBEAM_BIN:-}" ]]; then
   TSBEAM="$TSBEAM_BIN"
+elif [[ -x "$REPO_ROOT/target/release/sb" ]]; then
+  TSBEAM="$REPO_ROOT/target/release/sb"
+elif [[ -x "$REPO_ROOT/target/release/sunbeam" ]]; then
+  TSBEAM="$REPO_ROOT/target/release/sunbeam"
 elif [[ -x "$REPO_ROOT/target/release/tsbeam" ]]; then
   TSBEAM="$REPO_ROOT/target/release/tsbeam"
+elif [[ -x "$REPO_ROOT/target/debug/sb" ]]; then
+  TSBEAM="$REPO_ROOT/target/debug/sb"
 elif [[ -x "$REPO_ROOT/target/debug/tsbeam" ]]; then
   TSBEAM="$REPO_ROOT/target/debug/tsbeam"
 else
-  echo "ERROR: tsbeam binary not found in target/release or target/debug" >&2
+  echo "ERROR: sb/sunbeam/tsbeam binary not found in target/release or target/debug" >&2
   exit 1
 fi
 
@@ -49,12 +57,12 @@ if [[ ${#BENCHES[@]} -eq 0 ]]; then
   exit 1
 fi
 
-echo "=== tsbeam vs Bun vs Node.js Honest Stdlib Benchmark Suite ==="
-echo "Bun:    $($BUN_BIN --version)"
-echo "Node:   $($NODE_BIN --version)"
-echo "BEAM:   $($ERL_BIN -noshell -eval 'io:format("OTP ~s schedulers=~p jit=~p", [erlang:system_info(otp_release), erlang:system_info(schedulers), erlang:system_info(emu_flavor)]), halt().')"
-echo "tsbeam: $TSBEAM"
-echo "Runs:   $BENCH_RUNS (median)"
+echo "=== sunbeam (sb) vs Bun vs Node.js Honest Stdlib Benchmark Suite ==="
+echo "Bun:     $($BUN_BIN --version)"
+echo "Node:    $($NODE_BIN --version)"
+echo "BEAM:    $($ERL_BIN -noshell -eval 'io:format("OTP ~s schedulers=~p jit=~p", [erlang:system_info(otp_release), erlang:system_info(schedulers), erlang:system_info(emu_flavor)]), halt().')"
+echo "sunbeam: $TSBEAM ($("$TSBEAM" --version 2>/dev/null || echo unknown))"
+echo "Runs:    $BENCH_RUNS (median)"
 [[ -n "$TSBEAM_ERL_FLAGS" ]] && echo "ErlFlags: $TSBEAM_ERL_FLAGS"
 echo ""
 
