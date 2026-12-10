@@ -106,6 +106,53 @@ curl -s -X POST http://127.0.0.1:3000/todos \\
   restart the server automatically when you save.
 </p>
 
+${h2("Automatic parallelism and crash isolation")}
+<p>
+  You do not have to import anything from <code>"tsbeam"</code> or <code>"otp:*"</code> to benefit from
+  the BEAM runtime. Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code>
+  servers automatically get three properties when compiled with <code>tsbeam</code>:
+</p>
+<ul>
+  <li><strong>Parallel per-connection processes across all CPU cores</strong> — each incoming connection runs in its own BEAM process, so CPU-heavy work in one route does not block health checks or other requests.</li>
+  <li><strong>Automatic OTP supervision and crash isolation</strong> — servers run under OTP's <code>tsbeam_node_sup</code> supervisor. An uncaught synchronous or asynchronous throw inside an HTTP handler returns HTTP 500 for that request while the server and all other clients keep running. Likewise, a crashing TCP connection handler does not take down the TCP listener.</li>
+  <li><strong>Atomic concurrent counters and arrays</strong> — shared closure counters (<code>++count</code>) and array mutations (<code>arr.push(...)</code>) stay consistent across parallel request handlers.</li>
+</ul>
+
+<p>
+  Here is a plain <code>node:http</code> server with zero <code>tsbeam</code> imports that demonstrates
+  all three behaviors:
+</p>
+
+${codeBlock(
+`import http from "node:http";
+import crypto from "node:crypto";
+
+let requests = 0;
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/crash") {
+    throw new Error("boom");
+  }
+  if (req.url === "/heavy") {
+    const hash = crypto.pbkdf2Sync("input", "salt", 20000, 32, "sha256").toString("hex");
+    res.end(hash.slice(0, 16));
+    return;
+  }
+  const seq = ++requests;
+  res.writeHead(200, { "content-type": "application/json" });
+  res.end(JSON.stringify({ ok: true, seq }));
+});
+
+server.listen(3000, "127.0.0.1");`,
+  "ts"
+)}
+
+<p>
+  Hitting <code>/crash</code> returns <code>500 Internal Server Error</code> for that request alone,
+  requests to <code>/heavy</code> run in parallel across CPU cores without stalling <code>/</code>, and
+  <code>requests</code> increments atomically without lost updates.
+</p>
+
 ${h2("Mixing ESM and CommonJS")}
 <p>
   Many npm packages still ship CommonJS. Inside a <code>tsbeam</code> project you can import CommonJS

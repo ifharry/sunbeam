@@ -106,7 +106,7 @@
 
 <h2 id="benchmarks">Benchmarks<a class="heading-anchor" href="#benchmarks" aria-label="Link to Benchmarks">#</a></h2>
 <p>
-  The 15 scripts in <code>benchmarks/01-*.mjs</code> through <code>15-*.mjs</code> use standard
+  The 18 scripts in <code>benchmarks/01-*.mjs</code> through <code>18-*.mjs</code> use standard
   <code>node:*</code> APIs with no <code>otp:*</code> or <code>tsbeam</code> imports. Each benchmark
   verifies identical output checksums across Bun 1.4.4, Node.js v24.22.3, and <code>tsbeam</code>
   (Erlang/OTP 29 JIT, 16 cores, <code>+P 1048576 +SDio 32</code>, NIF enabled).
@@ -115,33 +115,50 @@
   Median of 3 runs (<code>BENCH_RUNS=3 bash benchmarks/run_bench.sh</code>):
 </p>
 
-<div class="table-wrap"><table><thead><tr><th>Benchmark</th><th class="num">Bun 1.4.4 (ms)</th><th class="num">Node 24.22 (ms)</th><th class="num">tsbeam (ms)</th><th>vs Bun</th><th>vs Node</th></tr></thead><tbody><tr><td><code>01-worker-spawn</code> (64 workers)</td><td class="num">119.89</td><td class="num">204.77</td><td class="num">4.66</td><td>25.73x faster</td><td>43.9x faster</td></tr>
-<tr><td><code>14-worker-fanout-512</code> (512 workers)</td><td class="num">1012.81</td><td class="num">1355.81</td><td class="num">33.57</td><td>30.17x faster</td><td>40.4x faster</td></tr>
-<tr><td><code>15-worker-fanout-1024</code> (1024 workers)</td><td class="num">1986.81</td><td class="num">3080.70</td><td class="num">73.33</td><td>27.09x faster</td><td>42.0x faster</td></tr>
-<tr><td><code>04-zlib-parallel</code> (64x64KB + 32 sync)</td><td class="num">19.51</td><td class="num">22.34</td><td class="num">15.98</td><td>1.22x faster</td><td>1.40x faster</td></tr>
-<tr><td><code>06-http-concurrent</code> (640 JSON req)</td><td class="num">54.43</td><td class="num">93.55</td><td class="num">49.36</td><td>1.10x faster</td><td>1.90x faster</td></tr>
-<tr><td><code>07-net-tcp-concurrent</code> (32x64KB echo)</td><td class="num">13.83</td><td class="num">13.81</td><td class="num">23.90</td><td>0.58x</td><td>0.58x</td></tr>
-<tr><td><code>13-sqlite</code> (4,400 SQL ops)</td><td class="num">13.87</td><td class="num">15.06</td><td class="num">26.77</td><td>0.52x</td><td>0.56x</td></tr>
-<tr><td><code>02-worker-messaging</code> (50k msgs)</td><td class="num">44.01</td><td class="num">88.49</td><td class="num">95.37</td><td>0.46x</td><td>0.93x</td></tr>
-<tr><td><code>10-path-url-qs</code> (20k ops)</td><td class="num">9.19</td><td class="num">13.62</td><td class="num">68.79</td><td>0.13x</td><td>0.20x</td></tr>
-<tr><td><code>12-json-util</code> (30k ops)</td><td class="num">13.45</td><td class="num">15.99</td><td class="num">133.12</td><td>0.10x</td><td>0.12x</td></tr>
-<tr><td><code>09-buffer-ops</code> (50k ops)</td><td class="num">5.66</td><td class="num">9.59</td><td class="num">60.71</td><td>0.09x</td><td>0.16x</td></tr>
-<tr><td><code>03-crypto-parallel</code> (64 PBKDF2 + 6k)</td><td class="num">12.68</td><td class="num">43.54</td><td class="num">146.75</td><td>0.09x</td><td>0.30x</td></tr>
-<tr><td><code>05-fs-concurrent</code> (2,304 ops)</td><td class="num">3.49</td><td class="num">38.06</td><td class="num">53.85</td><td>0.06x</td><td>0.71x</td></tr>
-<tr><td><code>11-events-streams</code> (100k + 16MB)</td><td class="num">8.31</td><td class="num">9.39</td><td class="num">190.58</td><td>0.04x</td><td>0.05x</td></tr>
-<tr><td><code>08-timers-async-fanout</code> (4k ALS)</td><td class="num">3.57</td><td class="num">10.97</td><td class="num">79.39</td><td>0.04x</td><td>0.14x</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Benchmark</th><th class="num">Bun 1.4.4 (ms)</th><th class="num">Node 24.22 (ms)</th><th class="num">tsbeam (ms)</th><th>vs Bun</th><th>vs Node</th></tr></thead><tbody><tr><td><code>01-worker-spawn</code> (64 workers)</td><td class="num">297.83</td><td class="num">413.22</td><td class="num">5.21</td><td>57.17x faster</td><td>79.3x faster</td></tr>
+<tr><td><code>15-worker-fanout-1024</code> (1024 workers)</td><td class="num">3009.76</td><td class="num">3063.05</td><td class="num">81.21</td><td>37.06x faster</td><td>37.7x faster</td></tr>
+<tr><td><code>14-worker-fanout-512</code> (512 workers)</td><td class="num">1056.91</td><td class="num">1328.77</td><td class="num">36.23</td><td>29.17x faster</td><td>36.7x faster</td></tr>
+<tr><td><code>16-http-parallel-cpu</code> (128x pbkdf2 + gzip)</td><td class="num">119.64</td><td class="num">145.48</td><td class="num">27.64</td><td>4.33x faster</td><td>5.26x faster</td></tr>
+<tr><td><code>17-http-no-blocking</code> (16 heavy + 64 ping)</td><td class="num">88.98</td><td class="num">110.40</td><td class="num">21.21</td><td>4.20x faster</td><td>5.21x faster</td></tr>
+<tr><td><code>06-http-concurrent</code> (640 JSON req)</td><td class="num">56.32</td><td class="num">95.50</td><td class="num">18.43</td><td>3.06x faster</td><td>5.18x faster</td></tr>
+<tr><td><code>18-parallel-pipeline</code> (64x fs + pbkdf2 + gz)</td><td class="num">16.25</td><td class="num">25.50</td><td class="num">8.67</td><td>1.87x faster</td><td>2.94x faster</td></tr>
+<tr><td><code>04-zlib-parallel</code> (64x64KB + 32 sync)</td><td class="num">20.41</td><td class="num">25.60</td><td class="num">13.05</td><td>1.56x faster</td><td>1.96x faster</td></tr>
+<tr><td><code>07-net-tcp-concurrent</code> (32x64KB echo)</td><td class="num">14.12</td><td class="num">14.28</td><td class="num">10.58</td><td>1.33x faster</td><td>1.35x faster</td></tr>
+<tr><td><code>13-sqlite</code> (4,400 SQL ops)</td><td class="num">14.89</td><td class="num">15.91</td><td class="num">27.42</td><td>0.54x</td><td>0.58x</td></tr>
+<tr><td><code>02-worker-messaging</code> (50k msgs)</td><td class="num">47.97</td><td class="num">88.89</td><td class="num">92.68</td><td>0.52x</td><td>0.96x</td></tr>
+<tr><td><code>10-path-url-qs</code> (20k ops)</td><td class="num">15.17</td><td class="num">21.95</td><td class="num">104.98</td><td>0.14x</td><td>0.21x</td></tr>
+<tr><td><code>12-json-util</code> (30k ops)</td><td class="num">27.73</td><td class="num">37.84</td><td class="num">211.96</td><td>0.13x</td><td>0.18x</td></tr>
+<tr><td><code>09-buffer-ops</code> (50k ops)</td><td class="num">5.83</td><td class="num">9.75</td><td class="num">64.29</td><td>0.09x</td><td>0.15x</td></tr>
+<tr><td><code>03-crypto-parallel</code> (64 PBKDF2 + 6k)</td><td class="num">13.25</td><td class="num">45.96</td><td class="num">152.36</td><td>0.09x</td><td>0.30x</td></tr>
+<tr><td><code>11-events-streams</code> (100k + 16MB)</td><td class="num">16.86</td><td class="num">18.65</td><td class="num">285.31</td><td>0.06x</td><td>0.07x</td></tr>
+<tr><td><code>05-fs-concurrent</code> (2,304 ops)</td><td class="num">3.73</td><td class="num">35.43</td><td class="num">69.38</td><td>0.05x</td><td>0.51x</td></tr>
+<tr><td><code>08-timers-async-fanout</code> (4k ALS)</td><td class="num">3.67</td><td class="num">12.06</td><td class="num">135.49</td><td>0.03x</td><td>0.09x</td></tr></tbody></table></div>
+
+<h3 id="tail-latency-under-cpu-load">Tail latency under CPU load<a class="heading-anchor" href="#tail-latency-under-cpu-load" aria-label="Link to Tail latency under CPU load">#</a></h3>
+<p>
+  In <code>17-http-no-blocking</code>, 64 lightweight <code>/ping</code> requests run alongside 16
+  synchronous <code>pbkdf2Sync(50000)</code> HTTP requests. Because single-threaded event loops stall
+  while synchronous crypto runs, their <code>/ping</code> latency spikes, whereas <code>tsbeam</code>
+  schedules each HTTP connection in its own BEAM process:
+</p>
+<ul>
+  <li><strong>tsbeam</strong>: <code>p95 = 14.83ms</code>, <code>max = 16.05ms</code></li>
+  <li><strong>Bun 1.4.4</strong>: <code>p95 = 84.77ms</code>, <code>max = 84.81ms</code> (5.7x higher p95)</li>
+  <li><strong>Node.js v24.22.3</strong>: <code>p95 = 105.32ms</code>, <code>max = 105.59ms</code> (7.1x higher p95)</li>
+</ul>
 
 <h3 id="trade-offs">Trade-offs<a class="heading-anchor" href="#trade-offs" aria-label="Link to Trade-offs">#</a></h3>
 <p>
-  <code>tsbeam</code> is much faster than Bun and Node.js when spawning and coordinating many concurrent
-  workers (because <code>worker_threads</code> maps to BEAM processes instead of OS threads + V8 isolates),
-  and slightly faster on parallel zlib and concurrent Keep-Alive HTTP.
+  <code>tsbeam</code> beats both Bun 1.4.4 and Node.js v24.22.3 on 9 of the 18 benchmarks: concurrent
+  <code>worker_threads</code> (29x to 57x faster), parallel HTTP servers (3.06x to 4.33x faster),
+  parallel I/O + CPU pipelines (1.87x faster), parallel <code>zlib</code> (1.56x faster), and concurrent
+  <code>node:net</code> TCP echo (1.33x faster).
 </p>
 <p>
   Tight single-threaded JavaScript loops (such as 100k EventEmitter dispatches or 20k small URL parses)
   remain faster on V8 and JavaScriptCore, because <code>tsbeam</code> stores mutable JS objects in
   concurrent ETS tables rather than single-threaded inline-cached object layouts. Overall geometric mean
-  across all 15 benchmarks is <code>0.52x</code> relative to Bun 1.4.4.
+  across all 18 benchmarks is <code>0.85x</code> relative to Bun 1.4.4.
 </p>
 
 <h2 id="running-the-suites-yourself">Running the suites yourself<a class="heading-anchor" href="#running-the-suites-yourself" aria-label="Link to Running the suites yourself">#</a></h2>

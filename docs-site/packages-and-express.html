@@ -167,6 +167,50 @@ app.<span class="tok-fn">listen</span>(<span class="tok-num">3000</span>, () =&g
   restart the server automatically when you save.
 </p>
 
+<h2 id="automatic-parallelism-and-crash-isolation">Automatic parallelism and crash isolation<a class="heading-anchor" href="#automatic-parallelism-and-crash-isolation" aria-label="Link to Automatic parallelism and crash isolation">#</a></h2>
+<p>
+  You do not have to import anything from <code>"tsbeam"</code> or <code>"otp:*"</code> to benefit from
+  the BEAM runtime. Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code>
+  servers automatically get three properties when compiled with <code>tsbeam</code>:
+</p>
+<ul>
+  <li><strong>Parallel per-connection processes across all CPU cores</strong> — each incoming connection runs in its own BEAM process, so CPU-heavy work in one route does not block health checks or other requests.</li>
+  <li><strong>Automatic OTP supervision and crash isolation</strong> — servers run under OTP's <code>tsbeam_node_sup</code> supervisor. An uncaught synchronous or asynchronous throw inside an HTTP handler returns HTTP 500 for that request while the server and all other clients keep running. Likewise, a crashing TCP connection handler does not take down the TCP listener.</li>
+  <li><strong>Atomic concurrent counters and arrays</strong> — shared closure counters (<code>++count</code>) and array mutations (<code>arr.push(...)</code>) stay consistent across parallel request handlers.</li>
+</ul>
+
+<p>
+  Here is a plain <code>node:http</code> server with zero <code>tsbeam</code> imports that demonstrates
+  all three behaviors:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> http <span class="tok-kw">from</span> <span class="tok-str">&quot;node:http&quot;</span>;
+<span class="tok-kw">import</span> crypto <span class="tok-kw">from</span> <span class="tok-str">&quot;node:crypto&quot;</span>;
+
+<span class="tok-kw">let</span> requests = <span class="tok-num">0</span>;
+
+<span class="tok-kw">const</span> server = http.<span class="tok-fn">createServer</span>((req, res) =&gt; {
+  <span class="tok-kw">if</span> (req.url === <span class="tok-str">&quot;/crash&quot;</span>) {
+    <span class="tok-kw">throw</span> <span class="tok-kw">new</span> <span class="tok-type">Error</span>(<span class="tok-str">&quot;boom&quot;</span>);
+  }
+  <span class="tok-kw">if</span> (req.url === <span class="tok-str">&quot;/heavy&quot;</span>) {
+    <span class="tok-kw">const</span> hash = crypto.<span class="tok-fn">pbkdf2Sync</span>(<span class="tok-str">&quot;input&quot;</span>, <span class="tok-str">&quot;salt&quot;</span>, <span class="tok-num">20000</span>, <span class="tok-num">32</span>, <span class="tok-str">&quot;sha256&quot;</span>).<span class="tok-fn">toString</span>(<span class="tok-str">&quot;hex&quot;</span>);
+    res.<span class="tok-fn">end</span>(hash.<span class="tok-fn">slice</span>(<span class="tok-num">0</span>, <span class="tok-num">16</span>));
+    <span class="tok-kw">return</span>;
+  }
+  <span class="tok-kw">const</span> seq = ++requests;
+  res.<span class="tok-fn">writeHead</span>(<span class="tok-num">200</span>, { <span class="tok-str">&quot;content-type&quot;</span>: <span class="tok-str">&quot;application/json&quot;</span> });
+  res.<span class="tok-fn">end</span>(<span class="tok-type">JSON</span>.<span class="tok-fn">stringify</span>({ ok: <span class="tok-kw">true</span>, seq }));
+});
+
+server.<span class="tok-fn">listen</span>(<span class="tok-num">3000</span>, <span class="tok-str">&quot;127.0.0.1&quot;</span>);</code></pre></div>
+
+<p>
+  Hitting <code>/crash</code> returns <code>500 Internal Server Error</code> for that request alone,
+  requests to <code>/heavy</code> run in parallel across CPU cores without stalling <code>/</code>, and
+  <code>requests</code> increments atomically without lost updates.
+</p>
+
 <h2 id="mixing-esm-and-commonjs">Mixing ESM and CommonJS<a class="heading-anchor" href="#mixing-esm-and-commonjs" aria-label="Link to Mixing ESM and CommonJS">#</a></h2>
 <p>
   Many npm packages still ship CommonJS. Inside a <code>tsbeam</code> project you can import CommonJS

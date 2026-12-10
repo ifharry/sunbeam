@@ -213,7 +213,7 @@ dyn.<span class="tok-fn">stop</span>();</code></pre></div>
 Active: 2
 Active after stop: 1</code></pre></div>
 
-<div class="admonition tip"><div class="admonition-title">Tip</div><p>Supervisors can supervise other supervisors. Pass <code>Supervisor.childSpec(...)</code> or <code>DynamicSupervisor.childSpec(...)</code> inside a parent supervisor's <code>children</code> array to build a supervision tree.</p></div>
+<div class="admonition tip"><div class="admonition-title">Tip</div><p>Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code> servers are already supervised automatically under <code>tsbeam_node_sup</code>. Use explicit <code>Supervisor</code> trees for your own stateful <code>GenServer</code>s and workers; you can also nest supervisors by passing <code>Supervisor.childSpec(...)</code> or <code>DynamicSupervisor.childSpec(...)</code> inside a parent supervisor's <code>children</code> array.</p></div>
 
 <p>
   When a supervised process restarts, its in-memory state resets. If you want shared in-memory data that

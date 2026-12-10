@@ -166,7 +166,7 @@ Active after stop: 1`,
 ${admonition(
   "tip",
   "Tip",
-  `<p>Supervisors can supervise other supervisors. Pass <code>Supervisor.childSpec(...)</code> or <code>DynamicSupervisor.childSpec(...)</code> inside a parent supervisor's <code>children</code> array to build a supervision tree.</p>`
+  `<p>Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code> servers are already supervised automatically under <code>tsbeam_node_sup</code>. Use explicit <code>Supervisor</code> trees for your own stateful <code>GenServer</code>s and workers; you can also nest supervisors by passing <code>Supervisor.childSpec(...)</code> or <code>DynamicSupervisor.childSpec(...)</code> inside a parent supervisor's <code>children</code> array.</p>`
 )}
 
 <p>
