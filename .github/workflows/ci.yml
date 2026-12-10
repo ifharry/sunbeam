@@ -78,11 +78,12 @@ jobs:
         run: |
           set -euo pipefail
           epmd -daemon || true
-          TSBEAM="target/debug/tsbeam"
-          "$TSBEAM" --version
-          "$TSBEAM" run examples/ts-full-project/src/index.ts
-          "$TSBEAM" run examples/node-stdlib-demo/src/index.ts
-          "$TSBEAM" run examples/otp-bindings-demo/src/index.ts
-          "$TSBEAM" run examples/erl-extern-demo/src/index.ts
-          "$TSBEAM" run examples/supervision-cluster-demo/src/index.ts
-          "$TSBEAM" test tests/node-compat/17-node-test-runner.mjs
+          SB="target/debug/sb"
+          "$SB" --version
+          "$SB" run examples/ts-full-project/src/index.ts
+          "$SB" run examples/node-stdlib-demo/src/index.ts
+          "$SB" run examples/otp-bindings-demo/src/index.ts
+          "$SB" run examples/erl-extern-demo/src/index.ts
+          "$SB" run examples/supervision-cluster-demo/src/index.ts
+          "$SB" run examples/auto-beam-supervision/src/index.ts
+          "$SB" test tests/node-compat/17-node-test-runner.mjs
