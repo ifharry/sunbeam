@@ -13,6 +13,7 @@
     dns_promises_exports/0,
     tls_exports/0,
     wrap_upgraded_socket/4,
+    wrap_upgraded_send_lock/1,
     run_upgraded_socket_loop/4,
     start_upgrade_dispatcher/0
 ]).
@@ -683,14 +684,276 @@ upgrade_dispatcher_loop() ->
 
 wrap_upgraded_socket(CSock, Transport, ReaderPid, DispPid) ->
     SockObj = wrap_accepted_socket(CSock, Transport, ReaderPid, undefined),
+    WriterPid = spawn(fun() ->
+        upgraded_writer_loop(CSock, Transport, SockObj, ReaderPid, [], 0)
+    end),
     St = ?H:obj_state_get(net_socket, SockObj),
-    ?H:obj_state_put(net_socket, SockObj, St#{upgraded => true, disp_pid => DispPid}),
+    ?H:obj_state_put(net_socket, SockObj, St#{
+        upgraded => true,
+        disp_pid => DispPid,
+        writer => WriterPid
+    }),
     SockObj.
+
+-define(WS_COALESCE_BYTES, 8192).
+
+%% Dedicated per-socket BEAM writer actor:
+%% - Owns serialized outbound framing for THIS destination socket (100% race-free!)
+%% - Runs unmodified protocol Sender.send() inside its own reusable Request Arena
+%% - Coalesces outgoing frames up to 8KB / 1ms into batched gen_tcp:send syscalls
+%% - Allows all N connection ReaderPids AND all N WriterPids to run simultaneously
+%%   across all 16-64 BEAM schedulers with ZERO lock convoys!
+upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes) ->
+    EffTimeout = case PendingBytes > 0 of
+        true -> 1;
+        false -> infinity
+    end,
+    receive
+        {ws_send_fast, OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin} ->
+            tsbeam_rt:begin_req_arena(),
+            erlang:put(tsbeam_ws_writer_buf, PendingRev),
+            erlang:put(tsbeam_ws_writer_bytes, PendingBytes),
+            try
+                run_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin),
+                drain_ws_send_fast_batch(31)
+            catch
+                _:_ -> ok
+            after
+                tsbeam_rt:end_req_arena(false)
+            end,
+            Rev1 = erlang:erase(tsbeam_ws_writer_buf),
+            Bytes1 = erlang:erase(tsbeam_ws_writer_bytes),
+            case Bytes1 >= ?WS_COALESCE_BYTES of
+                true ->
+                    flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
+                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
+                false ->
+                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, Rev1, Bytes1)
+            end;
+        {ws_call_sync, From, Ref, OrigInv, SenderObj, Args} ->
+            erlang:put(tsbeam_ws_writer_buf, PendingRev),
+            erlang:put(tsbeam_ws_writer_bytes, PendingBytes),
+            Res = try
+                {ok, ?EV:invoke_fast(OrigInv, SenderObj, Args)}
+            catch
+                Class:Reason:Stack -> {err, Class, Reason, Stack}
+            end,
+            Rev1 = erlang:erase(tsbeam_ws_writer_buf),
+            _Bytes1 = erlang:erase(tsbeam_ws_writer_bytes),
+            flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
+            From ! {ws_call_sync_res, Ref, Res},
+            upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
+        {sock_send, IoData} ->
+            {Rev1, Bytes1} = drain_mailbox_sock_sends([IoData | PendingRev], PendingBytes + iolist_size(IoData), 128),
+            case Bytes1 >= ?WS_COALESCE_BYTES of
+                true ->
+                    flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
+                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
+                false ->
+                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, Rev1, Bytes1)
+            end;
+        {sock_send_cb, IoData, Cb} ->
+            flush_writer_sends(Transport, Sock, ReaderPid, PendingRev),
+            SendRes = send_from_writer(Transport, Sock, ReaderPid, IoData),
+            notify_write_cb(SockObj, SendRes, Cb),
+            upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
+        stop ->
+            flush_writer_sends(Transport, Sock, ReaderPid, PendingRev),
+            ok
+    after EffTimeout ->
+        flush_writer_sends(Transport, Sock, ReaderPid, PendingRev),
+        upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0)
+    end.
+
+run_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin) ->
+    OptsObj = tsbeam_js:new_object_from_map(
+        #{
+            <<"binary">> => {v, Bin},
+            <<"mask">> => {v, Mask},
+            <<"compress">> => {v, Comp},
+            <<"fin">> => {v, Fin}
+        },
+        [<<"binary">>, <<"mask">>, <<"compress">>, <<"fin">>]
+    ),
+    ?EV:invoke_fast(OrigInv, SenderObj, [Data, OptsObj, undefined]).
+
+drain_ws_send_fast_batch(0) ->
+    ok;
+drain_ws_send_fast_batch(Left) ->
+    case erlang:get(tsbeam_ws_writer_bytes) >= ?WS_COALESCE_BYTES of
+        true ->
+            ok;
+        false ->
+            receive
+                {ws_send_fast, OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin} ->
+                    run_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin),
+                    drain_ws_send_fast_batch(Left - 1)
+            after 0 ->
+                ok
+            end
+    end.
+
+flush_writer_sends(_Transport, _Sock, _ReaderPid, []) ->
+    ok;
+flush_writer_sends(Transport, Sock, ReaderPid, PendingRev) ->
+    _ = send_from_writer(Transport, Sock, ReaderPid, lists:reverse(PendingRev)),
+    ok.
+
+send_from_writer({nif_tls, _}, _Sock, ReaderPid, IoData) ->
+    %% TLS 1.3 OpenSSL SSL* is owned exclusively by ReaderPid
+    ReaderPid ! {tls_send, IoData},
+    ok;
+send_from_writer(Transport, Sock, _ReaderPid, IoData) ->
+    send_direct_raw(Transport, Sock, IoData).
+
+%% Route any attached protocol outbound framer (e.g., ws _sender.{send,ping,pong,close})
+%% through this socket's dedicated BEAM WriterPid actor so all connection ReaderPids
+%% and all destination WriterPids execute in full multi-core parallel with zero races!
+wrap_upgraded_send_lock({ts_obj, Ref} = SockObj) ->
+    WriterPid = case ?H:obj_state_get(net_socket, SockObj) of
+        #{writer := WP} when is_pid(WP) -> WP;
+        _ -> undefined
+    end,
+    case {WriterPid, tsbeam_js:get_heap(Ref)} of
+        {WPid, #{props := Props}} when is_pid(WPid) ->
+            maps:foreach(fun(_K, Entry) ->
+                Val = case Entry of
+                    {v, V} -> V;
+                    #{value := V} -> V;
+                    _ -> undefined
+                end,
+                maybe_bind_attached_sender(Val, WPid)
+            end, Props),
+            ok;
+        _ ->
+            ok
+    end;
+wrap_upgraded_send_lock(_) ->
+    ok.
+
+maybe_bind_attached_sender({ts_obj, _} = ConnObj, WriterPid) ->
+    case ?H:get(ConnObj, <<"_sender">>) of
+        {ts_obj, _} = SenderObj ->
+            case ?H:is_callable(?H:get(SenderObj, <<"send">>)) of
+                true ->
+                    bind_sender_send_actor(SenderObj, WriterPid),
+                    lists:foreach(fun(MName) ->
+                        bind_sender_sync_actor(SenderObj, MName, WriterPid)
+                    end, [<<"ping">>, <<"pong">>, <<"close">>]),
+                    bind_conn_message_arena(ConnObj),
+                    ok;
+                false ->
+                    ok
+            end;
+        _ ->
+            ok
+    end;
+maybe_bind_attached_sender(_, _) ->
+    ok.
+
+bind_conn_message_arena(ConnObj) ->
+    EmitFn = ?H:fn(fun(This, Args) ->
+        case Args of
+            [] -> false;
+            [<<"message">> | Rest] ->
+                StartArena = erlang:get(tsbeam_arena_active) =:= undefined,
+                case StartArena of true -> tsbeam_rt:begin_req_arena(); false -> ok end,
+                try
+                    ?EV:emit(This, <<"message">>, Rest)
+                after
+                    case StartArena of true -> tsbeam_rt:end_req_arena(false); false -> ok end
+                end;
+            [Ev | Rest] ->
+                ?EV:emit(This, Ev, Rest)
+        end
+    end, <<"emit">>, 1),
+    ?H:set(ConnObj, <<"emit">>, EmitFn),
+    ok.
+
+bind_sender_send_actor(SenderObj, WriterPid) ->
+    Orig = ?H:get(SenderObj, <<"send">>),
+    case ?H:is_callable(Orig) of
+        false -> ok;
+        true ->
+            OrigInv = ?EV:resolve_invoker(Orig),
+            Wrapped = ?H:fn(fun(This, Args) ->
+                case self() =:= WriterPid of
+                    true ->
+                        ?EV:invoke_fast(OrigInv, This, Args);
+                    false ->
+                        case extract_fast_send_args(Args) of
+                            {ok, Data, Bin, Mask, Comp, Fin} ->
+                                WriterPid ! {ws_send_fast, OrigInv, This, Data, Bin, Mask, Comp, Fin},
+                                undefined;
+                            slow ->
+                                call_writer_sync(WriterPid, OrigInv, This, Args)
+                        end
+                end
+            end, <<"send">>, 3),
+            ?H:set(SenderObj, <<"send">>, Wrapped),
+            ok
+    end.
+
+bind_sender_sync_actor(SenderObj, MName, WriterPid) ->
+    Orig = ?H:get(SenderObj, MName),
+    case ?H:is_callable(Orig) of
+        false -> ok;
+        true ->
+            OrigInv = ?EV:resolve_invoker(Orig),
+            Wrapped = ?H:fn(fun(This, Args) ->
+                case self() =:= WriterPid of
+                    true ->
+                        ?EV:invoke_fast(OrigInv, This, Args);
+                    false ->
+                        call_writer_sync(WriterPid, OrigInv, This, Args)
+                end
+            end, MName, 3),
+            ?H:set(SenderObj, MName, Wrapped),
+            ok
+    end.
+
+extract_fast_send_args([Data, {ts_obj, OptsRef}]) when is_binary(Data) ->
+    extract_fast_send_opts(Data, OptsRef);
+extract_fast_send_args([Data, {ts_obj, OptsRef}, undefined]) when is_binary(Data) ->
+    extract_fast_send_opts(Data, OptsRef);
+extract_fast_send_args(_) ->
+    slow.
+
+extract_fast_send_opts(Data, OptsRef) ->
+    case tsbeam_js:get_heap(OptsRef) of
+        #{props := #{
+            <<"binary">> := {v, Bin},
+            <<"mask">> := {v, Mask},
+            <<"compress">> := {v, Comp},
+            <<"fin">> := {v, Fin}
+        } = Props} when map_size(Props) =:= 4,
+                        is_boolean(Bin), is_boolean(Mask), is_boolean(Comp), is_boolean(Fin) ->
+            {ok, Data, Bin, Mask, Comp, Fin};
+        _ ->
+            slow
+    end.
+
+call_writer_sync(WriterPid, OrigInv, This, Args) ->
+    Ref = make_ref(),
+    MonRef = monitor(process, WriterPid),
+    WriterPid ! {ws_call_sync, self(), Ref, OrigInv, This, Args},
+    receive
+        {ws_call_sync_res, Ref, {ok, Val}} ->
+            demonitor(MonRef, [flush]),
+            Val;
+        {ws_call_sync_res, Ref, {err, Class, Reason, Stack}} ->
+            demonitor(MonRef, [flush]),
+            erlang:raise(Class, Reason, Stack);
+        {'DOWN', MonRef, process, WriterPid, _} ->
+            undefined
+    end.
 
 run_upgraded_socket_loop(CSock, Transport, SockObj, DispPid) ->
     St = ?H:obj_state_get(net_socket, SockObj, #{}),
+    WriterPid = maps:get(writer, St, undefined),
     case maps:get(destroyed, St, false) of
         true ->
+            case is_pid(WriterPid) of true -> WriterPid ! stop; false -> ok end,
             ok;
         false ->
             Paused = maps:get(paused, St, false),
@@ -698,43 +961,24 @@ run_upgraded_socket_loop(CSock, Transport, SockObj, DispPid) ->
                 false -> set_sock_active_n(Transport, CSock);
                 true -> ok
             end,
-            upgraded_reader_loop(CSock, Transport, SockObj, DispPid, Paused, infinity, [], 0)
+            upgraded_reader_loop(CSock, Transport, SockObj, DispPid, WriterPid, Paused, infinity)
     end.
 
--define(WS_COALESCE_BYTES, 8192).
-
-flush_pending_sends(_Transport, _Sock, []) ->
+stop_writer_pid(WPid) when is_pid(WPid) ->
+    WPid ! stop,
     ok;
-flush_pending_sends(Transport, Sock, PendingRev) ->
-    _ = send_direct_raw(Transport, Sock, lists:reverse(PendingRev)),
+stop_writer_pid(_) ->
     ok.
 
-upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes) ->
-    EffTimeout = case PendingBytes > 0 of
-        true -> 1;
-        false -> Timeout
-    end,
+upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout) ->
     receive
-        {sock_send, IoData} ->
-            {Rev1, Bytes1} = drain_mailbox_sock_sends([IoData | PendingRev], PendingBytes + iolist_size(IoData), 128),
-            case Bytes1 >= ?WS_COALESCE_BYTES of
-                true ->
-                    _ = send_direct_raw(Transport, Sock, lists:reverse(Rev1)),
-                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
-                false ->
-                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, Rev1, Bytes1)
-            end;
-        {sock_send_cb, IoData, Cb} ->
-            flush_pending_sends(Transport, Sock, PendingRev),
-            Res = send_direct_raw(Transport, Sock, IoData),
-            notify_write_cb(SockObj, Res, Cb),
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
+        {tls_send, IoData} ->
+            _ = send_direct_raw(Transport, Sock, IoData),
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
         {unshift_data, Bin} ->
-            flush_pending_sends(Transport, Sock, PendingRev),
-            DispPid ! {dispatch_data, SockObj, Transport, Sock, Bin, self()},
-            receive
-                {data_done, ok} -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
-                {data_done, crashed} -> ok
+            case deliver_socket_data_direct(SockObj, Transport, Sock, Bin, true) of
+                ok -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
+                crashed -> stop_writer_pid(WriterPid), ok
             end;
         {tcp, Sock, Data} ->
             case Transport of
@@ -743,119 +987,78 @@ upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, Pending
                         {ok, Plain, CipherOut, _Done} ->
                             case CipherOut of <<>> -> ok; _ -> _ = gen_tcp:send(Sock, CipherOut) end,
                             case Plain of
-                                <<>> -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes);
+                                <<>> -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
                                 _ ->
-                                    DispPid ! {dispatch_data, SockObj, Transport, Sock, Plain, self()},
-                                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes)
+                                    case deliver_socket_data_direct(SockObj, Transport, Sock, Plain, true) of
+                                        ok -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
+                                        crashed -> stop_writer_pid(WriterPid), ok
+                                    end
                             end;
                         {closed, Plain, CipherOut} ->
-                            flush_pending_sends(Transport, Sock, PendingRev),
                             case CipherOut of <<>> -> ok; _ -> _ = gen_tcp:send(Sock, CipherOut) end,
                             case Plain of
                                 <<>> -> ok;
-                                _ ->
-                                    DispPid ! {dispatch_data, SockObj, Transport, Sock, Plain, self()},
-                                    receive {data_done, _} -> ok after 10000 -> ok end
+                                _ -> _ = deliver_socket_data_direct(SockObj, Transport, Sock, Plain, true)
                             end,
+                            stop_writer_pid(WriterPid),
                             DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
                             receive {end_done, _} -> ok after 10000 -> ok end;
                         {error, Reason} ->
-                            flush_pending_sends(Transport, Sock, PendingRev),
+                            stop_writer_pid(WriterPid),
                             DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
                             receive {end_done, _} -> ok after 10000 -> ok end
                     end;
                 _ ->
-                    DispPid ! {dispatch_data, SockObj, Transport, Sock, Data, self()},
-                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes)
+                    case deliver_socket_data_direct(SockObj, Transport, Sock, Data, true) of
+                        ok -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
+                        crashed -> stop_writer_pid(WriterPid), ok
+                    end
             end;
         {tcp_passive, Sock} ->
             case Paused of
                 false -> set_sock_active_n(Transport, Sock);
                 true -> ok
             end,
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
         {ssl, Sock, Data} ->
-            flush_pending_sends(Transport, Sock, PendingRev),
-            DispPid ! {dispatch_data, SockObj, Transport, Sock, Data, self()},
-            receive
-                {data_done, ok} ->
+            case deliver_socket_data_direct(SockObj, Transport, Sock, Data, true) of
+                ok ->
                     case Paused of false -> set_sock_active_once(Transport, Sock); true -> ok end,
-                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
-                {data_done, crashed} ->
+                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
+                crashed ->
+                    stop_writer_pid(WriterPid),
                     ok
             end;
         {tcp_closed, Sock} ->
-            flush_pending_sends(Transport, Sock, PendingRev),
+            stop_writer_pid(WriterPid),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         {ssl_closed, Sock} ->
-            flush_pending_sends(Transport, Sock, PendingRev),
+            stop_writer_pid(WriterPid),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         {tcp_error, Sock, Reason} ->
-            flush_pending_sends(Transport, Sock, PendingRev),
+            stop_writer_pid(WriterPid),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         {ssl_error, Sock, Reason} ->
-            flush_pending_sends(Transport, Sock, PendingRev),
+            stop_writer_pid(WriterPid),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         pause ->
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, true, Timeout, PendingRev, PendingBytes);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, true, Timeout);
         resume ->
             set_sock_active_n(Transport, Sock),
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, false, Timeout, PendingRev, PendingBytes);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, false, Timeout);
         {set_timeout, Ms} ->
             NewT = case Ms > 0 of true -> Ms; false -> infinity end,
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, NewT, PendingRev, PendingBytes);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, NewT);
         stop ->
-            flush_pending_sends(Transport, Sock, PendingRev),
+            stop_writer_pid(WriterPid),
             ok
-    after EffTimeout ->
-        case PendingBytes > 0 of
-            true ->
-                flush_pending_sends(Transport, Sock, PendingRev),
-                upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
-            false ->
-                ?H:post_callback(fun() -> ?EV:emit(SockObj, <<"timeout">>, []) end),
-                upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0)
-        end
-    end.
-
-%% While waiting for DispPid to finish processing our incoming frame,
-%% STILL coalesce & flush outgoing {sock_send, _} messages immediately so
-%% broadcast writes never deadlock or stall!
-wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes) ->
-    EffTimeout = case PendingBytes > 0 of
-        true -> 1;
-        false -> infinity
-    end,
-    receive
-        {sock_send, IoData} ->
-            {Rev1, Bytes1} = drain_mailbox_sock_sends([IoData | PendingRev], PendingBytes + iolist_size(IoData), 128),
-            case Bytes1 >= ?WS_COALESCE_BYTES of
-                true ->
-                    _ = send_direct_raw(Transport, Sock, lists:reverse(Rev1)),
-                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
-                false ->
-                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, Rev1, Bytes1)
-            end;
-        {sock_send_cb, IoData, Cb} ->
-            flush_pending_sends(Transport, Sock, PendingRev),
-            Res = send_direct_raw(Transport, Sock, IoData),
-            notify_write_cb(SockObj, Res, Cb),
-            wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
-        {data_done, ok} ->
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes);
-        {data_done, crashed} ->
-            flush_pending_sends(Transport, Sock, PendingRev),
-            ok;
-        stop ->
-            flush_pending_sends(Transport, Sock, PendingRev),
-            ok
-    after EffTimeout ->
-        flush_pending_sends(Transport, Sock, PendingRev),
-        wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0)
+    after Timeout ->
+        ?H:post_callback(fun() -> ?EV:emit(SockObj, <<"timeout">>, []) end),
+        upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout)
     end.
 
 drain_mailbox_sock_sends(RevAcc, BytesAcc, 0) ->
@@ -1026,14 +1229,24 @@ net_socket_write(This, Args) ->
             true;
         undefined ->
             case erlang:get({net_sock_fast, This}) of
-                {RPid, Counters} ->
+                {WPid, Counters} ->
+                    Sz = byte_size(Bin),
                     case Counters of
                         undefined -> ok;
-                        C -> atomics:add(C, 2, byte_size(Bin))
+                        C -> atomics:add(C, 2, Sz)
                     end,
-                    case ?H:is_callable(Cb) of
-                        false -> RPid ! {sock_send, Bin};
-                        true -> RPid ! {sock_send_cb, Bin, Cb}
+                    case {WPid =:= self(), ?H:is_callable(Cb)} of
+                        {true, false} ->
+                            case erlang:get(tsbeam_ws_writer_buf) of
+                                undefined -> WPid ! {sock_send, Bin};
+                                RevBuf ->
+                                    erlang:put(tsbeam_ws_writer_buf, [Bin | RevBuf]),
+                                    erlang:put(tsbeam_ws_writer_bytes, erlang:get(tsbeam_ws_writer_bytes) + Sz)
+                            end;
+                        {_, false} ->
+                            WPid ! {sock_send, Bin};
+                        {_, true} ->
+                            WPid ! {sock_send_cb, Bin, Cb}
                     end,
                     true;
                 undefined ->
@@ -1057,12 +1270,13 @@ net_socket_write(This, Args) ->
 
 flush_corked_writes(This, Chunks, Cbs) ->
     case erlang:get({net_sock_fast, This}) of
-        {RPid, Counters} ->
+        {WPid, Counters} ->
+            Sz = iolist_size(Chunks),
             case Counters of
                 undefined -> ok;
-                C -> atomics:add(C, 2, iolist_size(Chunks))
+                C -> atomics:add(C, 2, Sz)
             end,
-            dispatch_upgraded_send(RPid, Chunks, Cbs);
+            dispatch_upgraded_send(WPid, Chunks, Sz, Cbs);
         undefined ->
             St = ?H:obj_state_get(net_socket, This),
             case maps:get(destroyed, St, false) of
@@ -1086,15 +1300,16 @@ flush_corked_writes(This, Chunks, Cbs) ->
                             true;
                         Sock ->
                             Transport = maps:get(transport, St, gen_tcp),
-                            case {maps:get(upgraded, St, false), maps:get(reader, St, undefined)} of
-                                {true, RPid} when is_pid(RPid) ->
+                            case {maps:get(upgraded, St, false), maps:get(writer, St, maps:get(reader, St, undefined))} of
+                                {true, WPid} when is_pid(WPid) ->
                                     Counters = maps:get(counters, St, undefined),
-                                    erlang:put({net_sock_fast, This}, {RPid, Counters}),
+                                    erlang:put({net_sock_fast, This}, {WPid, Counters}),
+                                    Sz = iolist_size(Chunks),
                                     case Counters of
                                         undefined -> ok;
-                                        C -> atomics:add(C, 2, iolist_size(Chunks))
+                                        C -> atomics:add(C, 2, Sz)
                                     end,
-                                    dispatch_upgraded_send(RPid, Chunks, Cbs);
+                                    dispatch_upgraded_send(WPid, Chunks, Sz, Cbs);
                                 _ ->
                                     SendRes = send_over_transport(Transport, Sock, St, Chunks),
                                     case SendRes of
@@ -1121,18 +1336,27 @@ flush_corked_writes(This, Chunks, Cbs) ->
             end
     end.
 
-dispatch_upgraded_send(RPid, Chunks, []) ->
-    RPid ! {sock_send, Chunks},
+dispatch_upgraded_send(WPid, Chunks, Sz, []) when WPid =:= self() ->
+    case erlang:get(tsbeam_ws_writer_buf) of
+        undefined ->
+            WPid ! {sock_send, Chunks};
+        RevBuf ->
+            erlang:put(tsbeam_ws_writer_buf, [Chunks | RevBuf]),
+            erlang:put(tsbeam_ws_writer_bytes, erlang:get(tsbeam_ws_writer_bytes) + Sz)
+    end,
     true;
-dispatch_upgraded_send(RPid, Chunks, [OneCb]) ->
-    RPid ! {sock_send_cb, Chunks, OneCb},
+dispatch_upgraded_send(WPid, Chunks, _Sz, []) ->
+    WPid ! {sock_send, Chunks},
     true;
-dispatch_upgraded_send(RPid, Chunks, Many) ->
+dispatch_upgraded_send(WPid, Chunks, _Sz, [OneCb]) ->
+    WPid ! {sock_send_cb, Chunks, OneCb},
+    true;
+dispatch_upgraded_send(WPid, Chunks, _Sz, Many) ->
     CombinedCb = ?H:fn(fun(Self, A) ->
         lists:foreach(fun(F) -> ?H:call(F, Self, A) end, Many),
         undefined
     end, <<"corkCbs">>),
-    RPid ! {sock_send_cb, Chunks, CombinedCb},
+    WPid ! {sock_send_cb, Chunks, CombinedCb},
     true.
 
 net_socket_end(This, Args) ->
@@ -1198,6 +1422,7 @@ net_socket_destroy(This, Args) ->
                 Pid when is_pid(Pid) -> Pid ! stop;
                 _ -> ok
             end,
+            stop_writer_pid(maps:get(writer, St, undefined)),
             maybe_unref_socket(This, St#{destroyed => true, sock => undefined}),
             ?H:set(This, <<"destroyed">>, true),
             ?H:set(This, <<"readyState">>, <<"closed">>),
@@ -1269,15 +1494,29 @@ close_over_transport({nif_tls, SslRes}, Sock) ->
     try gen_tcp:close(Sock) catch _:_ -> ok end.
 
 do_sock_send(This, St, Transport, Sock, Bin, Cb) ->
-    case {maps:get(upgraded, St, false), maps:get(reader, St, undefined)} of
-        {true, RPid} when is_pid(RPid) ->
-            case maps:get(counters, St, undefined) of
+    case {maps:get(upgraded, St, false), maps:get(writer, St, maps:get(reader, St, undefined))} of
+        {true, WPid} when is_pid(WPid) ->
+            Counters = maps:get(counters, St, undefined),
+            erlang:put({net_sock_fast, This}, {WPid, Counters}),
+            case Counters of
                 undefined -> ok;
                 C -> atomics:add(C, 2, byte_size(Bin))
             end,
             case ?H:is_callable(Cb) of
-                true -> RPid ! {sock_send_cb, Bin, Cb};
-                false -> RPid ! {sock_send, Bin}
+                false ->
+                    case WPid =:= self() of
+                        true ->
+                            case erlang:get(tsbeam_ws_writer_buf) of
+                                undefined -> WPid ! {sock_send, Bin};
+                                RevBuf ->
+                                    erlang:put(tsbeam_ws_writer_buf, [Bin | RevBuf]),
+                                    erlang:put(tsbeam_ws_writer_bytes, erlang:get(tsbeam_ws_writer_bytes) + byte_size(Bin))
+                            end;
+                        false ->
+                            WPid ! {sock_send, Bin}
+                    end;
+                true ->
+                    WPid ! {sock_send_cb, Bin, Cb}
             end,
             true;
         _ ->

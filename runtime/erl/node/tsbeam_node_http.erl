@@ -542,7 +542,9 @@ handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
                     tsbeam_node_sup:inc_connections_served(),
                     SyncRef = make_ref(),
                     DispPid ! {run_sync, self(), SyncRef, fun() ->
-                        ?EV:emit(ServerObj, <<"upgrade">>, [ReqObj, UpgradeSockObj, HeadBuf])
+                        R = ?EV:emit(ServerObj, <<"upgrade">>, [ReqObj, UpgradeSockObj, HeadBuf]),
+                        tsbeam_node_net:wrap_upgraded_send_lock(UpgradeSockObj),
+                        R
                     end},
                     UpgradeOk = receive
                         {run_sync_res, SyncRef, {ok, _}} ->
@@ -916,30 +918,22 @@ incoming_message_ctor() ->
                     _ -> ?H:obj_state_get(im_raw_headers, Self, [])
                 end,
                 HdrObj = build_node_headers_obj(Pairs),
-                tsbeam_js:define_property(Self, <<"headers">>, #{
-                    value => HdrObj, writable => true, enumerable => true, configurable => true
-                }),
+                ?H:set_props(Self, [{<<"headers">>, HdrObj}]),
                 HdrObj
             end),
             ?H:class_setter(Ctor, <<"headers">>, fun(Self, Args) ->
                 Val = ?H:arg(Args, 0),
-                tsbeam_js:define_property(Self, <<"headers">>, #{
-                    value => Val, writable => true, enumerable => true, configurable => true
-                }),
+                ?H:set_props(Self, [{<<"headers">>, Val}]),
                 Val
             end),
             ?H:class_getter(Ctor, <<"trailers">>, fun(Self, _) ->
                 Obj = ?H:new_obj([]),
-                tsbeam_js:define_property(Self, <<"trailers">>, #{
-                    value => Obj, writable => true, enumerable => true, configurable => true
-                }),
+                ?H:set_props(Self, [{<<"trailers">>, Obj}]),
                 Obj
             end),
             ?H:class_getter(Ctor, <<"rawTrailers">>, fun(Self, _) ->
                 Arr = ?H:list_to_arr([]),
-                tsbeam_js:define_property(Self, <<"rawTrailers">>, #{
-                    value => Arr, writable => true, enumerable => true, configurable => true
-                }),
+                ?H:set_props(Self, [{<<"rawTrailers">>, Arr}]),
                 Arr
             end),
             ?H:class_getter(Ctor, <<"rawHeaders">>, fun(Self, _) ->
@@ -949,9 +943,7 @@ incoming_message_ctor() ->
                 end,
                 RawList = lists:flatmap(fun({K, V}) -> [K, V] end, Pairs),
                 Arr = ?H:list_to_arr(RawList),
-                tsbeam_js:define_property(Self, <<"rawHeaders">>, #{
-                    value => Arr, writable => true, enumerable => true, configurable => true
-                }),
+                ?H:set_props(Self, [{<<"rawHeaders">>, Arr}]),
                 Arr
             end),
             %% Fast direct on/addListener/once for IncomingMessage (avoids newListener & Readable init!)
@@ -2958,29 +2950,47 @@ fast_upper_method(<<"OPTIONS">>) -> <<"OPTIONS">>;
 fast_upper_method(M) -> string:uppercase(M).
 
 build_node_headers_obj(HdrPairs) ->
-    HdrMap = lists:foldl(fun({K, V}, Acc) ->
-        LK = fast_lower_hdr(K),
-        case maps:find(LK, Acc) of
-            error ->
-                case LK of
-                    <<"set-cookie">> -> Acc#{LK => [V]};
-                    _ -> Acc#{LK => V}
-                end;
-            {ok, Existing} ->
-                case LK of
-                    <<"set-cookie">> -> Acc#{LK => Existing ++ [V]};
-                    _ -> Acc#{LK => <<Existing/binary, ", ", V/binary>>}
-                end
-        end
-    end, #{}, HdrPairs),
-    Pairs = maps:fold(fun(K, V, Acc) ->
-        JsV = case is_list(V) of
-            true -> ?H:list_to_arr(V);
-            false -> V
-        end,
-        [{K, JsV} | Acc]
-    end, [], HdrMap),
-    ?H:new_obj(Pairs).
+    build_node_headers_fast(HdrPairs, #{}, []).
+
+build_node_headers_fast([], Props, RevOrder) ->
+    tsbeam_js:new_object_from_map(Props, lists:reverse(RevOrder));
+build_node_headers_fast([{K, V} | Rest], Props, RevOrder) ->
+    LK = fast_lower_hdr(K),
+    case maps:find(LK, Props) of
+        error ->
+            case LK of
+                <<"set-cookie">> ->
+                    build_node_headers_slow(Rest, Props#{LK => [V]}, [LK | RevOrder]);
+                _ ->
+                    build_node_headers_fast(Rest, Props#{LK => {v, V}}, [LK | RevOrder])
+            end;
+        {ok, {v, Existing}} ->
+            Merged = <<Existing/binary, ", ", V/binary>>,
+            build_node_headers_fast(Rest, Props#{LK => {v, Merged}}, RevOrder)
+    end.
+
+build_node_headers_slow([], Props0, RevOrder) ->
+    Props = maps:map(fun
+        (<<"set-cookie">>, List) when is_list(List) -> {v, ?H:list_to_arr(List)};
+        (_, Val) -> Val
+    end, Props0),
+    tsbeam_js:new_object_from_map(Props, lists:reverse(RevOrder));
+build_node_headers_slow([{K, V} | Rest], Props, RevOrder) ->
+    LK = fast_lower_hdr(K),
+    case maps:find(LK, Props) of
+        error ->
+            case LK of
+                <<"set-cookie">> ->
+                    build_node_headers_slow(Rest, Props#{LK => [V]}, [LK | RevOrder]);
+                _ ->
+                    build_node_headers_slow(Rest, Props#{LK => {v, V}}, [LK | RevOrder])
+            end;
+        {ok, ExistingList} when is_list(ExistingList) ->
+            build_node_headers_slow(Rest, Props#{LK => ExistingList ++ [V]}, RevOrder);
+        {ok, {v, Existing}} ->
+            Merged = <<Existing/binary, ", ", V/binary>>,
+            build_node_headers_slow(Rest, Props#{LK => {v, Merged}}, RevOrder)
+    end.
 
 %%====================================================================
 %% 6. Web Fetch API: Headers, FormData, Request, Response, fetch
