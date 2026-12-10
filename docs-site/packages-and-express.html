@@ -254,6 +254,60 @@ server.<span class="tok-fn">listen</span>(<span class="tok-num">3000</span>, <sp
   <code>requests</code> increments atomically without lost updates.
 </p>
 
+<h2 id="streaming-server-sent-events-sse">Streaming Server-Sent Events (SSE)<a class="heading-anchor" href="#streaming-server-sent-events-sse" aria-label="Link to Streaming Server-Sent Events (SSE)">#</a></h2>
+<p>
+  Both <code>node:http</code> (including Express) and <code>node:https</code> support incremental chunked
+  streaming. Calling <code>res.flushHeaders()</code> and <code>res.write(...)</code> flushes each SSE
+  frame immediately over the socket instead of buffering until <code>res.end()</code>, and
+  <code>req.on("close", ...)</code> fires as soon as the client disconnects:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> http <span class="tok-kw">from</span> <span class="tok-str">&quot;node:http&quot;</span>;
+
+<span class="tok-kw">const</span> server = http.<span class="tok-fn">createServer</span>((req, res) =&gt; {
+  <span class="tok-kw">if</span> (req.url === <span class="tok-str">&quot;/events&quot;</span>) {
+    res.<span class="tok-fn">writeHead</span>(<span class="tok-num">200</span>, {
+      <span class="tok-str">&quot;Content-Type&quot;</span>: <span class="tok-str">&quot;text/event-stream&quot;</span>,
+      <span class="tok-str">&quot;Cache-Control&quot;</span>: <span class="tok-str">&quot;no-cache&quot;</span>,
+      <span class="tok-type">Connection</span>: <span class="tok-str">&quot;keep-alive&quot;</span>,
+    });
+    res.<span class="tok-fn">flushHeaders</span>();
+
+    <span class="tok-kw">let</span> id = <span class="tok-num">0</span>;
+    <span class="tok-kw">const</span> timer = <span class="tok-fn">setInterval</span>(() =&gt; {
+      id += <span class="tok-num">1</span>;
+      res.<span class="tok-fn">write</span>(<span class="tok-str">`event: tick\nid: ${id}\ndata: ${JSON.stringify({ id, at: Date.now() })}\n\n`</span>);
+      <span class="tok-kw">if</span> (id &gt;= <span class="tok-num">4</span>) {
+        <span class="tok-fn">clearInterval</span>(timer);
+        res.<span class="tok-fn">end</span>();
+      }
+    }, <span class="tok-num">50</span>);
+
+    req.<span class="tok-fn">on</span>(<span class="tok-str">&quot;close&quot;</span>, () =&gt; <span class="tok-fn">clearInterval</span>(timer));
+    <span class="tok-kw">return</span>;
+  }
+
+  res.<span class="tok-fn">writeHead</span>(<span class="tok-num">404</span>);
+  res.<span class="tok-fn">end</span>();
+});
+
+server.<span class="tok-fn">listen</span>(<span class="tok-num">3000</span>, <span class="tok-str">&quot;127.0.0.1&quot;</span>);</code></pre></div>
+
+<p>
+  On the client side, both <code>http.get</code> and global <code>fetch()</code> deliver chunks
+  incrementally as they arrive:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">const</span> response = <span class="tok-kw">await</span> <span class="tok-fn">fetch</span>(<span class="tok-str">&quot;http://127.0.0.1:3000/events&quot;</span>);
+<span class="tok-kw">const</span> reader = response.body!.<span class="tok-fn">getReader</span>();
+<span class="tok-kw">const</span> decoder = <span class="tok-kw">new</span> <span class="tok-type">TextDecoder</span>();
+
+<span class="tok-kw">while</span> (<span class="tok-kw">true</span>) {
+  <span class="tok-kw">const</span> { value, done } = <span class="tok-kw">await</span> reader.<span class="tok-fn">read</span>();
+  <span class="tok-kw">if</span> (done) <span class="tok-kw">break</span>;
+  process.stdout.<span class="tok-fn">write</span>(decoder.<span class="tok-fn">decode</span>(value, { stream: <span class="tok-kw">true</span> }));
+}</code></pre></div>
+
 <h2 id="mixing-esm-and-commonjs">Mixing ESM and CommonJS<a class="heading-anchor" href="#mixing-esm-and-commonjs" aria-label="Link to Mixing ESM and CommonJS">#</a></h2>
 <p>
   Many npm packages still ship CommonJS. Inside a <code>sunbeam</code> project you can import CommonJS

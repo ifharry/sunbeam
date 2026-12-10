@@ -153,6 +153,66 @@ server.listen(3000, "127.0.0.1");`,
   <code>requests</code> increments atomically without lost updates.
 </p>
 
+${h2("Streaming Server-Sent Events (SSE)")}
+<p>
+  Both <code>node:http</code> (including Express) and <code>node:https</code> support incremental chunked
+  streaming. Calling <code>res.flushHeaders()</code> and <code>res.write(...)</code> flushes each SSE
+  frame immediately over the socket instead of buffering until <code>res.end()</code>, and
+  <code>req.on("close", ...)</code> fires as soon as the client disconnects:
+</p>
+
+${codeBlock(
+`import http from "node:http";
+
+const server = http.createServer((req, res) => {
+  if (req.url === "/events") {
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    res.flushHeaders();
+
+    let id = 0;
+    const timer = setInterval(() => {
+      id += 1;
+      res.write(\`event: tick\\nid: \${id}\\ndata: \${JSON.stringify({ id, at: Date.now() })}\\n\\n\`);
+      if (id >= 4) {
+        clearInterval(timer);
+        res.end();
+      }
+    }, 50);
+
+    req.on("close", () => clearInterval(timer));
+    return;
+  }
+
+  res.writeHead(404);
+  res.end();
+});
+
+server.listen(3000, "127.0.0.1");`,
+  "ts"
+)}
+
+<p>
+  On the client side, both <code>http.get</code> and global <code>fetch()</code> deliver chunks
+  incrementally as they arrive:
+</p>
+
+${codeBlock(
+`const response = await fetch("http://127.0.0.1:3000/events");
+const reader = response.body!.getReader();
+const decoder = new TextDecoder();
+
+while (true) {
+  const { value, done } = await reader.read();
+  if (done) break;
+  process.stdout.write(decoder.decode(value, { stream: true }));
+}`,
+  "ts"
+)}
+
 ${h2("Mixing ESM and CommonJS")}
 <p>
   Many npm packages still ship CommonJS. Inside a <code>sunbeam</code> project you can import CommonJS
