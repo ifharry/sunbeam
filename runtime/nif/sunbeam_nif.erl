@@ -146,8 +146,12 @@
 
     %% 8. Zero-Copy HTTP/1.1 Head Parsers & Wire Builder
     http_parse_request/1,
+    http_parse_request_ex/1,
     http_parse_response/1,
     http_build_response/4,
+    http_build_headers/3,
+    http_build_headers/4,
+    http_build_response_iolist/4,
 
     %% 9. Native OpenSSL 3.5.5 TLS 1.3 Memory-BIO NIFs
     tls_ctx_new/2,
@@ -346,8 +350,12 @@ mutbuf_hex_encode(_Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
 mutbuf_b64_encode(_Res, _Off, _Len, _UrlSafeBool) -> erlang:nif_error(nif_not_loaded).
 
 http_parse_request(_RawBin) -> erlang:nif_error(nif_not_loaded).
+http_parse_request_ex(_RawBin) -> erlang:nif_error(nif_not_loaded).
 http_parse_response(_RawBin) -> erlang:nif_error(nif_not_loaded).
 http_build_response(_StatusCode, _StatusMsg, _HeadersList, _BodyBin) -> erlang:nif_error(nif_not_loaded).
+http_build_headers(_StatusCode, _StatusMsg, _HeadersList) -> erlang:nif_error(nif_not_loaded).
+http_build_headers(_StatusCode, _StatusMsg, _HeadersList, _BodyLen) -> erlang:nif_error(nif_not_loaded).
+http_build_response_iolist(_StatusCode, _StatusMsg, _HeadersList, _BodyBin) -> erlang:nif_error(nif_not_loaded).
 
 tls_ctx_new(_CertPemBin, _KeyPemBin) -> erlang:nif_error(nif_not_loaded).
 tls_client_ctx_new() -> erlang:nif_error(nif_not_loaded).

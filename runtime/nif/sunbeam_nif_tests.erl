@@ -772,6 +772,87 @@ ws_avx2_framing_test() ->
     ], Frames),
     ?assertEqual(Partial, Rest).
 
+wave13_http_ex_and_zerocopy_test() ->
+    %% 1. http_parse_request_ex: normal POST with Content-Length + Connection: keep-alive + duplicate headers
+    Req1 = <<"POST /api/items HTTP/1.1\r\nHost: localhost\r\nX-Dup: a\r\nContent-Length: 5\r\nX-Dup: b\r\nConnection: Keep-Alive\r\n\r\nhello">>,
+    ?assertEqual(
+        {ok, <<"POST">>, <<"/api/items">>, <<"1.1">>,
+         [{<<"Host">>, <<"localhost">>},
+          {<<"X-Dup">>, <<"a">>},
+          {<<"Content-Length">>, <<"5">>},
+          {<<"X-Dup">>, <<"b">>},
+          {<<"Connection">>, <<"Keep-Alive">>}],
+         {undefined, 5, false, keep_alive},
+         <<"hello">>},
+        sunbeam_nif:http_parse_request_ex(Req1)
+    ),
+
+    %% 2. WebSocket Upgrade + Connection: keep-alive, Upgrade
+    ReqWs = <<"GET /chat HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n">>,
+    ?assertEqual(
+        {ok, <<"GET">>, <<"/chat">>, <<"1.1">>,
+         [{<<"Host">>, <<"localhost">>},
+          {<<"Connection">>, <<"keep-alive, Upgrade">>},
+          {<<"Upgrade">>, <<"websocket">>}],
+         {<<"websocket">>, undefined, false, keep_alive},
+         <<>>},
+        sunbeam_nif:http_parse_request_ex(ReqWs)
+    ),
+
+    %% 3. Transfer-Encoding: gzip, Chunked + Connection: close
+    ReqChunked = <<"POST /stream HTTP/1.1\r\nTransfer-Encoding: gzip, Chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n">>,
+    ?assertEqual(
+        {ok, <<"POST">>, <<"/stream">>, <<"1.1">>,
+         [{<<"Transfer-Encoding">>, <<"gzip, Chunked">>},
+          {<<"Connection">>, <<"close">>}],
+         {undefined, undefined, true, close},
+         <<"5\r\nhello\r\n0\r\n\r\n">>},
+        sunbeam_nif:http_parse_request_ex(ReqChunked)
+    ),
+
+    %% 4. Default connection mode (no Connection header)
+    ReqDef = <<"GET / HTTP/1.1\r\nHost: x\r\n\r\n">>,
+    ?assertEqual(
+        {ok, <<"GET">>, <<"/">>, <<"1.1">>,
+         [{<<"Host">>, <<"x">>}],
+         {undefined, undefined, false, default},
+         <<>>},
+        sunbeam_nif:http_parse_request_ex(ReqDef)
+    ),
+    ?assertEqual(incomplete, sunbeam_nif:http_parse_request_ex(<<"GET / HTTP/1.1\r\nHost: x\r\n">>)),
+    ?assertEqual(error, sunbeam_nif:http_parse_request_ex(<<"BADLINE\r\n\r\n">>)),
+
+    %% 5. Zero-copy http_build_headers/3, http_build_headers/4, http_build_response_iolist/4
+    Body = <<"Hello World!">>,
+    Hdrs = [{<<"Content-Type">>, <<"text/plain">>}, {<<"Connection">>, <<"keep-alive">>}],
+    Head3 = sunbeam_nif:http_build_headers(200, <<"OK">>, Hdrs),
+    ?assertEqual(
+        <<"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\n\r\n">>,
+        Head3
+    ),
+    Head4 = sunbeam_nif:http_build_headers(200, <<"OK">>, Hdrs, byte_size(Body)),
+    ?assertEqual(
+        <<"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: 12\r\n\r\n">>,
+        Head4
+    ),
+    [IoHead, IoBody] = sunbeam_nif:http_build_response_iolist(200, <<"OK">>, Hdrs, Body),
+    ?assertEqual(Head4, IoHead),
+    ?assertEqual(Body, IoBody),
+    ?assertEqual(
+        sunbeam_nif:http_build_response(200, <<"OK">>, Hdrs, Body),
+        iolist_to_binary([IoHead, IoBody])
+    ),
+    %% 204 returns just HeadBin (no body, no Content-Length)
+    ?assertEqual(
+        <<"HTTP/1.1 204 No Content\r\n\r\n">>,
+        sunbeam_nif:http_build_response_iolist(204, <<"No Content">>, [{<<"Content-Length">>, 12}], Body)
+    ),
+    %% Empty body returns HeadBin directly with Content-Length: 0
+    ?assertEqual(
+        <<"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n">>,
+        sunbeam_nif:http_build_response_iolist(200, <<"OK">>, [], <<>>)
+    ).
+
 %%====================================================================
 %% 6. 16-Core Parallel Concurrency Stress Test
 %%====================================================================
@@ -909,7 +990,9 @@ bench() ->
 
     SampleReq = <<"GET /api/v1/items/42 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: keep-alive\r\nAccept: application/json\r\n\r\n">>,
     T_hp = time_loop(100000, fun() -> sunbeam_nif:http_parse_request(SampleReq) end),
+    T_hpx = time_loop(100000, fun() -> sunbeam_nif:http_parse_request_ex(SampleReq) end),
     io:format("http_parse_request (100k):           ~.2fms (~.1f ns/op)~n", [T_hp, T_hp * 10.0]),
+    io:format("http_parse_request_ex (100k):        ~.2fms (~.1f ns/op)~n", [T_hpx, T_hpx * 10.0]),
 
     T_hb = time_loop(100000, fun() ->
         sunbeam_nif:http_build_response(
@@ -918,7 +1001,15 @@ bench() ->
             <<"{\"id\":42,\"ok\":true}">>
         )
     end),
+    T_hbi = time_loop(100000, fun() ->
+        sunbeam_nif:http_build_response_iolist(
+            200, <<"OK">>,
+            [{<<"Content-Type">>, <<"application/json">>}, {<<"Connection">>, <<"keep-alive">>}],
+            <<"{\"id\":42,\"ok\":true}">>
+        )
+    end),
     io:format("http_build_response (100k):          ~.2fms (~.1f ns/op)~n", [T_hb, T_hb * 10.0]),
+    io:format("http_build_response_iolist (100k):   ~.2fms (~.1f ns/op)~n", [T_hbi, T_hbi * 10.0]),
 
     T_qss = time_loop(100000, fun() ->
         sunbeam_nif:qs_stringify_pairs([{<<"id">>, <<"123">>}, {<<"name">>, <<"user 7">>}, {<<"ok">>, <<"true">>}], <<"&">>, <<"=">>)

@@ -183,6 +183,9 @@ static struct {
     ERL_NIF_TERM incomplete;
     ERL_NIF_TERM closed;
     ERL_NIF_TERM protocol_error;
+    ERL_NIF_TERM keep_alive;
+    ERL_NIF_TERM a_close;
+    ERL_NIF_TERM a_default;
 
     /* File types */
     ERL_NIF_TERM regular;
@@ -275,6 +278,9 @@ static void init_atoms(ErlNifEnv *env) {
     ATOM(incomplete, "incomplete");
     ATOM(closed, "closed");
     ATOM(protocol_error, "protocol_error");
+    ATOM(keep_alive, "keep_alive");
+    ATOM(a_close, "close");
+    ATOM(a_default, "default");
 
     ATOM(regular, "regular");
     ATOM(directory, "directory");
@@ -5885,12 +5891,62 @@ static ERL_NIF_TERM nif_crypto_aes_gcm_dec_mutbuf(ErlNifEnv *env, int argc, cons
  * 9. Zero-Copy HTTP/1.1 Request & Response Head Parsers + Wire Builder
  * ========================================================================= */
 
-static ERL_NIF_TERM http_parse_headers_slice(
+static bool ascii_ieq(const unsigned char *s, size_t n, const char *lit, size_t lit_len) {
+    if (n != lit_len) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (ascii_lower(s[i]) != (unsigned char)lit[i]) return false;
+    }
+    return true;
+}
+
+static bool ascii_icontains(const unsigned char *s, size_t n, const char *lit, size_t lit_len) {
+    if (lit_len == 0) return true;
+    if (n < lit_len) return false;
+    size_t limit = n - lit_len;
+    unsigned char first = (unsigned char)lit[0];
+    for (size_t i = 0; i <= limit; i++) {
+        if (ascii_lower(s[i]) == first) {
+            size_t j = 1;
+            while (j < lit_len && ascii_lower(s[i + j]) == (unsigned char)lit[j]) j++;
+            if (j == lit_len) return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Check HTTP token list (comma/whitespace separated) case-insensitively for a token,
+ * e.g. "keep-alive, Upgrade" contains token "keep-alive" and "upgrade".
+ */
+static bool http_has_token_ci(const unsigned char *s, size_t n, const char *tok, size_t tok_len) {
+    size_t i = 0;
+    while (i < n) {
+        while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == ',')) i++;
+        size_t start = i;
+        while (i < n && s[i] != ',' && s[i] != ' ' && s[i] != '\t') i++;
+        if (i - start == tok_len && ascii_ieq(s + start, tok_len, tok, tok_len)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+typedef struct {
+    ERL_NIF_TERM upgrade;
+    bool has_upgrade;
+    ErlNifSInt64 content_length;
+    bool has_cl;
+    bool is_chunked;
+    int conn_mode; /* 0=default, 1=keep_alive, 2=close */
+} HttpFramingMeta;
+
+static ERL_NIF_TERM http_parse_headers_slice_ex(
     ErlNifEnv *env,
     ERL_NIF_TERM raw_term,
     const unsigned char *s,
     size_t pos,
-    size_t hdr_end
+    size_t hdr_end,
+    HttpFramingMeta *meta
 ) {
     ERL_NIF_TERM rev = enif_make_list(env, 0);
     while (pos < hdr_end) {
@@ -5907,9 +5963,43 @@ static ERL_NIF_TERM http_parse_headers_slice(
                 size_t vs = col_idx + 1, ve = line_end;
                 while (vs < ve && (s[vs] == ' ' || s[vs] == '\t')) vs++;
                 while (ve > vs && (s[ve - 1] == ' ' || s[ve - 1] == '\t')) ve--;
-                ERL_NIF_TERM name_t = enif_make_sub_binary(env, raw_term, ns, ne - ns);
-                ERL_NIF_TERM val_t = enif_make_sub_binary(env, raw_term, vs, ve - vs);
+                size_t nlen = ne - ns;
+                size_t vlen = ve - vs;
+                ERL_NIF_TERM name_t = enif_make_sub_binary(env, raw_term, ns, nlen);
+                ERL_NIF_TERM val_t = enif_make_sub_binary(env, raw_term, vs, vlen);
                 rev = enif_make_list_cell(env, enif_make_tuple2(env, name_t, val_t), rev);
+
+                if (meta) {
+                    const unsigned char *np = s + ns;
+                    const unsigned char *vp = s + vs;
+                    if (nlen == 7 && !meta->has_upgrade && ascii_ieq(np, 7, "upgrade", 7)) {
+                        meta->upgrade = val_t;
+                        meta->has_upgrade = true;
+                    } else if (nlen == 14 && !meta->has_cl && ascii_ieq(np, 14, "content-length", 14)) {
+                        if (vlen > 0 && vlen <= 18) {
+                            ErlNifSInt64 cl = 0;
+                            bool ok_num = true;
+                            for (size_t k = 0; k < vlen; k++) {
+                                if (vp[k] < '0' || vp[k] > '9') { ok_num = false; break; }
+                                cl = cl * 10 + (vp[k] - '0');
+                            }
+                            if (ok_num) {
+                                meta->content_length = cl;
+                                meta->has_cl = true;
+                            }
+                        }
+                    } else if (nlen == 17 && !meta->is_chunked && ascii_ieq(np, 17, "transfer-encoding", 17)) {
+                        if (ascii_icontains(vp, vlen, "chunked", 7)) {
+                            meta->is_chunked = true;
+                        }
+                    } else if (nlen == 10 && meta->conn_mode != 2 && ascii_ieq(np, 10, "connection", 10)) {
+                        if (http_has_token_ci(vp, vlen, "close", 5)) {
+                            meta->conn_mode = 2;
+                        } else if (http_has_token_ci(vp, vlen, "keep-alive", 10)) {
+                            meta->conn_mode = 1;
+                        }
+                    }
+                }
             }
         }
         if (!eol) break;
@@ -5920,14 +6010,19 @@ static ERL_NIF_TERM http_parse_headers_slice(
     return pairs;
 }
 
-/*
- * http_parse_request(RawBin) ->
- *   {ok, MethodBin, TargetBin, VerBin, [{NameBin, ValBin}], RestBin} | incomplete | error
- */
-static ERL_NIF_TERM nif_http_parse_request(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
-    (void)argc;
+static ERL_NIF_TERM http_parse_headers_slice(
+    ErlNifEnv *env,
+    ERL_NIF_TERM raw_term,
+    const unsigned char *s,
+    size_t pos,
+    size_t hdr_end
+) {
+    return http_parse_headers_slice_ex(env, raw_term, s, pos, hdr_end, NULL);
+}
+
+static ERL_NIF_TERM http_parse_request_common(ErlNifEnv *env, ERL_NIF_TERM raw_term, bool with_meta) {
     ErlNifBinary in;
-    if (!enif_inspect_binary(env, argv[0], &in)) return enif_make_badarg(env);
+    if (!enif_inspect_binary(env, raw_term, &in)) return enif_make_badarg(env);
     if (in.size < 4) return A.incomplete;
 
     const unsigned char *s = in.data;
@@ -5957,18 +6052,62 @@ static ERL_NIF_TERM nif_http_parse_request(ErlNifEnv *env, int argc, const ERL_N
         size_t v_end = line_end;
         const unsigned char *sp3 = (const unsigned char *)memchr(s + v_start, ' ', v_end - v_start);
         if (sp3) v_end = (size_t)(sp3 - s);
-        ver_t = enif_make_sub_binary(env, argv[0], v_start, v_end - v_start);
+        ver_t = enif_make_sub_binary(env, raw_term, v_start, v_end - v_start);
     } else {
         ver_t = make_bin_copy(env, "1.1", 3);
     }
 
-    ERL_NIF_TERM method_t = enif_make_sub_binary(env, argv[0], 0, m_len);
-    ERL_NIF_TERM target_t = enif_make_sub_binary(env, argv[0], t_start, t_end - t_start);
-    ERL_NIF_TERM hdrs_t = eol ? http_parse_headers_slice(env, argv[0], s, line_end + 2, hdr_end)
-                              : enif_make_list(env, 0);
-    ERL_NIF_TERM rest_t = enif_make_sub_binary(env, argv[0], body_off, in.size - body_off);
+    ERL_NIF_TERM method_t = enif_make_sub_binary(env, raw_term, 0, m_len);
+    ERL_NIF_TERM target_t = enif_make_sub_binary(env, raw_term, t_start, t_end - t_start);
+    ERL_NIF_TERM rest_t = enif_make_sub_binary(env, raw_term, body_off, in.size - body_off);
 
-    return enif_make_tuple6(env, A.ok, method_t, target_t, ver_t, hdrs_t, rest_t);
+    if (!with_meta) {
+        ERL_NIF_TERM hdrs_t = eol ? http_parse_headers_slice(env, raw_term, s, line_end + 2, hdr_end)
+                                  : enif_make_list(env, 0);
+        return enif_make_tuple6(env, A.ok, method_t, target_t, ver_t, hdrs_t, rest_t);
+    }
+
+    HttpFramingMeta meta;
+    meta.upgrade = A.undefined;
+    meta.has_upgrade = false;
+    meta.content_length = 0;
+    meta.has_cl = false;
+    meta.is_chunked = false;
+    meta.conn_mode = 0;
+
+    ERL_NIF_TERM hdrs_t = eol ? http_parse_headers_slice_ex(env, raw_term, s, line_end + 2, hdr_end, &meta)
+                              : enif_make_list(env, 0);
+    ERL_NIF_TERM cl_t = meta.has_cl ? enif_make_int64(env, meta.content_length) : A.undefined;
+    ERL_NIF_TERM conn_t = (meta.conn_mode == 2) ? A.a_close
+                        : (meta.conn_mode == 1 ? A.keep_alive : A.a_default);
+    ERL_NIF_TERM framing_t = enif_make_tuple4(
+        env,
+        meta.upgrade,
+        cl_t,
+        meta.is_chunked ? A.a_true : A.a_false,
+        conn_t
+    );
+    return enif_make_tuple7(env, A.ok, method_t, target_t, ver_t, hdrs_t, framing_t, rest_t);
+}
+
+/*
+ * http_parse_request(RawBin) ->
+ *   {ok, MethodBin, TargetBin, VerBin, [{NameBin, ValBin}], RestBin} | incomplete | error
+ */
+static ERL_NIF_TERM nif_http_parse_request(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return http_parse_request_common(env, argv[0], false);
+}
+
+/*
+ * http_parse_request_ex(RawBin) ->
+ *   {ok, MethodBin, TargetBin, VerBin, [{NameBin, ValBin}],
+ *    {UpgradeBinOrUndefined, ContentLengthOrUndefined, IsChunkedBool, keep_alive | close | default},
+ *    RestBin} | incomplete | error
+ */
+static ERL_NIF_TERM nif_http_parse_request_ex(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return http_parse_request_common(env, argv[0], true);
 }
 
 /*
@@ -6034,14 +6173,6 @@ static inline size_t u64_to_dec(uint64_t v, char *buf) {
     return n;
 }
 
-static bool ascii_ieq(const unsigned char *s, size_t n, const char *lit, size_t lit_len) {
-    if (n != lit_len) return false;
-    for (size_t i = 0; i < n; i++) {
-        if (ascii_lower(s[i]) != (unsigned char)lit[i]) return false;
-    }
-    return true;
-}
-
 static const char *http_default_reason(int code, size_t *len_out) {
     switch (code) {
         case 200: *len_out = 2;  return "OK";
@@ -6063,26 +6194,32 @@ static const char *http_default_reason(int code, size_t *len_out) {
 }
 
 /*
- * http_build_response(StatusCodeInt, StatusMsgBin, HeadersList, BodyBin) -> WireBin
- *
- * Builds the entire HTTP/1.1 response wire buffer in ONE single enif_make_new_binary + memcpy pass:
- *   - HeadersList = [{NameBin, ValBin | ValInt | [ValBin]}]
- *   - Automatically appends "Content-Length: <body_size>\r\n" unless status is 1xx/204/304
- *     or Content-Length / Transfer-Encoding is already present in HeadersList.
- *   - Omits body bytes for 1xx/204/304 responses.
+ * Shared HTTP/1.1 response head (and optional contiguous body) builder.
+ *  - auto_cl: if true and status allows body and neither Content-Length nor Transfer-Encoding
+ *             is present, emits "Content-Length: <body_len>\r\n".
+ *  - body_ptr != NULL: copies body_len bytes right after "\r\n" into the same contiguous binary.
+ *  - body_ptr == NULL: returns ONLY the head binary (for zero-copy [HeadBin, BodyBin] iolists).
  */
-static ERL_NIF_TERM nif_http_build_response(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
-    (void)argc;
+static ERL_NIF_TERM http_build_head_or_full(
+    ErlNifEnv *env,
+    ERL_NIF_TERM code_term,
+    ERL_NIF_TERM msg_term,
+    ERL_NIF_TERM hdrs_term,
+    bool auto_cl,
+    const unsigned char *body_ptr,
+    size_t body_len,
+    bool *no_body_out
+) {
     int status_code = 200;
-    ErlNifBinary status_msg, body;
-    if (!enif_get_int(env, argv[0], &status_code) || status_code < 100 || status_code > 999 ||
-        !enif_inspect_binary(env, argv[1], &status_msg) ||
-        !enif_is_list(env, argv[2]) ||
-        !enif_inspect_iolist_as_binary(env, argv[3], &body)) {
+    ErlNifBinary status_msg;
+    if (!enif_get_int(env, code_term, &status_code) || status_code < 100 || status_code > 999 ||
+        !enif_inspect_binary(env, msg_term, &status_msg) ||
+        !enif_is_list(env, hdrs_term)) {
         return enif_make_badarg(env);
     }
 
     bool no_body = (status_code == 204 || status_code == 304 || (status_code >= 100 && status_code < 200));
+    if (no_body_out) *no_body_out = no_body;
     const unsigned char *msg_p = status_msg.data;
     size_t msg_len = status_msg.size;
     if (msg_len == 0) {
@@ -6097,7 +6234,7 @@ static ERL_NIF_TERM nif_http_build_response(ErlNifEnv *env, int argc, const ERL_
     bool has_cl = false;
     bool has_te = false;
 
-    ERL_NIF_TERM cur = argv[2], head, tail;
+    ERL_NIF_TERM cur = hdrs_term, head, tail;
     while (enif_get_list_cell(env, cur, &head, &tail)) {
         int arity = 0;
         const ERL_NIF_TERM *pe = NULL;
@@ -6137,15 +6274,15 @@ static ERL_NIF_TERM nif_http_build_response(ErlNifEnv *env, int argc, const ERL_
     }
     if (!enif_is_empty_list(env, cur)) return enif_make_badarg(env);
 
-    bool add_cl = !no_body && !has_cl && !has_te;
+    bool add_cl = auto_cl && !no_body && !has_cl && !has_te;
     char cl_buf[24];
     size_t cl_len = 0;
     if (add_cl) {
-        cl_len = u64_to_dec((uint64_t)body.size, cl_buf);
+        cl_len = u64_to_dec((uint64_t)body_len, cl_buf);
         total += 16 + cl_len + 2; /* "Content-Length: " + len + "\r\n" */
     }
-    size_t wire_body_len = no_body ? 0 : body.size;
-    total += 2 + wire_body_len; /* "\r\n" + body */
+    size_t wire_body_len = (body_ptr && !no_body) ? body_len : 0;
+    total += 2 + wire_body_len; /* "\r\n" + optional contiguous body */
 
     /* Pass 2: single allocation + linear memcpy */
     ERL_NIF_TERM res;
@@ -6158,7 +6295,7 @@ static ERL_NIF_TERM nif_http_build_response(ErlNifEnv *env, int argc, const ERL_
     memcpy(p, msg_p, msg_len); p += msg_len;
     *p++ = '\r'; *p++ = '\n';
 
-    cur = argv[2];
+    cur = hdrs_term;
     while (enif_get_list_cell(env, cur, &head, &tail)) {
         int arity = 0;
         const ERL_NIF_TERM *pe = NULL;
@@ -6205,9 +6342,70 @@ static ERL_NIF_TERM nif_http_build_response(ErlNifEnv *env, int argc, const ERL_
     }
     *p++ = '\r'; *p++ = '\n';
     if (wire_body_len > 0) {
-        memcpy(p, body.data, wire_body_len);
+        memcpy(p, body_ptr, wire_body_len);
     }
     return res;
+}
+
+/*
+ * http_build_response(StatusCodeInt, StatusMsgBin, HeadersList, BodyBin) -> WireBin
+ * Contiguous single binary (ideal for TLS write path).
+ */
+static ERL_NIF_TERM nif_http_build_response(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary body;
+    if (!enif_inspect_iolist_as_binary(env, argv[3], &body)) {
+        return enif_make_badarg(env);
+    }
+    return http_build_head_or_full(env, argv[0], argv[1], argv[2], true, body.data, body.size, NULL);
+}
+
+/*
+ * http_build_headers(StatusCodeInt, StatusMsgBin, HeadersList) -> HeadBin
+ * Formats ONLY HTTP/1.1 status line + headers + "\r\n" (caller supplies/manages Content-Length).
+ */
+static ERL_NIF_TERM nif_http_build_headers3(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return http_build_head_or_full(env, argv[0], argv[1], argv[2], false, NULL, 0, NULL);
+}
+
+/*
+ * http_build_headers(StatusCodeInt, StatusMsgBin, HeadersList, BodyLenInt) -> HeadBin
+ * Formats ONLY HTTP/1.1 status line + headers (+ auto Content-Length: BodyLenInt) + "\r\n"
+ * so plaintext HTTP can send [HeadBin, BodyBin] with ZERO copy of BodyBin!
+ */
+static ERL_NIF_TERM nif_http_build_headers4(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifSInt64 body_len = 0;
+    if (!enif_get_int64(env, argv[3], &body_len) || body_len < 0) {
+        return enif_make_badarg(env);
+    }
+    return http_build_head_or_full(env, argv[0], argv[1], argv[2], true, NULL, (size_t)body_len, NULL);
+}
+
+/*
+ * http_build_response_iolist(StatusCodeInt, StatusMsgBin, HeadersList, BodyBin) -> IoData
+ * Zero-copy plaintext HTTP builder: returns [HeadBin, BodyBin] (or HeadBin if body empty / 1xx/204/304)
+ * without copying BodyBin!
+ */
+static ERL_NIF_TERM nif_http_build_response_iolist(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary body;
+    bool body_is_bin = enif_inspect_binary(env, argv[3], &body) != 0;
+    if (!body_is_bin && !enif_inspect_iolist_as_binary(env, argv[3], &body)) {
+        return enif_make_badarg(env);
+    }
+    bool no_body = false;
+    ERL_NIF_TERM head_bin = http_build_head_or_full(
+        env, argv[0], argv[1], argv[2], true, NULL, body.size, &no_body
+    );
+    if (enif_is_exception(env, head_bin)) {
+        return head_bin;
+    }
+    if (no_body || body.size == 0) {
+        return head_bin;
+    }
+    return enif_make_list2(env, head_bin, argv[3]);
 }
 
 /* =========================================================================
@@ -6509,33 +6707,29 @@ static ERL_NIF_TERM nif_tls_feed_and_read(ErlNifEnv *env, int argc, const ERL_NI
         }
     }
 
-    /* Handshake finished: drain all decrypted plaintext */
-    unsigned char stack_pt[16384];
-    unsigned char *pt_buf = stack_pt;
-    size_t pt_cap = sizeof(stack_pt);
+    /* Handshake finished: decrypt directly into an owned ErlNifBinary (ZERO extra memcpy!) */
+    size_t pt_cap = (in.size >= 64) ? in.size : 256;
+    ErlNifBinary pt_bin;
+    if (!enif_alloc_binary(pt_cap, &pt_bin)) {
+        pthread_mutex_unlock(&r->mu);
+        return make_err(env, A.enomem);
+    }
     size_t pt_len = 0;
     bool peer_closed = false;
 
     for (;;) {
-        if (pt_cap - pt_len < 4096) {
+        if (pt_cap - pt_len == 0) {
             size_t new_cap = pt_cap * 2;
-            unsigned char *nb = (pt_buf == stack_pt)
-                ? (unsigned char *)enif_alloc(new_cap)
-                : (unsigned char *)enif_realloc(pt_buf, new_cap);
-            if (!nb) {
-                if (pt_buf != stack_pt) enif_free(pt_buf);
+            if (!enif_realloc_binary(&pt_bin, new_cap)) {
+                enif_release_binary(&pt_bin);
                 pthread_mutex_unlock(&r->mu);
                 return make_err(env, A.enomem);
             }
-            if (pt_buf == stack_pt && pt_len > 0) {
-                memcpy(nb, stack_pt, pt_len);
-            }
-            pt_buf = nb;
             pt_cap = new_cap;
         }
         size_t avail = pt_cap - pt_len;
         int want = avail > (size_t)INT_MAX ? INT_MAX : (int)avail;
-        int n = SSL_read(r->ssl, pt_buf + pt_len, want);
+        int n = SSL_read(r->ssl, pt_bin.data + pt_len, want);
         if (n > 0) {
             pt_len += (size_t)n;
             continue;
@@ -6549,14 +6743,28 @@ static ERL_NIF_TERM nif_tls_feed_and_read(ErlNifEnv *env, int argc, const ERL_NI
             r->closed = true;
             break;
         }
-        if (pt_buf != stack_pt) enif_free(pt_buf);
+        enif_release_binary(&pt_bin);
         ERL_NIF_TERM err = tls_last_err(env, "SSL_read failed");
         pthread_mutex_unlock(&r->mu);
         return err;
     }
 
-    ERL_NIF_TERM plain_t = (pt_len > 0) ? make_bin_copy(env, pt_buf, pt_len) : make_empty_bin(env);
-    if (pt_buf != stack_pt) enif_free(pt_buf);
+    ERL_NIF_TERM plain_t;
+    if (pt_len == 0) {
+        enif_release_binary(&pt_bin);
+        plain_t = make_empty_bin(env);
+    } else if (pt_len == pt_cap) {
+        plain_t = enif_make_binary(env, &pt_bin);
+    } else if (pt_cap - pt_len <= 512) {
+        /* Common TLS 1.3 single-record path (~22B overhead): zero-copy sub-binary, no realloc! */
+        plain_t = enif_make_sub_binary(env, enif_make_binary(env, &pt_bin), 0, pt_len);
+    } else {
+        if (enif_realloc_binary(&pt_bin, pt_len)) {
+            plain_t = enif_make_binary(env, &pt_bin);
+        } else {
+            plain_t = enif_make_sub_binary(env, enif_make_binary(env, &pt_bin), 0, pt_len);
+        }
+    }
     ERL_NIF_TERM out_c = tls_drain_wbio(env, r->wbio);
     bool hs_done = (SSL_is_init_finished(r->ssl) != 0);
     pthread_mutex_unlock(&r->mu);
@@ -7023,9 +7231,13 @@ static ErlNifFunc nif_funcs[] = {
     {"mutbuf_b64_encode",    4, nif_mutbuf_b64_encode,    0},
 
     /* Zero-Copy HTTP/1.1 Head Parsers & Wire Builder */
-    {"http_parse_request",   1, nif_http_parse_request,   0},
-    {"http_parse_response",  1, nif_http_parse_response,  0},
-    {"http_build_response",  4, nif_http_build_response,  0},
+    {"http_parse_request",          1, nif_http_parse_request,          0},
+    {"http_parse_request_ex",       1, nif_http_parse_request_ex,       0},
+    {"http_parse_response",         1, nif_http_parse_response,         0},
+    {"http_build_response",         4, nif_http_build_response,         0},
+    {"http_build_headers",          3, nif_http_build_headers3,         0},
+    {"http_build_headers",          4, nif_http_build_headers4,         0},
+    {"http_build_response_iolist",  4, nif_http_build_response_iolist,  0},
 
     /* Native OpenSSL 3.5.5 TLS 1.3 Memory-BIO NIFs */
     {"tls_ctx_new",          2, nif_tls_ctx_new,          0},
