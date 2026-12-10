@@ -70,9 +70,10 @@ console.log(GenServer.call("counter", { type: "inc", by: 5 })); // 5
 ## Highlights
 
 - **Pure-Rust BEAM Bytecode (`oxc` → `.beam`)** — Compiles `.ts`, `.tsx`, `.js`, `.mjs`, `.cjs`, and `node_modules` directly to OTP 29 `.beam` bytecode without calling `erlc` for TypeScript.
+- **Automatic BEAM Concurrency & Supervision** — Standard `node:http`, `express()`, and `node:net` apps automatically get 16-core parallel per-connection BEAM processes, OTP supervision (`tsbeam_node_sup`) with "Let It Crash" fault isolation (no `tsbeam` imports required), and atomic concurrent closure counters (`count++`) and arrays.
 - **First-Class OTP Stdlib (`"tsbeam"`)** — `GenServer`, `Supervisor`, `DynamicSupervisor`, `Agent`, `Task`, `ETS`, `Registry`, `Process`, `Cluster` (`LocalEpmd`, `Epmd`, `Gossip`, `Dns`, `pg`), and `HotReload`.
 - **Node.js v24.22.3 Compatibility** — 122/122 unmodified official `nodejs/node` tests passing, 20/20 differential compat suites passing, and real `npm install express` REST APIs running live on BEAM.
-- **Native Multi-Core Performance** — C/AVX2/OpenSSL/`libdeflate`/`libsqlite3` NIFs + BEAM JIT fast paths: up to **30x faster than Bun** on concurrent `node:worker_threads`, **1.22x faster** on parallel `node:zlib`, and **1.10x faster** on live concurrent `node:http`.
+- **Multi-Core & Native NIF Performance** — Beats both Bun 1.4.4 and Node.js v24.22.3 on 9/18 standard Node.js benchmarks: `node:http` **3.1x–4.3x faster** (`/ping` p95 **5.7x lower** under heavy CPU load), `node:net` **1.33x faster**, `node:zlib` **1.56x faster**, and `node:worker_threads` **29x–57x faster**.
 - **Seamless Erlang FFI** — Import any of the 1,321+ installed OTP libraries via `"otp:<module>"` or custom `.erl` files directly (`import * as math from "./math.erl"`).
 
 ---
@@ -100,5 +101,5 @@ console.log(GenServer.call("counter", { type: "inc", by: 5 })); // 5
 
 - **Docs**: [ifharry.github.io/tsbeam](https://ifharry.github.io/tsbeam/)
 - **ABI Specification**: [docs/ABI.md](docs/ABI.md)
-- **Examples**: [`examples/`](examples/) (`ts-full-project`, `node-stdlib-demo`, `express-api`, `otp-bindings-demo`, `erl-extern-demo`, `gen-server-disterl`, `supervision-cluster-demo`, `hot-reload-demo`)
+- **Examples**: [`examples/`](examples/) (`ts-full-project`, `node-stdlib-demo`, `express-api`, `auto-beam-supervision`, `otp-bindings-demo`, `erl-extern-demo`, `gen-server-disterl`, `supervision-cluster-demo`, `hot-reload-demo`)
 - **Tests & Benchmarks**: `cargo test --workspace`, `bash tests/e2e/run_all.sh`, `bash tests/node-compat/run_compat.sh`, `bash tests/node-upstream/run_upstream.sh`, `bash benchmarks/run_bench.sh`
