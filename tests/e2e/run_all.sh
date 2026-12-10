@@ -86,7 +86,7 @@ run_proof() {
 }
 
 echo ""
-echo "[4/8] Running all 8 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
+echo "[4/8] Running all 9 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
 NO_ERLC_OUT="$TMP_E2E/build_no_erlc"
 PATH="/usr/bin:/bin" "$TSBEAM" build "$ROOT/examples/ts-full-project/src/index.ts" --no-runtime -o "$NO_ERLC_OUT"
 escript "$ROOT/tests/e2e/verify_beam.escript" "$NO_ERLC_OUT"
@@ -344,6 +344,9 @@ if kill -0 "$HOT_PID" 2>/dev/null; then
   exit 1
 fi
 wait "$HOT_PID"
+
+# Proof 9: Automatic BEAM Paradigms (16-core parallel + OTP Supervision "Let It Crash" for pure Node.js/TS)
+run_proof "auto-beam-supervision" "$ROOT/examples/auto-beam-supervision/src/index.ts" "PROOF 9 PASSED: auto-beam-supervision"
 
 echo ""
 echo "[5/8] Verifying tsbeam gen-otp-types covers ALL installed OTP 29 libraries..."
