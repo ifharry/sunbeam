@@ -72,8 +72,16 @@ pub struct FuncBuilder {
     pub captures: Vec<IrCapture>,
     /// Deduplication map for captures in this function: `CaptureSource -> CaptureId`.
     pub capture_map: HashMap<CaptureSource, CaptureId>,
-    /// Lexical block scopes inside this function (index 0 is the function/module root scope).
+    /// Lexical block scopes inside this function.
+    /// Normally index 0 is the function/module root scope (`root_scope_idx == 0`).
+    /// For a named function expression (`function foo() { ... }`), index 0 holds the
+    /// outer NFE self-binding (`foo`) and `root_scope_idx == 1` is the function's
+    /// parameter/body root scope so parameters, `var`, `let`, `const`, `class`, and
+    /// inner `function` declarations cleanly shadow the NFE name per ECMAScript §15.2.5.
     pub scopes: Vec<HashMap<String, ScopeEntry>>,
+    /// Index of the function's parameter/body root scope inside `scopes` (`0` normally,
+    /// `1` when `scopes[0]` is reserved for a named function expression self-binding).
+    pub root_scope_idx: usize,
     /// Locals declared in this function that are exported from the module (`local -> export names`).
     pub exported_locals: HashMap<LocalId, Vec<String>>,
     /// Locals whose initial `VarDecl(undefined)` was already emitted at scope entry (Pass 2.5)
@@ -120,6 +128,7 @@ impl FuncBuilder {
             captures: Vec::new(),
             capture_map: HashMap::new(),
             scopes: vec![HashMap::new()],
+            root_scope_idx: 0,
             exported_locals: HashMap::new(),
             predeclared_locals: HashSet::new(),
             initialized_locals: HashSet::new(),
@@ -139,9 +148,27 @@ impl FuncBuilder {
     }
 
     pub fn pop_scope(&mut self) {
-        if self.scopes.len() > 1 {
+        if self.scopes.len() > self.root_scope_idx + 1 {
             self.scopes.pop();
         }
+    }
+
+    /// Push a dedicated parameter/body root scope above `scopes[0]` after binding a
+    /// named function expression's own name in `scopes[0]`.
+    pub fn enter_nfe_body_scope(&mut self) {
+        debug_assert_eq!(self.scopes.len(), 1);
+        self.scopes.push(HashMap::new());
+        self.root_scope_idx = 1;
+    }
+
+    /// Returns `true` when the current innermost scope is the function/module root scope.
+    pub fn is_at_root_scope(&self) -> bool {
+        self.scopes.len() == self.root_scope_idx + 1
+    }
+
+    /// Returns the function/module parameter & body root scope.
+    pub fn root_scope(&self) -> &HashMap<String, ScopeEntry> {
+        &self.scopes[self.root_scope_idx]
     }
 
     /// Allocate a brand-new `LocalId` slot (not yet bound to any scope name).
@@ -174,13 +201,14 @@ impl FuncBuilder {
         id
     }
 
-    /// Declare a `var` / hoisted binding in the function's root scope (index 0).
+    /// Declare a `var` / hoisted binding in the function's root scope (`root_scope_idx`).
     pub fn declare_hoisted(&mut self, name: &str) -> LocalId {
-        if let Some(ScopeEntry::Local(existing)) = self.scopes[0].get(name) {
+        let root_idx = self.root_scope_idx;
+        if let Some(ScopeEntry::Local(existing)) = self.scopes[root_idx].get(name) {
             return *existing;
         }
         let id = self.alloc_local(name, false);
-        self.scopes[0].insert(name.to_string(), ScopeEntry::Local(id));
+        self.scopes[root_idx].insert(name.to_string(), ScopeEntry::Local(id));
         id
     }
 
@@ -193,7 +221,8 @@ impl FuncBuilder {
 
     /// Bind an existing `LocalId` under `name` in the function's root scope.
     pub fn bind_in_root_scope(&mut self, name: &str, entry: ScopeEntry) {
-        self.scopes[0].insert(name.to_string(), entry);
+        let root_idx = self.root_scope_idx;
+        self.scopes[root_idx].insert(name.to_string(), entry);
     }
 
     /// Lookup a name in this function's lexical scopes (innermost to outermost).

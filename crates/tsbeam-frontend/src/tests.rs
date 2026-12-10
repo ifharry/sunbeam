@@ -2078,3 +2078,119 @@ fn test_duplicate_esm_import_namespace_and_default_in_closure() {
         IrExprKind::CellCapture(_)
     )));
 }
+
+#[test]
+fn test_named_function_expression_shadowing() {
+    // Exact express@5.2.1 router/index.js:439-450 pattern: NFE `function route(path)`
+    // shadowed by `const route = ...` captured by hoisted inner `function handle(a)`.
+    let src = r#"
+        const obj = {};
+        obj.route = function route(path) {
+            const route = { dispatch(a) { return "OK:" + a; } };
+            const fn = handle;
+            function handle(a) { return route.dispatch(a); }
+            return fn(path);
+        };
+
+        const shadowedVar = function foo() {
+            var foo = { val: 42 };
+            function get() { return foo.val; }
+            return get();
+        };
+
+        const shadowedParam = function bar(bar) {
+            return bar;
+        };
+
+        const recursiveNfe = function fact(n) {
+            return n <= 1 ? 1 : n * fact(n - 1);
+        };
+
+        const capturedNfe = function recur(n) {
+            return step(n);
+            function step(k) { return k <= 1 ? 1 : k * recur(k - 1); }
+        };
+
+        export { obj, shadowedVar, shadowedParam, recursiveNfe, capturedNfe };
+    "#;
+    let module = compile_source(src, "src/nfe_shadow.js").expect("compile nfe shadowing");
+    assert_eq!(validate_module(&module), Ok(()));
+
+    // 1. Express `function route(path)` must allocate TWO distinct `route` locals:
+    //    one for the NFE self-binding (index 0, non-cell) and one for `const route`
+    //    (captured before initialization by hoisted `handle`, so `is_cell == true`).
+    let route_fn = find_fn(&module, "route");
+    let route_locals: Vec<_> = route_fn
+        .locals
+        .iter()
+        .filter(|l| l.name == "route")
+        .collect();
+    assert_eq!(
+        route_locals.len(),
+        2,
+        "expected distinct locals for NFE `route` and `const route`, got {:?}",
+        route_fn.locals
+    );
+    let nfe_route_lid = route_locals[0].id;
+    let const_route_lid = route_locals[1].id;
+    assert_ne!(nfe_route_lid, const_route_lid);
+    assert!(!route_locals[0].is_cell, "unused NFE self-binding should not be a cell");
+    assert!(route_locals[1].is_cell, "`const route` captured by hoisted `handle` must be a cell");
+
+    let handle_fn = find_fn(&module, "handle");
+    assert_eq!(handle_fn.captures.len(), 1);
+    assert_eq!(
+        handle_fn.captures[0].source,
+        tsbeam_ir::CaptureSource::ParentLocal(const_route_lid),
+        "`handle` must capture `const route`, NOT the NFE self-binding!"
+    );
+    assert!(handle_fn.captures[0].is_cell);
+
+    // 2. NFE `function foo()` shadowed by `var foo`: `get` must capture `var foo`, not NFE `foo`.
+    let foo_fn = find_fn(&module, "foo");
+    let foo_locals: Vec<_> = foo_fn.locals.iter().filter(|l| l.name == "foo").collect();
+    assert_eq!(foo_locals.len(), 2);
+    let get_fn = find_fn(&module, "get");
+    assert_eq!(
+        get_fn.captures[0].source,
+        tsbeam_ir::CaptureSource::ParentLocal(foo_locals[1].id)
+    );
+    assert!(get_fn.captures[0].is_cell);
+
+    // 3. NFE `function bar(bar)` shadowed by parameter: `return bar` must read the param local.
+    let bar_fn = find_fn(&module, "bar");
+    assert_eq!(bar_fn.params.len(), 1);
+    let param_bar_lid = bar_fn.params[0].local;
+    assert!(contains_expr(&bar_fn.body, &|k| matches!(
+        k,
+        IrExprKind::Local(lid) if *lid == param_bar_lid
+    )));
+
+    // 4. Non-shadowed recursive NFE `fact`: calls its own NFE local.
+    let fact_fn = find_fn(&module, "fact");
+    let fact_lid = fact_fn
+        .locals
+        .iter()
+        .find(|l| l.name == "fact")
+        .expect("NFE fact local")
+        .id;
+    assert!(contains_expr(&fact_fn.body, &|k| matches!(
+        k,
+        IrExprKind::Call { callee, .. }
+            if matches!(callee.kind, IrExprKind::Local(lid) if lid == fact_lid)
+    )));
+
+    // 5. Non-shadowed NFE `recur` captured by hoisted `step`: captures NFE local.
+    let recur_fn = find_fn(&module, "recur");
+    let recur_lid = recur_fn
+        .locals
+        .iter()
+        .find(|l| l.name == "recur")
+        .expect("NFE recur local")
+        .id;
+    let step_fn = find_fn(&module, "step");
+    assert_eq!(
+        step_fn.captures[0].source,
+        tsbeam_ir::CaptureSource::ParentLocal(recur_lid)
+    );
+}

@@ -480,7 +480,7 @@ impl<'a> ModuleLowerer<'a> {
         // already captured the prologue cell! Inside nested blocks (`scopes.len() > 1`, which
         // may execute repeatedly inside a loop), emitting one `VarDecl(Undefined)` at block entry
         // allocates a fresh per-iteration cell before any block-hoisted closures capture it.
-        let at_func_root = self.cur_fn().scopes.len() == 1;
+        let at_func_root = self.cur_fn().is_at_root_scope();
 
         // Pass 1: hoist all `var` declarations within this function (not crossing nested functions).
         let mut var_names = Vec::new();
@@ -488,7 +488,7 @@ impl<'a> ModuleLowerer<'a> {
             collect_hoisted_vars_stmt(stmt, &mut var_names);
         }
         for name in var_names {
-            if self.cur_fn().scopes[0].contains_key(&name) {
+            if self.cur_fn().root_scope().contains_key(&name) {
                 continue;
             }
             let lid = self.cur_fn_mut().declare_hoisted(&name);
@@ -2060,26 +2060,28 @@ impl<'a> ModuleLowerer<'a> {
         self.func_stack.push(builder);
 
         let mut body = Vec::new();
-        self.lower_formal_params(&func.params, &mut body)?;
 
-        // For named function expressions (`const f = function fact(n) { ... }`),
-        // bind `fact` inside the function's own scope unless shadowed by a parameter.
+        // For named function expressions (`const f = function route(path) { ... }`),
+        // ECMAScript §15.2.5 places the function's own name in a dedicated outer lexical
+        // environment (`scopes[0]`) OUTSIDE the parameter/body scope (`scopes[1]`).
+        // That way any parameter, `var`, `let`, `const`, `class`, or inner `function`
+        // declaration with the same name cleanly shadows the NFE self-binding instead
+        // of colliding with it (e.g. express@5 router/index.js `function route(path) { const route = ... }`).
         let self_bind_local = if bind_self_name {
             if let Some(id) = &func.id {
                 let name = id.name.as_str();
-                if self.cur_fn().lookup_local(name).is_none() {
-                    let lid = self.cur_fn_mut().declare_hoisted(name);
-                    self.cur_fn_mut().mark_initialized(lid);
-                    Some(lid)
-                } else {
-                    None
-                }
+                let lid = self.cur_fn_mut().declare_hoisted(name);
+                self.cur_fn_mut().mark_initialized(lid);
+                self.cur_fn_mut().enter_nfe_body_scope();
+                Some(lid)
             } else {
                 None
             }
         } else {
             None
         };
+
+        self.lower_formal_params(&func.params, &mut body)?;
 
         if let Some(fn_body) = &func.body {
             self.hoist_statements(&fn_body.statements, false, &mut body)?;
