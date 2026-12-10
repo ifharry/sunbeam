@@ -388,7 +388,7 @@ done
 echo "  All key OTP 29 modules verified in generated .d.ts!"
 
 echo ""
-echo "[6/8] Verifying Bun-like CLI UX (init, shorthand, add/remove), docs-site, and hygiene..."
+echo "[6/8] Verifying Bun-like CLI UX (init, shorthand, add/remove, sb watch), docs-site, and hygiene..."
 INIT_DIR="$TMP_E2E/starter_app"
 "$TSBEAM" init "$INIT_DIR"
 test -f "$INIT_DIR/package.json"
@@ -400,6 +400,87 @@ echo "  [shorthand] $TSBEAM $INIT_DIR/src/index.ts"
 
 echo "  [add/remove] tsbeam add / remove in starter_app"
 (cd "$INIT_DIR" && "$TSBEAM" add is-number && grep -q '"is-number"' package.json && "$TSBEAM" remove is-number && ! grep -q '"is-number"' package.json)
+
+echo "  [sb watch] automatic zero-downtime live hot-reload + compile-error resilience + --restart"
+WATCH_WORK="$TMP_E2E/watch_work"
+cp -R "$ROOT/examples/hot-reload-demo" "$WATCH_WORK"
+WATCH_SNAME="sb_watch_e2e_$$"
+WATCH_COOKIE="sb_watch_cookie_$$"
+WATCH_LOG="$TMP_E2E/sb_watch.log"
+"$TSBEAM" watch --sname "$WATCH_SNAME" --cookie "$WATCH_COOKIE" "$WATCH_WORK/src/index.ts" >"$WATCH_LOG" 2>&1 &
+WATCH_PID=$!
+WATCH_NODE=""
+for _ in $(seq 1 150); do
+  if [ -f "$WATCH_LOG" ] && grep -q '^HOT_READY ' "$WATCH_LOG"; then
+    WATCH_NODE="$(grep '^HOT_READY ' "$WATCH_LOG" | head -n 1 | awk '{print $2}')"
+    break
+  fi
+  if ! kill -0 "$WATCH_PID" 2>/dev/null; then
+    echo "ERROR: sb watch exited prematurely! Log:" >&2
+    cat "$WATCH_LOG" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+if [ -z "$WATCH_NODE" ]; then
+  echo "ERROR: Timed out waiting for sb watch HOT_READY! Log:" >&2
+  cat "$WATCH_LOG" >&2
+  kill "$WATCH_PID" 2>/dev/null || true
+  exit 1
+fi
+W_V1="$("$TSBEAM" run --sname "sb_watch_c1_$$" --cookie "$WATCH_COOKIE" "$WATCH_WORK/src/client.ts" -- v1 "$WATCH_NODE")"
+W_V1_PID="$(grep '^V1_PID ' <<<"$W_V1" | head -n 1 | awk '{print $2}')"
+test -n "$W_V1_PID"
+# Introduce compile error and verify live node stays running
+echo "const broken: = ;;;" > "$WATCH_WORK/src/counter_server.ts"
+sleep 0.7
+if ! kill -0 "$WATCH_PID" 2>/dev/null; then
+  echo "ERROR: sb watch died on syntax error! Log:" >&2
+  cat "$WATCH_LOG" >&2
+  exit 1
+fi
+# Save valid v2 source and verify automatic hot-reload without manual sb reload
+cp "$WATCH_WORK/src/counter_server.v2.ts" "$WATCH_WORK/src/counter_server.ts"
+WATCH_RELOADED=""
+for _ in $(seq 1 150); do
+  if grep -q 'hot-reloaded' "$WATCH_LOG" 2>/dev/null; then
+    WATCH_RELOADED=1
+    break
+  fi
+  sleep 0.1
+done
+if [ -z "$WATCH_RELOADED" ]; then
+  echo "ERROR: Timed out waiting for sb watch hot-reload! Log:" >&2
+  cat "$WATCH_LOG" >&2
+  kill "$WATCH_PID" 2>/dev/null || true
+  exit 1
+fi
+W_V2="$("$TSBEAM" run --sname "sb_watch_c2_$$" --cookie "$WATCH_COOKIE" "$WATCH_WORK/src/client.ts" -- v2 "$WATCH_NODE" "$W_V1_PID")"
+grep -Fq "PROOF 8 PASSED: hot-reload-demo" <<<"$W_V2"
+kill "$WATCH_PID" 2>/dev/null || true
+wait "$WATCH_PID" 2>/dev/null || true
+
+# Verify sb watch --restart mode
+WATCH_RESTART_DIR="$TMP_E2E/watch_restart"
+mkdir -p "$WATCH_RESTART_DIR"
+printf 'console.log("SB_WATCH_RESTART_V1"); setTimeout(() => {}, 60000);\n' > "$WATCH_RESTART_DIR/app.ts"
+WATCH_RESTART_LOG="$TMP_E2E/sb_watch_restart.log"
+"$TSBEAM" watch --restart "$WATCH_RESTART_DIR/app.ts" >"$WATCH_RESTART_LOG" 2>&1 &
+WATCH_RESTART_PID=$!
+for _ in $(seq 1 120); do
+  grep -q 'SB_WATCH_RESTART_V1' "$WATCH_RESTART_LOG" 2>/dev/null && break
+  sleep 0.1
+done
+grep -q 'SB_WATCH_RESTART_V1' "$WATCH_RESTART_LOG"
+printf 'console.log("SB_WATCH_RESTART_V2"); setTimeout(() => {}, 60000);\n' > "$WATCH_RESTART_DIR/app.ts"
+for _ in $(seq 1 120); do
+  grep -q 'SB_WATCH_RESTART_V2' "$WATCH_RESTART_LOG" 2>/dev/null && break
+  sleep 0.1
+done
+grep -q 'SB_WATCH_RESTART_V2' "$WATCH_RESTART_LOG"
+kill "$WATCH_RESTART_PID" 2>/dev/null || true
+wait "$WATCH_RESTART_PID" 2>/dev/null || true
+echo "  sb watch verified (live hot-reload + syntax-error resilience + --restart)!"
 
 # Hygiene: verify ZERO legacy GenServer wrapper references remain anywhere in git
 LEGACY_MOD="tsbeam_gen""_server"
