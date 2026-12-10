@@ -174,20 +174,82 @@ stringify_qs(Obj, Sep, Eq, Opts) ->
                         false -> undefined
                     end
             end,
-            Keys = ?H:obj_keys(Obj),
-            Pairs = lists:flatmap(fun(K) ->
-                EK = apply_encode(K, EncodeFn),
-                Val = ?H:get(Obj, K),
-                case Val of
-                    {ts_arr, _} ->
-                        Elems = ?H:arr_to_list(Val),
-                        [<<EK/binary, Eq/binary, (apply_encode(stringify_prim(E), EncodeFn))/binary>> || E <- Elems];
-                    _ ->
-                        [<<EK/binary, Eq/binary, (apply_encode(stringify_prim(Val), EncodeFn))/binary>>]
-                end
-            end, Keys),
-            iolist_to_binary(lists:join(Sep, Pairs))
+            case EncodeFn =:= undefined andalso ?H:nif_loaded() of
+                true ->
+                    RawPairs = collect_qs_raw_pairs(Obj),
+                    case tsbeam_nif:qs_stringify_pairs(RawPairs, Sep, Eq) of
+                        Bin when is_binary(Bin) -> Bin;
+                        error -> stringify_qs_erlang(Obj, Sep, Eq, undefined)
+                    end;
+                false ->
+                    stringify_qs_erlang(Obj, Sep, Eq, EncodeFn)
+            end
     end.
+
+collect_qs_raw_pairs({ts_obj, Ref} = Obj) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{props := Props, order := Order} ->
+            collect_qs_from_props(Order, Props, Obj, []);
+        _ ->
+            collect_qs_generic(Obj)
+    end;
+collect_qs_raw_pairs(Obj) ->
+    collect_qs_generic(Obj).
+
+collect_qs_from_props([], _Props, _Obj, Acc) ->
+    lists:reverse(Acc);
+collect_qs_from_props([K | Rest], Props, Obj, Acc) when is_binary(K) ->
+    case maps:find(K, Props) of
+        {ok, {v, {ts_arr, _} = Arr}} ->
+            Elems = ?H:arr_to_list(Arr),
+            Acc2 = lists:foldl(fun(E, A) -> [{K, stringify_prim(E)} | A] end, Acc, Elems),
+            collect_qs_from_props(Rest, Props, Obj, Acc2);
+        {ok, {v, Val}} ->
+            collect_qs_from_props(Rest, Props, Obj, [{K, stringify_prim(Val)} | Acc]);
+        {ok, #{enumerable := false}} ->
+            collect_qs_from_props(Rest, Props, Obj, Acc);
+        {ok, _Desc} ->
+            Val = ?H:get(Obj, K),
+            case Val of
+                {ts_arr, _} ->
+                    Elems = ?H:arr_to_list(Val),
+                    Acc2 = lists:foldl(fun(E, A) -> [{K, stringify_prim(E)} | A] end, Acc, Elems),
+                    collect_qs_from_props(Rest, Props, Obj, Acc2);
+                _ ->
+                    collect_qs_from_props(Rest, Props, Obj, [{K, stringify_prim(Val)} | Acc])
+            end;
+        error ->
+            collect_qs_from_props(Rest, Props, Obj, Acc)
+    end;
+collect_qs_from_props([_NonBinKey | Rest], Props, Obj, Acc) ->
+    collect_qs_from_props(Rest, Props, Obj, Acc).
+
+collect_qs_generic(Obj) ->
+    Keys = ?H:obj_keys(Obj),
+    lists:flatmap(fun(K) ->
+        Val = ?H:get(Obj, K),
+        case Val of
+            {ts_arr, _} ->
+                [{K, stringify_prim(E)} || E <- ?H:arr_to_list(Val)];
+            _ ->
+                [{K, stringify_prim(Val)}]
+        end
+    end, Keys).
+
+stringify_qs_erlang(Obj, Sep, Eq, EncodeFn) ->
+    Keys = ?H:obj_keys(Obj),
+    Pairs = lists:flatmap(fun(K) ->
+        EK = apply_encode(K, EncodeFn),
+        Val = ?H:get(Obj, K),
+        case Val of
+            {ts_arr, _} ->
+                Elems = ?H:arr_to_list(Val),
+                [<<EK/binary, Eq/binary, (apply_encode(stringify_prim(E), EncodeFn))/binary>> || E <- Elems];
+            _ ->
+                [<<EK/binary, Eq/binary, (apply_encode(stringify_prim(Val), EncodeFn))/binary>>]
+        end
+    end, Keys),
+    iolist_to_binary(lists:join(Sep, Pairs)).
 
 stringify_prim(B) when is_binary(B) -> B;
 stringify_prim(true) -> <<"true">>;

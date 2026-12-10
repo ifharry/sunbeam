@@ -2336,12 +2336,12 @@ sqlite_use_nif() ->
 
 sqlite_stmt_fast(Self) ->
     case erlang:get({sqlite_stmt_fast, Self}) of
-        {OpenFlag, StmtRef} ->
-            {OpenFlag, StmtRef};
+        {OpenFlag, StmtRef, Cols, Order} ->
+            {OpenFlag, StmtRef, Cols, Order};
         undefined ->
-            {OpenFlag, StmtRef, _Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
-            erlang:put({sqlite_stmt_fast, Self}, {OpenFlag, StmtRef}),
-            {OpenFlag, StmtRef}
+            {OpenFlag, StmtRef, _Sql, Cols, Order} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+            erlang:put({sqlite_stmt_fast, Self}, {OpenFlag, StmtRef, Cols, Order}),
+            {OpenFlag, StmtRef, Cols, Order}
     end.
 
 sqlite_stmt_proto() ->
@@ -2349,13 +2349,16 @@ sqlite_stmt_proto() ->
         undefined ->
             Ctor = ?H:ctor(<<"StatementSync">>, fun(This, _Args) -> This end, undefined),
             ?H:method(Ctor, <<"run">>, fun(Self, Args) ->
-                {OpenFlag, StmtRef} = sqlite_stmt_fast(Self),
+                {OpenFlag, StmtRef, _Cols, _Order} = sqlite_stmt_fast(Self),
                 case atomics:get(OpenFlag, 1) of
                     1 ->
                         Params = build_nif_sql_params(Args),
-                        case tsbeam_nif:sqlite_run(StmtRef, Params) of
+                        case tsbeam_nif:sqlite_run_vals(StmtRef, Params) of
                             {ok, Changes, LastId} ->
-                                tsbeam_js:new_object([{<<"changes">>, Changes}, {<<"lastInsertRowid">>, LastId}]);
+                                tsbeam_js:new_object_from_map(
+                                    #{<<"changes">> => {v, Changes}, <<"lastInsertRowid">> => {v, LastId}},
+                                    [<<"changes">>, <<"lastInsertRowid">>]
+                                );
                             {error, Msg} ->
                                 ?H:throw_error(<<"Error">>, Msg)
                         end;
@@ -2364,13 +2367,13 @@ sqlite_stmt_proto() ->
                 end
             end),
             ?H:method(Ctor, <<"get">>, fun(Self, Args) ->
-                {OpenFlag, StmtRef} = sqlite_stmt_fast(Self),
+                {OpenFlag, StmtRef, Cols, Order} = sqlite_stmt_fast(Self),
                 case atomics:get(OpenFlag, 1) of
                     1 ->
                         Params = build_nif_sql_params(Args),
-                        case tsbeam_nif:sqlite_get(StmtRef, Params) of
+                        case tsbeam_nif:sqlite_get_vals(StmtRef, Params) of
                             {ok, undefined} -> undefined;
-                            {ok, Pairs} -> row_to_js_obj_fast(Pairs);
+                            {ok, Vals} -> vals_to_js_obj(Cols, Order, Vals);
                             {error, Msg} -> ?H:throw_error(<<"Error">>, Msg)
                         end;
                     _ ->
@@ -2378,12 +2381,12 @@ sqlite_stmt_proto() ->
                 end
             end),
             ?H:method(Ctor, <<"all">>, fun(Self, Args) ->
-                {OpenFlag, StmtRef} = sqlite_stmt_fast(Self),
+                {OpenFlag, StmtRef, Cols, Order} = sqlite_stmt_fast(Self),
                 case atomics:get(OpenFlag, 1) of
                     1 ->
                         Params = build_nif_sql_params(Args),
-                        case tsbeam_nif:sqlite_all(StmtRef, Params) of
-                            {ok, Rows} -> ?H:list_to_arr([row_to_js_obj_fast(R) || R <- Rows]);
+                        case tsbeam_nif:sqlite_all_vals(StmtRef, Params) of
+                            {ok, Rows} -> ?H:list_to_arr([vals_to_js_obj(Cols, Order, V) || V <- Rows]);
                             {error, Msg} -> ?H:throw_error(<<"Error">>, Msg)
                         end;
                     _ ->
@@ -2391,13 +2394,13 @@ sqlite_stmt_proto() ->
                 end
             end),
             ?H:method(Ctor, <<"iterate">>, fun(Self, Args) ->
-                {OpenFlag, StmtRef} = sqlite_stmt_fast(Self),
+                {OpenFlag, StmtRef, Cols, Order} = sqlite_stmt_fast(Self),
                 case atomics:get(OpenFlag, 1) of
                     1 ->
                         Params = build_nif_sql_params(Args),
-                        case tsbeam_nif:sqlite_all(StmtRef, Params) of
+                        case tsbeam_nif:sqlite_all_vals(StmtRef, Params) of
                             {ok, Rows} ->
-                                Items = [row_to_js_obj_fast(R) || R <- Rows],
+                                Items = [vals_to_js_obj(Cols, Order, V) || V <- Rows],
                                 StateRef = ?H:state_new(Items),
                                 Iter = ?H:new_obj(),
                                 ?H:set(Iter, <<"next">>, ?H:fn(fun(_, _) ->
@@ -2419,7 +2422,7 @@ sqlite_stmt_proto() ->
                 end
             end),
             ?H:class_getter(Ctor, <<"expandedSQL">>, fun(Self, _) ->
-                {_OpenFlag, StmtRef, Sql} = ?H:obj_state_get(sqlite_nif_stmt, Self),
+                {_OpenFlag, StmtRef, Sql, _Cols, _Order} = ?H:obj_state_get(sqlite_nif_stmt, Self),
                 case tsbeam_nif:sqlite_expanded_sql(StmtRef) of
                     {ok, Exp} -> Exp;
                     _ -> Sql
@@ -2432,16 +2435,46 @@ sqlite_stmt_proto() ->
             Cached
     end.
 
-row_to_js_obj_fast(Pairs) ->
-    case has_blob_val(Pairs) of
-        false -> tsbeam_js:new_object(Pairs);
-        true -> tsbeam_js:new_object([{K, sql_val_to_js(V)} || {K, V} <- Pairs])
-    end.
+vals_to_js_obj([C1], Order, [V1]) ->
+    tsbeam_js:new_object_from_map(#{C1 => {v, norm_sql_val(V1)}}, Order);
+vals_to_js_obj([C1, C2], Order, [V1, V2]) ->
+    tsbeam_js:new_object_from_map(
+        #{C1 => {v, norm_sql_val(V1)}, C2 => {v, norm_sql_val(V2)}},
+        Order
+    );
+vals_to_js_obj([C1, C2, C3], Order, [V1, V2, V3]) ->
+    tsbeam_js:new_object_from_map(
+        #{C1 => {v, norm_sql_val(V1)}, C2 => {v, norm_sql_val(V2)}, C3 => {v, norm_sql_val(V3)}},
+        Order
+    );
+vals_to_js_obj([C1, C2, C3, C4], Order, [V1, V2, V3, V4]) ->
+    tsbeam_js:new_object_from_map(
+        #{C1 => {v, norm_sql_val(V1)}, C2 => {v, norm_sql_val(V2)}, C3 => {v, norm_sql_val(V3)}, C4 => {v, norm_sql_val(V4)}},
+        Order
+    );
+vals_to_js_obj(Cols, Order, Vals) ->
+    Props = zip_cols_vals(Cols, Vals, #{}),
+    tsbeam_js:new_object_from_map(Props, Order).
 
-has_blob_val([]) -> false;
-has_blob_val([{_, {blob, _}} | _]) -> true;
-has_blob_val([{_, undefined} | _]) -> true;
-has_blob_val([_ | T]) -> has_blob_val(T).
+zip_cols_vals([C | Cs], [V | Vs], Acc) ->
+    zip_cols_vals(Cs, Vs, Acc#{C => {v, norm_sql_val(V)}});
+zip_cols_vals(_, _, Acc) ->
+    Acc.
+
+norm_sql_val({blob, B}) when is_binary(B) -> tsbeam_builtins:typed_array_new(uint8, B);
+norm_sql_val(undefined) -> null;
+norm_sql_val(V) -> V.
+
+dedup_sql_cols(Cols) ->
+    dedup_sql_cols(Cols, #{}, []).
+
+dedup_sql_cols([], _Seen, Acc) ->
+    lists:reverse(Acc);
+dedup_sql_cols([C | Rest], Seen, Acc) ->
+    case maps:is_key(C, Seen) of
+        true -> dedup_sql_cols(Rest, Seen, Acc);
+        false -> dedup_sql_cols(Rest, Seen#{C => true}, [C | Acc])
+    end.
 
 build_nif_sql_params([]) ->
     [];
@@ -2555,9 +2588,11 @@ make_sqlite_db_ctor() ->
                 case tsbeam_nif:sqlite_prepare(DbRef, Sql) of
                     {ok, StmtRef} ->
                         OpenFlag = maps:get(open_flag, St),
+                        Cols = tsbeam_nif:sqlite_stmt_columns(StmtRef),
+                        Order = dedup_sql_cols(Cols),
                         StmtObj = ?H:new_obj_proto(sqlite_stmt_proto(), [{<<"sourceSQL">>, Sql}]),
-                        ?H:obj_state_put(sqlite_nif_stmt, StmtObj, {OpenFlag, StmtRef, Sql}),
-                        erlang:put({sqlite_stmt_fast, StmtObj}, {OpenFlag, StmtRef}),
+                        ?H:obj_state_put(sqlite_nif_stmt, StmtObj, {OpenFlag, StmtRef, Sql, Cols, Order}),
+                        erlang:put({sqlite_stmt_fast, StmtObj}, {OpenFlag, StmtRef, Cols, Order}),
                         StmtObj;
                     {error, Msg} ->
                         ?H:throw_error(<<"Error">>, Msg)

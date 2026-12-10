@@ -236,13 +236,13 @@ pipe_impl(Src, Dest, Opts) ->
         false -> ?H:to_bool(?H:get(Opts, <<"end">>, true))
     end,
     OnData = ?H:fn(fun(_, A) ->
-        Chunk = ?H:arg(A, 0),
-        ?H:call_method(Dest, <<"write">>, [Chunk]),
+        Chunk = case A of [C | _] -> C; [] -> undefined end,
+        tsbeam_rt:call_method1(Dest, <<"write">>, Chunk),
         undefined
     end, <<"pipeOnData">>),
     OnEnd = ?H:fn(fun(_, _) ->
         case EndOnEnd of
-            true -> ?H:call_method(Dest, <<"end">>, []);
+            true -> tsbeam_rt:call_method0(Dest, <<"end">>);
             false -> ok
         end,
         undefined
@@ -278,6 +278,7 @@ init_readable_state(Obj, Opts) ->
     end,
     ?H:obj_state_put(readable_state, Obj, #{
         buffer => [],
+        buffer_back => [],
         ended => false,
         end_emitted => false,
         flowing => false,
@@ -302,26 +303,7 @@ init_readable_state(Obj, Opts) ->
             end;
         true -> ok
     end,
-    %% Auto-flow when a 'data' listener is attached (shared cached listener fn — zero per-stream fn alloc!)
-    ?EV:add_listener(Obj, <<"newListener">>, readable_new_listener_fn()),
     Obj.
-
-readable_new_listener_fn() ->
-    case ?H:state_get(fn_readable_new_listener) of
-        undefined ->
-            Fn = ?H:fn(fun(Self, A) ->
-                case ?H:arg(A, 0) of
-                    <<"data">> ->
-                        ?H:next_tick(fun() -> readable_resume(Self) end);
-                    _ -> ok
-                end,
-                undefined
-            end, <<"readableNewListener">>),
-            ?H:state_put(fn_readable_new_listener, Fn),
-            Fn;
-        Cached ->
-            Cached
-    end.
 
 readable_ctor() ->
     case ?H:state_get(ctor_readable) of
@@ -373,6 +355,30 @@ collect_sync_iter(Iter, Acc) ->
     end.
 
 install_readable_methods(Ctor) ->
+    OnFn = fun(This, Args) ->
+        Ev = ?H:arg(Args, 0),
+        Fn = ?H:arg(Args, 1),
+        Res = ?EV:add_listener(This, Ev, Fn),
+        case Ev of
+            <<"data">> ->
+                ?H:next_tick(fun() -> readable_resume(This) end);
+            _ -> ok
+        end,
+        Res
+    end,
+    ?H:method(Ctor, <<"on">>, OnFn),
+    ?H:method(Ctor, <<"addListener">>, OnFn),
+    ?H:method(Ctor, <<"once">>, fun(This, Args) ->
+        Ev = ?H:arg(Args, 0),
+        Fn = ?H:arg(Args, 1),
+        Res = ?EV:add_once_listener(This, Ev, Fn),
+        case Ev of
+            <<"data">> ->
+                ?H:next_tick(fun() -> readable_resume(This) end);
+            _ -> ok
+        end,
+        Res
+    end),
     ?H:method(Ctor, <<"push">>, fun(This, Args) ->
         readable_push(This, ?H:arg(Args, 0), ?H:arg(Args, 1))
     end),
@@ -428,16 +434,18 @@ install_readable_methods(Ctor) ->
     ?H:class_getter(Ctor, <<"readableLength">>, fun(This, _Args) ->
         St = ?H:obj_state_get(readable_state, This, #{}),
         ObjMode = maps:get(object_mode, St, false),
-        Buf = maps:get(buffer, St, []),
+        Front = maps:get(buffer, St, []),
+        Back = maps:get(buffer_back, St, []),
         case ObjMode of
-            true -> length(Buf);
+            true -> length(Front) + length(Back);
             false ->
-                lists:foldl(fun(C, Acc) ->
+                SumF = fun(C, Acc) ->
                     if
                         is_binary(C) -> Acc + byte_size(C);
                         true -> Acc + byte_size(tsbeam_node_buffer:get_bytes(C))
                     end
-                end, 0, Buf)
+                end,
+                lists:foldl(SumF, lists:foldl(SumF, 0, Front), Back)
         end
     end),
     ?H:method(Ctor, <<"unpipe">>, fun(This, _Args) -> This end),
@@ -465,18 +473,36 @@ readable_push(Obj, Chunk0, EncOpt) ->
     ObjMode = maps:get(object_mode, St, false),
     Enc = maps:get(encoding, St, undefined),
     Chunk = format_readable_chunk(Chunk0, ObjMode, Enc, EncOpt),
-    Buf = maps:get(buffer, St, []) ++ [Chunk],
-    ?H:obj_state_put(readable_state, Obj, St#{buffer => Buf}),
-    case maps:get(reading, St, false) of
-        true ->
-            ok;
-        false ->
-            case maps:get(flowing, St, false) of
-                true -> drain_readable(Obj);
-                false -> ?EV:emit(Obj, <<"readable">>, [])
-            end
-    end,
-    true.
+    Front = maps:get(buffer, St, []),
+    Back = maps:get(buffer_back, St, []),
+    case {maps:get(reading, St, false), maps:get(flowing, St, false), Front, Back} of
+        {false, true, [], []} ->
+            Out = encode_output_chunk(Chunk, St),
+            ?EV:emit1(Obj, <<"data">>, Out),
+            true;
+        {Reading, Flowing, [], []} ->
+            ?H:obj_state_put(readable_state, Obj, St#{buffer => [Chunk], buffer_back => []}),
+            case Reading of
+                true -> ok;
+                false ->
+                    case Flowing of
+                        true -> drain_readable(Obj);
+                        false -> ?EV:emit0(Obj, <<"readable">>)
+                    end
+            end,
+            true;
+        {Reading, Flowing, _, _} ->
+            ?H:obj_state_put(readable_state, Obj, St#{buffer_back => [Chunk | Back]}),
+            case Reading of
+                true -> ok;
+                false ->
+                    case Flowing of
+                        true -> drain_readable(Obj);
+                        false -> ?EV:emit0(Obj, <<"readable">>)
+                    end
+            end,
+            true
+    end.
 
 encode_output_chunk(Chunk, #{object_mode := true}) ->
     Chunk;
@@ -506,19 +532,35 @@ format_readable_chunk(Chunk, false, StreamEnc, _ChunkEnc) when is_binary(Chunk) 
 format_readable_chunk(Chunk, false, StreamEnc, _ChunkEnc) ->
     ?H:decode_bytes(tsbeam_node_buffer:get_bytes(Chunk), StreamEnc).
 
+readable_pop_buf(St) ->
+    case maps:get(buffer, St, []) of
+        [H | T] ->
+            {ok, H, St#{buffer => T}};
+        [] ->
+            case maps:get(buffer_back, St, []) of
+                [] -> empty;
+                Back ->
+                    [H | T] = lists:reverse(Back),
+                    {ok, H, St#{buffer => T, buffer_back => []}}
+            end
+    end.
+
+readable_buf_empty(St) ->
+    maps:get(buffer, St, []) =:= [] andalso maps:get(buffer_back, St, []) =:= [].
+
 readable_read(Obj, _Size) ->
     maybe_trigger_read(Obj),
     St = ?H:obj_state_get(readable_state, Obj, #{}),
-    case maps:get(buffer, St, []) of
-        [H | T] ->
-            ?H:obj_state_put(readable_state, Obj, St#{buffer => T}),
-            Out = encode_output_chunk(H, St),
-            case T =:= [] andalso maps:get(ended, St, false) of
+    case readable_pop_buf(St) of
+        {ok, H, St2} ->
+            ?H:obj_state_put(readable_state, Obj, St2),
+            Out = encode_output_chunk(H, St2),
+            case readable_buf_empty(St2) andalso maps:get(ended, St2, false) of
                 true -> maybe_emit_end(Obj);
                 false -> ok
             end,
             Out;
-        [] ->
+        empty ->
             maybe_emit_drain(Obj),
             case maps:get(ended, St, false) of
                 true -> maybe_emit_end(Obj);
@@ -548,13 +590,13 @@ drain_readable(Obj) ->
     case maps:get(flowing, St, false) of
         false -> ok;
         true ->
-            case maps:get(buffer, St, []) of
-                [H | T] ->
-                    ?H:obj_state_put(readable_state, Obj, St#{buffer => T}),
-                    Out = encode_output_chunk(H, St),
-                    ?EV:emit(Obj, <<"data">>, [Out]),
+            case readable_pop_buf(St) of
+                {ok, H, St2} ->
+                    ?H:obj_state_put(readable_state, Obj, St2),
+                    Out = encode_output_chunk(H, St2),
+                    ?EV:emit1(Obj, <<"data">>, Out),
                     drain_readable(Obj);
-                [] ->
+                empty ->
                     case maps:get(ended, St, false) of
                         true -> maybe_emit_end(Obj);
                         false -> ok
@@ -564,14 +606,14 @@ drain_readable(Obj) ->
 
 maybe_trigger_read(Obj) ->
     St = ?H:obj_state_get(readable_state, Obj, #{}),
-    case maps:get(ended, St, false) orelse maps:get(reading, St, false) orelse (maps:get(buffer, St, []) =/= []) of
+    case maps:get(ended, St, false) orelse maps:get(reading, St, false) orelse (not readable_buf_empty(St)) of
         true -> ok;
         false ->
             case ?H:get(Obj, <<"_read">>) of
                 ReadFn when element(1, ReadFn) =:= ts_fn ->
                     ?H:obj_state_put(readable_state, Obj, St#{reading => true}),
                     try
-                        ?H:call(ReadFn, Obj, [16384])
+                        tsbeam_rt:call1(ReadFn, Obj, 16384)
                     after
                         St2 = ?H:obj_state_get(readable_state, Obj, #{}),
                         ?H:obj_state_put(readable_state, Obj, St2#{reading => false})
@@ -746,14 +788,23 @@ install_writable_methods(Ctor) ->
     ok.
 
 writable_write(Obj, Args) ->
-    Chunk0 = ?H:arg(Args, 0),
-    Arg1 = ?H:arg(Args, 1),
-    Arg2 = ?H:arg(Args, 2),
-    {Enc, Cb} = case ?H:is_callable(Arg1) of
-        true -> {<<"utf8">>, Arg1};
-        false ->
-            E = case ?H:is_nullish(Arg1) of true -> <<"utf8">>; false -> ?H:to_bin(Arg1) end,
-            {E, Arg2}
+    {Chunk0, Enc, Cb} = case Args of
+        [C0] -> {C0, <<"utf8">>, undefined};
+        [C0, A1] ->
+            case ?H:is_callable(A1) of
+                true -> {C0, <<"utf8">>, A1};
+                false ->
+                    E = case ?H:is_nullish(A1) of true -> <<"utf8">>; false -> ?H:to_bin(A1) end,
+                    {C0, E, undefined}
+            end;
+        [C0, A1, A2 | _] ->
+            case ?H:is_callable(A1) of
+                true -> {C0, <<"utf8">>, A1};
+                false ->
+                    E = case ?H:is_nullish(A1) of true -> <<"utf8">>; false -> ?H:to_bin(A1) end,
+                    {C0, E, A2}
+            end;
+        [] -> {undefined, <<"utf8">>, undefined}
     end,
     St = ?H:obj_state_get(writable_state, Obj, #{}),
     ObjMode = maps:get(object_mode, St, false),
@@ -765,23 +816,25 @@ writable_write(Obj, Args) ->
                 false -> Chunk0
             end
     end,
-    DoneCb = ?H:fn(fun(_, CbArgs) ->
-        Err = ?H:arg(CbArgs, 0),
-        case ?H:is_nullish(Err) of
-            false -> ?EV:emit(Obj, <<"error">>, [Err]);
-            true -> ok
-        end,
-        case ?H:is_callable(Cb) of
-            true -> ?H:call(Cb, Obj, CbArgs);
-            false -> ok
-        end,
-        undefined
-    end, <<"writeDone">>),
+    DoneCb = case ?H:is_callable(Cb) of
+        false ->
+            get_cached_write_done(Obj);
+        true ->
+            ?H:fn(fun(_, CbArgs) ->
+                Err = ?H:arg(CbArgs, 0),
+                case ?H:is_nullish(Err) of
+                    false -> ?EV:emit1(Obj, <<"error">>, Err);
+                    true -> ok
+                end,
+                ?H:call(Cb, Obj, CbArgs),
+                undefined
+            end, <<"writeDone">>)
+    end,
     case ?H:get(Obj, <<"_write">>) of
         WFn when element(1, WFn) =:= ts_fn ->
-            ?H:call(WFn, Obj, [Chunk, Enc, DoneCb]);
+            tsbeam_rt:call3(WFn, Obj, Chunk, Enc, DoneCb);
         _ ->
-            ?H:call(DoneCb, Obj, [null])
+            tsbeam_rt:call1(DoneCb, Obj, null)
     end,
     Hwm = maps:get(hwm, St, 16384),
     case Hwm =< 0 of
@@ -791,6 +844,53 @@ writable_write(Obj, Args) ->
             false;
         false ->
             true
+    end.
+
+get_cached_write_done(Obj) ->
+    case erlang:get({stream_write_done, Obj}) of
+        undefined ->
+            Fn = ?H:fn(fun(_, CbArgs) ->
+                case CbArgs of
+                    [] -> ok;
+                    [null | _] -> ok;
+                    [undefined | _] -> ok;
+                    [Err | _] -> ?EV:emit1(Obj, <<"error">>, Err)
+                end,
+                undefined
+            end, <<"writeDone">>),
+            erlang:put({stream_write_done, Obj}, Fn),
+            Fn;
+        Cached ->
+            Cached
+    end.
+
+get_cached_transform_done(Obj) ->
+    case erlang:get({stream_xform_done, Obj}) of
+        undefined ->
+            Fn = ?H:fn(fun(_, DArgs) ->
+                case DArgs of
+                    [] -> ok;
+                    [Err] ->
+                        case ?H:is_nullish(Err) of
+                            false -> ?EV:emit1(Obj, <<"error">>, Err);
+                            true -> ok
+                        end;
+                    [Err, Data | _] ->
+                        case Data of
+                            undefined -> ok;
+                            _ -> readable_push(Obj, Data, undefined)
+                        end,
+                        case ?H:is_nullish(Err) of
+                            false -> ?EV:emit1(Obj, <<"error">>, Err);
+                            true -> ok
+                        end
+                end,
+                undefined
+            end, <<"transformDone">>),
+            erlang:put({stream_xform_done, Obj}, Fn),
+            Fn;
+        Cached ->
+            Cached
     end.
 
 writable_end(Obj, Args) ->
@@ -888,27 +988,33 @@ transform_ctor() ->
                 This
             end, Duplex),
             ?H:method(Ctor, <<"_write">>, fun(Self, WArgs) ->
-                Chunk = ?H:arg(WArgs, 0),
-                Enc = ?H:arg(WArgs, 1, <<"utf8">>),
-                Cb = ?H:arg(WArgs, 2),
-                Done = ?H:fn(fun(_, DArgs) ->
-                    Err = ?H:arg(DArgs, 0),
-                    Data = ?H:arg(DArgs, 1),
-                    case Data of
-                        undefined -> ok;
-                        _ -> readable_push(Self, Data, undefined)
-                    end,
-                    case ?H:is_callable(Cb) of
-                        true -> ?H:call(Cb, Self, [Err]);
-                        false -> ok
-                    end,
-                    undefined
-                end, <<"transformDone">>),
+                {Chunk, Enc, Cb} = case WArgs of
+                    [C, E, K | _] -> {C, E, K};
+                    [C, E] -> {C, E, undefined};
+                    [C] -> {C, <<"utf8">>, undefined};
+                    [] -> {undefined, <<"utf8">>, undefined}
+                end,
+                DefaultDone = erlang:get({stream_write_done, Self}),
+                Done = case Cb =:= DefaultDone orelse not ?H:is_callable(Cb) of
+                    true ->
+                        get_cached_transform_done(Self);
+                    false ->
+                        ?H:fn(fun(_, DArgs) ->
+                            Err = ?H:arg(DArgs, 0),
+                            Data = ?H:arg(DArgs, 1),
+                            case Data of
+                                undefined -> ok;
+                                _ -> readable_push(Self, Data, undefined)
+                            end,
+                            tsbeam_rt:call1(Cb, Self, Err),
+                            undefined
+                        end, <<"transformDone">>)
+                end,
                 case ?H:get(Self, <<"_transform">>) of
                     TFn2 when element(1, TFn2) =:= ts_fn ->
-                        ?H:call(TFn2, Self, [Chunk, Enc, Done]);
+                        tsbeam_rt:call3(TFn2, Self, Chunk, Enc, Done);
                     _ ->
-                        ?H:call(Done, Self, [null, Chunk])
+                        tsbeam_rt:call2(Done, Self, null, Chunk)
                 end,
                 undefined
             end),
@@ -952,10 +1058,24 @@ passthrough_ctor() ->
                 init_writable_state(This, Opts),
                 This
             end, Transform),
+            ?H:method(Ctor, <<"_write">>, fun(Self, WArgs) ->
+                {Chunk, Cb} = case WArgs of
+                    [C, _E, K | _] -> {C, K};
+                    [C | _] -> {C, undefined};
+                    [] -> {undefined, undefined}
+                end,
+                readable_push(Self, Chunk, undefined),
+                DefaultDone = erlang:get({stream_write_done, Self}),
+                case Cb =:= DefaultDone orelse not ?H:is_callable(Cb) of
+                    true -> ok;
+                    false -> tsbeam_rt:call1(Cb, Self, null)
+                end,
+                undefined
+            end),
             ?H:method(Ctor, <<"_transform">>, fun(_Self, A) ->
                 Chunk = ?H:arg(A, 0),
                 Cb = ?H:arg(A, 2),
-                ?H:call(Cb, undefined, [null, Chunk]),
+                tsbeam_rt:call2(Cb, undefined, null, Chunk),
                 undefined
             end),
             ?H:state_put(ctor_passthrough, Ctor),
@@ -1118,8 +1238,9 @@ run_pipeline([First | Rest], DoneFun) ->
 
 pipe_chain(Src, []) -> Src;
 pipe_chain(Src, [Next | Rest]) ->
+    Last = pipe_chain(Next, Rest),
     ?H:call_method(Src, <<"pipe">>, [Next]),
-    pipe_chain(Next, Rest).
+    Last.
 
 assert_valid_stream(Stream) ->
     Valid = (not ?H:is_nullish(Stream)) andalso (

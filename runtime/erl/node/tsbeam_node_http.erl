@@ -1387,33 +1387,16 @@ status_line_bin(500, <<"Internal Server Error">>) -> <<"HTTP/1.1 500 Internal Se
 status_line_bin(Code, Msg) -> [<<"HTTP/1.1 ">>, integer_to_binary(Code), <<" ">>, Msg, <<"\r\n">>].
 
 encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead, ReqKeepAlive) ->
-    StatusLine = status_line_bin(StatusCode, StatusMsg),
     NoBodyStatus = (StatusCode =:= 204) orelse (StatusCode =:= 304) orelse (StatusCode >= 100 andalso StatusCode < 200),
     HdrsMap = case NoBodyStatus of
         true -> maps:remove(<<"content-length">>, HdrsMap0);
         false -> HdrsMap0
-    end,
-    HdrLines0 = maps:fold(fun(_Lower, {OrigName, Val}, Acc) ->
-        [format_header_lines(OrigName, Val) | Acc]
-    end, [], HdrsMap),
-    CLHeader = case NoBodyStatus orelse maps:is_key(<<"content-length">>, HdrsMap) orelse maps:is_key(<<"transfer-encoding">>, HdrsMap) of
-        true -> [];
-        false -> [<<"Content-Length: ">>, integer_to_binary(byte_size(BodyBin)), <<"\r\n">>]
     end,
     ExplicitConn = case maps:find(<<"connection">>, HdrsMap) of
         {ok, {_, CV}} -> fast_lower_hdr(?H:to_bin(CV));
         error -> undefined
     end,
     UseKeepAlive = ReqKeepAlive andalso (ExplicitConn =/= <<"close">>),
-    ConnHeader = case ExplicitConn of
-        undefined ->
-            case UseKeepAlive of
-                true -> <<"Connection: keep-alive\r\n">>;
-                false -> <<"Connection: close\r\n">>
-            end;
-        _ ->
-            []
-    end,
     IsChunked = case maps:find(<<"transfer-encoding">>, HdrsMap) of
         {ok, {_, TEVal}} ->
             binary:match(fast_lower(?H:to_bin(TEVal)), <<"chunked">>) =/= nomatch;
@@ -1427,7 +1410,52 @@ encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead, ReqKeepAl
                 false -> BodyBin
             end
     end,
-    {[StatusLine, HdrLines0, CLHeader, ConnHeader, <<"\r\n">>, WireBody], UseKeepAlive}.
+    case ?H:nif_loaded() of
+        true ->
+            HdrList0 = maps:fold(fun(_Lower, {OrigName, Val}, Acc) ->
+                [{OrigName, normalize_nif_hdr_val(Val)} | Acc]
+            end, [], HdrsMap),
+            HdrList1 = case ExplicitConn of
+                undefined ->
+                    ConnVal = case UseKeepAlive of
+                        true -> <<"keep-alive">>;
+                        false -> <<"close">>
+                    end,
+                    [{<<"Connection">>, ConnVal} | HdrList0];
+                _ ->
+                    HdrList0
+            end,
+            HdrList2 = case IsHead andalso (not NoBodyStatus) andalso (not IsChunked) andalso (not maps:is_key(<<"content-length">>, HdrsMap)) of
+                true -> [{<<"Content-Length">>, byte_size(BodyBin)} | HdrList1];
+                false -> HdrList1
+            end,
+            WireBin = tsbeam_nif:http_build_response(StatusCode, StatusMsg, HdrList2, WireBody),
+            {WireBin, UseKeepAlive};
+        false ->
+            StatusLine = status_line_bin(StatusCode, StatusMsg),
+            HdrLines0 = maps:fold(fun(_Lower, {OrigName, Val}, Acc) ->
+                [format_header_lines(OrigName, Val) | Acc]
+            end, [], HdrsMap),
+            CLHeader = case NoBodyStatus orelse maps:is_key(<<"content-length">>, HdrsMap) orelse maps:is_key(<<"transfer-encoding">>, HdrsMap) of
+                true -> [];
+                false -> [<<"Content-Length: ">>, integer_to_binary(byte_size(BodyBin)), <<"\r\n">>]
+            end,
+            ConnHeader = case ExplicitConn of
+                undefined ->
+                    case UseKeepAlive of
+                        true -> <<"Connection: keep-alive\r\n">>;
+                        false -> <<"Connection: close\r\n">>
+                    end;
+                _ ->
+                    []
+            end,
+            {[StatusLine, HdrLines0, CLHeader, ConnHeader, <<"\r\n">>, WireBody], UseKeepAlive}
+    end.
+
+normalize_nif_hdr_val(V) when is_binary(V) -> V;
+normalize_nif_hdr_val(V) when is_integer(V) -> V;
+normalize_nif_hdr_val({ts_arr, _} = Arr) -> [?H:to_bin(E) || E <- ?H:arr_to_list(Arr)];
+normalize_nif_hdr_val(V) -> ?H:to_bin(V).
 
 encode_chunked_body(<<>>) ->
     <<"0\r\n\r\n">>;

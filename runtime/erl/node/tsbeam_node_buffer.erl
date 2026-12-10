@@ -15,8 +15,13 @@
     dom_exception_ctor/0,
     from_binary/1,
     get_bytes/1,
+    get_mutbuf_view/1,
     set_bytes/2,
-    is_buffer/1
+    is_buffer/1,
+    buf_call0/2,
+    buf_call1/3,
+    buf_call2/4,
+    buf_call3/5
 ]).
 
 -define(H, tsbeam_node_helpers).
@@ -387,6 +392,27 @@ install_buffer_statics(Ctor) ->
     ?H:set(Ctor, <<"poolSize">>, 8192),
     ok.
 
+do_buffer_from([B]) when is_binary(B) ->
+    from_binary(B);
+do_buffer_from([B, <<"utf8">>]) when is_binary(B) ->
+    from_binary(B);
+do_buffer_from([B, <<"utf-8">>]) when is_binary(B) ->
+    from_binary(B);
+do_buffer_from([B, <<"hex">>]) when is_binary(B) ->
+    case ?H:nif_loaded() of
+        true -> from_binary(tsbeam_nif:buf_hex_decode(B));
+        false -> from_binary(?H:encode_bytes(B, <<"hex">>))
+    end;
+do_buffer_from([B, <<"base64">>]) when is_binary(B) ->
+    case ?H:nif_loaded() of
+        true -> from_binary(tsbeam_nif:buf_b64_decode(B, false));
+        false -> from_binary(?H:encode_bytes(B, <<"base64">>))
+    end;
+do_buffer_from([B, <<"base64url">>]) when is_binary(B) ->
+    case ?H:nif_loaded() of
+        true -> from_binary(tsbeam_nif:buf_b64_decode(B, true));
+        false -> from_binary(?H:encode_bytes(B, <<"base64url">>))
+    end;
 do_buffer_from(Args) ->
     Val = ?H:arg(Args, 0),
     Arg1 = ?H:arg(Args, 1),
@@ -424,6 +450,301 @@ do_buffer_from(Args) ->
         _ ->
             ?H:throw_type_error(<<"The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array">>)
     end.
+
+%%====================================================================
+%% Fast Zero-List-Alloc Arity Method Dispatch (for tsbeam_rt:call_method0..3)
+%%====================================================================
+
+get_clean_mutbuf({ts_buf, Ref}) ->
+    case tsbeam_js:get_heap(Ref) of
+        #{kind := node_buffer, mutbuf := Res, byte_offset := Off, byte_length := Len, props := Props} when map_size(Props) =:= 0 ->
+            {ok, Res, Off, Len};
+        _ ->
+            none
+    end;
+get_clean_mutbuf(_) ->
+    none.
+
+buf_call0(This, <<"toString">>) ->
+    case get_clean_mutbuf(This) of
+        {ok, _Res, _Off, 0} -> {ok, <<>>};
+        {ok, Res, Off, Len} -> {ok, tsbeam_nif:utf8_valid_replace(tsbeam_nif:mutbuf_to_bin(Res, Off, Len))};
+        none -> fallback
+    end;
+buf_call0(This, <<"swap32">>) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, Off, Len} when (Len band 3) =:= 0 ->
+            _ = tsbeam_nif:mutbuf_swap32(Res, Off, Len),
+            {ok, This};
+        {ok, _, _, _} ->
+            ?H:throw_range_error(<<"Buffer size must be a multiple of 32-bits">>);
+        none -> fallback
+    end;
+buf_call0(This, <<"swap16">>) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, Off, Len} when (Len band 1) =:= 0 ->
+            _ = tsbeam_nif:mutbuf_swap16(Res, Off, Len),
+            {ok, This};
+        {ok, _, _, _} ->
+            ?H:throw_range_error(<<"Buffer size must be a multiple of 16-bits">>);
+        none -> fallback
+    end;
+buf_call0(This, <<"swap64">>) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, Off, Len} when (Len band 7) =:= 0 ->
+            _ = tsbeam_nif:mutbuf_swap64(Res, Off, Len),
+            {ok, This};
+        {ok, _, _, _} ->
+            ?H:throw_range_error(<<"Buffer size must be a multiple of 64-bits">>);
+        none -> fallback
+    end;
+buf_call0(This, <<"readUInt8">>) -> buf_call1(This, <<"readUInt8">>, 0);
+buf_call0(This, <<"readUint8">>) -> buf_call1(This, <<"readUInt8">>, 0);
+buf_call0(This, <<"readUInt16BE">>) -> buf_call1(This, <<"readUInt16BE">>, 0);
+buf_call0(This, <<"readUInt16LE">>) -> buf_call1(This, <<"readUInt16LE">>, 0);
+buf_call0(This, <<"readUInt32BE">>) -> buf_call1(This, <<"readUInt32BE">>, 0);
+buf_call0(This, <<"readUInt32LE">>) -> buf_call1(This, <<"readUInt32LE">>, 0);
+buf_call0(This, <<"readInt32BE">>) -> buf_call1(This, <<"readInt32BE">>, 0);
+buf_call0(This, <<"readInt32LE">>) -> buf_call1(This, <<"readInt32LE">>, 0);
+buf_call0(_, _) ->
+    fallback.
+
+buf_call1(This, <<"toString">>, Enc) ->
+    case get_clean_mutbuf(This) of
+        {ok, _Res, _Off, 0} -> {ok, <<>>};
+        {ok, Res, Off, Len} ->
+            case Enc of
+                <<"hex">> -> {ok, tsbeam_nif:mutbuf_hex_encode(Res, Off, Len)};
+                <<"base64">> -> {ok, tsbeam_nif:mutbuf_b64_encode(Res, Off, Len, false)};
+                <<"base64url">> -> {ok, tsbeam_nif:mutbuf_b64_encode(Res, Off, Len, true)};
+                <<"utf8">> -> {ok, tsbeam_nif:utf8_valid_replace(tsbeam_nif:mutbuf_to_bin(Res, Off, Len))};
+                <<"utf-8">> -> {ok, tsbeam_nif:utf8_valid_replace(tsbeam_nif:mutbuf_to_bin(Res, Off, Len))};
+                undefined -> {ok, tsbeam_nif:utf8_valid_replace(tsbeam_nif:mutbuf_to_bin(Res, Off, Len))};
+                _ -> fallback
+            end;
+        none -> fallback
+    end;
+buf_call1(This, <<"equals">>, Other) ->
+    case {get_clean_mutbuf(This), get_mutbuf_view(Other)} of
+        {{ok, R1, O1, L1}, {ok, R2, O2, L2}} ->
+            {ok, tsbeam_nif:mutbuf_equals(R1, O1, L1, R2, O2, L2)};
+        _ -> fallback
+    end;
+buf_call1(This, <<"compare">>, Other) ->
+    case {get_clean_mutbuf(This), get_mutbuf_view(Other)} of
+        {{ok, R1, O1, L1}, {ok, R2, O2, L2}} ->
+            {ok, tsbeam_nif:mutbuf_compare(R1, O1, L1, R2, O2, L2)};
+        _ -> fallback
+    end;
+buf_call1(This, <<"indexOf">>, Needle) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, Off, Len} ->
+            case get_mutbuf_view(Needle) of
+                {ok, NRes, NOff, NLen} ->
+                    NeedleBin = tsbeam_nif:mutbuf_to_bin(NRes, NOff, NLen),
+                    {ok, tsbeam_nif:mutbuf_index_of(Res, Off, Len, NeedleBin, 0)};
+                none when is_binary(Needle) ->
+                    {ok, tsbeam_nif:mutbuf_index_of(Res, Off, Len, Needle, 0)};
+                none when is_integer(Needle) ->
+                    {ok, tsbeam_nif:mutbuf_index_of(Res, Off, Len, <<(Needle band 255):8>>, 0)};
+                _ -> fallback
+            end;
+        none -> fallback
+    end;
+buf_call1(This, <<"includes">>, Needle) ->
+    case buf_call1(This, <<"indexOf">>, Needle) of
+        {ok, Pos} -> {ok, Pos =/= -1};
+        fallback -> fallback
+    end;
+buf_call1(This, <<"fill">>, Val) when is_integer(Val) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, Off, Len} when Len > 0 ->
+            _ = tsbeam_nif:mutbuf_fill(Res, Off, Off + Len, <<(Val band 255):8>>),
+            {ok, This};
+        {ok, _, _, 0} ->
+            {ok, This};
+        none -> fallback
+    end;
+buf_call1(This, <<"readUInt8">>, Off) when is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off < Len ->
+            {ok, tsbeam_nif:mutbuf_get_u8(Res, BaseOff + Off)};
+        {ok, _, _, _} ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+        none -> fallback
+    end;
+buf_call1(This, <<"readUint8">>, Off) ->
+    buf_call1(This, <<"readUInt8">>, Off);
+buf_call1(This, <<"readUInt16BE">>, Off) when is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
+            {ok, tsbeam_nif:mutbuf_read_u16_be(Res, BaseOff + Off)};
+        {ok, _, _, _} ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+        none -> fallback
+    end;
+buf_call1(This, <<"readUInt16LE">>, Off) when is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
+            {ok, tsbeam_nif:mutbuf_read_u16_le(Res, BaseOff + Off)};
+        {ok, _, _, _} ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+        none -> fallback
+    end;
+buf_call1(This, <<"readUInt32BE">>, Off) when is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+            {ok, tsbeam_nif:mutbuf_read_u32_be(Res, BaseOff + Off)};
+        {ok, _, _, _} ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+        none -> fallback
+    end;
+buf_call1(This, <<"readUint32BE">>, Off) ->
+    buf_call1(This, <<"readUInt32BE">>, Off);
+buf_call1(This, <<"readUInt32LE">>, Off) when is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+            {ok, tsbeam_nif:mutbuf_read_u32_le(Res, BaseOff + Off)};
+        {ok, _, _, _} ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+        none -> fallback
+    end;
+buf_call1(This, <<"readUint32LE">>, Off) ->
+    buf_call1(This, <<"readUInt32LE">>, Off);
+buf_call1(This, <<"readInt32BE">>, Off) when is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+            {ok, tsbeam_nif:mutbuf_read_i32_be(Res, BaseOff + Off)};
+        {ok, _, _, _} ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+        none -> fallback
+    end;
+buf_call1(This, <<"readInt32LE">>, Off) when is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+            {ok, tsbeam_nif:mutbuf_read_i32_le(Res, BaseOff + Off)};
+        {ok, _, _, _} ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
+        none -> fallback
+    end;
+buf_call1(This, <<"subarray">>, Start) when is_integer(Start) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} ->
+            S = normalize_slice_idx(Start, 0, Len),
+            {ok, make_mutbuf_node_buffer(Res, BaseOff + S, max(0, Len - S))};
+        none -> fallback
+    end;
+buf_call1(This, <<"slice">>, Start) when is_integer(Start) ->
+    buf_call1(This, <<"subarray">>, Start);
+buf_call1(_, _, _) ->
+    fallback.
+
+buf_call2(This, <<"writeUInt8">>, Val, Off) when is_integer(Val), is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off < Len, Val >= 0, Val =< 255 ->
+            _ = tsbeam_nif:mutbuf_set_u8(Res, BaseOff + Off, Val),
+            {ok, Off + 1};
+        {ok, _, _, _} -> fallback;
+        none -> fallback
+    end;
+buf_call2(This, <<"writeUint8">>, Val, Off) ->
+    buf_call2(This, <<"writeUInt8">>, Val, Off);
+buf_call2(This, <<"writeUInt16BE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len, Val >= 0, Val =< 65535 ->
+            _ = tsbeam_nif:mutbuf_write_u16_be(Res, BaseOff + Off, Val),
+            {ok, Off + 2};
+        {ok, _, _, _} -> fallback;
+        none -> fallback
+    end;
+buf_call2(This, <<"writeUInt16LE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len, Val >= 0, Val =< 65535 ->
+            _ = tsbeam_nif:mutbuf_write_u16_le(Res, BaseOff + Off, Val),
+            {ok, Off + 2};
+        {ok, _, _, _} -> fallback;
+        none -> fallback
+    end;
+buf_call2(This, <<"writeUInt32BE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len, Val >= 0, Val =< 4294967295 ->
+            _ = tsbeam_nif:mutbuf_write_u32_be(Res, BaseOff + Off, Val),
+            {ok, Off + 4};
+        {ok, _, _, _} -> fallback;
+        none -> fallback
+    end;
+buf_call2(This, <<"writeUint32BE">>, Val, Off) ->
+    buf_call2(This, <<"writeUInt32BE">>, Val, Off);
+buf_call2(This, <<"writeUInt32LE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len, Val >= 0, Val =< 4294967295 ->
+            _ = tsbeam_nif:mutbuf_write_u32_le(Res, BaseOff + Off, Val),
+            {ok, Off + 4};
+        {ok, _, _, _} -> fallback;
+        none -> fallback
+    end;
+buf_call2(This, <<"writeUint32LE">>, Val, Off) ->
+    buf_call2(This, <<"writeUInt32LE">>, Val, Off);
+buf_call2(This, <<"writeInt32BE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len, Val >= -2147483648, Val =< 2147483647 ->
+            _ = tsbeam_nif:mutbuf_write_u32_be(Res, BaseOff + Off, Val band 16#ffffffff),
+            {ok, Off + 4};
+        {ok, _, _, _} -> fallback;
+        none -> fallback
+    end;
+buf_call2(This, <<"writeInt32LE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len, Val >= -2147483648, Val =< 2147483647 ->
+            _ = tsbeam_nif:mutbuf_write_u32_le(Res, BaseOff + Off, Val band 16#ffffffff),
+            {ok, Off + 4};
+        {ok, _, _, _} -> fallback;
+        none -> fallback
+    end;
+buf_call2(This, <<"subarray">>, Start, End) when is_integer(Start), is_integer(End) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} ->
+            S = normalize_slice_idx(Start, 0, Len),
+            E = normalize_slice_idx(End, Len, Len),
+            {ok, make_mutbuf_node_buffer(Res, BaseOff + S, max(0, E - S))};
+        none -> fallback
+    end;
+buf_call2(This, <<"slice">>, Start, End) when is_integer(Start), is_integer(End) ->
+    buf_call2(This, <<"subarray">>, Start, End);
+buf_call2(_, _, _, _) ->
+    fallback.
+
+buf_call3(This, <<"toString">>, Enc, Start, End) when is_integer(Start), is_integer(End) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} ->
+            S = clamp_index(Start, Len),
+            E = clamp_index(End, Len),
+            SubLen = max(0, E - S),
+            case SubLen of
+                0 -> {ok, <<>>};
+                _ ->
+                    case Enc of
+                        <<"hex">> -> {ok, tsbeam_nif:mutbuf_hex_encode(Res, BaseOff + S, SubLen)};
+                        <<"base64">> -> {ok, tsbeam_nif:mutbuf_b64_encode(Res, BaseOff + S, SubLen, false)};
+                        <<"base64url">> -> {ok, tsbeam_nif:mutbuf_b64_encode(Res, BaseOff + S, SubLen, true)};
+                        <<"utf8">> -> {ok, tsbeam_nif:utf8_valid_replace(tsbeam_nif:mutbuf_to_bin(Res, BaseOff + S, SubLen))};
+                        <<"utf-8">> -> {ok, tsbeam_nif:utf8_valid_replace(tsbeam_nif:mutbuf_to_bin(Res, BaseOff + S, SubLen))};
+                        _ -> fallback
+                    end
+            end;
+        none -> fallback
+    end;
+buf_call3(This, <<"fill">>, Val, Start, End) when is_integer(Val), is_integer(Start), is_integer(End) ->
+    case get_clean_mutbuf(This) of
+        {ok, Res, BaseOff, Len} ->
+            S = clamp_index(Start, Len),
+            E = clamp_index(End, Len),
+            if E > S -> _ = tsbeam_nif:mutbuf_fill(Res, BaseOff + S, BaseOff + E, <<(Val band 255):8>>), ok; true -> ok end,
+            {ok, This};
+        none -> fallback
+    end;
+buf_call3(_, _, _, _, _) ->
+    fallback.
 
 install_buffer_methods(Ctor) ->
     %% toString(encoding?, start?, end?)

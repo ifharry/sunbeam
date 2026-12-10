@@ -106,7 +106,7 @@ current_worker_pid() ->
         _ -> undefined
     end.
 
--define(PORT_Q_TAB, tsbeam_port_q).
+-define(PORT_Q_TAB, tsbeam_port_q_set).
 
 ensure_port_q() ->
     case ets:whereis(?PORT_Q_TAB) of
@@ -118,9 +118,10 @@ ensure_port_q() ->
                     ets:new(?PORT_Q_TAB, [
                         named_table,
                         public,
-                        ordered_set,
+                        set,
                         {read_concurrency, true},
-                        {write_concurrency, auto}
+                        {write_concurrency, true},
+                        {decentralized_counters, true}
                     ]),
                     Self ! {Tag, ok},
                     receive stop -> ok end
@@ -134,8 +135,8 @@ ensure_port_q() ->
             ok
     end.
 
-port_q_push(PortId, Val) ->
-    Seq = erlang:unique_integer([monotonic, positive]),
+port_q_push(PortId, Flag, Val) ->
+    Seq = atomics:add_get(Flag, 4, 1),
     try
         ets:insert(?PORT_Q_TAB, {{PortId, Seq}, Val})
     catch
@@ -143,47 +144,73 @@ port_q_push(PortId, Val) ->
             ensure_port_q(),
             ets:insert(?PORT_Q_TAB, {{PortId, Seq}, Val})
     end,
+    atomics:put(Flag, 2, 1),
     ok.
 
-port_q_take_all(PortId) ->
-    try
-        case ets:next(?PORT_Q_TAB, {PortId, 0}) of
-            {PortId, _} = Key1 ->
-                case ets:next(?PORT_Q_TAB, Key1) of
-                    {PortId, _} ->
-                        Entries = ets:match_object(?PORT_Q_TAB, {{PortId, '_'}, '_'}),
-                        lists:foreach(fun({Key, _}) -> ets:delete(?PORT_Q_TAB, Key) end, Entries),
-                        [Val || {_Key, Val} <- Entries];
-                    _ ->
-                        case ets:take(?PORT_Q_TAB, Key1) of
-                            [{_, Val}] -> [Val];
-                            [] -> []
-                        end
-                end;
-            _ ->
-                []
-        end
-    catch
-        error:badarg -> []
+port_q_take_all(PortId, Flag) ->
+    WriteSeq = atomics:get(Flag, 4),
+    ReadSeq = atomics:get(Flag, 5),
+    case ReadSeq >= WriteSeq of
+        true ->
+            {[], false};
+        false ->
+            {Msgs, NewRead, Incomplete} = port_q_take_range(PortId, ReadSeq + 1, WriteSeq, []),
+            if NewRead > ReadSeq -> atomics:put(Flag, 5, NewRead); true -> ok end,
+            {Msgs, Incomplete}
     end.
 
-port_q_pop_one(PortId) ->
-    ensure_port_q(),
-    case ets:next(?PORT_Q_TAB, {PortId, 0}) of
-        {PortId, _Seq} = Key ->
-            case ets:take(?PORT_Q_TAB, Key) of
-                [{_, Val}] -> {ok, Val};
-                [] -> empty
+port_q_take_range(_PortId, Cur, End, Acc) when Cur > End ->
+    {lists:reverse(Acc), End, false};
+port_q_take_range(PortId, Cur, End, Acc) ->
+    case take_slot_with_retry(PortId, Cur, 4) of
+        {ok, Val} ->
+            port_q_take_range(PortId, Cur + 1, End, [Val | Acc]);
+        missing ->
+            {lists:reverse(Acc), Cur - 1, true}
+    end.
+
+take_slot_with_retry(PortId, Seq, Retries) ->
+    try ets:take(?PORT_Q_TAB, {PortId, Seq}) of
+        [{_, Val}] -> {ok, Val};
+        [] when Retries > 0 ->
+            erlang:yield(),
+            take_slot_with_retry(PortId, Seq, Retries - 1);
+        [] ->
+            missing
+    catch
+        error:badarg -> missing
+    end.
+
+port_q_pop_one(PortId, Flag) ->
+    WriteSeq = atomics:get(Flag, 4),
+    ReadSeq = atomics:get(Flag, 5),
+    case ReadSeq >= WriteSeq of
+        true ->
+            empty;
+        false ->
+            Next = ReadSeq + 1,
+            case take_slot_with_retry(PortId, Next, 4) of
+                {ok, Val} ->
+                    atomics:put(Flag, 5, Next),
+                    {ok, Val};
+                missing ->
+                    empty
+            end
+    end.
+
+port_q_clear(PortId, Flag) ->
+    WriteSeq = atomics:get(Flag, 4),
+    ReadSeq = atomics:get(Flag, 5),
+    if
+        WriteSeq > ReadSeq ->
+            atomics:put(Flag, 5, WriteSeq),
+            try
+                lists:foreach(fun(S) -> ets:delete(?PORT_Q_TAB, {PortId, S}) end, lists:seq(ReadSeq + 1, WriteSeq))
+            catch
+                error:badarg -> ok
             end;
-        _ ->
-            empty
-    end.
-
-port_q_clear(PortId) ->
-    try
-        ets:match_delete(?PORT_Q_TAB, {{PortId, '_'}, '_'})
-    catch
-        error:badarg -> ok
+        true ->
+            ok
     end,
     ok.
 
@@ -209,7 +236,7 @@ message_port_ctor() ->
                     peer => undefined,
                     closed => false,
                     started => true,
-                    drain_flag => atomics:new(3, [{signed, false}]),
+                    drain_flag => atomics:new(5, [{signed, false}]),
                     worker_pid => current_worker_pid(),
                     ref_handle => undefined
                 }),
@@ -336,8 +363,7 @@ port_post_message(Port, Val) ->
             WPid ! {tsbeam_port_val, Peer, Val},
             ok;
         {main_peer, Peer, PeerId, Flag} ->
-            port_q_push(PeerId, Val),
-            atomics:put(Flag, 2, 1),
+            port_q_push(PeerId, Flag, Val),
             schedule_drain_atomic(Peer, PeerId, Flag);
         undefined ->
             case ?H:obj_state_get(msg_port, Port) of
@@ -349,12 +375,10 @@ port_post_message(Port, Val) ->
                             ok;
                         #{closed := false, id := PeerId, started := true, drain_flag := Flag} ->
                             erlang:put({wt_peer_fast, Port}, {main_peer, Peer, PeerId, Flag}),
-                            port_q_push(PeerId, Val),
-                            atomics:put(Flag, 2, 1),
+                            port_q_push(PeerId, Flag, Val),
                             schedule_drain_atomic(Peer, PeerId, Flag);
                         #{closed := false, id := PeerId, started := false, drain_flag := Flag} ->
-                            port_q_push(PeerId, Val),
-                            atomics:put(Flag, 2, 1),
+                            port_q_push(PeerId, Flag, Val),
                             ok;
                         _ -> ok
                     end;
@@ -365,12 +389,10 @@ port_post_message(Port, Val) ->
 msg_port_close(Port) ->
     erlang:erase({wt_peer_fast, Port}),
     erlang:erase({wt_drain_flag, Port}),
+    erlang:erase({wt_msg_fn, Port}),
     case ?H:obj_state_get(msg_port, Port) of
-        #{closed := false, id := PortId} = St ->
-            case maps:get(drain_flag, St, undefined) of
-                undefined -> ok;
-                Flag -> atomics:put(Flag, 3, 1)
-            end,
+        #{closed := false, id := PortId, drain_flag := Flag} = St ->
+            atomics:put(Flag, 3, 1),
             case maps:get(peer, St, undefined) of
                 undefined -> ok;
                 Peer -> erlang:erase({wt_peer_fast, Peer})
@@ -380,7 +402,7 @@ msg_port_close(Port) ->
                 RefId -> loop_remove_ref(RefId)
             end,
             ?H:obj_state_put(msg_port, Port, St#{closed => true, ref_handle => undefined}),
-            port_q_clear(PortId),
+            port_q_clear(PortId, Flag),
             case maps:get(worker_pid, St, undefined) of
                 Pid when is_pid(Pid) -> Pid ! {tsbeam_port_closed, Port};
                 _ -> ok
@@ -431,33 +453,54 @@ drain_port_queue_fast(Port, PortId, Flag) ->
         _ ->
             _ = atomics:exchange(Flag, 1, 0),
             _ = atomics:exchange(Flag, 2, 0),
-            case ?H:obj_state_get(ee_state, Port) of
-                #{listeners := #{<<"message">> := [{Fn, false}]}} ->
-                    case get_own_onmessage(Port) of
-                        undefined ->
-                            Msgs = port_q_take_all(PortId),
-                            dispatch_port_batch_fast(Port, Fn, Msgs);
-                        OnMsgFn ->
-                            Msgs = port_q_take_all(PortId),
-                            dispatch_port_batch_with_onmsg(Port, OnMsgFn, Msgs)
-                    end;
-                #{listeners := #{<<"message">> := [_ | _]}} ->
-                    Msgs = port_q_take_all(PortId),
-                    dispatch_port_batch(Port, Msgs);
+            Ver = tsbeam_node_events:mut_version(),
+            Incomplete = case erlang:get({wt_msg_fn, Port}) of
+                {Ver, Inv} ->
+                    {Msgs, Inc} = port_q_take_all(PortId, Flag),
+                    dispatch_port_batch_fast(Port, Inv, Msgs),
+                    Inc;
                 _ ->
-                    case get_own_onmessage(Port) of
-                        undefined -> ok;
-                        OnMsgFn ->
-                            Msgs = port_q_take_all(PortId),
-                            dispatch_port_batch_with_onmsg(Port, OnMsgFn, Msgs)
+                    case ?H:obj_state_get(ee_state, Port) of
+                        #{listeners := #{<<"message">> := [{Fn, false}]}} ->
+                            case get_own_onmessage(Port) of
+                                undefined ->
+                                    Inv = tsbeam_node_events:resolve_invoker(Fn),
+                                    erlang:put({wt_msg_fn, Port}, {Ver, Inv}),
+                                    {Msgs, Inc} = port_q_take_all(PortId, Flag),
+                                    dispatch_port_batch_fast(Port, Inv, Msgs),
+                                    Inc;
+                                OnMsgFn ->
+                                    {Msgs, Inc} = port_q_take_all(PortId, Flag),
+                                    dispatch_port_batch_with_onmsg(Port, OnMsgFn, Msgs),
+                                    Inc
+                            end;
+                        #{listeners := #{<<"message">> := [_ | _]}} ->
+                            {Msgs, Inc} = port_q_take_all(PortId, Flag),
+                            dispatch_port_batch(Port, Msgs),
+                            Inc;
+                        _ ->
+                            case get_own_onmessage(Port) of
+                                undefined -> false;
+                                OnMsgFn ->
+                                    {Msgs, Inc} = port_q_take_all(PortId, Flag),
+                                    dispatch_port_batch_with_onmsg(Port, OnMsgFn, Msgs),
+                                    Inc
+                            end
                     end
+            end,
+            case Incomplete of
+                true ->
+                    atomics:put(Flag, 2, 1),
+                    schedule_drain_atomic(Port, PortId, Flag);
+                false ->
+                    ok
             end
     end.
 
-dispatch_port_batch_fast(_Port, _Fn, []) -> ok;
-dispatch_port_batch_fast(Port, Fn, [Msg | Rest]) ->
-    ?H:call(Fn, Port, [Msg]),
-    dispatch_port_batch_fast(Port, Fn, Rest).
+dispatch_port_batch_fast(_Port, _Inv, []) -> ok;
+dispatch_port_batch_fast(Port, Inv, [Msg | Rest]) ->
+    tsbeam_node_events:invoke_fast(Inv, Port, [Msg]),
+    dispatch_port_batch_fast(Port, Inv, Rest).
 
 dispatch_port_batch_with_onmsg(_Port, _OnMsgFn, []) -> ok;
 dispatch_port_batch_with_onmsg(Port, OnMsgFn, [Msg | Rest]) ->
@@ -500,8 +543,8 @@ dispatch_port_message(Port, Msg) ->
 wt_receive_message_on_port(_This, Args) ->
     Port = ?H:arg(Args, 0),
     case ?H:obj_state_get(msg_port, Port) of
-        #{id := PortId} ->
-            case port_q_pop_one(PortId) of
+        #{id := PortId, drain_flag := Flag} ->
+            case port_q_pop_one(PortId, Flag) of
                 {ok, Msg} -> ?H:new_obj([{<<"message">>, Msg}]);
                 empty -> undefined
             end;
@@ -587,7 +630,7 @@ make_worker_ctor(_PortCtor) ->
         %% so 512/1024 workers initialize across all 16 cores with minimal main-thread ETS ops.
         %% Merge worker_state into msg_port (1 ETS insert BEFORE spawn, 0 races!).
         WorkerPortId = erlang:unique_integer([positive]),
-        DrainFlag = atomics:new(3, [{signed, false}]),
+        DrainFlag = atomics:new(5, [{signed, false}]),
         ExitedFlag = atomics:new(2, [{signed, false}]),
         RefId = {worker, ThreadId},
         loop_add_ref(RefId),
@@ -822,7 +865,7 @@ ensure_parent_port_msg_state(Port) ->
                 peer => WorkerObj,
                 closed => false,
                 started => true,
-                drain_flag => atomics:new(3, [{signed, false}]),
+                drain_flag => atomics:new(5, [{signed, false}]),
                 worker_pid => WorkerPid,
                 ref_handle => undefined
             }),
@@ -920,29 +963,37 @@ worker_idle_loop(WorkerObj, ParentPort) ->
 
 worker_dispatch_port_val(WorkerObj, _ParentPort, TargetPort, Val) ->
     try
-        case ?H:obj_state_get(ee_state, TargetPort) of
-            #{listeners := #{<<"message">> := [{Fn, false}]}} ->
-                case get_own_onmessage(TargetPort) of
-                    undefined ->
-                        ?H:call(Fn, TargetPort, [Val]);
-                    OnMsgFn ->
-                        Evt = ?H:new_obj([{<<"data">>, Val}]),
-                        ?H:call(OnMsgFn, TargetPort, [Evt]),
-                        ?H:call(Fn, TargetPort, [Val])
-                end;
-            #{listeners := #{<<"message">> := [_ | _]}} ->
-                dispatch_port_message(TargetPort, Val);
+        Ver = tsbeam_node_events:mut_version(),
+        case erlang:get({wt_msg_fn, TargetPort}) of
+            {Ver, Inv} ->
+                tsbeam_node_events:invoke_fast(Inv, TargetPort, [Val]);
             _ ->
-                case get_own_onmessage(TargetPort) of
-                    undefined ->
-                        case ?H:obj_state_get(msg_port, TargetPort) of
-                            #{closed := false, id := TargetId} ->
-                                port_q_push(TargetId, Val);
-                            _ -> ok
+                case ?H:obj_state_get(ee_state, TargetPort) of
+                    #{listeners := #{<<"message">> := [{Fn, false}]}} ->
+                        case get_own_onmessage(TargetPort) of
+                            undefined ->
+                                Inv = tsbeam_node_events:resolve_invoker(Fn),
+                                erlang:put({wt_msg_fn, TargetPort}, {Ver, Inv}),
+                                tsbeam_node_events:invoke_fast(Inv, TargetPort, [Val]);
+                            OnMsgFn ->
+                                Evt = ?H:new_obj([{<<"data">>, Val}]),
+                                ?H:call(OnMsgFn, TargetPort, [Evt]),
+                                ?H:call(Fn, TargetPort, [Val])
                         end;
-                    OnMsgFn ->
-                        Evt = ?H:new_obj([{<<"data">>, Val}]),
-                        ?H:call(OnMsgFn, TargetPort, [Evt])
+                    #{listeners := #{<<"message">> := [_ | _]}} ->
+                        dispatch_port_message(TargetPort, Val);
+                    _ ->
+                        case get_own_onmessage(TargetPort) of
+                            undefined ->
+                                case ?H:obj_state_get(msg_port, TargetPort) of
+                                    #{closed := false, id := TargetId, drain_flag := Flag} ->
+                                        port_q_push(TargetId, Flag, Val);
+                                    _ -> ok
+                                end;
+                            OnMsgFn ->
+                                Evt = ?H:new_obj([{<<"data">>, Val}]),
+                                ?H:call(OnMsgFn, TargetPort, [Evt])
+                        end
                 end
         end
     catch
@@ -983,6 +1034,7 @@ finish_worker_fast(WorkerObj, WorkerPortId, WorkerDrainFlag, RefId, ExitedFlag, 
                 erlang:erase({wt_drain_flag, WorkerObj}),
                 erlang:erase({wt_peer_fast, WorkerObj}),
                 erlang:erase({wt_online_posted, WorkerObj}),
+                erlang:erase({wt_msg_fn, WorkerObj}),
                 ?H:set(WorkerObj, <<"threadName">>, null),
                 case ErrVal of
                     undefined -> ok;

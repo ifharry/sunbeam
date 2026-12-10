@@ -89,14 +89,29 @@ ensure_hash_ctx(#{ctx := undefined, alg := Alg, buf := Buf} = State) ->
 ensure_hash_ctx(#{ctx := Ctx} = State) ->
     {Ctx, State}.
 
+crypto_state_get(Kind, Self) ->
+    case erlang:get({crypto_local, Kind, Self}) of
+        undefined -> ?H:obj_state_get(Kind, Self);
+        St -> St
+    end.
+
+crypto_state_put(Kind, Self, #{stream_init := true} = St) ->
+    erlang:put({crypto_local, Kind, Self}, St),
+    ?H:obj_state_put(Kind, Self, St);
+crypto_state_put(Kind, Self, St) ->
+    erlang:put({crypto_local, Kind, Self}, St),
+    ok.
+
 ensure_crypto_stream(Kind, Self) ->
-    State = ?H:obj_state_get(Kind, Self),
+    State = crypto_state_get(Kind, Self),
     case maps:get(stream_init, State, false) of
         true -> ok;
         false ->
             tsbeam_node_stream:init_readable_state(Self, undefined),
             tsbeam_node_stream:init_writable_state(Self, undefined),
-            ?H:obj_state_put(Kind, Self, State#{stream_init => true}),
+            NewSt = State#{stream_init => true},
+            erlang:put({crypto_local, Kind, Self}, NewSt),
+            ?H:obj_state_put(Kind, Self, NewSt),
             ok
     end.
 
@@ -125,7 +140,7 @@ hash_proto() ->
                 Chunk = ?H:arg(TArgs, 0),
                 Enc = ?H:arg(TArgs, 1, <<"utf8">>),
                 Cb = ?H:arg(TArgs, 2),
-                State = ?H:obj_state_get(crypto_hash, Self),
+                State = crypto_state_get(crypto_hash, Self),
                 try
                     case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
                         true ->
@@ -134,7 +149,7 @@ hash_proto() ->
                             Bin = data_to_bytes(Chunk, Enc),
                             {Ctx, State1} = ensure_hash_ctx(State),
                             NewCtx = crypto:hash_update(Ctx, Bin),
-                            ?H:obj_state_put(crypto_hash, Self, State1#{ctx => NewCtx}),
+                            crypto_state_put(crypto_hash, Self, State1#{ctx => NewCtx}),
                             ?H:call(Cb, undefined, [])
                     end
                 catch
@@ -147,7 +162,7 @@ hash_proto() ->
             end),
             ?H:method(Ctor, <<"_flush">>, fun(Self, FArgs) ->
                 Callback = ?H:arg(FArgs, 0),
-                State = ?H:obj_state_get(crypto_hash, Self),
+                State = crypto_state_get(crypto_hash, Self),
                 try
                     DigestBin = case maps:get(flushed_digest, State) of
                         B when is_binary(B) -> B;
@@ -157,7 +172,7 @@ hash_proto() ->
                                     ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                                 false ->
                                     D = hash_compute_final(State),
-                                    ?H:obj_state_put(crypto_hash, Self, State#{flushed_digest => D}),
+                                    crypto_state_put(crypto_hash, Self, State#{flushed_digest => D}),
                                     D
                             end
                     end,
@@ -172,9 +187,12 @@ hash_proto() ->
                 undefined
             end),
             ?H:method(Ctor, <<"update">>, fun(Self, UArgs) ->
-                Data = ?H:arg(UArgs, 0),
-                Enc = ?H:arg(UArgs, 1, <<"utf8">>),
-                State = ?H:obj_state_get(crypto_hash, Self),
+                {Data, Enc} = case UArgs of
+                    [D] -> {D, <<"utf8">>};
+                    [D, E | _] -> {D, E};
+                    [] -> {undefined, <<"utf8">>}
+                end,
+                State = crypto_state_get(crypto_hash, Self),
                 case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
                     true ->
                         ?H:throw_error(<<"Error">>, <<"Digest already called">>);
@@ -182,32 +200,39 @@ hash_proto() ->
                         Bin = data_to_bytes(Data, Enc),
                         case State of
                             #{ctx := undefined, buf := undefined} ->
-                                ?H:obj_state_put(crypto_hash, Self, State#{buf => Bin});
+                                crypto_state_put(crypto_hash, Self, State#{buf => Bin});
                             _ ->
                                 {Ctx, State1} = ensure_hash_ctx(State),
                                 NewCtx = crypto:hash_update(Ctx, Bin),
-                                ?H:obj_state_put(crypto_hash, Self, State1#{ctx => NewCtx})
+                                crypto_state_put(crypto_hash, Self, State1#{ctx => NewCtx})
                         end,
                         Self
                 end
             end),
             ?H:method(Ctor, <<"digest">>, fun(Self, DArgs) ->
-                Enc = ?H:arg(DArgs, 0),
-                State = ?H:obj_state_get(crypto_hash, Self),
+                Enc = case DArgs of [] -> undefined; [E | _] -> E end,
+                State = crypto_state_get(crypto_hash, Self),
                 case maps:get(finalized, State) of
                     true ->
                         ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                     false ->
-                        DigestBin = case maps:get(flushed_digest, State) of
-                            B when is_binary(B) -> B;
-                            undefined -> hash_compute_final(State)
-                        end,
-                        ?H:obj_state_put(crypto_hash, Self, State#{finalized => true}),
-                        format_output(DigestBin, Enc)
+                        case {maps:get(flushed_digest, State), Enc, State} of
+                            {undefined, <<"hex">>, #{ctx := undefined, alg := Alg, buf := Buf}} ->
+                                crypto_state_put(crypto_hash, Self, State#{finalized => true}),
+                                Bin = case Buf of undefined -> <<>>; B -> B end,
+                                fast_hash_hex(Alg, Bin);
+                            {B, _, _} when is_binary(B) ->
+                                crypto_state_put(crypto_hash, Self, State#{finalized => true}),
+                                format_output(B, Enc);
+                            {undefined, _, _} ->
+                                DigestBin = hash_compute_final(State),
+                                crypto_state_put(crypto_hash, Self, State#{finalized => true}),
+                                format_output(DigestBin, Enc)
+                        end
                 end
             end),
             ?H:method(Ctor, <<"copy">>, fun(Self, _CArgs) ->
-                State = ?H:obj_state_get(crypto_hash, Self),
+                State = crypto_state_get(crypto_hash, Self),
                 case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
                     true ->
                         ?H:throw_error(<<"Error">>, <<"Digest already called">>);
@@ -231,7 +256,7 @@ hash_compute_final(#{ctx := Ctx}) ->
 
 make_hash_obj(AlgAtom, InitCtx, InitBuf) ->
     Obj = ?H:new_obj_proto(hash_proto(), []),
-    ?H:obj_state_put(crypto_hash, Obj, #{
+    crypto_state_put(crypto_hash, Obj, #{
         alg => AlgAtom,
         ctx => InitCtx,
         buf => InitBuf,
@@ -246,9 +271,26 @@ oneshot_hash(_This, Args) ->
     Data = ?H:arg(Args, 1),
     OutputEnc = ?H:arg(Args, 2, <<"hex">>),
     AlgAtom = parse_hash_alg(AlgVal),
-    Bin = data_to_bytes(Data, <<"utf8">>),
-    DigestBin = fast_hash_bin(AlgAtom, Bin),
-    format_output(DigestBin, OutputEnc).
+    case {?H:nif_loaded(), Data, OutputEnc} of
+        {true, {ts_buf, _}, <<"hex">>} ->
+            case tsbeam_node_buffer:get_mutbuf_view(Data) of
+                {ok, Res, Off, Len} -> fast_hash_mutbuf_hex(AlgAtom, Res, Off, Len);
+                none -> fast_hash_hex(AlgAtom, data_to_bytes(Data, <<"utf8">>))
+            end;
+        {true, {ts_buf, _}, OutE} when OutE =:= undefined; OutE =:= null; OutE =:= <<"buffer">> ->
+            case tsbeam_node_buffer:get_mutbuf_view(Data) of
+                {ok, Res, Off, Len} -> tsbeam_node_buffer:from_binary(fast_hash_mutbuf_bin(AlgAtom, Res, Off, Len));
+                none -> tsbeam_node_buffer:from_binary(fast_hash_bin(AlgAtom, data_to_bytes(Data, <<"utf8">>)))
+            end;
+        {true, Bin, <<"hex">>} when is_binary(Bin) ->
+            fast_hash_hex(AlgAtom, Bin);
+        _ ->
+            Bin = data_to_bytes(Data, <<"utf8">>),
+            case OutputEnc of
+                <<"hex">> -> fast_hash_hex(AlgAtom, Bin);
+                _ -> format_output(fast_hash_bin(AlgAtom, Bin), OutputEnc)
+            end
+    end.
 
 fast_hash_bin(sha256, Bin) ->
     case ?H:nif_loaded() of
@@ -264,6 +306,49 @@ fast_hash_bin(AlgAtom, Bin) ->
             end;
         false ->
             crypto:hash(AlgAtom, Bin)
+    end.
+
+fast_hash_hex(sha256, Bin) ->
+    case ?H:nif_loaded() of
+        true -> tsbeam_nif:crypto_sha256_hex(Bin);
+        false -> ?H:from_bytes(crypto:hash(sha256, Bin), <<"hex">>)
+    end;
+fast_hash_hex(AlgAtom, Bin) ->
+    case ?H:nif_loaded() of
+        true ->
+            case tsbeam_nif:crypto_hash_hex(AlgAtom, Bin) of
+                {ok, Hex} -> Hex;
+                {error, _} -> ?H:from_bytes(crypto:hash(AlgAtom, Bin), <<"hex">>)
+            end;
+        false ->
+            ?H:from_bytes(crypto:hash(AlgAtom, Bin), <<"hex">>)
+    end.
+
+fast_hash_mutbuf_bin(sha256, Res, Off, Len) ->
+    tsbeam_nif:crypto_sha256_mutbuf(Res, Off, Len);
+fast_hash_mutbuf_bin(AlgAtom, Res, Off, Len) ->
+    case tsbeam_nif:crypto_hash_mutbuf(AlgAtom, Res, Off, Len) of
+        {ok, D} -> D;
+        {error, _} -> crypto:hash(AlgAtom, tsbeam_nif:mutbuf_to_bin(Res, Off, Len))
+    end.
+
+fast_hash_mutbuf_hex(sha256, Res, Off, Len) ->
+    tsbeam_nif:crypto_sha256_mutbuf_hex(Res, Off, Len);
+fast_hash_mutbuf_hex(AlgAtom, Res, Off, Len) ->
+    case tsbeam_nif:crypto_hash_mutbuf_hex(AlgAtom, Res, Off, Len) of
+        {ok, Hex} -> Hex;
+        {error, _} -> ?H:from_bytes(crypto:hash(AlgAtom, tsbeam_nif:mutbuf_to_bin(Res, Off, Len)), <<"hex">>)
+    end.
+
+fast_hmac_hex(Alg, Key, Data) ->
+    case ?H:nif_loaded() of
+        true ->
+            case tsbeam_nif:crypto_hmac_hex(Alg, Key, Data) of
+                {ok, Hex} -> Hex;
+                {error, _} -> ?H:from_bytes(crypto:mac(hmac, Alg, Key, Data), <<"hex">>)
+            end;
+        false ->
+            ?H:from_bytes(crypto:mac(hmac, Alg, Key, Data), <<"hex">>)
     end.
 
 %%====================================================================
@@ -304,7 +389,7 @@ hmac_proto() ->
                 Chunk = ?H:arg(TArgs, 0),
                 Enc = ?H:arg(TArgs, 1, <<"utf8">>),
                 Cb = ?H:arg(TArgs, 2),
-                State = ?H:obj_state_get(crypto_hmac, Self),
+                State = crypto_state_get(crypto_hmac, Self),
                 try
                     case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
                         true ->
@@ -313,7 +398,7 @@ hmac_proto() ->
                             Bin = data_to_bytes(Chunk, Enc),
                             {Ctx, State1} = ensure_hmac_ctx(State),
                             NewCtx = crypto:mac_update(Ctx, Bin),
-                            ?H:obj_state_put(crypto_hmac, Self, State1#{ctx => NewCtx}),
+                            crypto_state_put(crypto_hmac, Self, State1#{ctx => NewCtx}),
                             ?H:call(Cb, undefined, [])
                     end
                 catch
@@ -326,7 +411,7 @@ hmac_proto() ->
             end),
             ?H:method(Ctor, <<"_flush">>, fun(Self, FArgs) ->
                 Callback = ?H:arg(FArgs, 0),
-                State = ?H:obj_state_get(crypto_hmac, Self),
+                State = crypto_state_get(crypto_hmac, Self),
                 try
                     MacBin = case maps:get(flushed_digest, State) of
                         B when is_binary(B) -> B;
@@ -336,7 +421,7 @@ hmac_proto() ->
                                     ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                                 false ->
                                     D = hmac_compute_final(State),
-                                    ?H:obj_state_put(crypto_hmac, Self, State#{flushed_digest => D}),
+                                    crypto_state_put(crypto_hmac, Self, State#{flushed_digest => D}),
                                     D
                             end
                     end,
@@ -351,9 +436,12 @@ hmac_proto() ->
                 undefined
             end),
             ?H:method(Ctor, <<"update">>, fun(Self, UArgs) ->
-                Data = ?H:arg(UArgs, 0),
-                Enc = ?H:arg(UArgs, 1, <<"utf8">>),
-                State = ?H:obj_state_get(crypto_hmac, Self),
+                {Data, Enc} = case UArgs of
+                    [D] -> {D, <<"utf8">>};
+                    [D, E | _] -> {D, E};
+                    [] -> {undefined, <<"utf8">>}
+                end,
+                State = crypto_state_get(crypto_hmac, Self),
                 case maps:get(finalized, State) orelse maps:get(flushed_digest, State) =/= undefined of
                     true ->
                         ?H:throw_error(<<"Error">>, <<"Digest already called">>);
@@ -361,28 +449,35 @@ hmac_proto() ->
                         Bin = data_to_bytes(Data, Enc),
                         case State of
                             #{ctx := undefined, buf := undefined} ->
-                                ?H:obj_state_put(crypto_hmac, Self, State#{buf => Bin});
+                                crypto_state_put(crypto_hmac, Self, State#{buf => Bin});
                             _ ->
                                 {Ctx, State1} = ensure_hmac_ctx(State),
                                 NewCtx = crypto:mac_update(Ctx, Bin),
-                                ?H:obj_state_put(crypto_hmac, Self, State1#{ctx => NewCtx})
+                                crypto_state_put(crypto_hmac, Self, State1#{ctx => NewCtx})
                         end,
                         Self
                 end
             end),
             ?H:method(Ctor, <<"digest">>, fun(Self, DArgs) ->
-                Enc = ?H:arg(DArgs, 0),
-                State = ?H:obj_state_get(crypto_hmac, Self),
+                Enc = case DArgs of [] -> undefined; [E | _] -> E end,
+                State = crypto_state_get(crypto_hmac, Self),
                 case maps:get(finalized, State) of
                     true ->
                         ?H:throw_error(<<"Error">>, <<"Digest already called">>);
                     false ->
-                        MacBin = case maps:get(flushed_digest, State) of
-                            B when is_binary(B) -> B;
-                            undefined -> hmac_compute_final(State)
-                        end,
-                        ?H:obj_state_put(crypto_hmac, Self, State#{finalized => true}),
-                        format_output(MacBin, Enc)
+                        case {maps:get(flushed_digest, State), Enc, State} of
+                            {undefined, <<"hex">>, #{ctx := undefined, alg := Alg, key := Key, buf := Buf}} ->
+                                crypto_state_put(crypto_hmac, Self, State#{finalized => true}),
+                                Data = case Buf of undefined -> <<>>; B -> B end,
+                                fast_hmac_hex(Alg, Key, Data);
+                            {B, _, _} when is_binary(B) ->
+                                crypto_state_put(crypto_hmac, Self, State#{finalized => true}),
+                                format_output(B, Enc);
+                            {undefined, _, _} ->
+                                MacBin = hmac_compute_final(State),
+                                crypto_state_put(crypto_hmac, Self, State#{finalized => true}),
+                                format_output(MacBin, Enc)
+                        end
                 end
             end),
             Proto = ?H:get(Ctor, <<"prototype">>),
@@ -398,7 +493,7 @@ create_hmac(_This, Args) ->
     AlgAtom = parse_hash_alg(AlgVal),
     KeyBin = extract_secret_bytes(KeyVal),
     Obj = ?H:new_obj_proto(hmac_proto(), []),
-    ?H:obj_state_put(crypto_hmac, Obj, #{
+    crypto_state_put(crypto_hmac, Obj, #{
         alg => AlgAtom,
         key => KeyBin,
         ctx => undefined,
@@ -617,39 +712,48 @@ cipher_proto() ->
         undefined ->
             Ctor = ?H:ctor(<<"Cipheriv">>, fun(This, _Args) -> This end, undefined),
             ?H:method(Ctor, <<"update">>, fun(Self, UArgs) ->
-                Data = ?H:arg(UArgs, 0),
-                InEnc = ?H:arg(UArgs, 1),
-                OutEnc = ?H:arg(UArgs, 2),
-                InBin = case ?H:is_nullish(InEnc) of
-                    true -> data_to_bytes(Data, <<"utf8">>);
-                    false -> data_to_bytes(Data, InEnc)
+                {Data, InEnc, OutEnc} = case UArgs of
+                    [D] -> {D, undefined, undefined};
+                    [D, IE] -> {D, IE, undefined};
+                    [D, IE, OE | _] -> {D, IE, OE};
+                    [] -> {undefined, undefined, undefined}
                 end,
-                State = ?H:obj_state_get(crypto_cipher, Self),
+                State = crypto_state_get(crypto_cipher, Self),
                 case maps:get(finalized, State) of
                     true ->
                         ?H:throw_error(<<"Error">>, <<"Cipher already finalized">>);
                     false ->
-                        {OutBin, NewState} = cipher_do_update(State, InBin),
-                        ?H:obj_state_put(crypto_cipher, Self, NewState),
-                        format_output(OutBin, OutEnc)
+                        case cipher_try_mutbuf_gcm(State, Data) of
+                            {ok, OutBin, NewState} ->
+                                crypto_state_put(crypto_cipher, Self, NewState),
+                                format_output(OutBin, OutEnc);
+                            fallback ->
+                                InBin = case ?H:is_nullish(InEnc) of
+                                    true -> data_to_bytes(Data, <<"utf8">>);
+                                    false -> data_to_bytes(Data, InEnc)
+                                end,
+                                {OutBin, NewState} = cipher_do_update(State, InBin),
+                                crypto_state_put(crypto_cipher, Self, NewState),
+                                format_output(OutBin, OutEnc)
+                        end
                 end
             end),
             ?H:method(Ctor, <<"final">>, fun(Self, FArgs) ->
-                OutEnc = ?H:arg(FArgs, 0),
-                State = ?H:obj_state_get(crypto_cipher, Self),
+                OutEnc = case FArgs of [] -> undefined; [E | _] -> E end,
+                State = crypto_state_get(crypto_cipher, Self),
                 case maps:get(finalized, State) of
                     true ->
                         ?H:throw_error(<<"Error">>, <<"Cipher already finalized">>);
                     false ->
                         {OutBin, NewState} = cipher_do_final(State),
-                        ?H:obj_state_put(crypto_cipher, Self, NewState#{finalized => true}),
+                        crypto_state_put(crypto_cipher, Self, NewState#{finalized => true}),
                         format_output(OutBin, OutEnc)
                 end
             end),
             ?H:method(Ctor, <<"setAutoPadding">>, fun(Self, PArgs) ->
                 Bool = ?H:to_bool(?H:arg(PArgs, 0, true)),
-                State = ?H:obj_state_get(crypto_cipher, Self),
-                ?H:obj_state_put(crypto_cipher, Self, State#{auto_padding => Bool}),
+                State = crypto_state_get(crypto_cipher, Self),
+                crypto_state_put(crypto_cipher, Self, State#{auto_padding => Bool}),
                 Self
             end),
             ?H:method(Ctor, <<"setAAD">>, fun(Self, AArgs) ->
@@ -658,16 +762,16 @@ cipher_proto() ->
                     B when is_binary(B) -> B;
                     V -> ?H:to_bytes(V)
                 end,
-                State = ?H:obj_state_get(crypto_cipher, Self),
+                State = crypto_state_get(crypto_cipher, Self),
                 NewAad = case maps:get(aad, State) of
                     <<>> -> AadBin;
                     OldAad -> <<OldAad/binary, AadBin/binary>>
                 end,
-                ?H:obj_state_put(crypto_cipher, Self, State#{aad => NewAad}),
+                crypto_state_put(crypto_cipher, Self, State#{aad => NewAad}),
                 Self
             end),
             ?H:method(Ctor, <<"getAuthTag">>, fun(Self, _GArgs) ->
-                State = ?H:obj_state_get(crypto_cipher, Self),
+                State = crypto_state_get(crypto_cipher, Self),
                 case {maps:get(is_aead, State), maps:get(encrypt, State), maps:get(tag, State)} of
                     {true, true, TagBin} when is_binary(TagBin) ->
                         tsbeam_node_buffer:from_binary(TagBin);
@@ -686,8 +790,8 @@ cipher_proto() ->
                             false -> data_to_bytes(TagVal, Enc)
                         end
                 end,
-                State = ?H:obj_state_get(crypto_cipher, Self),
-                ?H:obj_state_put(crypto_cipher, Self, State#{tag => TagBin}),
+                State = crypto_state_get(crypto_cipher, Self),
+                crypto_state_put(crypto_cipher, Self, State#{tag => TagBin}),
                 Self
             end),
             Proto = ?H:get(Ctor, <<"prototype">>),
@@ -735,8 +839,51 @@ make_cipher_obj_impl(Encrypt, AlgVal, KeyVal, IvVal, Opts) ->
         finalized => false
     },
     Obj = ?H:new_obj_proto(cipher_proto(), []),
-    ?H:obj_state_put(crypto_cipher, Obj, InitState),
+    crypto_state_put(crypto_cipher, Obj, InitState),
     Obj.
+
+cipher_try_mutbuf_gcm(
+    State = #{is_aead := true, encrypt := true, alg := Alg, key := Key, iv := Iv, aad := Aad, tag_len := TagLen, aead_data := []},
+    {ts_buf, _} = Data
+) when byte_size(Iv) =:= 12 ->
+    case ?H:nif_loaded() andalso is_aes_gcm(Alg) of
+        true ->
+            case tsbeam_node_buffer:get_mutbuf_view(Data) of
+                {ok, Res, Off, Len} ->
+                    case tsbeam_nif:crypto_aes_gcm_enc_mutbuf(Key, Iv, Res, Off, Len, Aad, TagLen) of
+                        {ok, CtBin, TagBin} ->
+                            {ok, CtBin, State#{aead_data => [{mutbuf_ref, Res, Off, Len}], tag => TagBin, gcm_single => true}};
+                        {error, _} ->
+                            fallback
+                    end;
+                none ->
+                    fallback
+            end;
+        false ->
+            fallback
+    end;
+cipher_try_mutbuf_gcm(
+    State = #{is_aead := true, encrypt := false, alg := Alg, key := Key, iv := Iv, aad := Aad, tag := TagBin, aead_data := []},
+    {ts_buf, _} = Data
+) when byte_size(Iv) =:= 12, is_binary(TagBin) ->
+    case ?H:nif_loaded() andalso is_aes_gcm(Alg) of
+        true ->
+            case tsbeam_node_buffer:get_mutbuf_view(Data) of
+                {ok, Res, Off, Len} ->
+                    case tsbeam_nif:crypto_aes_gcm_dec_mutbuf(Key, Iv, Res, Off, Len, Aad, TagBin, byte_size(TagBin)) of
+                        {ok, PtBin} ->
+                            {ok, PtBin, State#{aead_data => [{mutbuf_ref, Res, Off, Len}], gcm_auth_ok => true, gcm_single => true}};
+                        {error, _} ->
+                            fallback
+                    end;
+                none ->
+                    fallback
+            end;
+        false ->
+            fallback
+    end;
+cipher_try_mutbuf_gcm(_, _) ->
+    fallback.
 
 cipher_do_update(State = #{is_aead := false, ctx := undefined, alg := Alg, key := Key, iv := Iv, encrypt := Enc, auto_padding := AutoPad}, InBin) ->
     Opts = case is_block_cipher(Alg) of
@@ -779,8 +926,12 @@ cipher_do_update(State = #{is_aead := true, encrypt := false, alg := Alg, key :=
         false ->
             cipher_do_update_aead_stream(State, InBin)
     end;
-cipher_do_update(State = #{is_aead := true, gcm_single := true, alg := Alg, key := Key, iv := Iv, encrypt := Enc, aead_data := [FirstBin]}, InBin) ->
+cipher_do_update(State = #{is_aead := true, gcm_single := true, alg := Alg, key := Key, iv := Iv, encrypt := Enc, aead_data := [First0]}, InBin) ->
     %% Multi-chunk fallback after a fast single-chunk first update: advance CTR past FirstBin
+    FirstBin = case First0 of
+        {mutbuf_ref, Res, Off, Len} -> tsbeam_nif:mutbuf_to_bin(Res, Off, Len);
+        B when is_binary(B) -> B
+    end,
     NewAcc = [InBin, FirstBin],
     case aead_stream_ctr_spec(Alg, Iv) of
         {ok, CtrAlg, CtrIv} ->

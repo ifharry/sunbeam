@@ -16,6 +16,12 @@
     init_emitter/1,
     attach_emitter_methods/1,
     emit/3,
+    emit0/2,
+    emit1/3,
+    emit2/4,
+    mut_version/0,
+    resolve_invoker/1,
+    invoke_fast/3,
     add_listener/3,
     add_once_listener/3,
     get_listeners/2
@@ -23,6 +29,7 @@
 
 -define(H, tsbeam_node_helpers).
 -define(DEFAULT_MAX_LISTENERS, 10).
+-define(EE_VER_PT_KEY, tsbeam_ee_mut_version_atomics).
 
 %%====================================================================
 %% Module Exports
@@ -83,8 +90,26 @@ get_ee_state(Obj) ->
             St
     end.
 
+ee_ver_atomics() ->
+    case persistent_term:get(?EE_VER_PT_KEY, undefined) of
+        undefined ->
+            Ref = atomics:new(1, [{signed, false}]),
+            persistent_term:put(?EE_VER_PT_KEY, Ref),
+            Ref;
+        Ref ->
+            Ref
+    end.
+
+mut_version() ->
+    atomics:get(ee_ver_atomics(), 1).
+
+bump_ee_version() ->
+    atomics:add(ee_ver_atomics(), 1, 1),
+    ok.
+
 put_ee_state(Obj, St) ->
-    ?H:obj_state_put(ee_state, Obj, St).
+    ?H:obj_state_put(ee_state, Obj, St),
+    bump_ee_version().
 
 norm_event_key(Key) when is_binary(Key) -> Key;
 norm_event_key({ts_sym, _, _} = Sym) -> Sym;
@@ -217,8 +242,89 @@ do_remove_all_listeners(Obj, EventKey0) ->
     put_ee_state(Obj, St#{listeners => LMap, order => Ord}),
     Obj.
 
+resolve_invoker({ts_fn, Ref} = Fn) ->
+    Spec = case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
+        undefined ->
+            case ets:lookup(tsbeam_fn_call, Ref) of
+                [{Ref, K, CS}] -> {K, CS};
+                [] -> undefined
+            end;
+        Cached ->
+            Cached
+    end,
+    case Spec of
+        {arrow, {fun2, F}} -> {afun2, F};
+        {arrow, {mfa, M, F, Env}} -> {amfa, M, F, Env};
+        {arrow, {native, F}} -> {afun2, F};
+        {regular, {fun2, F}} -> {rfun2, F};
+        {method, {fun2, F}} -> {rfun2, F};
+        {regular, {mfa, M, F, Env}} -> {rmfa, M, F, Env};
+        {method, {mfa, M, F, Env}} -> {rmfa, M, F, Env};
+        {regular, {native, F}} -> {rfun2, F};
+        {method, {native, F}} -> {rfun2, F};
+        _ -> {generic, Fn}
+    end;
+resolve_invoker(Fn) ->
+    {generic, Fn}.
+
+invoke_fast({afun2, F}, Obj, ArgsList) ->
+    F(Obj, ArgsList);
+invoke_fast({amfa, M, F, Env}, Obj, ArgsList) ->
+    M:F(Obj, ArgsList, Env);
+invoke_fast({rfun2, F}, Obj, ArgsList) ->
+    case erlang:get(tsbeam_new_target) of
+        undefined -> F(Obj, ArgsList);
+        PrevNT ->
+            erlang:erase(tsbeam_new_target),
+            try F(Obj, ArgsList)
+            after erlang:put(tsbeam_new_target, PrevNT)
+            end
+    end;
+invoke_fast({rmfa, M, F, Env}, Obj, ArgsList) ->
+    case erlang:get(tsbeam_new_target) of
+        undefined -> M:F(Obj, ArgsList, Env);
+        PrevNT ->
+            erlang:erase(tsbeam_new_target),
+            try M:F(Obj, ArgsList, Env)
+            after erlang:put(tsbeam_new_target, PrevNT)
+            end
+    end;
+invoke_fast({generic, Fn}, Obj, ArgsList) ->
+    ?H:call(Fn, Obj, ArgsList).
+
+invoke_fast_list([], _Obj, _ArgsList) -> ok;
+invoke_fast_list([Inv | Rest], Obj, ArgsList) ->
+    invoke_fast(Inv, Obj, ArgsList),
+    invoke_fast_list(Rest, Obj, ArgsList).
+
 emit(Obj, EventKey0, ArgsList) ->
     Key = norm_event_key(EventKey0),
+    Ver = mut_version(),
+    case erlang:get({ee_fast, Obj, Key}) of
+        {Ver, Inv1} ->
+            invoke_fast(Inv1, Obj, ArgsList),
+            true;
+        {Ver, Inv1, Inv2} ->
+            invoke_fast(Inv1, Obj, ArgsList),
+            invoke_fast(Inv2, Obj, ArgsList),
+            true;
+        {Ver, list, InvList} ->
+            invoke_fast_list(InvList, Obj, ArgsList),
+            true;
+        _ ->
+            emit_uncached(Obj, Key, ArgsList, Ver)
+    end.
+
+emit0(Obj, EventKey0) ->
+    emit(Obj, EventKey0, []).
+
+emit1(Obj, EventKey0, A1) ->
+    emit(Obj, EventKey0, [A1]).
+
+emit2(Obj, EventKey0, A1, A2) ->
+    emit(Obj, EventKey0, [A1, A2]).
+
+emit_uncached(Obj, Key, ArgsList, Ver) ->
     case ?H:obj_state_get(ee_state, Obj) of
         undefined ->
             emit_no_listeners(Key, ArgsList);
@@ -230,16 +336,18 @@ emit(Obj, EventKey0, ArgsList) ->
                 {ok, []} ->
                     emit_no_listeners(Key, ArgsList);
                 {ok, [{Fn, false}]} ->
-                    %% Fast path: single persistent listener — zero ETS writes, zero allocations!
-                    ?H:call(Fn, Obj, ArgsList),
+                    Inv1 = resolve_invoker(Fn),
+                    erlang:put({ee_fast, Obj, Key}, {Ver, Inv1}),
+                    invoke_fast(Inv1, Obj, ArgsList),
                     true;
                 {ok, [{Fn1, false}, {Fn2, false}]} ->
-                    %% Fast path: two persistent listeners — zero ETS writes, zero scan!
-                    ?H:call(Fn1, Obj, ArgsList),
-                    ?H:call(Fn2, Obj, ArgsList),
+                    Inv1 = resolve_invoker(Fn1),
+                    Inv2 = resolve_invoker(Fn2),
+                    erlang:put({ee_fast, Obj, Key}, {Ver, Inv1, Inv2}),
+                    invoke_fast(Inv1, Obj, ArgsList),
+                    invoke_fast(Inv2, Obj, ArgsList),
                     true;
                 {ok, [{Fn, OnceRef}]} ->
-                    %% Fast path: single once listener (atomic 1-shot guard across 16 cores!)
                     NewMap = maps:remove(Key, ListenersMap),
                     NewOrder = lists:delete(Key, maps:get(order, St)),
                     put_ee_state(Obj, St#{listeners => NewMap, order => NewOrder}),
@@ -248,11 +356,11 @@ emit(Obj, EventKey0, ArgsList) ->
                 {ok, Entries} ->
                     case has_once_listener(Entries) of
                         false ->
-                            %% Fast path: multiple persistent listeners — zero ETS writes!
-                            call_entries(Entries, Obj, ArgsList),
+                            InvList = [resolve_invoker(F) || {F, false} <- Entries],
+                            erlang:put({ee_fast, Obj, Key}, {Ver, list, InvList}),
+                            invoke_fast_list(InvList, Obj, ArgsList),
                             true;
                         true ->
-                            %% Remove once listeners BEFORE invoking callbacks (Node.js semantics)
                             Remaining = [E || {_Fn, OnceTag} = E <- Entries, OnceTag =:= false],
                             {NewMap, NewOrder} = case Remaining of
                                 [] ->

@@ -137,18 +137,21 @@ build_path_module(Style) ->
             end
         end, <<"extname">>, 1)},
         {<<"parse">>, ?H:fn(fun(_, Args) ->
-            P = assert_path_str(?H:arg(Args, 0)),
+            P = assert_path_str(case Args of [A0 | _] -> A0; [] -> undefined end),
             Map = case Style of
                 posix -> posix_parse(P);
                 win32 -> win32_parse(P)
             end,
-            ?H:new_obj([
-                {<<"root">>, maps:get(root, Map)},
-                {<<"dir">>, maps:get(dir, Map)},
-                {<<"base">>, maps:get(base, Map)},
-                {<<"ext">>, maps:get(ext, Map)},
-                {<<"name">>, maps:get(name, Map)}
-            ])
+            tsbeam_js:new_object_from_map(
+                #{
+                    <<"root">> => {v, maps:get(root, Map)},
+                    <<"dir">> => {v, maps:get(dir, Map)},
+                    <<"base">> => {v, maps:get(base, Map)},
+                    <<"ext">> => {v, maps:get(ext, Map)},
+                    <<"name">> => {v, maps:get(name, Map)}
+                },
+                [<<"root">>, <<"dir">>, <<"base">>, <<"ext">>, <<"name">>]
+            )
         end, <<"parse">>, 1)},
         {<<"format">>, ?H:fn(fun(_, Args) ->
             Obj = ?H:arg(Args, 0),

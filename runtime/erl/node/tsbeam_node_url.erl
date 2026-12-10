@@ -76,28 +76,39 @@ legacy_url_ctor() ->
 
 build_url_ctor(SearchParamsCtor) ->
     Cls = ?H:ctor(<<"URL">>, fun(This, Args) ->
-        Input = ?H:arg(Args, 0),
-        Base = ?H:arg(Args, 1),
-        case Input of
-            undefined ->
-                throw_invalid_url(<<"undefined">>);
+        case Args of
+            [InputBin] when is_binary(InputBin) ->
+                case parse_url_map_safe(InputBin) of
+                    {ok, M} ->
+                        put_url_state(This, M),
+                        This;
+                    error ->
+                        throw_invalid_url(InputBin)
+                end;
             _ ->
-                InputBin = ?H:to_bin(Input),
-                Map = case Base of
+                Input = ?H:arg(Args, 0),
+                Base = ?H:arg(Args, 1),
+                case Input of
                     undefined ->
-                        case parse_url_map_safe(InputBin) of
-                            {ok, M} -> M;
-                            error -> throw_invalid_url(InputBin)
-                        end;
+                        throw_invalid_url(<<"undefined">>);
                     _ ->
-                        BaseBin = ?H:to_bin(Base),
-                        case resolve_url_map_safe(InputBin, BaseBin) of
-                            {ok, M} -> M;
-                            error -> throw_invalid_url(InputBin)
-                        end
-                end,
-                ?H:obj_state_put(url_state, This, Map),
-                This
+                        InputBin = ?H:to_bin(Input),
+                        Map = case Base of
+                            undefined ->
+                                case parse_url_map_safe(InputBin) of
+                                    {ok, M} -> M;
+                                    error -> throw_invalid_url(InputBin)
+                                end;
+                            _ ->
+                                BaseBin = ?H:to_bin(Base),
+                                case resolve_url_map_safe(InputBin, BaseBin) of
+                                    {ok, M} -> M;
+                                    error -> throw_invalid_url(InputBin)
+                                end
+                        end,
+                        put_url_state(This, Map),
+                        This
+                end
         end
     end, undefined),
 
@@ -108,7 +119,7 @@ build_url_ctor(SearchParamsCtor) ->
         Val = ?H:to_bin(?H:arg(Args, 0, <<>>)),
         case parse_url_map_safe(Val) of
             {ok, M} ->
-                ?H:obj_state_put(url_state, This, M),
+                put_url_state(This, M),
                 sync_sp_from_url(This, maps:get(search, M)),
                 Val;
             error ->
@@ -233,6 +244,7 @@ build_url_ctor(SearchParamsCtor) ->
             undefined ->
                 Map = get_url_state(This),
                 SP = ?H:construct(SearchParamsCtor, [maps:get(search, Map)]),
+                erlang:put({usp_owner_local, SP}, This),
                 ?H:obj_state_put(usp_owner_url, SP, This),
                 ?H:obj_state_put(url_sp, This, SP),
                 SP;
@@ -293,11 +305,21 @@ build_url_ctor(SearchParamsCtor) ->
     Cls.
 
 get_url_state(UrlObj) ->
-    ?H:obj_state_get(url_state, UrlObj, empty_url_map()).
+    case erlang:get({url_local, UrlObj}) of
+        undefined ->
+            ?H:obj_state_get(url_state, UrlObj, empty_url_map());
+        Map ->
+            Map
+    end.
+
+put_url_state(UrlObj, Map) ->
+    erlang:put({url_local, UrlObj}, Map),
+    ?H:obj_state_put(url_state, UrlObj, Map),
+    ok.
 
 update_url_state(UrlObj, Map0) ->
     Map = rebuild_url_map(Map0),
-    ?H:obj_state_put(url_state, UrlObj, Map),
+    put_url_state(UrlObj, Map),
     Map.
 
 sync_sp_from_url(UrlObj, SearchBin) ->
@@ -305,21 +327,38 @@ sync_sp_from_url(UrlObj, SearchBin) ->
         undefined -> ok;
         SP ->
             Entries = parse_usp_string(SearchBin),
-            ?H:obj_state_put(usp_entries, SP, Entries)
+            put_usp_entries(SP, Entries)
     end.
 
 sync_url_from_sp(SP, Entries) ->
-    case ?H:obj_state_get(usp_owner_url, SP) of
-        undefined -> ok;
+    case erlang:get({usp_owner_local, SP}) of
+        none -> ok;
+        undefined ->
+            case ?H:obj_state_get(usp_owner_url, SP) of
+                undefined ->
+                    erlang:put({usp_owner_local, SP}, none),
+                    ok;
+                UrlObj ->
+                    erlang:put({usp_owner_local, SP}, UrlObj),
+                    do_sync_url_from_sp(UrlObj, Entries)
+            end;
         UrlObj ->
-            Ser = serialize_usp(Entries),
-            Search = case Ser of
-                <<>> -> <<>>;
-                _ -> <<"?", Ser/binary>>
-            end,
-            St = get_url_state(UrlObj),
-            update_url_state(UrlObj, St#{search => Search})
+            do_sync_url_from_sp(UrlObj, Entries)
     end.
+
+do_sync_url_from_sp(UrlObj, Entries) ->
+    Ser = serialize_usp(Entries),
+    Search = case Ser of
+        <<>> -> <<>>;
+        _ -> <<"?", Ser/binary>>
+    end,
+    St = get_url_state(UrlObj),
+    update_url_state(UrlObj, St#{search => Search}).
+
+put_usp_entries(SP, Entries) ->
+    erlang:put({usp_local, SP}, Entries),
+    ?H:obj_state_put(usp_entries, SP, Entries),
+    ok.
 
 throw_invalid_url(InputBin) ->
     Err = ?H:make_error(<<"TypeError">>, <<"Invalid URL: ", InputBin/binary>>),
@@ -343,9 +382,10 @@ url_search_params_ctor() ->
 
 build_url_search_params_ctor() ->
     Cls = ?H:ctor(<<"URLSearchParams">>, fun(This, Args) ->
-        Init = ?H:arg(Args, 0),
+        Init = case Args of [] -> undefined; [A0 | _] -> A0 end,
         Entries = init_usp_entries(Init),
-        ?H:obj_state_put(usp_entries, This, Entries),
+        put_usp_entries(This, Entries),
+        erlang:put({usp_owner_local, This}, none),
         This
     end, undefined),
 
@@ -355,13 +395,17 @@ build_url_search_params_ctor() ->
 
     ?H:method(Cls, <<"append">>, fun(This, Args) ->
         Entries0 = assert_usp_this(This),
-        assert_min_args(Args, 2, [<<"name">>, <<"value">>]),
-        K = ?H:to_bin(lists:nth(1, Args)),
-        V = ?H:to_bin(lists:nth(2, Args)),
-        Entries = Entries0 ++ [{K, V}],
-        ?H:obj_state_put(usp_entries, This, Entries),
-        sync_url_from_sp(This, Entries),
-        undefined
+        case Args of
+            [K0, V0 | _] ->
+                K = if is_binary(K0) -> K0; true -> ?H:to_bin(K0) end,
+                V = if is_binary(V0) -> V0; true -> ?H:to_bin(V0) end,
+                Entries = Entries0 ++ [{K, V}],
+                put_usp_entries(This, Entries),
+                sync_url_from_sp(This, Entries),
+                undefined;
+            _ ->
+                assert_min_args(Args, 2, [<<"name">>, <<"value">>])
+        end
     end),
 
     ?H:method(Cls, <<"delete">>, fun(This, Args) ->
@@ -379,18 +423,22 @@ build_url_search_params_ctor() ->
                 false -> EK =/= K
             end
         end, Entries0),
-        ?H:obj_state_put(usp_entries, This, Entries),
+        put_usp_entries(This, Entries),
         sync_url_from_sp(This, Entries),
         undefined
     end),
 
     ?H:method(Cls, <<"get">>, fun(This, Args) ->
         Entries = assert_usp_this(This),
-        assert_min_args(Args, 1, [<<"name">>]),
-        K = ?H:to_bin(lists:nth(1, Args)),
-        case lists:keyfind(K, 1, Entries) of
-            {_, V} -> V;
-            false -> null
+        case Args of
+            [K0 | _] ->
+                K = if is_binary(K0) -> K0; true -> ?H:to_bin(K0) end,
+                case lists:keyfind(K, 1, Entries) of
+                    {_, V} -> V;
+                    false -> null
+                end;
+            [] ->
+                assert_min_args(Args, 1, [<<"name">>])
         end
     end),
 
@@ -421,7 +469,7 @@ build_url_search_params_ctor() ->
         K = ?H:to_bin(lists:nth(1, Args)),
         V = ?H:to_bin(lists:nth(2, Args)),
         Entries = usp_set_entry(Entries0, K, V, false, []),
-        ?H:obj_state_put(usp_entries, This, Entries),
+        put_usp_entries(This, Entries),
         sync_url_from_sp(This, Entries),
         undefined
     end),
@@ -437,7 +485,7 @@ build_url_search_params_ctor() ->
             end
         end, Indexed),
         Entries = [E || {E, _} <- Sorted],
-        ?H:obj_state_put(usp_entries, This, Entries),
+        put_usp_entries(This, Entries),
         sync_url_from_sp(This, Entries),
         undefined
     end),
@@ -477,11 +525,16 @@ build_url_search_params_ctor() ->
     Cls.
 
 assert_usp_this(This) ->
-    case ?H:obj_state_get(usp_entries, This) of
+    case erlang:get({usp_local, This}) of
         Entries when is_list(Entries) ->
             Entries;
         _ ->
-            throw_invalid_this(<<"URLSearchParams">>)
+            case ?H:obj_state_get(usp_entries, This) of
+                Entries when is_list(Entries) ->
+                    Entries;
+                _ ->
+                    throw_invalid_this(<<"URLSearchParams">>)
+            end
     end.
 
 throw_invalid_this(TypeName) ->
