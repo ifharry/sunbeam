@@ -7,6 +7,7 @@ import {
   Cache,
   Task,
   Process,
+  Cluster,
 } from "sunbeam";
 
 /**
@@ -58,20 +59,25 @@ function main() {
   });
 
   try {
-    // 2. defineServer handleContinue (init 5 + continue 100 = 105) + direct typed calls/casts
+    // 2. defineServer handleContinue (init 5 + continue 100 = 105) + direct typed calls/casts + .remote
     const c = Counter.connect("sb_counter");
     strictAssert.strictEqual(c.get(), 105, "handleContinue must run right after init");
     strictAssert.strictEqual(c.inc(7), 112);
-    c.add(8);
+    const viaRemote = Counter.remote("sb_counter", Cluster.self());
+    strictAssert.strictEqual(viaRemote.inc(3), 115, "defineServer.remote must invoke calls on target node");
+    c.add(5);
     Process.sleep(15);
     strictAssert.strictEqual(c.get(), 120);
     c.reset();
     strictAssert.strictEqual(c.get(), 0);
 
-    // 3. GenServer timeout -> handleInfo("timeout")
+    // 3. GenServer timeout -> handleInfo("timeout") + Cluster.broadcastCall
     Process.sleep(60);
     strictAssert.ok(timedOutCount >= 1, "TimeoutServer must receive timeout in handleInfo");
     strictAssert.ok(GenServer.call("sb_timeout", { type: "ping" }) >= 1);
+    const bcast = Cluster.broadcastCall<number>("sb_timeout", { type: "ping" });
+    strictAssert.strictEqual(bcast.badNodes.length, 0);
+    strictAssert.ok(bcast.replies[Cluster.self()] >= 1, "Cluster.broadcastCall must return reply from self node");
 
     // 4. Cache (TTL + fetch + stats)
     const cache = Cache.startLink<string, number>({ ttlMs: 60, sweepIntervalMs: 25 });
