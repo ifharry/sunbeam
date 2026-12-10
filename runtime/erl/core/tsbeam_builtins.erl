@@ -44,6 +44,10 @@
 %% RegExp & String regex integration
 -export([
     make_regexp/2,
+    regexp_exec/2,
+    regexp_exec_entry/3,
+    regexp_test/2,
+    regexp_test_entry/3,
     string_replace/4,
     string_match/2,
     string_match_all/2,
@@ -1423,7 +1427,7 @@ install_regexp(GlobalObj) ->
         regexp_exec(This, tsbeam_js:to_string(arg(Args, 0)))
     end),
     def_fn(ReProto, <<"test">>, 1, fun(This, Args) ->
-        regexp_exec(This, tsbeam_js:to_string(arg(Args, 0))) =/= null
+        regexp_test(This, tsbeam_js:to_string(arg(Args, 0)))
     end),
     def_fn(ReProto, <<"toString">>, 0, fun({ts_regexp, Ref}, _) ->
         #{pattern := Pat, flags := Flags} = tsbeam_js:get_heap(Ref),
@@ -1445,12 +1449,20 @@ make_regexp(PatternBin, FlagsBin) ->
     end,
     Ref = tsbeam_js:alloc_ref(),
     Proto = tsbeam_rt:get_state({proto, regexp}, undefined),
+    IsGlobal = binary:match(FlagsBin, <<"g">>) =/= nomatch,
+    IsSticky = binary:match(FlagsBin, <<"y">>) =/= nomatch,
+    Names = case re:inspect(Compiled, namelist) of
+        {namelist, N} -> N;
+        _ -> []
+    end,
     Entry = #{
         type => regexp,
         pattern => Pat,
         flags => FlagsBin,
         compiled => Compiled,
-        last_index => 0,
+        is_global => IsGlobal,
+        is_sticky => IsSticky,
+        namelist => Names,
         props => #{},
         order => [],
         proto => Proto,
@@ -1532,17 +1544,30 @@ flags_to_re_opts(FlagsBin) ->
     F4.
 
 regexp_exec({ts_regexp, Ref}, Str) ->
-    Entry = #{compiled := MP, flags := Flags, last_index := LI} = tsbeam_js:get_heap(Ref),
-    IsGlobal = binary:match(Flags, <<"g">>) =/= nomatch,
-    IsSticky = binary:match(Flags, <<"y">>) =/= nomatch,
-    Offset = case IsGlobal orelse IsSticky of
-        true -> max(0, trunc(tsbeam_js:to_number_raw(LI)));
-        false -> 0
+    Entry = tsbeam_js:get_heap(Ref),
+    regexp_exec_entry(Ref, Entry, Str).
+
+regexp_exec_entry(Ref, #{compiled := MP, is_global := IsGlobal, is_sticky := IsSticky, namelist := Names}, Str) ->
+    Stateful = IsGlobal orelse IsSticky,
+    Offset = case Stateful of
+        true ->
+            LI = tsbeam_js:get_regexp_last_index(Ref),
+            case LI of
+                I when is_integer(I), I >= 0 -> I;
+                _ -> max(0, trunc(tsbeam_js:to_number_raw(LI)))
+            end;
+        false ->
+            0
     end,
-    ByteOffset = char_idx_to_byte_offset(Str, Offset),
+    IsAscii = tsbeam_js:is_ascii(Str),
+    ByteOffset = case Offset of
+        0 -> 0;
+        _ when IsAscii -> Offset;
+        _ -> char_idx_to_byte_offset(Str, Offset)
+    end,
     case ByteOffset > byte_size(Str) of
         true ->
-            if IsGlobal orelse IsSticky -> tsbeam_js:put_heap(Ref, Entry#{last_index => 0}); true -> ok end,
+            if Stateful -> tsbeam_js:set_regexp_last_index(Ref, 0); true -> ok end,
             null;
         false ->
             RunOpts = case IsSticky of
@@ -1551,23 +1576,67 @@ regexp_exec({ts_regexp, Ref}, Str) ->
             end,
             case re:run(Str, MP, RunOpts) of
                 nomatch ->
-                    if IsGlobal orelse IsSticky -> tsbeam_js:put_heap(Ref, Entry#{last_index => 0}); true -> ok end,
+                    if Stateful -> tsbeam_js:set_regexp_last_index(Ref, 0); true -> ok end,
                     null;
                 {match, [{StartByte, LenByte} | GroupIdxs]} ->
                     FullMatch = binary:part(Str, StartByte, LenByte),
                     Groups = pad_capture_groups(MP, Str, GroupIdxs),
-                    MatchArr = tsbeam_js:new_array([FullMatch | Groups]),
-                    MatchCharIdx = byte_offset_to_char_idx(Str, StartByte),
-                    EndCharIdx = byte_offset_to_char_idx(Str, StartByte + LenByte),
-                    GroupsObj = extract_named_groups(MP, Str, ByteOffset, IsSticky),
-                    tsbeam_js:set_prop(MatchArr, <<"index">>, MatchCharIdx),
-                    tsbeam_js:set_prop(MatchArr, <<"input">>, Str),
-                    tsbeam_js:set_prop(MatchArr, <<"groups">>, GroupsObj),
-                    if IsGlobal orelse IsSticky ->
-                        tsbeam_js:put_heap(Ref, Entry#{last_index => EndCharIdx});
+                    {MatchCharIdx, EndCharIdx} = case IsAscii of
+                        true -> {StartByte, StartByte + LenByte};
+                        false ->
+                            {byte_offset_to_char_idx(Str, StartByte),
+                             byte_offset_to_char_idx(Str, StartByte + LenByte)}
+                    end,
+                    GroupsObj = extract_named_groups_fast(Names, MP, Str, ByteOffset, IsSticky),
+                    if Stateful ->
+                        tsbeam_js:set_regexp_last_index(Ref, EndCharIdx);
                        true -> ok
                     end,
-                    MatchArr
+                    tsbeam_js:new_match_array([FullMatch | Groups], MatchCharIdx, Str, GroupsObj)
+            end
+    end.
+
+regexp_test({ts_regexp, Ref}, Str) ->
+    Entry = tsbeam_js:get_heap(Ref),
+    regexp_test_entry(Ref, Entry, Str).
+
+regexp_test_entry(Ref, #{compiled := MP, is_global := IsGlobal, is_sticky := IsSticky}, Str) ->
+    case IsGlobal orelse IsSticky of
+        false ->
+            re:run(Str, MP, [{capture, none}]) =:= match;
+        true ->
+            LI = tsbeam_js:get_regexp_last_index(Ref),
+            Offset = case LI of
+                I when is_integer(I), I >= 0 -> I;
+                _ -> max(0, trunc(tsbeam_js:to_number_raw(LI)))
+            end,
+            IsAscii = tsbeam_js:is_ascii(Str),
+            ByteOffset = case Offset of
+                0 -> 0;
+                _ when IsAscii -> Offset;
+                _ -> char_idx_to_byte_offset(Str, Offset)
+            end,
+            case ByteOffset > byte_size(Str) of
+                true ->
+                    tsbeam_js:set_regexp_last_index(Ref, 0),
+                    false;
+                false ->
+                    RunOpts = case IsSticky of
+                        true -> [{capture, first, index}, {offset, ByteOffset}, anchored];
+                        false -> [{capture, first, index}, {offset, ByteOffset}]
+                    end,
+                    case re:run(Str, MP, RunOpts) of
+                        nomatch ->
+                            tsbeam_js:set_regexp_last_index(Ref, 0),
+                            false;
+                        {match, [{StartByte, LenByte}]} ->
+                            EndCharIdx = case IsAscii of
+                                true -> StartByte + LenByte;
+                                false -> byte_offset_to_char_idx(Str, StartByte + LenByte)
+                            end,
+                            tsbeam_js:set_regexp_last_index(Ref, EndCharIdx),
+                            true
+                    end
             end
     end.
 
@@ -1588,35 +1657,31 @@ pad_capture_groups(_, Str, GroupIdxs) ->
         end || C <- GroupIdxs
     ].
 
-extract_named_groups(MP, Str, ByteOffset, IsSticky) ->
-    case re:inspect(MP, namelist) of
-        {namelist, []} ->
-            undefined;
-        {namelist, Names} ->
-            RunOpts = case IsSticky of
-                true -> [{capture, Names, index}, {offset, ByteOffset}, anchored];
-                false -> [{capture, Names, index}, {offset, ByteOffset}]
-            end,
-            case re:run(Str, MP, RunOpts) of
-                {match, Captures} ->
-                    Obj = tsbeam_js:new_object_with_proto(null),
-                    lists:foreach(
-                        fun
-                            ({Name, {-1, 0}}) -> tsbeam_js:set_prop(Obj, Name, undefined);
-                            ({Name, {S, L}}) -> tsbeam_js:set_prop(Obj, Name, binary:part(Str, S, L))
-                        end,
-                        lists:zip(Names, Captures)
-                    ),
-                    Obj;
-                _ ->
-                    undefined
-            end
+extract_named_groups_fast([], _MP, _Str, _ByteOffset, _IsSticky) ->
+    undefined;
+extract_named_groups_fast(Names, MP, Str, ByteOffset, IsSticky) ->
+    RunOpts = case IsSticky of
+        true -> [{capture, Names, index}, {offset, ByteOffset}, anchored];
+        false -> [{capture, Names, index}, {offset, ByteOffset}]
+    end,
+    case re:run(Str, MP, RunOpts) of
+        {match, Captures} ->
+            Obj = tsbeam_js:new_object_with_proto(null),
+            lists:foreach(
+                fun
+                    ({Name, {-1, 0}}) -> tsbeam_js:set_prop(Obj, Name, undefined);
+                    ({Name, {S, L}}) -> tsbeam_js:set_prop(Obj, Name, binary:part(Str, S, L))
+                end,
+                lists:zip(Names, Captures)
+            ),
+            Obj;
+        _ ->
+            undefined
     end.
 
 char_idx_to_byte_offset(Str, 0) ->
     _ = Str, 0;
 char_idx_to_byte_offset(Str, Idx) ->
-    %% Fast ASCII check / UTF-8 walk
     char_walk_bytes(Str, Idx, 0).
 
 char_walk_bytes(_, 0, Acc) -> Acc;
@@ -1627,15 +1692,15 @@ char_walk_bytes(<<C/utf8, Rest/binary>>, N, Acc) ->
 
 byte_offset_to_char_idx(Str, ByteOff) ->
     Prefix = binary:part(Str, 0, min(ByteOff, byte_size(Str))),
-    length(unicode:characters_to_list(Prefix)).
+    tsbeam_js:str_len(Prefix).
 
 string_match(Str, {ts_regexp, Ref} = Re) ->
-    Entry = #{flags := Flags} = tsbeam_js:get_heap(Ref),
-    case binary:match(Flags, <<"g">>) of
-        nomatch ->
+    #{is_global := IsGlobal} = tsbeam_js:get_heap(Ref),
+    case IsGlobal of
+        false ->
             regexp_exec(Re, Str);
-        _ ->
-            tsbeam_js:put_heap(Ref, Entry#{last_index => 0}),
+        true ->
+            tsbeam_js:set_regexp_last_index(Ref, 0),
             Matches = collect_global_matches(Re, Str, []),
             case Matches of
                 [] -> null;
@@ -1653,19 +1718,19 @@ collect_global_matches({ts_regexp, Ref} = Re, Str, Acc) ->
             MatchedStr = tsbeam_js:get_prop(MatchArr, 0),
             case MatchedStr of
                 <<>> ->
-                    Entry = #{last_index := LI} = tsbeam_js:get_heap(Ref),
-                    tsbeam_js:put_heap(Ref, Entry#{last_index => LI + 1});
+                    LI = tsbeam_js:get_regexp_last_index(Ref),
+                    tsbeam_js:set_regexp_last_index(Ref, LI + 1);
                 _ -> ok
             end,
             collect_global_matches(Re, Str, [MatchedStr | Acc])
     end.
 
 string_match_all(Str, {ts_regexp, Ref}) ->
-    #{pattern := Pat, flags := Flags} = tsbeam_js:get_heap(Ref),
-    case binary:match(Flags, <<"g">>) of
-        nomatch ->
+    #{pattern := Pat, flags := Flags, is_global := IsGlobal} = tsbeam_js:get_heap(Ref),
+    case IsGlobal of
+        false ->
             tsbeam_rt:throw_js(new_error(<<"TypeError">>, <<"String.prototype.matchAll called with a non-global RegExp argument">>));
-        _ ->
+        true ->
             Clone = make_regexp(Pat, Flags),
             Matches = collect_global_match_objs(Clone, Str, []),
             tsbeam_js:make_array_like_iterator(tsbeam_js:new_array(Matches))
@@ -1680,8 +1745,8 @@ collect_global_match_objs({ts_regexp, Ref} = Re, Str, Acc) ->
         MatchArr ->
             case tsbeam_js:get_prop(MatchArr, 0) of
                 <<>> ->
-                    Entry = #{last_index := LI} = tsbeam_js:get_heap(Ref),
-                    tsbeam_js:put_heap(Ref, Entry#{last_index => LI + 1});
+                    LI = tsbeam_js:get_regexp_last_index(Ref),
+                    tsbeam_js:set_regexp_last_index(Ref, LI + 1);
                 _ -> ok
             end,
             collect_global_match_objs(Re, Str, [MatchArr | Acc])
@@ -1691,7 +1756,11 @@ string_search(Str, {ts_regexp, Ref}) ->
     #{compiled := MP} = tsbeam_js:get_heap(Ref),
     case re:run(Str, MP, [{capture, first, index}]) of
         nomatch -> -1;
-        {match, [{StartByte, _}]} -> byte_offset_to_char_idx(Str, StartByte)
+        {match, [{StartByte, _}]} ->
+            case tsbeam_js:is_ascii(Str) of
+                true -> StartByte;
+                false -> byte_offset_to_char_idx(Str, StartByte)
+            end
     end;
 string_search(Str, PatVal) ->
     Re = make_regexp(tsbeam_js:to_string(PatVal), <<>>),
@@ -1707,12 +1776,12 @@ string_split_regexp(Str, {ts_regexp, Ref}, Limit) ->
     tsbeam_js:new_array(Limited).
 
 string_replace(Str, {ts_regexp, Ref}, Replacement, ReplaceAll) ->
-    #{compiled := MP, flags := Flags} = tsbeam_js:get_heap(Ref),
-    IsGlobal = binary:match(Flags, <<"g">>) =/= nomatch,
+    #{compiled := MP, is_global := IsGlobal} = tsbeam_js:get_heap(Ref),
     case ReplaceAll andalso (not IsGlobal) of
         true ->
             tsbeam_rt:throw_js(new_error(<<"TypeError">>, <<"String.prototype.replaceAll called with a non-global RegExp argument">>));
         false ->
+            if IsGlobal -> tsbeam_js:set_regexp_last_index(Ref, 0); true -> ok end,
             DoGlobal = IsGlobal orelse ReplaceAll,
             replace_with_mp(Str, MP, Replacement, DoGlobal, 0, [])
     end;

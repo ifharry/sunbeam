@@ -126,6 +126,7 @@
     get_state/2,
     put_state/2,
     register_fn_call/3,
+    resolve_fn_call/1,
     promote_proto/1,
     promote_static/1,
     promote_fn/1,
@@ -134,7 +135,11 @@
     invalidate_global_snap/0,
     capture_als/0,
     install_als/1,
-    with_als/2
+    with_als/2,
+    als_get/1,
+    als_put/2,
+    als_erase/1,
+    als_enable_fast_mode/0
 ]).
 
 %%====================================================================
@@ -315,6 +320,20 @@ snapshot_init_caches({ts_obj, GlobalRef}) ->
 
     %% 3. Promote all init-time built-in functions into individual persistent_term keys (0 ETS on call/3!)
     ets:foldl(
+        fun
+            ({FRef, fn_lite, Kind, CallSpec, _, _}, _) ->
+                promote_fn_entry(FRef, Kind, CallSpec, CacheAtomics),
+                ok;
+            ({FRef, #{type := fn, kind := Kind, call := CallSpec}}, _) ->
+                promote_fn_entry(FRef, Kind, CallSpec, CacheAtomics),
+                ok;
+            (_, _) ->
+                ok
+        end,
+        ok,
+        tsbeam_heap
+    ),
+    ets:foldl(
         fun({FRef, Kind, CallSpec}, _) ->
             promote_fn_entry(FRef, Kind, CallSpec, CacheAtomics),
             ok
@@ -385,6 +404,14 @@ snapshot_init_caches({ts_obj, GlobalRef}) ->
             end;
         _ -> ok
     end,
+    case get_state({proto, regexp}, undefined) of
+        {ts_obj, RePRef} = ReProto ->
+            case persistent_term:get({tsbeam_pt, {pc, RePRef}}, undefined) of
+                undefined -> ok;
+                _ReChain -> persistent_term:put({tsbeam_pt, re_proto}, ReProto)
+            end;
+        _ -> ok
+    end,
     BufFast = erlang:function_exported(tsbeam_node_buffer, buf_call0, 2)
         andalso erlang:function_exported(tsbeam_node_buffer, buf_call1, 3)
         andalso erlang:function_exported(tsbeam_node_buffer, buf_call2, 4)
@@ -397,9 +424,9 @@ extract_plain_val({desc, #{value := Val}}) -> {ok, Val};
 extract_plain_val(_) -> error.
 
 resolve_fn_slot({ts_fn, FRef} = FnObj) ->
-    case ets:lookup(tsbeam_fn_call, FRef) of
-        [{FRef, Kind, CallSpec}] -> {fn, FnObj, Kind, CallSpec};
-        [] -> {v, FnObj}
+    case resolve_fn_call(FRef) of
+        {ok, Kind, CallSpec} -> {fn, FnObj, Kind, CallSpec};
+        error -> {v, FnObj}
     end;
 resolve_fn_slot(Val) ->
     {v, Val}.
@@ -433,6 +460,7 @@ invalidate_promoted_protos() ->
                     ),
                     persistent_term:erase({tsbeam_pt, arr_proto_pc}),
                     persistent_term:erase({tsbeam_pt, str_proto_pc}),
+                    persistent_term:erase({tsbeam_pt, re_proto}),
                     persistent_term:erase({tsbeam_pt, buf_fast_dispatch}),
                     ok;
                 _ ->
@@ -467,10 +495,10 @@ promote_fn({ts_fn, Ref}) ->
         Atomics ->
             case atomics:get(Atomics, 8) < 16384 of
                 true ->
-                    case ets:lookup(tsbeam_fn_call, Ref) of
-                        [{Ref, Kind, CallSpec}] ->
+                    case resolve_fn_call(Ref) of
+                        {ok, Kind, CallSpec} ->
                             promote_fn_entry(Ref, Kind, CallSpec, Atomics);
-                        [] -> ok
+                        error -> ok
                     end;
                 false -> ok
             end
@@ -637,24 +665,124 @@ register_fn_call(Ref, Kind, CallSpec) ->
     ets:insert(tsbeam_fn_call, {Ref, Kind, CallSpec}),
     ok.
 
-capture_als() ->
-    [{K, V} || {{tsbeam_als, _} = K, V} <- erlang:get()].
+resolve_fn_call(Ref) ->
+    case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
+        {Kind, CallSpec} ->
+            {ok, Kind, CallSpec};
+        undefined ->
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, fn_lite, Kind, CallSpec, _, _}] -> {ok, Kind, CallSpec};
+                [{Ref, #{kind := Kind, call := CallSpec}}] -> {ok, Kind, CallSpec};
+                _ ->
+                    case ets:lookup(tsbeam_fn_call, Ref) of
+                        [{Ref, Kind, CallSpec}] -> {ok, Kind, CallSpec};
+                        [] -> error
+                    end
+            end
+    end.
 
+als_enable_fast_mode() ->
+    case persistent_term:get({tsbeam_pt, als_fast_mode}, false) of
+        true -> ok;
+        false -> persistent_term:put({tsbeam_pt, als_fast_mode}, true), ok
+    end.
+
+als_get(Key) ->
+    case erlang:get(tsbeam_als_map) of
+        Map when is_map(Map) ->
+            case maps:find(Key, Map) of
+                {ok, Val} -> Val;
+                error -> erlang:get(Key)
+            end;
+        _ ->
+            case persistent_term:get({tsbeam_pt, als_fast_mode}, false) of
+                true -> undefined;
+                false -> erlang:get(Key)
+            end
+    end.
+
+als_put(Key, Val) ->
+    Map = case erlang:get(tsbeam_als_map) of
+        M when is_map(M) -> M;
+        _ -> #{}
+    end,
+    erlang:put(tsbeam_als_map, Map#{Key => Val}),
+    Val.
+
+als_erase(Key) ->
+    case erlang:get(tsbeam_als_map) of
+        M when is_map(M) ->
+            Prev = maps:get(Key, M, undefined),
+            M1 = maps:remove(Key, M),
+            case map_size(M1) of
+                0 -> erlang:erase(tsbeam_als_map);
+                _ -> erlang:put(tsbeam_als_map, M1)
+            end,
+            Prev;
+        _ ->
+            undefined
+    end.
+
+capture_als() ->
+    case erlang:get(tsbeam_als_map) of
+        Map when is_map(Map), map_size(Map) > 0 ->
+            maps:to_list(Map);
+        _ ->
+            case persistent_term:get({tsbeam_pt, als_fast_mode}, false) of
+                true -> [];
+                false -> [{K, V} || {{tsbeam_als, _} = K, V} <- erlang:get()]
+            end
+    end.
+
+install_als([]) ->
+    ok;
 install_als(AlsEntries) ->
-    lists:foreach(fun({K, V}) -> erlang:put(K, V) end, AlsEntries),
+    Map0 = case erlang:get(tsbeam_als_map) of
+        M when is_map(M) -> M;
+        _ -> #{}
+    end,
+    FastMode = persistent_term:get({tsbeam_pt, als_fast_mode}, false),
+    Map1 = lists:foldl(
+        fun({K, V}, Acc) ->
+            case FastMode of
+                true -> ok;
+                false -> erlang:put(K, V)
+            end,
+            Acc#{K => V}
+        end,
+        Map0,
+        AlsEntries
+    ),
+    erlang:put(tsbeam_als_map, Map1),
     ok.
 
 with_als([], Fun) ->
     Fun();
 with_als(AlsEntries, Fun) ->
-    Prev = capture_als(),
-    lists:foreach(fun({K, _}) -> erlang:erase(K) end, Prev),
+    FastMode = persistent_term:get({tsbeam_pt, als_fast_mode}, false),
+    PrevMap = erlang:get(tsbeam_als_map),
+    PrevLegacy = case FastMode of
+        true -> [];
+        false ->
+            L = [{K, V} || {{tsbeam_als, _} = K, V} <- erlang:get()],
+            lists:foreach(fun({K, _}) -> erlang:erase(K) end, L),
+            L
+    end,
+    erlang:erase(tsbeam_als_map),
     install_als(AlsEntries),
     try
         Fun()
     after
-        lists:foreach(fun({K, _}) -> erlang:erase(K) end, AlsEntries),
-        install_als(Prev)
+        case FastMode of
+            true -> ok;
+            false ->
+                lists:foreach(fun({K, _}) -> erlang:erase(K) end, AlsEntries),
+                lists:foreach(fun({K, V}) -> erlang:put(K, V) end, PrevLegacy)
+        end,
+        case PrevMap of
+            undefined -> erlang:erase(tsbeam_als_map);
+            _ -> erlang:put(tsbeam_als_map, PrevMap)
+        end
     end.
 
 run_entry(ModAtom) ->
@@ -1164,13 +1292,9 @@ reload_module(ModAtom) when is_atom(ModAtom) ->
 
 %% Inspect a JS function / class constructor to find its defining BEAM module atom.
 get_mod_atom_for_fn({ts_fn, Ref}) ->
-    CallSpec = case ets:lookup(tsbeam_fn_call, Ref) of
-        [{Ref, _Kind, Spec}] -> Spec;
-        [] ->
-            case ets:lookup(tsbeam_heap, Ref) of
-                [{Ref, #{call := Spec}}] -> Spec;
-                _ -> undefined
-            end
+    CallSpec = case resolve_fn_call(Ref) of
+        {ok, _Kind, Spec} -> Spec;
+        error -> undefined
     end,
     callspec_to_mod(CallSpec);
 get_mod_atom_for_fn(Fun) when is_function(Fun) ->
@@ -1537,25 +1661,7 @@ make_native_ctor(NativeCtorFun, NameBin, Arity) ->
 make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
     Ref = erlang:unique_integer([positive]),
     Name = if is_binary(NameBin) -> NameBin; true -> tsbeam_js:to_string(NameBin) end,
-    FnProto = get_state({proto, function}, undefined),
-    Props = #{
-        <<"name">> => {desc, #{value => Name, writable => false, enumerable => false, configurable => true}},
-        <<"length">> => {desc, #{value => Arity, writable => false, enumerable => false, configurable => true}}
-    },
-    Order = [<<"length">>, <<"name">>],
-    Entry = #{
-        type => fn,
-        call => CallSpec,
-        name => Name,
-        arity => Arity,
-        kind => Kind,
-        props => Props,
-        order => Order,
-        proto => FnProto,
-        extensible => true
-    },
-    ets:insert(tsbeam_heap, {Ref, Entry}),
-    ets:insert(tsbeam_fn_call, {Ref, Kind, CallSpec}),
+    ets:insert(tsbeam_heap, {Ref, fn_lite, Kind, CallSpec, Name, Arity}),
     {ts_fn, Ref}.
 
 call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
@@ -1618,12 +1724,16 @@ call3(Fn, ThisVal, A1, A2, A3) ->
     call(Fn, ThisVal, [A1, A2, A3]).
 
 call_from_ets(Ref, ThisVal, ArgsList) ->
-    case ets:lookup(tsbeam_fn_call, Ref) of
-        [{Ref, Kind, CallSpec}] ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, fn_lite, Kind, CallSpec, _, _}] ->
             dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+        [{Ref, #{kind := Kind, call := CallSpec}}] ->
+            dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+        [{Ref, Entry}] ->
+            invoke_entry(Entry, ThisVal, ArgsList, false);
         [] ->
-            case ets:lookup(tsbeam_heap, Ref) of
-                [{Ref, Entry}] -> invoke_entry(Entry, ThisVal, ArgsList, false);
+            case ets:lookup(tsbeam_fn_call, Ref) of
+                [{Ref, Kind, CallSpec}] -> dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
                 [] -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
             end
     end.
@@ -1732,8 +1842,12 @@ invoke_sync(#{call := {class, CtorFn, _SuperClass}}, ThisVal, ArgsList) ->
     case CtorFn of
         undefined -> ThisVal;
         {ts_fn, CRef} ->
-            [{CRef, CEntry}] = ets:lookup(tsbeam_heap, CRef),
-            invoke_sync(CEntry, ThisVal, ArgsList);
+            case ets:lookup(tsbeam_heap, CRef) of
+                [{CRef, fn_lite, _Kind, CallSpec, _, _}] ->
+                    invoke_sync(#{call => CallSpec}, ThisVal, ArgsList);
+                [{CRef, CEntry}] ->
+                    invoke_sync(CEntry, ThisVal, ArgsList)
+            end;
         _ ->
             call(CtorFn, ThisVal, ArgsList)
     end.
@@ -1767,7 +1881,12 @@ call_method({ts_obj, Ref} = Obj, Key, Args) when is_binary(Key), is_list(Args) -
 call_method({ts_fn, Ref} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
     case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
         undefined ->
-            call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args);
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, fn_lite, _, _, _, _}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
+                    call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
+                _ ->
+                    call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args)
+            end;
         StaticMap ->
             case maps:find(Key, StaticMap) of
                 {ok, {fn, _, Kind, CallSpec}} ->
@@ -1970,6 +2089,30 @@ call_method1(Bin, <<"split">>, Sep) when is_binary(Bin) ->
         undefined -> call_method(Bin, <<"split">>, [Sep]);
         _ -> tsbeam_builtins_proto:fast_str_split(Bin, Sep, unlimited)
     end;
+call_method1({ts_regexp, Ref} = Re, <<"exec">>, Arg) ->
+    case persistent_term:get({tsbeam_pt, re_proto}, undefined) of
+        undefined -> call_method(Re, <<"exec">>, [Arg]);
+        ReProto ->
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, #{props := Props, proto := ReProto} = Entry}] when map_size(Props) =:= 0 ->
+                    Str = if is_binary(Arg) -> Arg; true -> tsbeam_js:to_string(Arg) end,
+                    tsbeam_builtins:regexp_exec_entry(Ref, Entry, Str);
+                _ ->
+                    call_method(Re, <<"exec">>, [Arg])
+            end
+    end;
+call_method1({ts_regexp, Ref} = Re, <<"test">>, Arg) ->
+    case persistent_term:get({tsbeam_pt, re_proto}, undefined) of
+        undefined -> call_method(Re, <<"test">>, [Arg]);
+        ReProto ->
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, #{props := Props, proto := ReProto} = Entry}] when map_size(Props) =:= 0 ->
+                    Str = if is_binary(Arg) -> Arg; true -> tsbeam_js:to_string(Arg) end,
+                    tsbeam_builtins:regexp_test_entry(Ref, Entry, Str);
+                _ ->
+                    call_method(Re, <<"test">>, [Arg])
+            end
+    end;
 call_method1({ts_buf, _} = Buf, Key, A1) when is_binary(Key) ->
     case persistent_term:get({tsbeam_pt, buf_fast_dispatch}, false) of
         true ->
@@ -2073,6 +2216,12 @@ is_constructor({ts_proxy, Ref}) ->
     end;
 is_constructor({ts_fn, Ref}) ->
     case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, fn_lite, Kind, _, _, _}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+            false;
+        [{Ref, fn_lite, _, {bound, TargetFn, _, _}, _, _}] ->
+            is_constructor(TargetFn);
+        [{Ref, fn_lite, _, _, _, _}] ->
+            true;
         [{Ref, #{kind := Kind}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
             false;
         [{Ref, #{call := {bound, TargetFn, _, _}}}] ->
@@ -2105,6 +2254,16 @@ construct({ts_fn, Ref} = CtorVal, ArgsList, NewTarget) when is_list(ArgsList) ->
             throw_js(make_error(<<"TypeError">>, <<"newTarget is not a constructor">>));
         true ->
             case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, fn_lite, Kind, _CS, Name, _}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+                    Label = case Name of <<>> -> <<"Value">>; _ -> Name end,
+                    throw_js(make_error(<<"TypeError">>, <<Label/binary, " is not a constructor">>));
+                [{Ref, fn_lite, _, {bound, TargetFn, _BoundThis, BoundArgs}, _, _}] ->
+                    EffNT = case NewTarget =:= CtorVal of true -> TargetFn; false -> NewTarget end,
+                    construct(TargetFn, BoundArgs ++ ArgsList, EffNT);
+                [{Ref, fn_lite, _, {native_ctor, CtorFun}, _, _}] ->
+                    construct_native(CtorFun, CtorVal, ArgsList, NewTarget);
+                [{Ref, fn_lite, _, CallSpec, _, _}] ->
+                    construct_js(#{call => CallSpec}, ArgsList, NewTarget);
                 [{Ref, #{kind := Kind, name := Name}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
                     Label = case Name of <<>> -> <<"Value">>; _ -> Name end,
                     throw_js(make_error(<<"TypeError">>, <<Label/binary, " is not a constructor">>));
@@ -2112,36 +2271,9 @@ construct({ts_fn, Ref} = CtorVal, ArgsList, NewTarget) when is_list(ArgsList) ->
                     EffNT = case NewTarget =:= CtorVal of true -> TargetFn; false -> NewTarget end,
                     construct(TargetFn, BoundArgs ++ ArgsList, EffNT);
                 [{Ref, #{call := {native_ctor, CtorFun}}}] ->
-                    PrevNT = put(tsbeam_new_target, NewTarget),
-                    try
-                        Proto = get_ctor_proto(NewTarget),
-                        Instance = tsbeam_js:new_object_with_proto(Proto),
-                        Ret = CtorFun(Instance, ArgsList),
-                        case tsbeam_js:is_object_like(Ret) of
-                            true ->
-                                case NewTarget =/= CtorVal of
-                                    true -> tsbeam_js:set_proto(Ret, Proto);
-                                    false -> ok
-                                end,
-                                Ret;
-                            false -> Instance
-                        end
-                    after
-                        restore_new_target(PrevNT)
-                    end;
+                    construct_native(CtorFun, CtorVal, ArgsList, NewTarget);
                 [{Ref, Entry}] ->
-                    PrevNT = put(tsbeam_new_target, NewTarget),
-                    try
-                        Proto = get_ctor_proto(NewTarget),
-                        Instance = tsbeam_js:new_object_with_proto(Proto),
-                        Ret = invoke_sync(Entry, Instance, ArgsList),
-                        case tsbeam_js:is_object_like(Ret) of
-                            true -> Ret;
-                            false -> Instance
-                        end
-                    after
-                        restore_new_target(PrevNT)
-                    end;
+                    construct_js(Entry, ArgsList, NewTarget);
                 [] ->
                     throw_js(make_error(<<"TypeError">>, <<"Constructor not found">>))
             end
@@ -2150,25 +2282,53 @@ construct(Other, _ArgsList, _NewTarget) ->
     TypeStr = tsbeam_js:typeof(Other),
     throw_js(make_error(<<"TypeError">>, <<TypeStr/binary, " is not a constructor">>)).
 
+construct_native(CtorFun, CtorVal, ArgsList, NewTarget) ->
+    PrevNT = put(tsbeam_new_target, NewTarget),
+    try
+        Proto = get_ctor_proto(NewTarget),
+        Instance = tsbeam_js:new_object_with_proto(Proto),
+        Ret = CtorFun(Instance, ArgsList),
+        case tsbeam_js:is_object_like(Ret) of
+            true ->
+                case NewTarget =/= CtorVal of
+                    true -> tsbeam_js:set_proto(Ret, Proto);
+                    false -> ok
+                end,
+                Ret;
+            false -> Instance
+        end
+    after
+        restore_new_target(PrevNT)
+    end.
+
+construct_js(Entry, ArgsList, NewTarget) ->
+    PrevNT = put(tsbeam_new_target, NewTarget),
+    try
+        Proto = get_ctor_proto(NewTarget),
+        Instance = tsbeam_js:new_object_with_proto(Proto),
+        Ret = invoke_sync(Entry, Instance, ArgsList),
+        case tsbeam_js:is_object_like(Ret) of
+            true -> Ret;
+            false -> Instance
+        end
+    after
+        restore_new_target(PrevNT)
+    end.
+
 construct_super(SuperCtor, ThisVal, ArgsList) when is_list(ArgsList) ->
     case SuperCtor of
         {ts_fn, Ref} ->
             case ets:lookup(tsbeam_heap, Ref) of
-                [{Ref, #{call := {native_ctor, CtorFun}}}] ->
-                    Ret = CtorFun(ThisVal, ArgsList),
+                [{Ref, fn_lite, _, {native_ctor, CtorFun}, _, _}] ->
+                    construct_super_native(CtorFun, ThisVal, ArgsList);
+                [{Ref, fn_lite, _, CallSpec, _, _}] ->
+                    Ret = invoke_sync(#{call => CallSpec}, ThisVal, ArgsList),
                     case tsbeam_js:is_object_like(Ret) of
-                        true ->
-                            %% Preserve subclass prototype when native ctor creates a specialized heap tag (like ts_err, ts_arr, ts_map)
-                            case Ret =:= ThisVal of
-                                true -> ThisVal;
-                                false ->
-                                    SubProto = tsbeam_js:get_proto(ThisVal),
-                                    tsbeam_js:set_proto(Ret, SubProto),
-                                    Ret
-                            end;
-                        false ->
-                            ThisVal
+                        true -> Ret;
+                        false -> ThisVal
                     end;
+                [{Ref, #{call := {native_ctor, CtorFun}}}] ->
+                    construct_super_native(CtorFun, ThisVal, ArgsList);
                 [{Ref, Entry}] ->
                     Ret = invoke_sync(Entry, ThisVal, ArgsList),
                     case tsbeam_js:is_object_like(Ret) of
@@ -2184,6 +2344,22 @@ construct_super(SuperCtor, ThisVal, ArgsList) when is_list(ArgsList) ->
             ThisVal;
         _ ->
             throw_js(make_error(<<"TypeError">>, <<"Super expression must either be null or a function">>))
+    end.
+
+construct_super_native(CtorFun, ThisVal, ArgsList) ->
+    Ret = CtorFun(ThisVal, ArgsList),
+    case tsbeam_js:is_object_like(Ret) of
+        true ->
+            %% Preserve subclass prototype when native ctor creates a specialized heap tag (like ts_err, ts_arr, ts_map)
+            case Ret =:= ThisVal of
+                true -> ThisVal;
+                false ->
+                    SubProto = tsbeam_js:get_proto(ThisVal),
+                    tsbeam_js:set_proto(Ret, SubProto),
+                    Ret
+            end;
+        false ->
+            ThisVal
     end.
 
 get_super_prop(SuperClass, ThisVal, KeyVal) ->

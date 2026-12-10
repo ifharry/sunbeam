@@ -12,6 +12,7 @@
     new_object_from_map/2,
     new_array/0,
     new_array/1,
+    new_match_array/4,
     new_regexp/2,
     new_bigint/1,
     json_parse/1
@@ -142,7 +143,10 @@
     invalidate_proto_cache/1,
     is_array_index/1,
     string_utf16_len/1,
-    str_len/1
+    str_len/1,
+    is_ascii/1,
+    get_regexp_last_index/1,
+    set_regexp_last_index/2
 ]).
 
 %%====================================================================
@@ -155,8 +159,52 @@ alloc_ref() ->
 get_heap(Ref) ->
     case ets:lookup(tsbeam_heap, Ref) of
         [{Ref, Entry}] -> Entry;
-        [] -> undefined
+        [{Ref, fn_lite, Kind, CallSpec, Name, Arity}] ->
+            materialize_fn_entry(Kind, CallSpec, Name, Arity);
+        [] ->
+            case ets:member(tsbeam_arr_len, Ref) of
+                true ->
+                    #{
+                        type => arr,
+                        props => #{},
+                        order => [],
+                        proto => default_proto(array),
+                        extensible => true
+                    };
+                false ->
+                    undefined
+            end
     end.
+
+materialize_fn_entry(Kind, CallSpec, Name, Arity) ->
+    #{
+        type => fn,
+        call => CallSpec,
+        name => Name,
+        arity => Arity,
+        kind => Kind,
+        props => #{
+            <<"name">> => {desc, #{value => Name, writable => false, enumerable => false, configurable => true}},
+            <<"length">> => {desc, #{value => Arity, writable => false, enumerable => false, configurable => true}}
+        },
+        order => [<<"length">>, <<"name">>],
+        proto => default_proto(function),
+        extensible => true
+    }.
+
+get_regexp_last_index(Ref) ->
+    case erlang:get({tsbeam_re_li, Ref}) of
+        undefined -> 0;
+        '$tsbeam_undef' -> undefined;
+        Val -> Val
+    end.
+
+set_regexp_last_index(Ref, undefined) ->
+    erlang:put({tsbeam_re_li, Ref}, '$tsbeam_undef'),
+    undefined;
+set_regexp_last_index(Ref, Val) ->
+    erlang:put({tsbeam_re_li, Ref}, Val),
+    Val.
 
 put_heap(Ref, #{watched := true} = Entry) ->
     invalidate_proto_cache(Ref),
@@ -176,7 +224,25 @@ mark_watched(Ref) ->
         [{Ref, Entry}] ->
             ets:insert(tsbeam_heap, {Ref, Entry#{watched => true}}),
             ok;
-        [] -> ok
+        [{Ref, fn_lite, Kind, CallSpec, Name, Arity}] ->
+            Entry = materialize_fn_entry(Kind, CallSpec, Name, Arity),
+            ets:insert(tsbeam_heap, {Ref, Entry#{watched => true}}),
+            ok;
+        [] ->
+            case ets:member(tsbeam_arr_len, Ref) of
+                true ->
+                    Entry = #{
+                        type => arr,
+                        props => #{},
+                        order => [],
+                        proto => default_proto(array),
+                        extensible => true,
+                        watched => true
+                    },
+                    ets:insert(tsbeam_heap, {Ref, Entry}),
+                    ok;
+                false -> ok
+            end
     end.
 
 invalidate_proto_cache(Ref) ->
@@ -334,14 +400,6 @@ new_object_with_proto(Proto) ->
 new_array() ->
     Ref = alloc_ref(),
     ets:insert(tsbeam_arr_len, {Ref, 0, 0}),
-    Entry = #{
-        type => arr,
-        props => #{},
-        order => [],
-        proto => default_proto(array),
-        extensible => true
-    },
-    put_heap_new(Ref, Entry),
     {ts_arr, Ref}.
 
 new_array([]) ->
@@ -351,10 +409,24 @@ new_array(Elems) when is_list(Elems) ->
     {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
     ets:insert(tsbeam_arr_elems, Rows),
     ets:insert(tsbeam_arr_len, {Ref, Len, 0}),
+    {ts_arr, Ref}.
+
+new_match_array(Elems, Index, Input, Groups) ->
+    Ref = alloc_ref(),
+    {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
+    case Rows of
+        [] -> ok;
+        _ -> ets:insert(tsbeam_arr_elems, Rows)
+    end,
+    ets:insert(tsbeam_arr_len, {Ref, Len, 1}),
     Entry = #{
         type => arr,
-        props => #{},
-        order => [],
+        props => #{
+            <<"index">> => {v, Index},
+            <<"input">> => {v, Input},
+            <<"groups">> => {v, Groups}
+        },
+        order => [<<"index">>, <<"input">>, <<"groups">>],
         proto => default_proto(array),
         extensible => true
     },
@@ -458,6 +530,12 @@ define_property({ts_proxy, PRef}, Key, DescMap) ->
                     {ts_proxy, PRef}
             end
     end;
+define_property({ts_regexp, Ref} = ReObj, <<"lastIndex">>, DescMap) when is_map(DescMap) ->
+    case maps:find(value, DescMap) of
+        {ok, Val} -> set_regexp_last_index(Ref, Val);
+        error -> ok
+    end,
+    ReObj;
 define_property(Obj, Key, DescMap) when is_map(DescMap) ->
     PropKey = to_prop_key(Key),
     Ref = heap_ref(Obj),
@@ -470,21 +548,32 @@ define_property(Obj, Key, DescMap) when is_map(DescMap) ->
             ok
     end,
     IsAccessor = maps:is_key(get, DescMap) orelse maps:is_key(set, DescMap),
+    IsData = maps:is_key(value, DescMap) orelse maps:is_key(writable, DescMap),
+    IsGeneric = (not IsAccessor) andalso (not IsData),
     FinalDesc = case Exists of
         true ->
             OldMap = normalize_desc(maps:get(PropKey, Props)),
             case maps:get(configurable, OldMap, true) of
                 false ->
-                    %% Allow value change only if writable
-                    case (not IsAccessor) andalso maps:get(writable, OldMap, false) of
+                    %% Allow value change only if writable; generic/same attrs merge cleanly
+                    {desc, maps:merge(OldMap, DescMap)};
+                true ->
+                    case IsGeneric of
                         true ->
+                            %% ECMAScript 10.1.6.3: generic descriptor preserves existing accessor/data kind
                             {desc, maps:merge(OldMap, DescMap)};
                         false ->
-                            %% If same value and same attrs, allow silently
-                            {desc, maps:merge(OldMap, DescMap)}
-                    end;
-                true ->
-                    build_desc(DescMap, IsAccessor, OldMap)
+                            OldIsAccessor = maps:is_key(get, OldMap) orelse maps:is_key(set, OldMap),
+                            BaseMap = case IsAccessor =:= OldIsAccessor of
+                                true -> OldMap;
+                                false ->
+                                    #{
+                                        enumerable => maps:get(enumerable, OldMap, false),
+                                        configurable => maps:get(configurable, OldMap, false)
+                                    }
+                            end,
+                            build_desc(DescMap, IsAccessor, BaseMap)
+                    end
             end;
         false ->
             build_desc(DescMap, IsAccessor, #{})
@@ -583,6 +672,8 @@ get_own_property_descriptor(Obj, Key) ->
                                     lookup_own_desc(Entry, PropKey)
                             end
                     end;
+                {ts_regexp, _} when PropKey =:= <<"lastIndex">> ->
+                    desc_map_to_js(#{value => get_regexp_last_index(Ref), writable => true, enumerable => false, configurable => false});
                 _ ->
                     lookup_own_desc(Entry, PropKey)
             end
@@ -781,14 +872,16 @@ get_prop({ts_obj, Ref} = Obj, Key) when is_binary(Key) ->
 get_prop({ts_fn, Ref} = Fn, Key) when is_binary(Key) ->
     case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
         undefined ->
-            get_prop_with_receiver(Fn, Key, Fn);
+            get_fn_prop_ets(Fn, Ref, Key);
         StaticMap ->
             case maps:find(Key, StaticMap) of
                 {ok, {fn, FnObj, _, _}} -> FnObj;
                 {ok, {v, Val}} -> Val;
-                error -> get_prop_with_receiver(Fn, Key, Fn)
+                error -> get_fn_prop_ets(Fn, Ref, Key)
             end
     end;
+get_prop({ts_regexp, Ref}, <<"lastIndex">>) ->
+    get_regexp_last_index(Ref);
 get_prop({ts_arr, Ref}, <<"length">>) ->
     arr_get_len(Ref);
 get_prop({ts_arr, Ref} = Arr, Idx) when is_integer(Idx), Idx >= 0 ->
@@ -800,9 +893,9 @@ get_prop({ts_arr, Ref} = Arr, Idx) when is_integer(Idx), Idx >= 0 ->
                 [{Ref, _Len, 0}] ->
                     lookup_on_proto(default_proto(array), integer_to_binary(Idx), Arr);
                 _ ->
-                    case ets:lookup(tsbeam_heap, Ref) of
-                        [{Ref, Entry}] -> lookup_props_then_proto(Entry, integer_to_binary(Idx), Arr);
-                        [] -> undefined
+                    case get_heap(Ref) of
+                        undefined -> undefined;
+                        Entry -> lookup_props_then_proto(Entry, integer_to_binary(Idx), Arr)
                     end
             end
     end;
@@ -851,6 +944,33 @@ get_obj_prop_ets(Obj, Ref, Key) ->
                 {ok, {v, Val}} -> Val;
                 {ok, Desc} -> eval_desc_get(Desc, Obj);
                 error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+            end;
+        [] ->
+            undefined
+    end.
+
+get_fn_prop_ets(Fn, Ref, Key) ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, fn_lite, Kind, CallSpec, Name, Arity}] ->
+            case Key of
+                <<"length">> -> Arity;
+                <<"name">> -> Name;
+                <<"prototype">> when Kind =:= regular ->
+                    Entry = materialize_fn_entry(Kind, CallSpec, Name, Arity),
+                    get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
+                _ ->
+                    lookup_on_proto(default_proto(function), Key, Fn)
+            end;
+        [{Ref, #{props := Props} = Entry}] ->
+            case Key of
+                <<"prototype">> ->
+                    get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
+                _ ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, Val}} -> Val;
+                        {ok, Desc} -> eval_desc_get(Desc, Fn);
+                        error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Fn)
+                    end
             end;
         [] ->
             undefined
@@ -1053,11 +1173,11 @@ get_heap_prop({ts_set, _}, _Ref, #{order := Ord} = Entry, <<"size">>, _Recv) ->
         true -> undefined;
         false -> length(Ord)
     end;
-get_heap_prop({ts_regexp, _}, _Ref, #{pattern := Pat, flags := Flags, last_index := LI} = Entry, PropKey, Recv) ->
+get_heap_prop({ts_regexp, _}, Ref, #{pattern := Pat, flags := Flags} = Entry, PropKey, Recv) ->
     case PropKey of
         <<"source">> -> Pat;
         <<"flags">> -> Flags;
-        <<"lastIndex">> -> LI;
+        <<"lastIndex">> -> get_regexp_last_index(Ref);
         <<"global">> -> binary:match(Flags, <<"g">>) =/= nomatch;
         <<"ignoreCase">> -> binary:match(Flags, <<"i">>) =/= nomatch;
         <<"multiline">> -> binary:match(Flags, <<"m">>) =/= nomatch;
@@ -1137,6 +1257,14 @@ walk_proto_chain(null, _PropKey, Visited) ->
     {miss, Visited};
 walk_proto_chain({Tag, Ref}, PropKey, Visited) when Tag =:= ts_obj; Tag =:= ts_fn ->
     case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, fn_lite, Kind, _CallSpec, Name, Arity}] ->
+            Visited1 = [Ref | Visited],
+            case PropKey of
+                <<"name">> -> {found_val, Name, Visited1};
+                <<"length">> -> {found_val, Arity, Visited1};
+                <<"prototype">> when Kind =:= regular -> uncacheable;
+                _ -> walk_proto_chain(default_proto(function), PropKey, Visited1)
+            end;
         [{Ref, #{props := Props} = Entry}] ->
             Visited1 = [Ref | Visited],
             case maps:find(PropKey, Props) of
@@ -1177,6 +1305,8 @@ eval_desc_get(_, _Recv) -> undefined.
 %% set_prop
 %%--------------------------------------------------------------------
 
+set_prop({ts_regexp, Ref}, <<"lastIndex">>, Val) ->
+    set_regexp_last_index(Ref, Val);
 set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
     case ets:lookup(tsbeam_heap, Ref) of
         [{Ref, #{props := Props} = Entry}] ->
@@ -1337,12 +1467,11 @@ set_prop_with_receiver({ts_buf, Ref} = BufObj, Key, Val, Recv) ->
     end;
 set_prop_with_receiver({ts_regexp, Ref} = ReObj, Key, Val, Recv) ->
     PropKey = to_prop_key(Key),
-    Entry = get_heap(Ref),
     case PropKey of
         <<"lastIndex">> ->
-            put_heap(Ref, Entry#{last_index => Val}),
-            Val;
+            set_regexp_last_index(Ref, Val);
         _ ->
+            Entry = get_heap(Ref),
             set_heap_prop(ReObj, Ref, Entry, PropKey, Val, Recv)
     end;
 set_prop_with_receiver({Tag, Ref} = Obj, Key, Val, Recv) when
@@ -1633,9 +1762,19 @@ has_own_prop({ts_fn, Ref}, Key) ->
         <<"prototype">> when Kind =:= regular; Kind =:= class -> true;
         _ -> maps:is_key(PropKey, Props)
     end;
+has_own_prop({ts_regexp, Ref}, Key) ->
+    PropKey = to_prop_key(Key),
+    case PropKey of
+        <<"lastIndex">> -> true;
+        _ ->
+            case get_heap(Ref) of
+                #{props := Props} -> maps:is_key(PropKey, Props);
+                _ -> false
+            end
+    end;
 has_own_prop({Tag, Ref}, Key) when
     Tag =:= ts_obj; Tag =:= ts_promise; Tag =:= ts_map; Tag =:= ts_set;
-    Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
+    Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     PropKey = to_prop_key(Key),
     case get_heap(Ref) of
         #{props := Props} -> maps:is_key(PropKey, Props);
@@ -1669,8 +1808,22 @@ get_proto({ts_proxy, PRef}) ->
                 Trap -> tsbeam_rt:call(Trap, Handler, [Target])
             end
     end;
+get_proto({ts_arr, Ref}) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case default_proto(array) of
+                undefined -> null;
+                P -> P
+            end;
+        _ ->
+            case get_heap(Ref) of
+                #{proto := undefined} -> null;
+                #{proto := P} -> P;
+                _ -> null
+            end
+    end;
 get_proto({Tag, Ref}) when
-    Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
+    Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise;
     Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
     Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     case get_heap(Ref) of
@@ -1724,10 +1877,15 @@ own_keys({ts_proxy, PRef}) ->
             end
     end;
 own_keys({ts_arr, Ref}) ->
-    #{order := Order} = get_heap(Ref),
     IdxKeys = arr_present_idx_keys(Ref, arr_get_len(Ref)),
-    {StrKeys, SymKeys} = split_str_sym_keys(Order),
-    IdxKeys ++ [<<"length">>] ++ StrKeys ++ SymKeys;
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            IdxKeys ++ [<<"length">>];
+        _ ->
+            #{order := Order} = get_heap(Ref),
+            {StrKeys, SymKeys} = split_str_sym_keys(Order),
+            IdxKeys ++ [<<"length">>] ++ StrKeys ++ SymKeys
+    end;
 own_keys({ts_typed_arr, Ref}) ->
     #{length := Len, order := Order} = get_heap(Ref),
     IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, Len - 1)],
@@ -1751,8 +1909,12 @@ own_string_keys(Obj) ->
     [K || K <- own_keys(Obj), is_binary(K)].
 
 own_symbol_keys({ts_arr, Ref}) ->
-    #{order := Order} = get_heap(Ref),
-    filter_sym_keys(Order);
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] -> [];
+        _ ->
+            #{order := Order} = get_heap(Ref),
+            filter_sym_keys(Order)
+    end;
 own_symbol_keys({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
     #{props := Props} = get_heap(Ref),
     filter_sym_keys(maps:keys(Props));
@@ -1836,8 +1998,15 @@ own_enumerable_symbols({ts_proxy, PRef}) ->
 own_enumerable_symbols({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
     #{props := Props} = get_heap(Ref),
     [K || {K, D} <- maps:to_list(Props), is_tuple(K), element(1, K) =:= ts_sym, is_desc_enumerable(D)];
+own_enumerable_symbols({ts_arr, Ref}) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] -> [];
+        _ ->
+            #{props := Props, order := Order} = get_heap(Ref),
+            [K || K <- Order, is_tuple(K), element(1, K) =:= ts_sym, is_desc_enumerable(maps:get(K, Props))]
+    end;
 own_enumerable_symbols({Tag, Ref}) when
-    Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_arr;
+    Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise;
     Tag =:= ts_typed_arr; Tag =:= ts_buf; Tag =:= ts_regexp; Tag =:= ts_date;
     Tag =:= ts_gen; Tag =:= ts_err ->
     #{props := Props, order := Order} = get_heap(Ref),
@@ -2926,6 +3095,11 @@ cached_utf16_rep(Bin) ->
     case is_ascii_swar(Bin) of
         true -> ascii;
         false -> {utf16, wtf8_to_utf16(Bin)}
+    end.
+
+is_ascii(Bin) when is_binary(Bin) ->
+    try tsbeam_nif:is_ascii(Bin)
+    catch error:_ -> is_ascii_swar(Bin)
     end.
 
 is_ascii_swar(<<W:64/native-unsigned, Rest/binary>>) when (W band 16#8080808080808080) =:= 0 ->

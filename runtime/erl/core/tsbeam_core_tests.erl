@@ -1119,3 +1119,116 @@ arity_fast_dispatch_test() ->
     StrProto = tsbeam_rt:get_state({proto, string}, undefined),
     tsbeam_js:set_prop(StrProto, <<"trim">>, tsbeam_rt:make_fn(fun(_, _) -> <<"patched">> end, <<"trim">>, 0, method)),
     ?assertEqual(<<"patched">>, tsbeam_rt:call_method0(<<"  hi  ">>, <<"trim">>)).
+
+wave11_express_ws_fixes_test() ->
+    tsbeam_rt:reset(),
+
+    %% 1. ws@8.21.3 blocker (#272): generic Object.defineProperty({enumerable: true})
+    %%    on an existing accessor MUST preserve its getter/setter (ECMAScript 10.1.6.3)
+    FooCtor = tsbeam_rt:make_fn(fun(This, _) -> This end, <<"Foo">>, 0, regular),
+    FooCls = tsbeam_js:create_class(<<"Foo">>, FooCtor, undefined),
+    FooProto = tsbeam_js:get_prop(FooCls, <<"prototype">>),
+    Getter = tsbeam_rt:make_fn(fun(This, _) -> tsbeam_js:get_prop(This, <<"_rs">>) end, <<"get readyState">>, 0, method),
+    tsbeam_js:define_accessor(FooCls, <<"readyState">>, get, Getter, false),
+    tsbeam_js:define_property(FooProto, <<"readyState">>, #{enumerable => true}),
+    Inst = tsbeam_rt:construct(FooCls, []),
+    tsbeam_js:set_prop(Inst, <<"_rs">>, 1),
+    ?assertEqual(1, tsbeam_js:get_prop(Inst, <<"readyState">>)),
+    Desc = tsbeam_js:get_own_property_descriptor(FooProto, <<"readyState">>),
+    ?assertEqual(true, tsbeam_js:get_prop(Desc, <<"enumerable">>)),
+    ?assertEqual(Getter, tsbeam_js:get_prop(Desc, <<"get">>)),
+    %% Generic descriptor on existing data property preserves value/writable
+    DataObj = tsbeam_js:new_object([{<<"x">>, 42}]),
+    tsbeam_js:define_property(DataObj, <<"x">>, #{enumerable => false}),
+    ?assertEqual(42, tsbeam_js:get_prop(DataObj, <<"x">>)),
+    DataDesc = tsbeam_js:get_own_property_descriptor(DataObj, <<"x">>),
+    ?assertEqual(false, tsbeam_js:get_prop(DataDesc, <<"enumerable">>)),
+    ?assertEqual(true, tsbeam_js:get_prop(DataDesc, <<"writable">>)),
+    %% Converting configurable accessor -> data descriptor replaces cleanly
+    tsbeam_js:define_property(FooProto, <<"readyState">>, #{value => 99}),
+    ?assertEqual(99, tsbeam_js:get_prop(Inst, <<"readyState">>)),
+
+    %% 2. express@5.2.1 blocker (#267): 32 concurrent BEAM procs sharing one global /g RegExp
+    %%    must have isolated per-process lastIndex with 0 race errors!
+    ParamRe = tsbeam_js:new_regexp(<<";\\s*([a-z]+)=([a-z0-9]+)">>, <<"g">>),
+    Header = <<"text/plain; charset=utf8; boundary=abc">>,
+    Self = self(),
+    Workers = [spawn_link(fun() ->
+        Ok = lists:all(fun(_) ->
+            tsbeam_js:set_prop(ParamRe, <<"lastIndex">>, 10),
+            M1 = tsbeam_rt:call_method1(ParamRe, <<"exec">>, Header),
+            M2 = tsbeam_rt:call_method1(ParamRe, <<"exec">>, Header),
+            M3 = tsbeam_rt:call_method1(ParamRe, <<"exec">>, Header),
+            M1 =/= null andalso
+            tsbeam_js:get_prop(M1, <<"index">>) =:= 10 andalso
+            tsbeam_js:get_prop(M1, 1) =:= <<"charset">> andalso
+            tsbeam_js:get_prop(M1, 2) =:= <<"utf8">> andalso
+            M2 =/= null andalso
+            tsbeam_js:get_prop(M2, <<"index">>) =:= 24 andalso
+            tsbeam_js:get_prop(M2, 1) =:= <<"boundary">> andalso
+            tsbeam_js:get_prop(M2, 2) =:= <<"abc">> andalso
+            M3 =:= null andalso
+            tsbeam_js:get_prop(ParamRe, <<"lastIndex">>) =:= 0
+        end, lists:seq(1, 200)),
+        Self ! {re_done, self(), Ok}
+    end) || _ <- lists:seq(1, 32)],
+    Results = [receive {re_done, P, Ok} -> Ok end || P <- Workers],
+    ?assert(lists:all(fun(X) -> X =:= true end, Results)),
+
+    %% RegExp.lastIndex edge cases + fast regexp_test + named groups + Unicode + monkey-patch
+    tsbeam_js:set_prop(ParamRe, <<"lastIndex">>, undefined),
+    ?assertEqual(undefined, tsbeam_js:get_prop(ParamRe, <<"lastIndex">>)),
+    tsbeam_js:set_prop(ParamRe, <<"lastIndex">>, 0),
+    ?assertEqual(true, tsbeam_rt:call_method1(ParamRe, <<"test">>, Header)),
+    ?assertEqual(24, tsbeam_js:get_prop(ParamRe, <<"lastIndex">>)),
+    ?assertEqual(true, tsbeam_rt:call_method1(ParamRe, <<"test">>, Header)),
+    ?assertEqual(38, tsbeam_js:get_prop(ParamRe, <<"lastIndex">>)),
+    ?assertEqual(false, tsbeam_rt:call_method1(ParamRe, <<"test">>, Header)),
+    ?assertEqual(0, tsbeam_js:get_prop(ParamRe, <<"lastIndex">>)),
+    NonGlobal = tsbeam_js:new_regexp(<<"foo">>, <<>>),
+    ?assertEqual(true, tsbeam_rt:call_method1(NonGlobal, <<"test">>, <<"bar foo baz">>)),
+    ?assertEqual(false, tsbeam_rt:call_method1(NonGlobal, <<"test">>, <<"bar baz">>)),
+    NamedRe = tsbeam_js:new_regexp(<<"(?<k>[a-z]+)=(?<v>[0-9]+)">>, <<"g">>),
+    NM = tsbeam_rt:call_method1(NamedRe, <<"exec">>, <<"a=1 b=22">>),
+    NG = tsbeam_js:get_prop(NM, <<"groups">>),
+    ?assertEqual(<<"a">>, tsbeam_js:get_prop(NG, <<"k">>)),
+    ?assertEqual(<<"1">>, tsbeam_js:get_prop(NG, <<"v">>)),
+    UniRe = tsbeam_js:new_regexp(<<"world">>, <<"g">>),
+    UM = tsbeam_rt:call_method1(UniRe, <<"exec">>, <<"héllo world"/utf8>>),
+    ?assertEqual(6, tsbeam_js:get_prop(UM, <<"index">>)),
+    ?assertEqual(11, tsbeam_js:get_prop(UniRe, <<"lastIndex">>)),
+
+    %% 3. O(1) capture_als fast mode + als_put/als_get/als_erase
+    tsbeam_rt:als_enable_fast_mode(),
+    ?assertEqual([], tsbeam_rt:capture_als()),
+    tsbeam_rt:als_put({tsbeam_als, k1}, <<"v1">>),
+    ?assertEqual(<<"v1">>, tsbeam_rt:als_get({tsbeam_als, k1})),
+    ?assertEqual([{{tsbeam_als, k1}, <<"v1">>}], tsbeam_rt:capture_als()),
+    ?assertEqual(<<"v2">>, tsbeam_rt:with_als([{{tsbeam_als, k1}, <<"v2">>}], fun() ->
+        tsbeam_rt:als_get({tsbeam_als, k1})
+    end)),
+    ?assertEqual(<<"v1">>, tsbeam_rt:als_get({tsbeam_als, k1})),
+    ?assertEqual(<<"v1">>, tsbeam_rt:als_erase({tsbeam_als, k1})),
+    ?assertEqual([], tsbeam_rt:capture_als()),
+
+    %% 4. fn_lite + lazy clean arrays + resolve_fn_call/1
+    {ts_fn, FRef} = LiteFn = tsbeam_rt:make_fn(fun(This, [A, B]) ->
+        Base = case This of undefined -> 0; N when is_integer(N) -> N; _ -> 0 end,
+        Base + A + B
+    end, <<"adder">>, 2, regular),
+    ?assertEqual(2, tsbeam_js:get_prop(LiteFn, <<"length">>)),
+    ?assertEqual(<<"adder">>, tsbeam_js:get_prop(LiteFn, <<"name">>)),
+    ?assertMatch({ok, regular, {fun2, _}}, tsbeam_rt:resolve_fn_call(FRef)),
+    ?assertEqual(15, tsbeam_rt:call_method(LiteFn, <<"call">>, [10, 2, 3])),
+    tsbeam_js:set_prop(LiteFn, <<"tag">>, <<"ok">>),
+    ?assertEqual(<<"ok">>, tsbeam_js:get_prop(LiteFn, <<"tag">>)),
+    ?assertMatch({ok, regular, {fun2, _}}, tsbeam_rt:resolve_fn_call(FRef)),
+    CleanArr = tsbeam_js:new_array([1, 2]),
+    ?assertEqual(tsbeam_rt:get_state({proto, array}, undefined), tsbeam_js:get_proto(CleanArr)),
+    ?assertEqual([<<"0">>, <<"1">>, <<"length">>], tsbeam_js:own_keys(CleanArr)),
+    ?assertEqual([], tsbeam_js:own_symbol_keys(CleanArr)),
+
+    %% RegExp.prototype.exec monkey-patch invalidates re_proto fast path cleanly
+    ReProto = tsbeam_rt:get_state({proto, regexp}, undefined),
+    tsbeam_js:set_prop(ReProto, <<"exec">>, tsbeam_rt:make_fn(fun(_, _) -> <<"patched_re">> end, <<"exec">>, 1, method)),
+    ?assertEqual(<<"patched_re">>, tsbeam_rt:call_method1(NonGlobal, <<"exec">>, <<"foo">>)).
