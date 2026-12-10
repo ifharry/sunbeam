@@ -1409,6 +1409,7 @@ fn test_lone_surrogate_string_and_template_literals() {
 
 #[test]
 fn test_tsbeam_builtin_imports_esm_and_cjs() {
+    // Legacy "tsbeam" and "tsbeam/*" aliases normalize cleanly to canonical "sunbeam" / "sunbeam/*"
     let esm_src = r#"
         import { GenServer, Supervisor, Cluster, HotReload } from "tsbeam";
         import * as gs from "tsbeam/gen_server";
@@ -1420,12 +1421,97 @@ fn test_tsbeam_builtin_imports_esm_and_cjs() {
         import * as proc from "tsbeam/process";
         import * as cluster from "tsbeam/cluster";
         import * as hot from "tsbeam/hot_reload";
+        import * as pubsub from "tsbeam/pubsub";
+        import * as cache from "tsbeam/cache";
+        import * as app from "tsbeam/application";
 
-        export const all = [GenServer, Supervisor, Cluster, HotReload, gs, sup, agent, task, ets, reg, proc, cluster, hot];
+        export const all = [GenServer, Supervisor, Cluster, HotReload, gs, sup, agent, task, ets, reg, proc, cluster, hot, pubsub, cache, app];
     "#;
     let esm_mod = compile_source(esm_src, "src/beam_app.ts").expect("compile tsbeam ESM imports");
     assert_eq!(validate_module(&esm_mod), Ok(()));
-    for &spec in crate::TSBEAM_BUILTINS {
+    for &spec in crate::SUNBEAM_BUILTINS {
+        assert!(
+            esm_mod
+                .imports
+                .iter()
+                .any(|i| matches!(&i.source, ImportSource::TsbeamBuiltin(s) if s == spec)),
+            "missing normalized TsbeamBuiltin({spec})"
+        );
+    }
+
+    // Also verify CJS `require("tsbeam/*")` populates `imports` and `require_map`!
+    let cjs_src = r#"
+        const tsbeam = require("tsbeam");
+        const gs = require("tsbeam/gen_server");
+        const cl = require("tsbeam/cluster");
+        const ps = require("tsbeam/pubsub");
+        module.exports = { tsbeam, gs, cl, ps };
+    "#;
+    let cjs_mod = compile_source(cjs_src, "src/beam_cjs.cjs").expect("compile tsbeam CJS requires");
+    assert_eq!(validate_module(&cjs_mod), Ok(()));
+    for (raw, norm) in [
+        ("tsbeam", "sunbeam"),
+        ("tsbeam/gen_server", "sunbeam/gen_server"),
+        ("tsbeam/cluster", "sunbeam/cluster"),
+        ("tsbeam/pubsub", "sunbeam/pubsub"),
+    ] {
+        assert!(
+            cjs_mod
+                .require_map
+                .iter()
+                .any(|(k, v)| k == raw && matches!(v, ImportSource::TsbeamBuiltin(s) if s == norm)),
+            "missing CJS require_map entry for {raw} -> {norm}"
+        );
+    }
+
+    // Unknown `tsbeam/*` and `sunbeam/*` subpaths fail resolution cleanly in ESM
+    let bad_ts = compile_source(r#"import * as x from "tsbeam/unknown_mod"; export { x };"#, "bad.ts");
+    assert!(bad_ts.is_err(), "unknown tsbeam/* subpath should fail resolution");
+    let bad_sb = compile_source(r#"import * as x from "sunbeam/unknown_mod"; export { x };"#, "bad2.ts");
+    assert!(bad_sb.is_err(), "unknown sunbeam/* subpath should fail resolution");
+}
+
+#[test]
+fn test_sunbeam_builtin_imports_define_server_pubsub_cache_application() {
+    let esm_src = r#"
+        import { defineServer, GenServer, Supervisor, PubSub, Cache, Application, Task, Cluster } from "sunbeam";
+        import * as gs from "sunbeam/gen_server";
+        import * as sup from "sunbeam/supervisor";
+        import * as agent from "sunbeam/agent";
+        import * as task from "sunbeam/task";
+        import * as ets from "sunbeam/ets";
+        import * as reg from "sunbeam/registry";
+        import * as proc from "sunbeam/process";
+        import * as cluster from "sunbeam/cluster";
+        import * as hot from "sunbeam/hot_reload";
+        import * as pubsub from "sunbeam/pubsub";
+        import * as cache from "sunbeam/cache";
+        import * as app from "sunbeam/application";
+
+        export const Counter = defineServer({
+            init: (start: number) => start,
+            calls: {
+                get: (state: number) => [state, state],
+                inc: (state: number, by: number) => [state + by, state + by],
+            },
+            casts: {
+                reset: () => 0,
+            },
+        });
+
+        export const started = Application.start({
+            name: "demo_app",
+            children: [
+                Counter.childSpec(10, { name: "counter" }),
+                Cache.childSpec({ name: "cache", ttlMs: 5000 }),
+            ],
+        });
+
+        export const refs = [GenServer, Supervisor, PubSub, Task, Cluster, gs, sup, agent, task, ets, reg, proc, cluster, hot, pubsub, cache, app];
+    "#;
+    let esm_mod = compile_source(esm_src, "src/sunbeam_app.ts").expect("compile sunbeam ESM");
+    assert_eq!(validate_module(&esm_mod), Ok(()));
+    for &spec in crate::SUNBEAM_BUILTINS {
         assert!(
             esm_mod
                 .imports
@@ -1435,16 +1521,17 @@ fn test_tsbeam_builtin_imports_esm_and_cjs() {
         );
     }
 
-    // Also verify CJS `require("tsbeam/*")` populates `imports` and `require_map`!
+    // CJS `require("sunbeam")` and `require("sunbeam/*")`
     let cjs_src = r#"
-        const tsbeam = require("tsbeam");
-        const gs = require("tsbeam/gen_server");
-        const cl = require("tsbeam/cluster");
-        module.exports = { tsbeam, gs, cl };
+        const sb = require("sunbeam");
+        const ps = require("sunbeam/pubsub");
+        const cache = require("sunbeam/cache");
+        const app = require("sunbeam/application");
+        module.exports = { sb, ps, cache, app };
     "#;
-    let cjs_mod = compile_source(cjs_src, "src/beam_cjs.cjs").expect("compile tsbeam CJS requires");
+    let cjs_mod = compile_source(cjs_src, "src/sunbeam_cjs.cjs").expect("compile sunbeam CJS");
     assert_eq!(validate_module(&cjs_mod), Ok(()));
-    for spec in ["tsbeam", "tsbeam/gen_server", "tsbeam/cluster"] {
+    for spec in ["sunbeam", "sunbeam/pubsub", "sunbeam/cache", "sunbeam/application"] {
         assert!(
             cjs_mod
                 .require_map
@@ -1453,10 +1540,6 @@ fn test_tsbeam_builtin_imports_esm_and_cjs() {
             "missing CJS require_map entry for {spec}"
         );
     }
-
-    // Unknown `tsbeam/*` subpath fails resolution cleanly in ESM
-    let bad = compile_source(r#"import * as x from "tsbeam/unknown_mod"; export { x };"#, "bad.ts");
-    assert!(bad.is_err(), "unknown tsbeam/* subpath should fail resolution");
 }
 
 #[test]
@@ -1509,7 +1592,7 @@ fn test_gen_server_implements_const_and_satisfies_patterns() {
     assert!(module
         .imports
         .iter()
-        .any(|i| matches!(&i.source, ImportSource::TsbeamBuiltin(s) if s == "tsbeam")));
+        .any(|i| matches!(&i.source, ImportSource::TsbeamBuiltin(s) if s == "sunbeam")));
 
     // Type-only `implements GenServer<...>` cleanly strips the import
     let pure_type_src = r#"

@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery, TsconfigOptions, TsconfigReferences};
-use tsbeam_ir::{ImportSource, TSBEAM_BUILTINS, is_tsbeam_builtin, module_atom_name};
+use tsbeam_ir::{ImportSource, SUNBEAM_BUILTINS, module_atom_name, normalize_sunbeam_builtin};
 
 use crate::FrontendError;
 use crate::tsconfig::TsConfig;
@@ -369,20 +369,21 @@ impl ModuleResolver {
             });
         }
 
-        // 3. First-class `tsbeam` BEAM/OTP standard library ("tsbeam" and "tsbeam/*")
-        if is_tsbeam_builtin(specifier) {
+        // 3. First-class `sunbeam` BEAM/OTP standard library ("sunbeam", "sunbeam/*", and
+        // backwards-compatible "tsbeam", "tsbeam/*" aliases)
+        if let Some(canonical) = normalize_sunbeam_builtin(specifier) {
             return Ok(ResolvedImport {
-                source: ImportSource::TsbeamBuiltin(specifier.to_string()),
+                source: ImportSource::TsbeamBuiltin(canonical),
                 file_path: None,
             });
         }
-        if specifier.starts_with("tsbeam/") {
+        if specifier.starts_with("sunbeam/") || specifier.starts_with("tsbeam/") {
             return Err(FrontendError::Resolve {
                 specifier: specifier.to_string(),
                 from: importer_file.display().to_string(),
                 reason: format!(
-                    "unknown tsbeam built-in module; available modules: {}",
-                    TSBEAM_BUILTINS.join(", ")
+                    "unknown sunbeam built-in module; available modules: {}",
+                    SUNBEAM_BUILTINS.join(", ")
                 ),
             });
         }
