@@ -91,6 +91,12 @@ exports() ->
         Msg = tsbeam_rt:arg_at(Args, 1),
         tsbeam_std_gen_server:cast_target({global, Name}, Msg)
     end),
+    ?H:add_fn(Obj, <<"broadcastCall">>, 2, fun(_, Args) ->
+        Name = ?H:to_atom(tsbeam_rt:arg_at(Args, 0)),
+        Msg = tsbeam_rt:arg_at(Args, 1),
+        Timeout = ?H:to_timeout(tsbeam_rt:arg_at(Args, 2), 5000),
+        js_broadcast_call(Name, Msg, Timeout)
+    end),
     ?H:add_fn(Obj, <<"pgJoin">>, 1, fun(_, Args) ->
         ensure_pg_started(),
         Group = ?H:to_bin(tsbeam_rt:arg_at(Args, 0)),
@@ -157,6 +163,76 @@ lazy_wire_broadcast(Members, SelfNode, Msg) ->
     case lists:any(fun(P) -> node(P) =/= SelfNode end, Members) of
         true -> ?H:to_wire(Msg);
         false -> undefined
+    end.
+
+js_broadcast_call(NameAtom, Msg, Timeout) ->
+    AllNodes = [node() | nodes()],
+    Caller = self(),
+    Tag = make_ref(),
+    SelfNode = node(),
+    WireMsg = case nodes() of
+        [] -> undefined;
+        _ -> ?H:to_wire(Msg)
+    end,
+    lists:foreach(
+        fun(TargetNode) ->
+            spawn(fun() ->
+                Res = case TargetNode =:= SelfNode of
+                    true ->
+                        try gen_server:call(NameAtom, {tsbeam_local, Msg}, Timeout) of
+                            {tsbeam_local, R} -> {ok, R};
+                            {tsbeam_wire, WR} -> {ok, ?H:from_wire(WR)};
+                            RawR -> {ok, ?H:from_wire(RawR)}
+                        catch
+                            _:_ -> bad
+                        end;
+                    false ->
+                        try gen_server:call({NameAtom, TargetNode}, {tsbeam_wire, WireMsg}, Timeout) of
+                            {tsbeam_wire, WR} -> {ok, ?H:from_wire(WR)};
+                            {tsbeam_local, R} -> {ok, R};
+                            RawR -> {ok, ?H:from_wire(RawR)}
+                        catch
+                            _:_ -> bad
+                        end
+                end,
+                Caller ! {tsbeam_bcast_call, Tag, TargetNode, Res}
+            end)
+        end,
+        AllNodes
+    ),
+    Deadline = case Timeout of
+        infinity -> infinity;
+        Ms -> erlang:monotonic_time(millisecond) + Ms + 250
+    end,
+    {RepliesPairs, BadNodes} = collect_broadcast_calls(Tag, AllNodes, Deadline, [], []),
+    tsbeam_js:new_object([
+        {<<"replies">>, tsbeam_js:new_object(lists:reverse(RepliesPairs))},
+        {<<"badNodes">>, tsbeam_js:new_array(lists:reverse(BadNodes))}
+    ]).
+
+collect_broadcast_calls(_Tag, [], _Deadline, Replies, Bad) ->
+    {Replies, Bad};
+collect_broadcast_calls(Tag, Remaining, Deadline, Replies, Bad) ->
+    WaitMs = case Deadline of
+        infinity -> infinity;
+        D -> max(0, D - erlang:monotonic_time(millisecond))
+    end,
+    receive
+        {tsbeam_bcast_call, Tag, NodeAtom, {ok, ReplyVal}} ->
+            NodeBin = atom_to_binary(NodeAtom, utf8),
+            collect_broadcast_calls(
+                Tag, lists:delete(NodeAtom, Remaining), Deadline,
+                [{NodeBin, ReplyVal} | Replies], Bad
+            );
+        {tsbeam_bcast_call, Tag, NodeAtom, bad} ->
+            NodeBin = atom_to_binary(NodeAtom, utf8),
+            collect_broadcast_calls(
+                Tag, lists:delete(NodeAtom, Remaining), Deadline,
+                Replies, [NodeBin | Bad]
+            )
+    after WaitMs ->
+        TimedOut = [atom_to_binary(N, utf8) || N <- Remaining],
+        {Replies, lists:reverse(TimedOut) ++ Bad}
     end.
 
 resolve_pg_pid(undefined) -> self();

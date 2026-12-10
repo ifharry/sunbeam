@@ -16,6 +16,7 @@
 -export([
     exports/0,
     module_exports/0,
+    define_server_fn/0,
     make_ref/2,
     start_link_child/1,
     resolve_target/1,
@@ -33,6 +34,7 @@
     handle_call/3,
     handle_cast/2,
     handle_info/2,
+    handle_continue/2,
     terminate/2,
     code_change/3
 ]).
@@ -54,7 +56,16 @@
 
 module_exports() ->
     GS = exports(),
-    ?H:wrap_module_default([{<<"GenServer">>, GS}], GS).
+    DefSrv = define_server_fn(),
+    ?H:wrap_module_default([
+        {<<"GenServer">>, GS},
+        {<<"defineServer">>, DefSrv}
+    ], GS).
+
+define_server_fn() ->
+    ?H:make_fn(fun(_, Args) ->
+        js_define_server(tsbeam_rt:arg_at(Args, 0))
+    end, <<"defineServer">>, 1).
 
 exports() ->
     Obj = tsbeam_js:new_object(),
@@ -84,15 +95,77 @@ exports() ->
     ?H:add_fn(Obj, <<"whereis">>, 1, fun(_, Args) ->
         js_whereis(tsbeam_rt:arg_at(Args, 0))
     end),
+    %% Polymorphic reply/2..3:
+    %%   - GenServer.reply(from, value)             -> async OTP reply to caller
+    %%   - GenServer.reply(replyVal, state, opts?)  -> { reply, state, ...opts } result helper
     ?H:add_fn(Obj, <<"reply">>, 2, fun(_, Args) ->
-        FromObj = tsbeam_rt:arg_at(Args, 0),
-        ReplyVal = tsbeam_rt:arg_at(Args, 1),
-        js_reply(FromObj, ReplyVal)
+        Arg0 = tsbeam_rt:arg_at(Args, 0),
+        Arg1 = tsbeam_rt:arg_at(Args, 1),
+        Arg2 = tsbeam_rt:arg_at(Args, 2),
+        case is_from_handle(Arg0) of
+            true ->
+                js_reply(Arg0, Arg1);
+            false ->
+                make_result_obj([{<<"reply">>, Arg0}, {<<"state">>, Arg1}], Arg2)
+        end
+    end),
+    ?H:add_fn(Obj, <<"replyTo">>, 2, fun(_, Args) ->
+        js_reply(tsbeam_rt:arg_at(Args, 0), tsbeam_rt:arg_at(Args, 1))
+    end),
+    ?H:add_fn(Obj, <<"noreply">>, 1, fun(_, Args) ->
+        State = tsbeam_rt:arg_at(Args, 0),
+        Opts = tsbeam_rt:arg_at(Args, 1),
+        make_result_obj([{<<"noreply">>, State}], Opts)
+    end),
+    ?H:add_fn(Obj, <<"stopResult">>, 2, fun(_, Args) ->
+        Reason = tsbeam_rt:arg_at(Args, 0),
+        State = tsbeam_rt:arg_at(Args, 1),
+        case length(Args) >= 3 of
+            true ->
+                Reply = tsbeam_rt:arg_at(Args, 2),
+                tsbeam_js:new_object([
+                    {<<"stop">>, Reason},
+                    {<<"reply">>, Reply},
+                    {<<"state">>, State}
+                ]);
+            false ->
+                tsbeam_js:new_object([
+                    {<<"stop">>, Reason},
+                    {<<"state">>, State}
+                ])
+        end
     end),
     ?H:add_fn(Obj, <<"childSpec">>, 1, fun(_, Args) ->
         js_child_spec(Args)
     end),
+    ?H:add_fn(Obj, <<"define">>, 1, fun(_, Args) ->
+        js_define_server(tsbeam_rt:arg_at(Args, 0))
+    end),
     Obj.
+
+is_from_handle({ts_obj, _} = Obj) ->
+    tsbeam_js:has_own_prop(Obj, <<"__tsbeam_from_id">>);
+is_from_handle({ts_otp_tuple, {Pid, _Tag}}) when is_pid(Pid) ->
+    true;
+is_from_handle(_) ->
+    false.
+
+make_result_obj(BasePairs, Opts) ->
+    ExtraPairs = case tsbeam_js:is_object_like(Opts) of
+        false ->
+            [];
+        true ->
+            lists:filtermap(
+                fun(K) ->
+                    case tsbeam_js:has_own_prop(Opts, K) of
+                        true -> {true, {K, tsbeam_js:get_prop(Opts, K)}};
+                        false -> false
+                    end
+                end,
+                [<<"timeout">>, <<"hibernate">>, <<"continue">>]
+            )
+    end,
+    tsbeam_js:new_object(BasePairs ++ ExtraPairs).
 
 %%====================================================================
 %% Start / Stop / Call / Cast / Whereis / Reply / ChildSpec
@@ -539,12 +612,26 @@ handle_cast(RawMsg, State = #gs_state{handler = HandlerObj, user_state = UserSta
 
 handle_info(RawInfo, State = #gs_state{handler = HandlerObj, user_state = UserState}) ->
     {_EnvKind, JsInfo} = unwrap_envelope(RawInfo),
-    case find_method(HandlerObj, [<<"handleInfo">>, <<"handle_info">>]) of
+    case find_method(HandlerObj, [<<"handleInfo">>, <<"handle_info">>, <<"info">>]) of
         undefined ->
             {noreply, State};
         InfoFn ->
             Res = try
                 tsbeam_rt:call(InfoFn, HandlerObj, [JsInfo, UserState])
+            catch
+                throw:{ts_throw, ErrVal} ->
+                    exit({js_error, ErrVal})
+            end,
+            interpret_async_result(Res, State)
+    end.
+
+handle_continue(ContinueArg, State = #gs_state{handler = HandlerObj, user_state = UserState}) ->
+    case find_method(HandlerObj, [<<"handleContinue">>, <<"handle_continue">>, <<"continue">>]) of
+        undefined ->
+            {noreply, State};
+        ContFn ->
+            Res = try
+                tsbeam_rt:call(ContFn, HandlerObj, [ContinueArg, UserState])
             catch
                 throw:{ts_throw, ErrVal} ->
                     exit({js_error, ErrVal})
@@ -624,11 +711,9 @@ interpret_init({ts_obj, _} = Obj) ->
             case tsbeam_js:has_own_prop(Obj, <<"ok">>) of
                 true ->
                     OkState = tsbeam_js:get_prop(Obj, <<"ok">>),
-                    case tsbeam_js:has_own_prop(Obj, <<"timeout">>) of
-                        true ->
-                            {ok, OkState, ?H:to_timeout(tsbeam_js:get_prop(Obj, <<"timeout">>), infinity)};
-                        false ->
-                            {ok, OkState}
+                    case extract_otp_action(Obj) of
+                        none -> {ok, OkState};
+                        Action -> {ok, OkState, Action}
                     end;
                 false ->
                     {ok, Obj}
@@ -636,6 +721,25 @@ interpret_init({ts_obj, _} = Obj) ->
     end;
 interpret_init(BareState) ->
     {ok, BareState}.
+
+extract_otp_action(Obj) ->
+    case tsbeam_js:has_own_prop(Obj, <<"continue">>) of
+        true ->
+            {continue, tsbeam_js:get_prop(Obj, <<"continue">>)};
+        false ->
+            case tsbeam_js:has_own_prop(Obj, <<"hibernate">>) andalso
+                 tsbeam_js:get_prop(Obj, <<"hibernate">>) =:= true of
+                true ->
+                    hibernate;
+                false ->
+                    case tsbeam_js:has_own_prop(Obj, <<"timeout">>) of
+                        true ->
+                            ?H:to_timeout(tsbeam_js:get_prop(Obj, <<"timeout">>), infinity);
+                        false ->
+                            none
+                    end
+            end
+    end.
 
 interpret_call_result({ts_arr, _} = Arr, EnvKind, From, State) ->
     case tsbeam_js:array_to_list(Arr) of
@@ -669,7 +773,12 @@ interpret_call_result({ts_obj, _} = Obj, EnvKind, From, State = #gs_state{user_s
                         true -> tsbeam_js:get_prop(Obj, <<"state">>);
                         false -> CurState
                     end,
-                    {reply, wrap_reply(EnvKind, From, Reply), State#gs_state{user_state = NewUserState}};
+                    NextState = State#gs_state{user_state = NewUserState},
+                    WrappedReply = wrap_reply(EnvKind, From, Reply),
+                    case extract_otp_action(Obj) of
+                        none -> {reply, WrappedReply, NextState};
+                        Action -> {reply, WrappedReply, NextState, Action}
+                    end;
                 false ->
                     case tsbeam_js:has_own_prop(Obj, <<"noreply">>) of
                         true ->
@@ -678,7 +787,11 @@ interpret_call_result({ts_obj, _} = Obj, EnvKind, From, State = #gs_state{user_s
                                 {true, true} -> tsbeam_js:get_prop(Obj, <<"state">>);
                                 _ -> NoReplyVal
                             end,
-                            {noreply, State#gs_state{user_state = NewUserState}};
+                            NextState = State#gs_state{user_state = NewUserState},
+                            case extract_otp_action(Obj) of
+                                none -> {noreply, NextState};
+                                Action -> {noreply, NextState, Action}
+                            end;
                         false ->
                             {reply, wrap_reply(EnvKind, From, Obj), State}
                     end
@@ -708,7 +821,11 @@ interpret_async_result({ts_obj, _} = Obj, State = #gs_state{user_state = CurStat
                         {true, true} -> tsbeam_js:get_prop(Obj, <<"state">>);
                         _ -> NoReplyVal
                     end,
-                    {noreply, State#gs_state{user_state = NewUserState}};
+                    NextState = State#gs_state{user_state = NewUserState},
+                    case extract_otp_action(Obj) of
+                        none -> {noreply, NextState};
+                        Action -> {noreply, NextState, Action}
+                    end;
                 false ->
                     {noreply, State#gs_state{user_state = Obj}}
             end
@@ -1021,7 +1138,7 @@ lookup_first_handler(_ExportsObj, []) ->
 lookup_first_handler(ExportsObj, [Key | Rest]) ->
     case tsbeam_js:has_own_prop(ExportsObj, Key) of
         true ->
-            Val = tsbeam_js:get_prop(ExportsObj, Key),
+            Val = unwrap_server_def(tsbeam_js:get_prop(ExportsObj, Key)),
             case is_valid_handler_candidate(Val) of
                 true -> {ok, Val};
                 false -> lookup_first_handler(ExportsObj, Rest)
@@ -1033,13 +1150,21 @@ lookup_first_handler(ExportsObj, [Key | Rest]) ->
 scan_exports_for_handler(_ExportsObj, []) ->
     error;
 scan_exports_for_handler(ExportsObj, [Key | Rest]) when is_binary(Key) ->
-    Val = tsbeam_js:get_prop(ExportsObj, Key),
+    Val = unwrap_server_def(tsbeam_js:get_prop(ExportsObj, Key)),
     case is_valid_handler_candidate(Val) of
         true -> {ok, Val};
         false -> scan_exports_for_handler(ExportsObj, Rest)
     end;
 scan_exports_for_handler(ExportsObj, [_ | Rest]) ->
     scan_exports_for_handler(ExportsObj, Rest).
+
+unwrap_server_def({ts_obj, _} = Obj) ->
+    case tsbeam_js:has_own_prop(Obj, <<"__sb_handler">>) of
+        true -> tsbeam_js:get_prop(Obj, <<"__sb_handler">>);
+        false -> Obj
+    end;
+unwrap_server_def(Other) ->
+    Other.
 
 is_valid_handler_candidate({ts_fn, Ref} = Fn) ->
     case tsbeam_js:get_heap(Ref) of
@@ -1050,3 +1175,247 @@ is_valid_handler_candidate({ts_obj, _} = Obj) ->
     has_any_gs_method(Obj);
 is_valid_handler_candidate(_) ->
     false.
+
+%%====================================================================
+%% First-Class Typed `defineServer(spec)` Builder
+%%====================================================================
+
+js_define_server(Spec) ->
+    case tsbeam_js:is_object_like(Spec) of
+        false ->
+            ?H:throw_error(<<"TypeError">>, <<"defineServer requires a server specification object">>);
+        true ->
+            ok
+    end,
+    CallsObj = case ?H:opt(Spec, <<"calls">>, undefined) of
+        {ts_obj, _} = CO -> CO;
+        _ -> tsbeam_js:new_object()
+    end,
+    CastsObj = case ?H:opt(Spec, <<"casts">>, undefined) of
+        {ts_obj, _} = CaO -> CaO;
+        _ -> tsbeam_js:new_object()
+    end,
+    CallKeys = tsbeam_js:own_enumerable_keys(CallsObj),
+    CastKeys = tsbeam_js:own_enumerable_keys(CastsObj),
+    HandlerObj = build_defined_handler(Spec, CallsObj, CastsObj),
+    %% Detect originating TS module from any function in Spec so hot reload works!
+    DetectedMod = extract_mod_from_spec(Spec, CallsObj, CastsObj, CallKeys, CastKeys),
+    DefObj = tsbeam_js:new_object(),
+    tsbeam_js:define_property(DefObj, <<"__sb_handler">>, #{
+        value => HandlerObj, writable => false, enumerable => false, configurable => true
+    }),
+    StartFn = fun(Mode, Args) ->
+        InitArg = tsbeam_rt:arg_at(Args, 0),
+        Opts = maybe_inject_mod(tsbeam_rt:arg_at(Args, 1), DetectedMod),
+        BaseRef = js_start(Mode, [HandlerObj, InitArg, Opts]),
+        case BaseRef of
+            null -> null;
+            _ -> attach_typed_methods(BaseRef, tsbeam_js:get_prop(BaseRef, <<"pid">>), CallKeys, CastKeys)
+        end
+    end,
+    ?H:add_fn(DefObj, <<"startLink">>, 0, fun(_, Args) ->
+        StartFn(start_link, Args)
+    end),
+    ?H:add_fn(DefObj, <<"start">>, 0, fun(_, Args) ->
+        StartFn(start, Args)
+    end),
+    ?H:add_fn(DefObj, <<"childSpec">>, 0, fun(_, Args) ->
+        InitArg = tsbeam_rt:arg_at(Args, 0),
+        Opts = maybe_inject_mod(tsbeam_rt:arg_at(Args, 1), DetectedMod),
+        js_child_spec([HandlerObj, InitArg, Opts])
+    end),
+    ?H:add_fn(DefObj, <<"connect">>, 1, fun(_, Args) ->
+        Target = tsbeam_rt:arg_at(Args, 0),
+        make_typed_proxy(Target, CallKeys, CastKeys)
+    end),
+    ?H:add_fn(DefObj, <<"remote">>, 2, fun(_, Args) ->
+        NameBin = ?H:to_bin(tsbeam_rt:arg_at(Args, 0)),
+        NodeBin = ?H:to_bin(tsbeam_rt:arg_at(Args, 1)),
+        TargetObj = tsbeam_js:new_object([{<<"name">>, NameBin}, {<<"node">>, NodeBin}]),
+        make_typed_proxy(TargetObj, CallKeys, CastKeys)
+    end),
+    ?H:add_fn(DefObj, <<"global">>, 1, fun(_, Args) ->
+        NameBin = ?H:to_bin(tsbeam_rt:arg_at(Args, 0)),
+        TargetObj = tsbeam_js:new_object([{<<"global">>, NameBin}]),
+        make_typed_proxy(TargetObj, CallKeys, CastKeys)
+    end),
+    ?H:add_fn(DefObj, <<"whereis">>, 1, fun(_, Args) ->
+        case js_whereis(tsbeam_rt:arg_at(Args, 0)) of
+            null -> null;
+            BaseRef -> attach_typed_methods(BaseRef, tsbeam_js:get_prop(BaseRef, <<"pid">>), CallKeys, CastKeys)
+        end
+    end),
+    DefObj.
+
+build_defined_handler(Spec, CallsObj, CastsObj) ->
+    H = tsbeam_js:new_object(),
+    case tsbeam_js:get_prop(Spec, <<"init">>) of
+        {ts_fn, _} = InitFn -> tsbeam_js:set_prop(H, <<"init">>, InitFn);
+        _ -> ok
+    end,
+    ?H:add_fn(H, <<"handleCall">>, 3, fun(_, [Msg, From, State]) ->
+        case tsbeam_js:is_object_like(Msg) andalso tsbeam_js:has_own_prop(Msg, <<"__sb_call">>) of
+            true ->
+                MethodName = ?H:to_bin(tsbeam_js:get_prop(Msg, <<"__sb_call">>)),
+                ArgsList = case tsbeam_js:get_prop(Msg, <<"args">>) of
+                    {ts_arr, _} = Arr -> tsbeam_js:array_to_list(Arr);
+                    _ -> []
+                end,
+                case tsbeam_js:get_prop(CallsObj, MethodName) of
+                    {ts_fn, _} = MethodFn ->
+                        tsbeam_rt:call(MethodFn, CallsObj, [State | ArgsList]);
+                    _ ->
+                        ?H:throw_error(<<"TypeError">>, <<"Unknown server call method: ", MethodName/binary>>)
+                end;
+            false ->
+                case tsbeam_js:get_prop(Spec, <<"handleCall">>) of
+                    {ts_fn, _} = RawCallFn ->
+                        tsbeam_rt:call(RawCallFn, Spec, [Msg, From, State]);
+                    _ ->
+                        tsbeam_js:new_object([{<<"reply">>, tsbeam_js:new_object([{<<"error">>, <<"unhandled_call">>}])}, {<<"state">>, State}])
+                end
+        end
+    end),
+    ?H:add_fn(H, <<"handleCast">>, 2, fun(_, [Msg, State]) ->
+        case tsbeam_js:is_object_like(Msg) andalso tsbeam_js:has_own_prop(Msg, <<"__sb_cast">>) of
+            true ->
+                MethodName = ?H:to_bin(tsbeam_js:get_prop(Msg, <<"__sb_cast">>)),
+                ArgsList = case tsbeam_js:get_prop(Msg, <<"args">>) of
+                    {ts_arr, _} = Arr -> tsbeam_js:array_to_list(Arr);
+                    _ -> []
+                end,
+                case tsbeam_js:get_prop(CastsObj, MethodName) of
+                    {ts_fn, _} = MethodFn ->
+                        tsbeam_rt:call(MethodFn, CastsObj, [State | ArgsList]);
+                    _ ->
+                        State
+                end;
+            false ->
+                case tsbeam_js:get_prop(Spec, <<"handleCast">>) of
+                    {ts_fn, _} = RawCastFn ->
+                        tsbeam_rt:call(RawCastFn, Spec, [Msg, State]);
+                    _ ->
+                        State
+                end
+        end
+    end),
+    copy_optional_cb(Spec, H, [<<"info">>, <<"handleInfo">>, <<"handle_info">>], <<"handleInfo">>),
+    copy_optional_cb(Spec, H, [<<"continue">>, <<"handleContinue">>, <<"handle_continue">>], <<"handleContinue">>),
+    copy_optional_cb(Spec, H, [<<"codeChange">>, <<"code_change">>], <<"codeChange">>),
+    copy_optional_cb(Spec, H, [<<"terminate">>], <<"terminate">>),
+    H.
+
+copy_optional_cb(_Spec, _Target, [], _DestKey) ->
+    ok;
+copy_optional_cb(Spec, Target, [SrcKey | Rest], DestKey) ->
+    case tsbeam_js:get_prop(Spec, SrcKey) of
+        {ts_fn, _} = Fn ->
+            tsbeam_js:set_prop(Target, DestKey, Fn),
+            ok;
+        _ ->
+            copy_optional_cb(Spec, Target, Rest, DestKey)
+    end.
+
+attach_typed_methods(RefObj, Target, CallKeys, CastKeys) ->
+    lists:foreach(
+        fun(Key) ->
+            ?H:add_fn(RefObj, Key, 0, fun(_, Args) ->
+                Msg = tsbeam_js:new_object([
+                    {<<"__sb_call">>, Key},
+                    {<<"args">>, tsbeam_js:new_array(Args)}
+                ]),
+                call_target(Target, Msg, 5000)
+            end)
+        end,
+        CallKeys
+    ),
+    lists:foreach(
+        fun(Key) ->
+            ?H:add_fn(RefObj, Key, 0, fun(_, Args) ->
+                Msg = tsbeam_js:new_object([
+                    {<<"__sb_cast">>, Key},
+                    {<<"args">>, tsbeam_js:new_array(Args)}
+                ]),
+                cast_target(Target, Msg)
+            end)
+        end,
+        CastKeys
+    ),
+    RefObj.
+
+make_typed_proxy(Target, CallKeys, CastKeys) ->
+    {PidVal, NameVal} = case Target of
+        P when is_pid(P) -> {P, null};
+        B when is_binary(B) ->
+            PVal = case whereis(binary_to_atom(B, utf8)) of
+                Pid when is_pid(Pid) -> Pid;
+                undefined -> null
+            end,
+            {PVal, B};
+        {ts_obj, _} = TO ->
+            case tsbeam_js:get_prop(TO, <<"pid">>) of
+                Pid when is_pid(Pid) ->
+                    {Pid, ?H:opt(TO, <<"name">>, null)};
+                _ ->
+                    Name = case ?H:opt(TO, <<"name">>, undefined) of
+                        undefined -> ?H:opt(TO, <<"global">>, null);
+                        N -> N
+                    end,
+                    {null, Name}
+            end;
+        _ ->
+            {null, null}
+    end,
+    ProxyObj = tsbeam_js:new_object([
+        {<<"pid">>, PidVal},
+        {<<"name">>, NameVal}
+    ]),
+    ?H:add_fn(ProxyObj, <<"call">>, 1, fun(_, Args) ->
+        call_target(Target, tsbeam_rt:arg_at(Args, 0), ?H:to_timeout(tsbeam_rt:arg_at(Args, 1), 5000))
+    end),
+    ?H:add_fn(ProxyObj, <<"cast">>, 1, fun(_, Args) ->
+        cast_target(Target, tsbeam_rt:arg_at(Args, 0))
+    end),
+    ?H:add_fn(ProxyObj, <<"stop">>, 0, fun(_, Args) ->
+        stop_target(Target, tsbeam_rt:arg_at(Args, 0), ?H:to_timeout(tsbeam_rt:arg_at(Args, 1), infinity))
+    end),
+    ?H:add_fn(ProxyObj, <<"alive">>, 0, fun(_, _) ->
+        case ?H:resolve_pid(Target) of
+            AlivePid when is_pid(AlivePid) -> is_pid_alive(AlivePid);
+            _ -> false
+        end
+    end),
+    attach_typed_methods(ProxyObj, Target, CallKeys, CastKeys).
+
+maybe_inject_mod(Opts, undefined) ->
+    Opts;
+maybe_inject_mod(Opts, ModAtom) ->
+    case tsbeam_js:is_object_like(Opts) of
+        true ->
+            case tsbeam_js:has_own_prop(Opts, <<"module">>) of
+                true -> Opts;
+                false ->
+                    Copy = tsbeam_js:new_object(),
+                    tsbeam_js:object_assign_spread(Copy, Opts),
+                    tsbeam_js:set_prop(Copy, <<"module">>, atom_to_binary(ModAtom, utf8)),
+                    Copy
+            end;
+        false ->
+            tsbeam_js:new_object([{<<"module">>, atom_to_binary(ModAtom, utf8)}])
+    end.
+
+extract_mod_from_spec(Spec, CallsObj, CastsObj, CallKeys, CastKeys) ->
+    SpecFns = [tsbeam_js:get_prop(Spec, K) || K <- [<<"init">>, <<"info">>, <<"continue">>, <<"codeChange">>, <<"terminate">>]],
+    CallFns = [tsbeam_js:get_prop(CallsObj, K) || K <- CallKeys],
+    CastFns = [tsbeam_js:get_prop(CastsObj, K) || K <- CastKeys],
+    find_first_mod(SpecFns ++ CallFns ++ CastFns).
+
+find_first_mod([]) ->
+    undefined;
+find_first_mod([{ts_fn, Ref} | Rest]) ->
+    case extract_mod_from_fn_ref(Ref) of
+        undefined -> find_first_mod(Rest);
+        Mod -> Mod
+    end;
+find_first_mod([_ | Rest]) ->
+    find_first_mod(Rest).

@@ -393,6 +393,18 @@ task_exports() ->
             tsbeam_rt:arg_at(Args, 2)
         )
     end),
+    ?H:add_fn(Obj, <<"parallel">>, 1, fun(_, Args) ->
+        js_task_parallel(
+            tsbeam_rt:arg_at(Args, 0),
+            ?H:to_timeout(tsbeam_rt:arg_at(Args, 1), 5000)
+        )
+    end),
+    ?H:add_fn(Obj, <<"race">>, 1, fun(_, Args) ->
+        js_task_race(
+            tsbeam_rt:arg_at(Args, 0),
+            ?H:to_timeout(tsbeam_rt:arg_at(Args, 1), 5000)
+        )
+    end),
     Obj.
 
 validate_fn({ts_fn, _}, _Name) -> ok;
@@ -722,4 +734,85 @@ kill_active_workers(ActiveByPid) ->
             exit(Pid, kill)
         end,
         ActiveByPid
+    ).
+
+%%====================================================================
+%% Task.parallel(fns, timeoutMs?) & Task.race(fns, timeoutMs?)
+%%====================================================================
+
+js_task_parallel(FnsIterable, Timeout) ->
+    Fns = materialize_iterable(FnsIterable),
+    lists:foreach(fun(Fn) -> validate_fn(Fn, <<"Task.parallel">>) end, Fns),
+    Tasks = [js_task_async(Fn) || Fn <- Fns],
+    js_task_await_many(tsbeam_js:new_array(Tasks), Timeout).
+
+js_task_race(FnsIterable, Timeout) ->
+    Fns = materialize_iterable(FnsIterable),
+    case Fns of
+        [] ->
+            ?H:throw_error(<<"TypeError">>, <<"Task.race requires a non-empty array of functions">>);
+        _ ->
+            lists:foreach(fun(Fn) -> validate_fn(Fn, <<"Task.race">>) end, Fns),
+            Caller = self(),
+            Als = tsbeam_rt:capture_als(),
+            RaceTag = make_ref(),
+            Workers = lists:foldl(
+                fun(Fn, Acc) ->
+                    {Pid, MRef} = spawn_monitor(fun() ->
+                        tsbeam_rt:install_als(Als),
+                        try
+                            Val = tsbeam_rt:call(Fn, undefined, []),
+                            Caller ! {tsbeam_race_done, RaceTag, self(), {ok, Val}}
+                        catch
+                            throw:{ts_throw, ErrVal} ->
+                                Caller ! {tsbeam_race_done, RaceTag, self(), {js_error, ErrVal}};
+                            Class:Reason:Stack ->
+                                ErrVal = tsbeam_rt:catch_error(Class, Reason, Stack),
+                                Caller ! {tsbeam_race_done, RaceTag, self(), {js_error, ErrVal}}
+                        end
+                    end),
+                    Acc#{Pid => MRef}
+                end,
+                #{},
+                Fns
+            ),
+            await_race_winner(RaceTag, Workers, Timeout)
+    end.
+
+await_race_winner(RaceTag, Workers, Timeout) ->
+    receive
+        {tsbeam_race_done, RaceTag, WinnerPid, {ok, Val}} ->
+            cleanup_race_workers(Workers, WinnerPid),
+            Val;
+        {tsbeam_race_done, RaceTag, WinnerPid, {js_error, ErrVal}} ->
+            cleanup_race_workers(Workers, WinnerPid),
+            tsbeam_rt:throw_js(ErrVal);
+        {'DOWN', _MRef, process, Pid, Reason} when is_map_key(Pid, Workers) ->
+            receive
+                {tsbeam_race_done, RaceTag, Pid, {ok, Val}} ->
+                    cleanup_race_workers(Workers, Pid),
+                    Val;
+                {tsbeam_race_done, RaceTag, Pid, {js_error, ErrVal}} ->
+                    cleanup_race_workers(Workers, Pid),
+                    tsbeam_rt:throw_js(ErrVal)
+            after 0 ->
+                cleanup_race_workers(Workers, Pid),
+                ?H:throw_error(<<"Error">>,
+                    <<"Task.race worker exited: ", (?H:format_reason(Reason))/binary>>)
+            end
+    after Timeout ->
+        cleanup_race_workers(Workers, undefined),
+        ?H:throw_error(<<"Error">>, <<"Task.race timed out">>)
+    end.
+
+cleanup_race_workers(Workers, WinnerPid) ->
+    maps:foreach(
+        fun(Pid, MRef) ->
+            erlang:demonitor(MRef, [flush]),
+            case Pid =:= WinnerPid of
+                true -> ok;
+                false -> exit(Pid, kill)
+            end
+        end,
+        Workers
     ).

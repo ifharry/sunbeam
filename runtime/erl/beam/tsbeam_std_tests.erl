@@ -922,3 +922,341 @@ hot_reload_from_dir_test() ->
     _ = code:purge(ModAtom),
     _ = code:delete(ModAtom),
     ok.
+
+%%====================================================================
+%% 12. Sunbeam + Tsbeam Aliases (All 13 Built-in Modules)
+%%====================================================================
+
+sunbeam_and_tsbeam_aliases_test() ->
+    setup(),
+    Sun = tsbeam_rt:import_tsbeam(<<"sunbeam">>),
+    Ts = tsbeam_rt:import_tsbeam(<<"tsbeam">>),
+    ?assertEqual(Sun, Ts),
+    ExpectedAll = [
+        <<"GenServer">>, <<"defineServer">>, <<"Supervisor">>, <<"DynamicSupervisor">>,
+        <<"Agent">>, <<"Task">>, <<"ETS">>, <<"Registry">>,
+        <<"Process">>, <<"Cluster">>, <<"HotReload">>,
+        <<"PubSub">>, <<"Cache">>, <<"Application">>
+    ],
+    lists:foreach(
+        fun(Key) ->
+            Val = tsbeam_js:get_prop(Sun, Key),
+            ?assert(Val =/= undefined)
+        end,
+        ExpectedAll
+    ),
+    NewSubpaths = [
+        {<<"sunbeam/pubsub">>, <<"PubSub">>},
+        {<<"tsbeam/pubsub">>, <<"PubSub">>},
+        {<<"sunbeam/cache">>, <<"Cache">>},
+        {<<"tsbeam/cache">>, <<"Cache">>},
+        {<<"sunbeam/application">>, <<"Application">>},
+        {<<"tsbeam/application">>, <<"Application">>},
+        {<<"sunbeam/gen_server">>, <<"defineServer">>}
+    ],
+    lists:foreach(
+        fun({Spec, Export}) ->
+            Mod = tsbeam_rt:import_tsbeam(Spec),
+            ?assertNotEqual(undefined, tsbeam_js:get_prop(Mod, Export))
+        end,
+        NewSubpaths
+    ).
+
+%%====================================================================
+%% 13. defineServer: Direct Typed Calls/Casts, Connect, Remote & Supervisor
+%%====================================================================
+
+define_server_local_remote_and_supervised_test() ->
+    setup(),
+    Sun = tsbeam_rt:import_tsbeam(<<"sunbeam">>),
+    DefineServer = tsbeam_js:get_prop(Sun, <<"defineServer">>),
+    Sup = tsbeam_js:get_prop(Sun, <<"Supervisor">>),
+    Proc = tsbeam_js:get_prop(Sun, <<"Process">>),
+    Cluster = tsbeam_js:get_prop(Sun, <<"Cluster">>),
+
+    CounterDef = tsbeam_rt:call(DefineServer, undefined, [tsbeam_js:new_object([
+        {<<"init">>, make_fn(1, fun(_, [Start]) -> Start end)},
+        {<<"calls">>, tsbeam_js:new_object([
+            {<<"get">>, make_fn(1, fun(_, [State]) -> tsbeam_js:new_array([State, State]) end)},
+            {<<"inc">>, make_fn(2, fun(_, [State, By]) ->
+                Next = State + By,
+                tsbeam_js:new_array([Next, Next])
+            end)}
+        ])},
+        {<<"casts">>, tsbeam_js:new_object([
+            {<<"reset">>, make_fn(0, fun(_, _) -> 0 end)}
+        ])}
+    ])]),
+
+    %% Direct typed handle
+    C = js_call(CounterDef, <<"startLink">>, [10, tsbeam_js:new_object([{<<"name">>, <<"def_counter_1">>}])]),
+    ?assertEqual(10, js_call(C, <<"get">>, [])),
+    ?assertEqual(15, js_call(C, <<"inc">>, [5])),
+    js_call(C, <<"reset">>, []),
+    ?assertEqual(0, js_call(C, <<"get">>, [])),
+
+    %% Counter.connect("def_counter_1") and Counter.remote("def_counter_1", selfNode)
+    Conn = js_call(CounterDef, <<"connect">>, [<<"def_counter_1">>]),
+    ?assertEqual(4, js_call(Conn, <<"inc">>, [4])),
+    SelfNode = js_call(Cluster, <<"self">>, []),
+    Rem = js_call(CounterDef, <<"remote">>, [<<"def_counter_1">>, SelfNode]),
+    ?assertEqual(11, js_call(Rem, <<"inc">>, [7])),
+    js_call(C, <<"stop">>, []),
+
+    %% Counter.childSpec under OTP Supervisor with crash & restart!
+    SupRef = js_call(Sup, <<"startLink">>, [tsbeam_js:new_object([
+        {<<"strategy">>, <<"one_for_one">>},
+        {<<"children">>, tsbeam_js:new_array([
+            js_call(CounterDef, <<"childSpec">>, [50, tsbeam_js:new_object([{<<"name">>, <<"sup_def_counter">>}])])
+        ])}
+    ])]),
+    Pid1 = whereis(sup_def_counter),
+    ?assert(is_pid(Pid1)),
+    SConn = js_call(CounterDef, <<"connect">>, [<<"sup_def_counter">>]),
+    ?assertEqual(58, js_call(SConn, <<"inc">>, [8])),
+    js_call(Proc, <<"exit">>, [Pid1, <<"boom">>]),
+    wait_until(fun() ->
+        case whereis(sup_def_counter) of
+            NewPid when is_pid(NewPid), NewPid =/= Pid1 -> true;
+            _ -> false
+        end
+    end, 2000),
+    ?assertEqual(50, js_call(SConn, <<"get">>, [])),
+    js_call(SupRef, <<"stop">>, []).
+
+%%====================================================================
+%% 14. GenServer Helpers (reply/noreply/stopResult), handleContinue,
+%%     timeout, and hibernate
+%%====================================================================
+
+gen_server_continue_timeout_hibernate_test() ->
+    setup(),
+    Sun = tsbeam_rt:import_tsbeam(<<"sunbeam">>),
+    GS = tsbeam_js:get_prop(Sun, <<"GenServer">>),
+
+    Handler = tsbeam_js:new_object([
+        {<<"init">>, make_fn(1, fun(_, [Start]) ->
+            tsbeam_js:new_object([
+                {<<"ok">>, tsbeam_js:new_object([{<<"val">>, Start}, {<<"warmed">>, false}, {<<"timeouts">>, 0}])},
+                {<<"continue">>, <<"warmup">>}
+            ])
+        end)},
+        {<<"handleContinue">>, make_fn(2, fun(_, [Arg, State]) ->
+            Val = tsbeam_js:get_prop(State, <<"val">>),
+            Next = tsbeam_js:new_object([
+                {<<"val">>, Val + 100},
+                {<<"warmed">>, Arg},
+                {<<"timeouts">>, tsbeam_js:get_prop(State, <<"timeouts">>)}
+            ]),
+            js_call(GS, <<"noreply">>, [Next])
+        end)},
+        {<<"handleCall">>, make_fn(3, fun(_, [Msg, _From, State]) ->
+            case Msg of
+                <<"state">> ->
+                    js_call(GS, <<"reply">>, [State, State]);
+                <<"arm_timeout">> ->
+                    js_call(GS, <<"reply">>, [<<"armed">>, State, tsbeam_js:new_object([{<<"timeout">>, 25}])]);
+                <<"hibernate_me">> ->
+                    js_call(GS, <<"reply">>, [<<"zzz">>, State, tsbeam_js:new_object([{<<"hibernate">>, true}])]);
+                <<"halt">> ->
+                    js_call(GS, <<"stopResult">>, [<<"normal">>, State, <<"stopped_ok">>])
+            end
+        end)},
+        {<<"handleInfo">>, make_fn(2, fun(_, [Info, State]) ->
+            case Info of
+                <<"timeout">> ->
+                    T = tsbeam_js:get_prop(State, <<"timeouts">>),
+                    Next = tsbeam_js:new_object([
+                        {<<"val">>, tsbeam_js:get_prop(State, <<"val">>)},
+                        {<<"warmed">>, tsbeam_js:get_prop(State, <<"warmed">>)},
+                        {<<"timeouts">>, T + 1}
+                    ]),
+                    js_call(GS, <<"noreply">>, [Next]);
+                _ ->
+                    State
+            end
+        end)}
+    ]),
+
+    Ref = js_call(GS, <<"startLink">>, [Handler, 5]),
+    S1 = js_call(Ref, <<"call">>, [<<"state">>]),
+    ?assertEqual(105, tsbeam_js:get_prop(S1, <<"val">>)),
+    ?assertEqual(<<"warmup">>, tsbeam_js:get_prop(S1, <<"warmed">>)),
+    ?assertEqual(0, tsbeam_js:get_prop(S1, <<"timeouts">>)),
+
+    %% Trigger OTP inactivity timeout -> sleep >25ms without messaging server so OTP delivers "timeout" to handleInfo
+    ?assertEqual(<<"armed">>, js_call(Ref, <<"call">>, [<<"arm_timeout">>])),
+    timer:sleep(60),
+    S2 = js_call(Ref, <<"call">>, [<<"state">>]),
+    ?assert(tsbeam_js:get_prop(S2, <<"timeouts">>) >= 1),
+
+    %% Trigger OTP hibernate -> wakes cleanly for next call
+    ?assertEqual(<<"zzz">>, js_call(Ref, <<"call">>, [<<"hibernate_me">>])),
+    ?assertEqual(105, tsbeam_js:get_prop(js_call(Ref, <<"call">>, [<<"state">>]), <<"val">>)),
+
+    %% GenServer.stopResult
+    ?assertEqual(<<"stopped_ok">>, js_call(Ref, <<"call">>, [<<"halt">>])),
+    wait_until(fun() -> not js_call(Ref, <<"alive">>, []) end, 1000).
+
+%%====================================================================
+%% 15. PubSub (subscribe / broadcast / broadcastFrom / unsubscribe)
+%%====================================================================
+
+pubsub_test() ->
+    setup(),
+    Sun = tsbeam_rt:import_tsbeam(<<"sunbeam">>),
+    PubSub = tsbeam_js:get_prop(Sun, <<"PubSub">>),
+    Proc = tsbeam_js:get_prop(Sun, <<"Process">>),
+
+    Parent = self(),
+    Sub1 = js_call(Proc, <<"spawn">>, [make_fn(0, fun(_, _) ->
+        js_call(PubSub, <<"subscribe">>, [<<"room:42">>]),
+        Parent ! {ready, 1},
+        M1 = js_call(Proc, <<"receive">>, [1000]),
+        M2 = js_call(Proc, <<"receive">>, [200]),
+        Parent ! {sub1, M1, M2}
+    end)]),
+    Sub2 = js_call(Proc, <<"spawn">>, [make_fn(0, fun(_, _) ->
+        js_call(PubSub, <<"subscribe">>, [<<"room:42">>]),
+        Parent ! {ready, 2},
+        M1 = js_call(Proc, <<"receive">>, [1000]),
+        M2 = js_call(Proc, <<"receive">>, [1000]),
+        Parent ! {sub2, M1, M2}
+    end)]),
+    receive {ready, 1} -> ok after 1000 -> error(timeout) end,
+    receive {ready, 2} -> ok after 1000 -> error(timeout) end,
+
+    Subs = tsbeam_js:array_to_list(js_call(PubSub, <<"subscribers">>, [<<"room:42">>])),
+    ?assert(lists:member(Sub1, Subs)),
+    ?assert(lists:member(Sub2, Subs)),
+
+    %% broadcast goes to BOTH Sub1 and Sub2
+    js_call(PubSub, <<"broadcast">>, [<<"room:42">>, <<"hello_all">>]),
+    %% broadcastFrom(Sub1, ...) goes ONLY to Sub2 (not Sub1!)
+    js_call(PubSub, <<"broadcastFrom">>, [Sub1, <<"room:42">>, <<"only_others">>]),
+
+    receive {sub1, <<"hello_all">>, undefined} -> ok after 1000 -> error(sub1_mismatch) end,
+    receive {sub2, <<"hello_all">>, <<"only_others">>} -> ok after 1000 -> error(sub2_mismatch) end,
+
+    js_call(PubSub, <<"subscribe">>, [<<"room:self">>]),
+    ?assertEqual(1, length(tsbeam_js:array_to_list(js_call(PubSub, <<"subscribers">>, [<<"room:self">>])) )),
+    js_call(PubSub, <<"unsubscribe">>, [<<"room:self">>]),
+    ?assertEqual(0, length(tsbeam_js:array_to_list(js_call(PubSub, <<"subscribers">>, [<<"room:self">>])) )).
+
+%%====================================================================
+%% 16. Cache (TTL Expiry, Background Sweeper, fetch, stats, childSpec)
+%%====================================================================
+
+cache_ttl_fetch_and_sweep_test() ->
+    setup(),
+    Sun = tsbeam_rt:import_tsbeam(<<"sunbeam">>),
+    Cache = tsbeam_js:get_prop(Sun, <<"Cache">>),
+
+    C = js_call(Cache, <<"startLink">>, [tsbeam_js:new_object([
+        {<<"name">>, <<"test_ttl_cache">>},
+        {<<"ttlMs">>, 60},
+        {<<"sweepIntervalMs">>, 20}
+    ])]),
+
+    ?assertEqual(undefined, js_call(C, <<"get">>, [<<"missing">>])),
+    js_call(C, <<"set">>, [<<"k1">>, <<"v1">>]),
+    ?assertEqual(true, js_call(C, <<"has">>, [<<"k1">>])),
+    ?assertEqual(<<"v1">>, js_call(C, <<"get">>, [<<"k1">>])),
+    ?assertEqual(1, js_call(C, <<"size">>, [])),
+
+    %% fetch computes once on miss, then hits cache!
+    ComputeCount = tsbeam_rt:cell_new(0),
+    ComputeFn = make_fn(0, fun(_, _) ->
+        N = tsbeam_rt:cell_get(ComputeCount) + 1,
+        tsbeam_rt:cell_set(ComputeCount, N),
+        <<"computed_", (integer_to_binary(N))/binary>>
+    end),
+    ?assertEqual(<<"computed_1">>, js_call(C, <<"fetch">>, [<<"k2">>, ComputeFn, 5000])),
+    ?assertEqual(<<"computed_1">>, js_call(C, <<"fetch">>, [<<"k2">>, ComputeFn, 5000])),
+    ?assertEqual(1, tsbeam_rt:cell_get(ComputeCount)),
+
+    %% Wait for k1 (60ms TTL) to expire & get swept while k2 (5000ms TTL) survives!
+    wait_until(fun() ->
+        js_call(C, <<"has">>, [<<"k1">>]) =:= false
+    end, 1000),
+    ?assertEqual(true, js_call(C, <<"has">>, [<<"k2">>])),
+
+    Stats = js_call(C, <<"stats">>, []),
+    ?assert(tsbeam_js:get_prop(Stats, <<"hits">>) >= 2),
+    ?assert(tsbeam_js:get_prop(Stats, <<"misses">>) >= 2),
+    ?assert(tsbeam_js:get_prop(Stats, <<"evictions">>) >= 1),
+
+    ?assertEqual(true, js_call(C, <<"delete">>, [<<"k2">>])),
+    ?assertEqual(false, js_call(C, <<"delete">>, [<<"k2">>])),
+    js_call(C, <<"clear">>, []),
+    ?assertEqual(0, js_call(C, <<"size">>, [])),
+    js_call(C, <<"stop">>, []).
+
+%%====================================================================
+%% 17. Application.start (with Cluster) + Task.parallel/race +
+%%     Cluster.broadcastCall
+%%====================================================================
+
+application_cluster_task_and_broadcast_call_test() ->
+    setup(),
+    Sun = tsbeam_rt:import_tsbeam(<<"sunbeam">>),
+    App = tsbeam_js:get_prop(Sun, <<"Application">>),
+    DefineServer = tsbeam_js:get_prop(Sun, <<"defineServer">>),
+    Cluster = tsbeam_js:get_prop(Sun, <<"Cluster">>),
+    Strat = tsbeam_js:get_prop(Cluster, <<"Strategy">>),
+    Task = tsbeam_js:get_prop(Sun, <<"Task">>),
+    GS = tsbeam_js:get_prop(Sun, <<"GenServer">>),
+
+    CounterDef = tsbeam_rt:call(DefineServer, undefined, [tsbeam_js:new_object([
+        {<<"init">>, make_fn(1, fun(_, [Start]) -> Start end)},
+        {<<"calls">>, tsbeam_js:new_object([
+            {<<"get">>, make_fn(1, fun(_, [S]) -> tsbeam_js:new_array([S, S]) end)}
+        ])}
+    ])]),
+
+    %% Application.start with cluster topologies auto-supervised!
+    AppRef = js_call(App, <<"start">>, [tsbeam_js:new_object([
+        {<<"name">>, <<"my_app_root">>},
+        {<<"cluster">>, tsbeam_js:new_object([
+            {<<"local">>, js_call(Strat, <<"LocalEpmd">>, [tsbeam_js:new_object([{<<"prefix">>, <<"sunbeam_app_">>}])])}
+        ])},
+        {<<"children">>, tsbeam_js:new_array([
+            js_call(CounterDef, <<"childSpec">>, [77, tsbeam_js:new_object([{<<"name">>, <<"app_bcast_srv">>}])])
+        ])}
+    ])]),
+    SupRef = tsbeam_js:get_prop(AppRef, <<"supervisor">>),
+    Counts = js_call(SupRef, <<"countChildren">>, []),
+    ?assertEqual(2, tsbeam_js:get_prop(Counts, <<"active">>)),
+
+    %% Cluster.broadcastCall hits local + connected nodes!
+    SelfNode = js_call(Cluster, <<"self">>, []),
+    BcastRes = js_call(Cluster, <<"broadcastCall">>, [
+        <<"app_bcast_srv">>,
+        tsbeam_js:new_object([{<<"__sb_call">>, <<"get">>}, {<<"args">>, tsbeam_js:new_array()}])
+    ]),
+    Replies = tsbeam_js:get_prop(BcastRes, <<"replies">>),
+    BadNodes = tsbeam_js:array_to_list(tsbeam_js:get_prop(BcastRes, <<"badNodes">>)),
+    ?assertEqual(77, tsbeam_js:get_prop(Replies, SelfNode)),
+    ?assertEqual([], BadNodes),
+
+    %% Missing server reports self node in badNodes
+    BcastMiss = js_call(Cluster, <<"broadcastCall">>, [<<"no_such_bcast_srv">>, <<"ping">>]),
+    ?assertEqual([SelfNode], tsbeam_js:array_to_list(tsbeam_js:get_prop(BcastMiss, <<"badNodes">>))),
+
+    js_call(App, <<"stop">>, [AppRef]),
+    ?assertEqual(null, js_call(GS, <<"whereis">>, [<<"app_bcast_srv">>])),
+
+    %% Task.parallel
+    ParRes = tsbeam_js:array_to_list(js_call(Task, <<"parallel">>, [tsbeam_js:new_array([
+        make_fn(0, fun(_, _) -> timer:sleep(20), <<"a">> end),
+        make_fn(0, fun(_, _) -> <<"b">> end),
+        make_fn(0, fun(_, _) -> 123 end)
+    ])])),
+    ?assertEqual([<<"a">>, <<"b">>, 123], ParRes),
+
+    %% Task.race returns fastest winner and kills losers
+    RaceRes = js_call(Task, <<"race">>, [tsbeam_js:new_array([
+        make_fn(0, fun(_, _) -> timer:sleep(5000), <<"slow">> end),
+        make_fn(0, fun(_, _) -> timer:sleep(10), <<"fast">> end)
+    ])]),
+    ?assertEqual(<<"fast">>, RaceRes).

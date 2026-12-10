@@ -1,7 +1,8 @@
 %%%-------------------------------------------------------------------
 %%% @doc Central registry for the first-class BEAM/OTP standard library
-%%% (`"tsbeam"` and `"tsbeam/*"`), exporting `import_tsbeam/1`,
-%%% `builtin_modules/0`, `is_builtin/1`, and the `Application` helper.
+%%% (`"sunbeam"` / `"sunbeam/*"` AND backwards-compatible `"tsbeam"` /
+%%% `"tsbeam/*"` aliases), exporting `import_tsbeam/1`, `builtin_modules/0`,
+%%% and `is_builtin/1`.
 %%%-------------------------------------------------------------------
 -module(tsbeam_std_registry).
 
@@ -9,33 +10,48 @@
     import_tsbeam/1,
     builtin_modules/0,
     is_builtin/1,
+    normalize_spec/1,
     application_exports/0
 ]).
 
 -define(H, tsbeam_std_helpers).
 
 %%====================================================================
-%% Built-in Module List & Lookup
+%% Built-in Module List & Lookup (All 13 sunbeam + 13 tsbeam aliases)
 %%====================================================================
 
-builtin_modules() ->
+canonical_modules() ->
     [
-        <<"tsbeam">>,
-        <<"tsbeam/gen_server">>,
-        <<"tsbeam/supervisor">>,
-        <<"tsbeam/agent">>,
-        <<"tsbeam/task">>,
-        <<"tsbeam/ets">>,
-        <<"tsbeam/registry">>,
-        <<"tsbeam/process">>,
-        <<"tsbeam/cluster">>,
-        <<"tsbeam/hot_reload">>
+        <<"sunbeam">>,
+        <<"sunbeam/gen_server">>,
+        <<"sunbeam/supervisor">>,
+        <<"sunbeam/agent">>,
+        <<"sunbeam/task">>,
+        <<"sunbeam/ets">>,
+        <<"sunbeam/registry">>,
+        <<"sunbeam/process">>,
+        <<"sunbeam/cluster">>,
+        <<"sunbeam/hot_reload">>,
+        <<"sunbeam/pubsub">>,
+        <<"sunbeam/cache">>,
+        <<"sunbeam/application">>
     ].
 
-is_builtin(SpecBin) when is_binary(SpecBin) ->
-    lists:member(SpecBin, builtin_modules());
-is_builtin(Other) ->
-    is_builtin(?H:to_bin(Other)).
+builtin_modules() ->
+    Canon = canonical_modules(),
+    Aliases = [alias_to_tsbeam(M) || M <- Canon],
+    Canon ++ Aliases.
+
+alias_to_tsbeam(<<"sunbeam">>) -> <<"tsbeam">>;
+alias_to_tsbeam(<<"sunbeam/", Rest/binary>>) -> <<"tsbeam/", Rest/binary>>.
+
+normalize_spec(<<"tsbeam">>) -> <<"sunbeam">>;
+normalize_spec(<<"tsbeam/", Rest/binary>>) -> <<"sunbeam/", Rest/binary>>;
+normalize_spec(SpecBin) when is_binary(SpecBin) -> SpecBin;
+normalize_spec(Other) -> normalize_spec(?H:to_bin(Other)).
+
+is_builtin(Spec) ->
+    lists:member(normalize_spec(Spec), canonical_modules()).
 
 %%====================================================================
 %% Module Loader (Memoized in `tsbeam_state`, reset with `tsbeam_rt:reset/0`)
@@ -43,20 +59,22 @@ is_builtin(Other) ->
 
 import_tsbeam(SpecBin) when is_binary(SpecBin) ->
     ?H:ensure_tables(),
-    CacheKey = {tsbeam_std_mod, SpecBin},
+    Norm = normalize_spec(SpecBin),
+    CacheKey = {tsbeam_std_mod, Norm},
     case tsbeam_rt:get_state(CacheKey) of
         {ok, Cached} ->
             Cached;
         undefined ->
-            ModObj = load_module(SpecBin),
+            ModObj = load_module(Norm),
             tsbeam_rt:put_state(CacheKey, ModObj),
             ModObj
     end;
 import_tsbeam(Other) ->
     import_tsbeam(?H:to_bin(Other)).
 
-load_module(<<"tsbeam">>) ->
+load_module(<<"sunbeam">>) ->
     GenServer = tsbeam_std_gen_server:exports(),
+    DefineServer = tsbeam_std_gen_server:define_server_fn(),
     Supervisor = tsbeam_std_supervisor:supervisor_exports(),
     DynamicSupervisor = tsbeam_std_supervisor:dynamic_supervisor_exports(),
     Agent = tsbeam_std_agent_task:agent_exports(),
@@ -66,9 +84,12 @@ load_module(<<"tsbeam">>) ->
     Process = tsbeam_std_ets_reg:process_exports(),
     Cluster = tsbeam_std_cluster:exports(),
     HotReload = tsbeam_std_hot_reload:exports(),
-    Application = application_exports(),
+    PubSub = tsbeam_std_pubsub:exports(),
+    Cache = tsbeam_std_cache:exports(),
+    Application = tsbeam_std_app:exports(),
     Barrel = tsbeam_js:new_object([
         {<<"GenServer">>, GenServer},
+        {<<"defineServer">>, DefineServer},
         {<<"Supervisor">>, Supervisor},
         {<<"DynamicSupervisor">>, DynamicSupervisor},
         {<<"Agent">>, Agent},
@@ -78,6 +99,8 @@ load_module(<<"tsbeam">>) ->
         {<<"Process">>, Process},
         {<<"Cluster">>, Cluster},
         {<<"HotReload">>, HotReload},
+        {<<"PubSub">>, PubSub},
+        {<<"Cache">>, Cache},
         {<<"Application">>, Application}
     ]),
     tsbeam_js:define_property(Barrel, <<"default">>, #{
@@ -87,99 +110,32 @@ load_module(<<"tsbeam">>) ->
         configurable => true
     }),
     Barrel;
-load_module(<<"tsbeam/gen_server">>) ->
+load_module(<<"sunbeam/gen_server">>) ->
     tsbeam_std_gen_server:module_exports();
-load_module(<<"tsbeam/supervisor">>) ->
+load_module(<<"sunbeam/supervisor">>) ->
     tsbeam_std_supervisor:module_exports();
-load_module(<<"tsbeam/agent">>) ->
+load_module(<<"sunbeam/agent">>) ->
     tsbeam_std_agent_task:agent_module_exports();
-load_module(<<"tsbeam/task">>) ->
+load_module(<<"sunbeam/task">>) ->
     tsbeam_std_agent_task:task_module_exports();
-load_module(<<"tsbeam/ets">>) ->
+load_module(<<"sunbeam/ets">>) ->
     tsbeam_std_ets_reg:ets_module_exports();
-load_module(<<"tsbeam/registry">>) ->
+load_module(<<"sunbeam/registry">>) ->
     tsbeam_std_ets_reg:registry_module_exports();
-load_module(<<"tsbeam/process">>) ->
+load_module(<<"sunbeam/process">>) ->
     tsbeam_std_ets_reg:process_module_exports();
-load_module(<<"tsbeam/cluster">>) ->
+load_module(<<"sunbeam/cluster">>) ->
     tsbeam_std_cluster:module_exports();
-load_module(<<"tsbeam/hot_reload">>) ->
+load_module(<<"sunbeam/hot_reload">>) ->
     tsbeam_std_hot_reload:module_exports();
+load_module(<<"sunbeam/pubsub">>) ->
+    tsbeam_std_pubsub:module_exports();
+load_module(<<"sunbeam/cache">>) ->
+    tsbeam_std_cache:module_exports();
+load_module(<<"sunbeam/application">>) ->
+    tsbeam_std_app:module_exports();
 load_module(Unknown) ->
-    ?H:throw_error(<<"Error">>, <<"Unknown tsbeam built-in module: '", Unknown/binary, "'">>).
-
-%%====================================================================
-%% Ergonomic `Application` Helper
-%%====================================================================
+    ?H:throw_error(<<"Error">>, <<"Unknown sunbeam built-in module: '", Unknown/binary, "'">>).
 
 application_exports() ->
-    Obj = tsbeam_js:new_object(),
-    ?H:add_fn(Obj, <<"start">>, 1, fun(_, Args) ->
-        Opts = tsbeam_rt:arg_at(Args, 0),
-        SupMod = tsbeam_std_supervisor:supervisor_exports(),
-        StartLinkFn = tsbeam_js:get_prop(SupMod, <<"startLink">>),
-        SupRef = tsbeam_rt:call(StartLinkFn, SupMod, [Opts]),
-        SupPid = tsbeam_js:get_prop(SupRef, <<"pid">>),
-        AppRef = tsbeam_js:new_object([
-            {<<"pid">>, SupPid},
-            {<<"supervisor">>, SupRef}
-        ]),
-        ?H:add_fn(AppRef, <<"stop">>, 0, fun(_, StopArgs) ->
-            StopFn = tsbeam_js:get_prop(SupRef, <<"stop">>),
-            tsbeam_rt:call(StopFn, SupRef, StopArgs)
-        end),
-        AppRef
-    end),
-    ?H:add_fn(Obj, <<"stop">>, 1, fun(_, Args) ->
-        Target = tsbeam_rt:arg_at(Args, 0),
-        case tsbeam_js:is_object_like(Target) of
-            true ->
-                case tsbeam_js:get_prop(Target, <<"stop">>) of
-                    {ts_fn, _} = StopFn -> tsbeam_rt:call(StopFn, Target, []);
-                    _ -> undefined
-                end;
-            false ->
-                AppAtom = ?H:to_atom(Target),
-                _ = application:stop(AppAtom),
-                undefined
-        end
-    end),
-    ?H:add_fn(Obj, <<"getEnv">>, 2, fun(_, Args) ->
-        AppAtom = ?H:to_atom(tsbeam_rt:arg_at(Args, 0)),
-        KeyAtom = ?H:to_atom(tsbeam_rt:arg_at(Args, 1)),
-        Default = tsbeam_rt:arg_at(Args, 2),
-        case application:get_env(AppAtom, KeyAtom) of
-            {ok, Val} -> ?H:from_wire(Val);
-            undefined -> Default
-        end
-    end),
-    ?H:add_fn(Obj, <<"putEnv">>, 3, fun(_, Args) ->
-        AppAtom = ?H:to_atom(tsbeam_rt:arg_at(Args, 0)),
-        KeyAtom = ?H:to_atom(tsbeam_rt:arg_at(Args, 1)),
-        Val = ?H:to_wire(tsbeam_rt:arg_at(Args, 2)),
-        ok = application:set_env(AppAtom, KeyAtom, Val),
-        undefined
-    end),
-    ?H:add_fn(Obj, <<"startedApplications">>, 0, fun(_, _) ->
-        Apps = [
-            tsbeam_js:new_object([
-                {<<"name">>, atom_to_binary(App, utf8)},
-                {<<"description">>, unicode:characters_to_binary(Desc)},
-                {<<"version">>, unicode:characters_to_binary(Vsn)}
-            ])
-            || {App, Desc, Vsn} <- application:which_applications()
-        ],
-        tsbeam_js:new_array(Apps)
-    end),
-    ?H:add_fn(Obj, <<"loadedApplications">>, 0, fun(_, _) ->
-        Apps = [
-            tsbeam_js:new_object([
-                {<<"name">>, atom_to_binary(App, utf8)},
-                {<<"description">>, unicode:characters_to_binary(Desc)},
-                {<<"version">>, unicode:characters_to_binary(Vsn)}
-            ])
-            || {App, Desc, Vsn} <- application:loaded_applications()
-        ],
-        tsbeam_js:new_array(Apps)
-    end),
-    Obj.
+    tsbeam_std_app:exports().
