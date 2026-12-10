@@ -209,6 +209,10 @@ get_heap({lref, Tab, Id}) ->
     end;
 get_heap(Ref) ->
     case persistent_term:get({sunbeam_pt, {ro_obj, Ref}}, undefined) of
+        {ro, Entry} ->
+            Entry;
+        {static, _Flat, Entry} ->
+            Entry;
         undefined ->
             case ets:lookup(sunbeam_heap, Ref) of
                 [{Ref, Entry}] ->
@@ -229,9 +233,7 @@ get_heap(Ref) ->
                         false ->
                             undefined
                     end
-            end;
-        Entry ->
-            Entry
+            end
     end.
 
 materialize_fn_entry(Kind, CallSpec, Name, Arity) ->
@@ -341,11 +343,7 @@ mark_watched(Ref) ->
 
 invalidate_proto_cache(Ref) ->
     case ets:member(sunbeam_promoted_refs, {proto, Ref}) of
-        true -> sunbeam_rt:invalidate_promoted_protos();
-        false -> ok
-    end,
-    case ets:member(sunbeam_promoted_refs, {static, Ref}) of
-        true -> sunbeam_rt:invalidate_promoted_static(Ref);
+        true -> sunbeam_rt:invalidate_promoted_proto_ref(Ref);
         false -> ok
     end,
     case ets:member(sunbeam_promoted_refs, {ro_obj, Ref}) of
@@ -367,11 +365,7 @@ invalidate_proto_cache(Ref) ->
 
 invalidate_prop_write(Ref, Key) ->
     case ets:member(sunbeam_promoted_refs, {proto, Ref}) of
-        true -> sunbeam_rt:invalidate_promoted_protos();
-        false -> ok
-    end,
-    case ets:member(sunbeam_promoted_refs, {static, Ref}) of
-        true -> sunbeam_rt:invalidate_promoted_static(Ref);
+        true -> sunbeam_rt:invalidate_promoted_proto_ref(Ref);
         false -> ok
     end,
     case ets:member(sunbeam_promoted_refs, {ro_obj, Ref}) of
@@ -1274,29 +1268,11 @@ get_prop({ts_obj, {lref, Tab, Id}} = Obj, Key) when is_binary(Key) ->
             end
     end;
 get_prop({ts_obj, Ref} = Obj, Key) when is_binary(Key) ->
-    case persistent_term:get({sunbeam_pt, {sc, Ref}}, undefined) of
-        undefined ->
-            get_obj_prop_ets(Obj, Ref, Key);
-        StaticMap ->
-            case maps:find(Key, StaticMap) of
-                {ok, {fn, FnObj, _, _}} -> FnObj;
-                {ok, {v, Val}} -> Val;
-                error -> get_obj_prop_ets(Obj, Ref, Key)
-            end
-    end;
+    get_obj_prop_ets(Obj, Ref, Key);
 get_prop({ts_fn, {lref, _, _} = Ref} = Fn, Key) when is_binary(Key) ->
     get_fn_prop_ets(Fn, Ref, Key);
 get_prop({ts_fn, Ref} = Fn, Key) when is_binary(Key) ->
-    case persistent_term:get({sunbeam_pt, {sc, Ref}}, undefined) of
-        undefined ->
-            get_fn_prop_ets(Fn, Ref, Key);
-        StaticMap ->
-            case maps:find(Key, StaticMap) of
-                {ok, {fn, FnObj, _, _}} -> FnObj;
-                {ok, {v, Val}} -> Val;
-                error -> get_fn_prop_ets(Fn, Ref, Key)
-            end
-    end;
+    get_fn_prop_ets(Fn, Ref, Key);
 get_prop({ts_regexp, Ref}, <<"lastIndex">>) ->
     get_regexp_last_index(Ref);
 get_prop({ts_arr, Ref}, <<"length">>) ->
@@ -1356,6 +1332,23 @@ get_prop(Obj, Key) ->
 
 get_obj_prop_ets(Obj, Ref, Key) ->
     case persistent_term:get({sunbeam_pt, {ro_obj, Ref}}, undefined) of
+        {static, StaticMap, Entry} ->
+            case maps:find(Key, StaticMap) of
+                {ok, {fn, FnObj, _, _}} -> FnObj;
+                {ok, {v, Val}} -> Val;
+                error ->
+                    case maps:find(Key, maps:get(props, Entry)) of
+                        {ok, {v, Val}} -> Val;
+                        {ok, Desc} -> eval_desc_get(Desc, Obj);
+                        error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+                    end
+            end;
+        {ro, #{props := Props} = Entry} ->
+            case maps:find(Key, Props) of
+                {ok, {v, Val}} -> Val;
+                {ok, Desc} -> eval_desc_get(Desc, Obj);
+                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+            end;
         undefined ->
             case ets:lookup(sunbeam_heap, Ref) of
                 [{Ref, #{props := Props} = Entry}] ->
@@ -1367,12 +1360,6 @@ get_obj_prop_ets(Obj, Ref, Key) ->
                     end;
                 [] ->
                     undefined
-            end;
-        #{props := Props} = Entry ->
-            case maps:find(Key, Props) of
-                {ok, {v, Val}} -> Val;
-                {ok, Desc} -> eval_desc_get(Desc, Obj);
-                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
             end
     end.
 
@@ -1409,9 +1396,23 @@ get_fn_prop_ets(Fn, {lref, Tab, Id} = Ref, Key) ->
     end;
 get_fn_prop_ets(Fn, Ref, Key) ->
     case persistent_term:get({sunbeam_pt, {ro_obj, Ref}}, undefined) of
-        undefined ->
-            get_fn_prop_tab(Fn, sunbeam_heap, Ref, Ref, Key);
-        #{props := Props} = Entry ->
+        {static, StaticMap, Entry} ->
+            case maps:find(Key, StaticMap) of
+                {ok, {fn, FnObj, _, _}} -> FnObj;
+                {ok, {v, Val}} -> Val;
+                error ->
+                    case Key of
+                        <<"prototype">> ->
+                            get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
+                        _ ->
+                            case maps:find(Key, maps:get(props, Entry)) of
+                                {ok, {v, Val}} -> Val;
+                                {ok, Desc} -> eval_desc_get(Desc, Fn);
+                                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Fn)
+                            end
+                    end
+            end;
+        {ro, #{props := Props} = Entry} ->
             case Key of
                 <<"prototype">> ->
                     get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
@@ -1421,7 +1422,9 @@ get_fn_prop_ets(Fn, Ref, Key) ->
                         {ok, Desc} -> eval_desc_get(Desc, Fn);
                         error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Fn)
                     end
-            end
+            end;
+        undefined ->
+            get_fn_prop_tab(Fn, sunbeam_heap, Ref, Ref, Key)
     end.
 
 get_fn_prop_tab(Fn, Tab, KeyId, Ref, Key) ->
@@ -1678,34 +1681,49 @@ lookup_on_proto(null, _PropKey, _Recv) -> undefined;
 lookup_on_proto({ts_proxy, _} = Proxy, PropKey, Recv) ->
     get_prop_with_receiver(Proxy, PropKey, Recv);
 lookup_on_proto({Tag, ProtoRef} = Proto, PropKey, Recv) when Tag =:= ts_obj; Tag =:= ts_fn ->
-    %% 1-BIF 0-ETS persistent_term snapshot for built-in & promoted node:* prototypes
+    %% 1-BIF 0-ETS persistent_term flattened prototype chain lookup!
     case persistent_term:get({sunbeam_pt, {pc, ProtoRef}}, undefined) of
         undefined ->
             lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv);
         ChainMap ->
-            case maps:find(PropKey, ChainMap) of
-                {ok, {fn, FnObj, _, _}} -> FnObj;
-                {ok, {v, Val}} -> Val;
-                {ok, {get, Getter}} -> sunbeam_rt:call(Getter, Recv, []);
-                error -> undefined
-            end
+            lookup_in_chain_map(ChainMap, PropKey, Recv)
     end;
 lookup_on_proto(Proto, PropKey, Recv) ->
     get_prop_with_receiver(Proto, PropKey, Recv).
 
+lookup_in_chain_map(ChainMap, PropKey, Recv) ->
+    case maps:find(PropKey, ChainMap) of
+        {ok, {fn, FnObj, _, _}} -> FnObj;
+        {ok, {ro_fn, FnObj, _, _}} -> FnObj;
+        {ok, {v, Val}} -> Val;
+        {ok, {ro_v, Val}} -> Val;
+        {ok, {get, undefined}} -> undefined;
+        {ok, {get, Getter}} -> sunbeam_rt:call0(Getter, Recv);
+        {ok, {acc, undefined, _}} -> undefined;
+        {ok, {acc, Getter, _}} -> sunbeam_rt:call0(Getter, Recv);
+        error -> undefined
+    end.
+
 lookup_on_proto_ets({lref, _, _}, Proto, PropKey, Recv) ->
     get_prop_with_receiver(Proto, PropKey, Recv);
 lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv) ->
-    %% O(1) flat prototype property cache (copies 3 words instead of 2,000-word prototype map!)
-    case ets:lookup(sunbeam_proto_cache, {ProtoRef, PropKey}) of
-        [{{ProtoRef, PropKey}, {v, Val}}] ->
-            Val;
-        [{{ProtoRef, PropKey}, miss}] ->
-            undefined;
-        [{{ProtoRef, PropKey}, {get, Getter}}] ->
-            sunbeam_rt:call(Getter, Recv, []);
-        [] ->
-            resolve_and_cache_proto(ProtoRef, Proto, PropKey, Recv)
+    %% Try flattening into persistent_term first (1-BIF for all future calls across 6-level chains!)
+    _ = sunbeam_rt:promote_proto(Proto),
+    case persistent_term:get({sunbeam_pt, {pc, ProtoRef}}, undefined) of
+        undefined ->
+            %% Blacklisted/uncacheable prototype: fall back to flat ETS proto cache
+            case ets:lookup(sunbeam_proto_cache, {ProtoRef, PropKey}) of
+                [{{ProtoRef, PropKey}, {v, Val}}] ->
+                    Val;
+                [{{ProtoRef, PropKey}, miss}] ->
+                    undefined;
+                [{{ProtoRef, PropKey}, {get, Getter}}] ->
+                    sunbeam_rt:call0(Getter, Recv);
+                [] ->
+                    resolve_and_cache_proto(ProtoRef, Proto, PropKey, Recv)
+            end;
+        ChainMap ->
+            lookup_in_chain_map(ChainMap, PropKey, Recv)
     end.
 
 resolve_and_cache_proto(RootRef, RootProto, PropKey, Recv) ->
@@ -2131,17 +2149,31 @@ set_own_on_receiver(Recv, PropKey, Val) ->
 
 find_proto_desc(undefined, _PropKey) -> not_found;
 find_proto_desc(null, _PropKey) -> not_found;
-find_proto_desc({_, Ref}, PropKey) ->
+find_proto_desc({Tag, Ref} = Proto, PropKey) when (Tag =:= ts_obj orelse Tag =:= ts_fn), is_integer(Ref) ->
     case persistent_term:get({sunbeam_pt, {pc, Ref}}, undefined) of
         undefined ->
-            find_proto_desc_ets(Ref, PropKey);
+            _ = sunbeam_rt:promote_proto(Proto),
+            case persistent_term:get({sunbeam_pt, {pc, Ref}}, undefined) of
+                undefined -> find_proto_desc_ets(Ref, PropKey);
+                ChainMap -> find_proto_desc_in_chain(ChainMap, PropKey)
+            end;
         ChainMap ->
-            case maps:is_key(PropKey, ChainMap) of
-                false -> not_found;
-                true -> find_proto_desc_ets(Ref, PropKey)
-            end
+            find_proto_desc_in_chain(ChainMap, PropKey)
     end;
+find_proto_desc({_, Ref}, PropKey) ->
+    find_proto_desc_ets(Ref, PropKey);
 find_proto_desc(_, _) -> not_found.
+
+find_proto_desc_in_chain(ChainMap, PropKey) ->
+    case maps:find(PropKey, ChainMap) of
+        error -> not_found;
+        {ok, {v, _}} -> not_found;
+        {ok, {fn, _, _, _}} -> not_found;
+        {ok, {acc, _G, Setter}} -> {ok, {desc, #{set => Setter}}};
+        {ok, {get, _G}} -> {ok, {desc, #{set => undefined}}};
+        {ok, {ro_v, _}} -> {ok, {desc, #{writable => false}}};
+        {ok, {ro_fn, _, _, _}} -> {ok, {desc, #{writable => false}}}
+    end.
 
 find_proto_desc_ets(Ref, PropKey) ->
     case get_heap(Ref) of
@@ -2252,11 +2284,33 @@ has_prop(Key, Obj) ->
 
 has_prop_chain(_PropKey, undefined) -> false;
 has_prop_chain(_PropKey, null) -> false;
+has_prop_chain(PropKey, {ts_obj, Ref} = Obj) ->
+    case get_heap(Ref) of
+        #{props := Props, proto := Proto} ->
+            case maps:is_key(PropKey, Props) of
+                true -> true;
+                false -> has_prop_on_proto(PropKey, Proto)
+            end;
+        _ ->
+            has_prop_on_proto(PropKey, get_proto(Obj))
+    end;
 has_prop_chain(PropKey, Obj) ->
     case has_own_prop(Obj, PropKey) of
         true -> true;
-        false -> has_prop_chain(PropKey, get_proto(Obj))
+        false -> has_prop_on_proto(PropKey, get_proto(Obj))
     end.
+
+has_prop_on_proto(_PropKey, undefined) -> false;
+has_prop_on_proto(_PropKey, null) -> false;
+has_prop_on_proto(PropKey, {Tag, PRef} = Proto) when (Tag =:= ts_obj orelse Tag =:= ts_fn), is_integer(PRef) ->
+    case persistent_term:get({sunbeam_pt, {pc, PRef}}, undefined) of
+        undefined ->
+            has_prop_chain(PropKey, Proto);
+        ChainMap ->
+            maps:is_key(PropKey, ChainMap)
+    end;
+has_prop_on_proto(PropKey, Proto) ->
+    has_prop_chain(PropKey, Proto).
 
 has_own_prop({ts_arr, Ref}, Key) ->
     PropKey = to_prop_key(Key),

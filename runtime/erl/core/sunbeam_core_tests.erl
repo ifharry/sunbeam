@@ -1366,3 +1366,99 @@ req_arena_test() ->
     ?assertEqual(999, sunbeam_js:get_prop(MimeDb, <<"k_42">>)),
     ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, MimeRef}}, undefined)),
     ok = sunbeam_rt:end_req_arena(false).
+
+flattened_proto_cache_test() ->
+    sunbeam_rt:reset(),
+    ObjProto = sunbeam_rt:get_state({proto, object}, null),
+
+    %% Build a 6-level Express-style prototype chain:
+    %% appReq -> incoming -> readable -> stream -> emitter -> Object.prototype
+    Emitter = sunbeam_js:new_object_with_proto(ObjProto),
+    sunbeam_js:set_prop(Emitter, <<"on">>, sunbeam_rt:make_fn(fun(_, [Ev]) -> <<"emit:", Ev/binary>> end, <<"on">>, 1, method)),
+    sunbeam_js:set_prop(Emitter, <<"shared">>, <<"from_emitter">>),
+    sunbeam_js:set_prop(Emitter, <<"ancestorVal">>, 100),
+
+    Stream = sunbeam_js:new_object_with_proto(Emitter),
+    sunbeam_js:set_prop(Stream, <<"pipe">>, sunbeam_rt:make_fn(fun(_, _) -> <<"piped">> end, <<"pipe">>, 0, method)),
+
+    Readable = sunbeam_js:new_object_with_proto(Stream),
+    sunbeam_js:set_prop(Readable, <<"read">>, sunbeam_rt:make_fn(fun(_, _) -> <<"chunk">> end, <<"read">>, 0, method)),
+
+    Incoming = sunbeam_js:new_object_with_proto(Readable),
+    sunbeam_js:set_prop(Incoming, <<"shared">>, <<"from_incoming">>),
+    sunbeam_js:define_property(Incoming, <<"constProp">>, #{
+        value => <<"locked">>, writable => false, enumerable => true, configurable => true
+    }),
+    sunbeam_js:define_property(Incoming, <<"readOnlyGet">>, #{
+        get => sunbeam_rt:make_fn(fun(_, _) -> <<"ro_get">> end, <<"get">>, 0, method),
+        set => undefined, enumerable => true, configurable => true
+    }),
+    sunbeam_js:define_property(Incoming, <<"status">>, #{
+        get => sunbeam_rt:make_fn(fun(This, _) -> sunbeam_js:get_prop(This, <<"_status">>) end, <<"get status">>, 0, method),
+        set => sunbeam_rt:make_fn(fun(This, [V]) -> sunbeam_js:set_prop(This, <<"_status">>, V) end, <<"set status">>, 1, method),
+        enumerable => true, configurable => true
+    }),
+
+    {ts_obj, AppReqRef} = AppReq = sunbeam_js:new_object_with_proto(Incoming),
+    sunbeam_js:set_prop(AppReq, <<"get">>, sunbeam_rt:make_fn(fun(_, [H]) -> <<"hdr:", H/binary>> end, <<"get">>, 1, method)),
+    sunbeam_js:set_prop(AppReq, <<"shared">>, <<"from_app">>),
+
+    %% 1. Request-local arena object with 6-level prototype flattens into {pc, AppReqRef}
+    ok = sunbeam_rt:begin_req_arena(),
+    try
+        Req = sunbeam_js:new_object_with_proto(AppReq),
+        ?assertEqual(<<"hdr:host">>, sunbeam_rt:call_method1(Req, <<"get">>, <<"host">>)),
+        ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, {pc, AppReqRef}}, undefined)),
+        %% Child shadowing parent works accurately
+        ?assertEqual(<<"from_app">>, sunbeam_js:get_prop(Req, <<"shared">>)),
+        %% Level 5 method & value work in 1 BIF
+        ?assertEqual(<<"emit:data">>, sunbeam_rt:call_method1(Req, <<"on">>, <<"data">>)),
+        ?assertEqual(100, sunbeam_js:get_prop(Req, <<"ancestorVal">>)),
+        %% has_prop ('in' operator) hits flattened cache
+        ?assertEqual(true, sunbeam_js:has_prop(<<"on">>, Req)),
+        ?assertEqual(true, sunbeam_js:has_prop(<<"pipe">>, Req)),
+        ?assertEqual(false, sunbeam_js:has_prop(<<"nonexistent">>, Req)),
+        %% set_prop on fresh own property:
+        %% - writable proto prop ('shared') -> creates own property on Req without touching proto
+        sunbeam_js:set_prop(Req, <<"shared">>, <<"own_val">>),
+        ?assertEqual(<<"own_val">>, sunbeam_js:get_prop(Req, <<"shared">>)),
+        ?assertEqual(<<"from_app">>, sunbeam_js:get_prop(AppReq, <<"shared">>)),
+        %% - proto setter ('status') -> invokes setter accurately!
+        sunbeam_js:set_prop(Req, <<"status">>, 201),
+        ?assertEqual(201, sunbeam_js:get_prop(Req, <<"_status">>)),
+        ?assertEqual(201, sunbeam_js:get_prop(Req, <<"status">>)),
+        %% - proto getter-only ('readOnlyGet') -> ignores write
+        sunbeam_js:set_prop(Req, <<"readOnlyGet">>, <<"hacked">>),
+        ?assertEqual(<<"ro_get">>, sunbeam_js:get_prop(Req, <<"readOnlyGet">>)),
+        %% - proto non-writable ('constProp') -> ignores write
+        sunbeam_js:set_prop(Req, <<"constProp">>, <<"hacked">>),
+        ?assertEqual(<<"locked">>, sunbeam_js:get_prop(Req, <<"constProp">>))
+    after
+        sunbeam_rt:end_req_arena(false)
+    end,
+
+    %% 2. Selective ancestor invalidation: mutating level 5 (Emitter) evicts {pc, AppReqRef}
+    %%    WITHOUT nuking unrelated Array.prototype / String.prototype shortcuts!
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, arr_proto_pc}, undefined)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, str_proto_pc}, undefined)),
+    sunbeam_js:set_prop(Emitter, <<"ancestorVal">>, 200),
+    sunbeam_js:set_prop(Emitter, <<"addedLate">>, <<"yes">>),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {pc, AppReqRef}}, undefined)),
+    %% Unrelated built-in shortcuts MUST remain intact!
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, arr_proto_pc}, undefined)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, str_proto_pc}, undefined)),
+
+    %% Next access sees updated ancestor values AND cleanly re-flattens {pc, AppReqRef}!
+    Req2 = sunbeam_js:new_object_with_proto(AppReq),
+    ?assertEqual(200, sunbeam_js:get_prop(Req2, <<"ancestorVal">>)),
+    ?assertEqual(<<"yes">>, sunbeam_js:get_prop(Req2, <<"addedLate">>)),
+    ?assertEqual(true, sunbeam_js:has_prop(<<"addedLate">>, Req2)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, {pc, AppReqRef}}, undefined)),
+
+    %% 3. Repeated mutation (>= 4 evictions) blacklists ONLY this prototype cleanly
+    lists:foreach(fun(K) ->
+        sunbeam_js:set_prop(Emitter, <<"ancestorVal">>, 300 + K),
+        ?assertEqual(300 + K, sunbeam_js:get_prop(Req2, <<"ancestorVal">>))
+    end, lists:seq(1, 5)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {pc, AppReqRef}}, undefined)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, arr_proto_pc}, undefined)).

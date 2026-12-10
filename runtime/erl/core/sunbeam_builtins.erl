@@ -672,17 +672,12 @@ promise_any(Iterable) ->
 collect_iterable({ts_arr, Ref} = Arr) ->
     case sunbeam_js:arr_len_lookup(Ref) of
         [{_, _Len, 0}] ->
-            case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
+            case persistent_term:get({sunbeam_pt, arr_proto_pc}, undefined) of
                 undefined ->
                     Iter = sunbeam_js:get_iterator(Arr),
                     collect_iter_loop(Iter, []);
-                Atomics ->
-                    case atomics:get(Atomics, 3) of
-                        0 -> sunbeam_js:array_to_list(Arr);
-                        _ ->
-                            Iter = sunbeam_js:get_iterator(Arr),
-                            collect_iter_loop(Iter, [])
-                    end
+                _ ->
+                    sunbeam_js:array_to_list(Arr)
             end;
         _ ->
             Iter = sunbeam_js:get_iterator(Arr),
