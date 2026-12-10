@@ -86,7 +86,7 @@ init([]) ->
 %%====================================================================
 
 acceptor_count() ->
-    min(max(1, erlang:system_info(schedulers_online)), 32).
+    min(max(1, erlang:system_info(schedulers_online)), 128).
 
 %% @doc Start a supervised holder process that owns the listen socket so
 %% individual acceptor restarts never close the listening socket.

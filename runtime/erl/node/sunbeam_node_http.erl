@@ -263,6 +263,10 @@ http_server_ctor(IsTls) ->
             end),
             ?H:method(Ctor, <<"unref">>, fun(This, _Args) ->
                 St = ?H:obj_state_get(http_server, This, #{}),
+                case maps:get(active_guard, St, undefined) of
+                    undefined -> ok;
+                    AG -> atomics:put(AG, 1, 1)
+                end,
                 case maps:get(refed, St, false) of
                     true ->
                         ?H:event_loop_unref(maps:get(handle_id, St)),
@@ -316,10 +320,14 @@ http_server_listen(This, Args) ->
     IsTls = maps:get(is_tls, St, false),
     HandleId = maps:get(handle_id, St),
     BaseOpts = [binary, {packet, raw}, {active, false}, {reuseaddr, true}, {nodelay, true}, {exit_on_close, false}, {backlog, max(Backlog, 1024)}],
-    IpOpts = case parse_bind_ip(Host) of
+    IpOpts0 = case parse_bind_ip(Host) of
         undefined -> BaseOpts;
         {ipv4, Ip} -> [{ip, Ip}, inet | BaseOpts];
         {ipv6, Ip} -> [{ip, Ip}, inet6 | BaseOpts]
+    end,
+    IpOpts = case os:getenv("SUNBEAM_INET_BACKEND") of
+        "socket" -> [{inet_backend, socket} | IpOpts0];
+        _ -> IpOpts0
     end,
     {ListenRes, TlsMode} = case IsTls of
         false ->
@@ -354,16 +362,17 @@ http_server_listen(This, Args) ->
                 erl_ssl -> min(sunbeam_node_sup:acceptor_count(), 4);
                 _ -> sunbeam_node_sup:acceptor_count()
             end,
-            AcceptorChildren = sunbeam_node_sup:start_acceptor_pool(
-                http,
-                AcceptorCnt,
-                fun() -> http_accept_loop(LSock, This, TlsMode) end
-            ),
+            ActiveGuard = atomics:new(1, [{signed, false}]),
             ShouldRef = maps:get(wants_ref, St, true),
             case ShouldRef of
                 true -> ?H:event_loop_ref(HandleId);
-                false -> ok
+                false -> atomics:put(ActiveGuard, 1, 1)
             end,
+            AcceptorChildren = sunbeam_node_sup:start_acceptor_pool(
+                http,
+                AcceptorCnt,
+                fun() -> http_accept_loop(LSock, This, TlsMode, ActiveGuard) end
+            ),
             case maps:get(address, St, null) of
                 {ts_obj, _} = OldAddrObj ->
                     case ?H:get(OldAddrObj, <<"port">>) of
@@ -383,6 +392,7 @@ http_server_listen(This, Args) ->
                 holder_child => HolderChildId,
                 holder_pid => HolderPid,
                 acceptor_children => AcceptorChildren,
+                active_guard => ActiveGuard,
                 upgrade_disp_pid => sunbeam_node_net:start_upgrade_dispatcher(),
                 listening => true,
                 refed => ShouldRef,
@@ -406,6 +416,20 @@ http_server_close(This, Args) ->
         false -> ok
     end,
     St = ?H:obj_state_get(http_server, This, #{}),
+    case maps:get(active_guard, St, undefined) of
+        undefined -> ok;
+        AG -> atomics:put(AG, 1, 1)
+    end,
+    case erlang:get(sunbeam_in_http_req) of
+        true ->
+            case erlang:get(sunbeam_need_leave_active) of
+                true -> ok;
+                _ ->
+                    sunbeam_event_loop:enter_active_proc(),
+                    erlang:put(sunbeam_need_leave_active, true)
+            end;
+        _ -> ok
+    end,
     TlsMode = maps:get(tls_mode, St, plain),
     case maps:get(lsock, St, undefined) of
         undefined -> ok;
@@ -458,78 +482,78 @@ http_server_close(This, Args) ->
     ?H:post_callback(fun() -> ?EV:emit(This, <<"close">>, []) end),
     This.
 
-http_accept_loop(LSock, ServerObj, plain) ->
+http_accept_loop(LSock, ServerObj, plain, ActiveGuard) ->
     case gen_tcp:accept(LSock) of
         {ok, CSock} ->
-            Worker = spawn(fun() ->
-                receive go -> handle_http_conn(CSock, gen_tcp, ServerObj) end
-            end),
+            Worker = spawn_opt(fun() ->
+                receive go -> handle_http_conn(CSock, gen_tcp, ServerObj, ActiveGuard) end
+            end, [{min_heap_size, 4096}]),
             case gen_tcp:controlling_process(CSock, Worker) of
                 ok -> Worker ! go;
                 {error, _} -> try gen_tcp:close(CSock) catch _:_ -> ok end
             end,
-            http_accept_loop(LSock, ServerObj, plain);
+            http_accept_loop(LSock, ServerObj, plain, ActiveGuard);
         {error, _} ->
             ok
     end;
-http_accept_loop(LSock, ServerObj, {nif_tls, TlsCtx} = Mode) ->
+http_accept_loop(LSock, ServerObj, {nif_tls, TlsCtx} = Mode, ActiveGuard) ->
     case gen_tcp:accept(LSock) of
         {ok, CSock} ->
-            Worker = spawn(fun() ->
+            Worker = spawn_opt(fun() ->
                 receive
                     go ->
                         case sunbeam_nif:tls_new(TlsCtx) of
                             {ok, SslRes} ->
-                                handle_http_conn(CSock, {nif_tls, SslRes}, ServerObj);
+                                handle_http_conn(CSock, {nif_tls, SslRes}, ServerObj, ActiveGuard);
                             {error, _} ->
                                 try gen_tcp:close(CSock) catch _:_ -> ok end
                         end
                 end
-            end),
+            end, [{min_heap_size, 4096}]),
             case gen_tcp:controlling_process(CSock, Worker) of
                 ok -> Worker ! go;
                 {error, _} -> try gen_tcp:close(CSock) catch _:_ -> ok end
             end,
-            http_accept_loop(LSock, ServerObj, Mode);
+            http_accept_loop(LSock, ServerObj, Mode, ActiveGuard);
         {error, _} ->
             ok
     end;
-http_accept_loop(LSock, ServerObj, erl_ssl) ->
+http_accept_loop(LSock, ServerObj, erl_ssl, ActiveGuard) ->
     case ssl:transport_accept(LSock) of
         {ok, CSock} ->
-            Worker = spawn(fun() ->
+            Worker = spawn_opt(fun() ->
                 receive
                     go ->
                         case ssl:handshake(CSock, 10000) of
                             {ok, ReadySock} ->
-                                handle_http_conn(ReadySock, ssl, ServerObj);
+                                handle_http_conn(ReadySock, ssl, ServerObj, ActiveGuard);
                             {error, _} ->
                                 try ssl:close(CSock) catch _:_ -> ok end
                         end
                 end
-            end),
+            end, [{min_heap_size, 4096}]),
             case ssl:controlling_process(CSock, Worker) of
                 ok -> Worker ! go;
                 {error, _} -> try ssl:close(CSock) catch _:_ -> ok end
             end,
-            http_accept_loop(LSock, ServerObj, erl_ssl);
+            http_accept_loop(LSock, ServerObj, erl_ssl, ActiveGuard);
         {error, _} ->
             ok
     end.
 
-handle_http_conn(Sock, Transport, ServerObj) ->
+handle_http_conn(Sock, Transport, ServerObj, ActiveGuard) ->
     SockInfo = make_http_socket_info(Sock, Transport, self()),
-    handle_http_conn(Sock, Transport, ServerObj, SockInfo, <<>>, 30000).
+    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, <<>>, 30000).
 
-handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
+handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, RecvTimeout) ->
     case read_http_request_or_upgrade(Sock, Transport, InitBuf, RecvTimeout) of
-        {upgrade, #{method := Method, url := Url, version := Ver, headers := HdrPairs, head := HeadBin}} ->
+        {upgrade, #{method := Method, url := Url, version := Ver, headers := HdrPairs, head := HeadBin, conn_mode := ConnMode}} ->
             case ?EV:get_listeners(ServerObj, <<"upgrade">>) of
                 [] ->
                     %% No 'upgrade' listener registered: handle as normal HTTP request
                     sunbeam_rt:begin_req_arena(),
                     ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, <<>>),
-                    dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, HdrPairs, ReqObj, HeadBin);
+                    dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, HeadBin);
                 [_ | _] ->
                     DispPid = case ?H:obj_state_get(http_server, ServerObj, #{}) of
                         #{upgrade_disp_pid := P} when is_pid(P) -> P;
@@ -566,25 +590,31 @@ handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
                             ok
                     end
             end;
-        {ok, #{method := Method, url := Url, version := Ver, headers := HdrPairs, body := BodyBin, trailing := Trailing}} ->
+        {ok, #{method := Method, url := Url, version := Ver, headers := HdrPairs, body := BodyBin, trailing := Trailing, conn_mode := ConnMode}} ->
             sunbeam_rt:begin_req_arena(),
             ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
-            dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, HdrPairs, ReqObj, Trailing);
+            dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, Trailing);
         {error, _} ->
             transport_close(Transport, Sock)
     end.
 
-dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, HdrPairs, ReqObj, Trailing) ->
-    ReqConn = find_header_ci(<<"connection">>, HdrPairs),
+dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, Trailing) ->
     ReqKeepAlive = case Ver of
-        <<"1.1">> ->
-            ReqConn =:= undefined orelse fast_lower(ReqConn) =/= <<"close">>;
-        _ ->
-            ReqConn =/= undefined andalso fast_lower(ReqConn) =:= <<"keep-alive">>
+        <<"1.1">> -> ConnMode =/= close;
+        _ -> ConnMode =:= keep_alive
     end,
     ConnPid = self(),
     sunbeam_node_sup:inc_requests_served(),
-    sunbeam_event_loop:enter_active_proc(),
+    %% Skip global atomic enter_active_proc/leave_active_proc while ServerObj
+    %% holds a live event-loop ref (eliminates 400k+/sec cross-NUMA RMWs on 96c!).
+    NeedActive = case atomics:get(ActiveGuard, 1) of
+        0 -> false;
+        _ ->
+            sunbeam_event_loop:enter_active_proc(),
+            true
+    end,
+    erlang:put(sunbeam_in_http_req, true),
+    erlang:put(sunbeam_need_leave_active, NeedActive),
     %% Execute request handler DIRECTLY inside this connection's BEAM process
     %% across all schedulers with automatic "Let It Crash" fault isolation!
     ResObj = make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive, Method =:= <<"HEAD">>),
@@ -597,53 +627,56 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, Hd
         Class:Reason:Stack ->
             handle_isolated_http_crash(ResObj, Class, Reason, Stack)
     after
-        erlang:erase(sunbeam_http_local_ticks)
+        erlang:erase(sunbeam_http_local_ticks),
+        erlang:erase(sunbeam_in_http_req)
     end,
+    MustLeave = erlang:erase(sunbeam_need_leave_active) =:= true,
     case erlang:erase(sunbeam_http_inline_resp) of
         {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
             cleanup_http_req_res(ReqObj, ResObj),
             sunbeam_rt:end_req_arena(false),
-            sunbeam_event_loop:leave_active_proc(),
-            case (try transport_send(Transport, Sock, RawResp) catch _:_ -> {error, closed} end) of
+            SendRes = try transport_send(Transport, Sock, RawResp) catch _:_ -> {error, closed} end,
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
+            case SendRes of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000);
                 {error, _} ->
                     transport_close(Transport, Sock)
             end;
         {send_resp, RawResp, _} ->
             cleanup_http_req_res(ReqObj, ResObj),
             sunbeam_rt:end_req_arena(false),
-            sunbeam_event_loop:leave_active_proc(),
             _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             transport_close(Transport, Sock);
         {stream_end, FinalBytes, true} when ReqKeepAlive =:= true ->
             cleanup_http_req_res(ReqObj, ResObj),
             sunbeam_rt:end_req_arena(false),
-            sunbeam_event_loop:leave_active_proc(),
             SendOk = case iolist_size(FinalBytes) of
                 0 -> ok;
                 _ -> try transport_send(Transport, Sock, FinalBytes) catch _:_ -> {error, closed} end
             end,
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             case SendOk of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000);
                 {error, _} ->
                     transport_close(Transport, Sock)
             end;
         {stream_end, FinalBytes, _} ->
             cleanup_http_req_res(ReqObj, ResObj),
             sunbeam_rt:end_req_arena(false),
-            sunbeam_event_loop:leave_active_proc(),
             case iolist_size(FinalBytes) of
                 0 -> ok;
                 _ -> _ = (try transport_send(Transport, Sock, FinalBytes) catch _:_ -> ok end)
             end,
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             transport_close(Transport, Sock);
         {send_and_close, RawResp} ->
             cleanup_http_req_res(ReqObj, ResObj),
             sunbeam_rt:end_req_arena(false),
-            sunbeam_event_loop:leave_active_proc(),
             _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             transport_close(Transport, Sock);
         undefined ->
             %% Async or streaming SSE handler: hand arena to sunbeam_ets_owner
@@ -651,17 +684,17 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, Hd
             erlang:erase({ee_volatile, ReqObj}),
             erlang:erase({ee_volatile, ResObj}),
             sunbeam_rt:end_req_arena(true),
-            sunbeam_event_loop:leave_active_proc(),
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             set_http_sock_active(Transport, Sock, once),
-            http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing)
+            http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing)
     end.
 
-http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing) ->
+http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing) ->
     receive
         {stream_write, Bytes} ->
             case (try transport_send(Transport, Sock, Bytes) catch _:_ -> {error, closed} end) of
                 ok ->
-                    http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing);
+                    http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing);
                 {error, _} ->
                     fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj)
             end;
@@ -674,7 +707,7 @@ http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqK
             end,
             case SendOk of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000);
                 {error, _} ->
                     transport_close(Transport, Sock)
             end;
@@ -691,7 +724,7 @@ http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqK
             cleanup_http_req_res_ets(ReqObj, ResObj),
             case (try transport_send(Transport, Sock, RawResp) catch _:_ -> {error, closed} end) of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000);
                 {error, _} ->
                     transport_close(Transport, Sock)
             end;
@@ -728,15 +761,15 @@ http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqK
                         {ok, Plain, CipherOut, _} ->
                             case CipherOut of <<>> -> ok; _ -> _ = gen_tcp:send(Sock, CipherOut) end,
                             set_http_sock_active(Transport, Sock, once),
-                            http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, <<Trailing/binary, Plain/binary>>)
+                            http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj, ResObj, ReqKeepAlive, <<Trailing/binary, Plain/binary>>)
                     end;
                 _ ->
                     set_http_sock_active(Transport, Sock, once),
-                    http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, <<Trailing/binary, CipherOrData/binary>>)
+                    http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj, ResObj, ReqKeepAlive, <<Trailing/binary, CipherOrData/binary>>)
             end;
         {ssl, Sock, More} ->
             set_http_sock_active(Transport, Sock, once),
-            http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, <<Trailing/binary, More/binary>>)
+            http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj, ResObj, ReqKeepAlive, <<Trailing/binary, More/binary>>)
     after 300000 ->
         set_http_sock_active(Transport, Sock, false),
         transport_close(Transport, Sock)
@@ -1549,7 +1582,8 @@ server_response_ctor() ->
                                 end,
                                 HdrsMap = maps:get(headers, St0),
                                 ReqKeepAlive = maps:get(keep_alive, St0, false),
-                                {RawResp, UseKeepAlive} = encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin, IsHead, ReqKeepAlive),
+                                IsTlsResp = maps:get(transport, St0, gen_tcp) =/= gen_tcp,
+                                {RawResp, UseKeepAlive} = encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin, IsHead, ReqKeepAlive, IsTlsResp),
                                 ConnPid = maps:get(conn_pid, St0, undefined),
                                 case ConnPid of
                                     Pid when is_pid(Pid), Pid =:= self() ->
@@ -1806,7 +1840,7 @@ status_line_bin(404, <<"Not Found">>) -> <<"HTTP/1.1 404 Not Found\r\n">>;
 status_line_bin(500, <<"Internal Server Error">>) -> <<"HTTP/1.1 500 Internal Server Error\r\n">>;
 status_line_bin(Code, Msg) -> [<<"HTTP/1.1 ">>, integer_to_binary(Code), <<" ">>, Msg, <<"\r\n">>].
 
-encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead, ReqKeepAlive) ->
+encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead, ReqKeepAlive, IsTlsResp) ->
     NoBodyStatus = (StatusCode =:= 204) orelse (StatusCode =:= 304) orelse (StatusCode >= 100 andalso StatusCode < 200),
     HdrsMap = case NoBodyStatus of
         true -> maps:remove(<<"content-length">>, HdrsMap0);
@@ -1849,8 +1883,11 @@ encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead, ReqKeepAl
                 true -> [{<<"Content-Length">>, byte_size(BodyBin)} | HdrList1];
                 false -> HdrList1
             end,
-            WireBin = sunbeam_nif:http_build_response(StatusCode, StatusMsg, HdrList2, WireBody),
-            {WireBin, UseKeepAlive};
+            WireOut = case IsTlsResp of
+                true -> sunbeam_nif:http_build_response(StatusCode, StatusMsg, HdrList2, WireBody);
+                false -> sunbeam_nif:http_build_response_iolist(StatusCode, StatusMsg, HdrList2, WireBody)
+            end,
+            {WireOut, UseKeepAlive};
         false ->
             StatusLine = status_line_bin(StatusCode, StatusMsg),
             HdrLines0 = maps:fold(fun(_Lower, {OrigName, Val}, Acc) ->
@@ -2680,38 +2717,84 @@ read_http_request_or_upgrade(Sock, Transport, InitBuf, Timeout) ->
             case read_until_header_end(Sock, Transport, InitBuf, Timeout) of
                 {ok, HeaderBin, RestBin} ->
                     case parse_request_head(HeaderBin) of
-                        {ok, M, U, V, H} -> {ok, M, U, V, H, RestBin};
+                        {ok, M, U, V, H} -> {ok, M, U, V, H, extract_req_framing(H), RestBin};
                         {error, R} -> {error, R}
                     end;
                 {error, R} -> {error, R}
             end
     end,
     case HeadRes of
-        {ok, Method, Url, Ver, HdrPairs, RestBin1} ->
-            case find_header_ci(<<"upgrade">>, HdrPairs) of
+        {ok, Method, Url, Ver, HdrPairs, {UpgradeVal, CLVal, IsChunked, ConnMode}, RestBin1} ->
+            case UpgradeVal of
                 undefined ->
-                    case read_http_body(Sock, Transport, HdrPairs, RestBin1, false, true, Timeout) of
-                        {ok, BodyBin, Trailing, _Reusable} ->
+                    BodyRes = case IsChunked of
+                        true ->
+                            case read_chunked_body(Sock, Transport, RestBin1, [], Timeout) of
+                                {ok, BodyBin} -> {ok, BodyBin, <<>>};
+                                {error, R2} -> {error, R2}
+                            end;
+                        false ->
+                            case CLVal of
+                                undefined -> {ok, <<>>, RestBin1};
+                                0 -> {ok, <<>>, RestBin1};
+                                Len when is_integer(Len) ->
+                                    read_exact_len(Sock, Transport, RestBin1, Len, Timeout);
+                                CLBin when is_binary(CLBin) ->
+                                    Len = parse_int_safe(trim_ascii_ws(CLBin), 0),
+                                    read_exact_len(Sock, Transport, RestBin1, Len, Timeout)
+                            end
+                    end,
+                    case BodyRes of
+                        {ok, BodyBin1, Trailing} ->
                             {ok, #{
                                 method => Method,
                                 url => Url,
                                 version => Ver,
                                 headers => HdrPairs,
-                                body => BodyBin,
-                                trailing => Trailing
+                                body => BodyBin1,
+                                trailing => Trailing,
+                                conn_mode => ConnMode
                             }};
-                        {error, R2} -> {error, R2}
+                        {error, R3} -> {error, R3}
                     end;
-                _UpgradeVal ->
+                _ ->
                     {upgrade, #{
                         method => Method,
                         url => Url,
                         version => Ver,
                         headers => HdrPairs,
-                        head => RestBin1
+                        head => RestBin1,
+                        conn_mode => ConnMode
                     }}
             end;
         {error, R1} -> {error, R1}
+    end.
+
+%% Single-pass fallback header framing extraction (used when NIF is unavailable
+%% or before http_parse_request_ex/1 is loaded).
+extract_req_framing(HdrPairs) ->
+    extract_req_framing(HdrPairs, undefined, undefined, false, default).
+
+extract_req_framing([], Up, CL, Chunked, Conn) ->
+    {Up, CL, Chunked, Conn};
+extract_req_framing([{K, V} | Rest], Up, CL, Chunked, Conn) ->
+    case fast_lower_hdr(K) of
+        <<"upgrade">> when Up =:= undefined ->
+            extract_req_framing(Rest, V, CL, Chunked, Conn);
+        <<"content-length">> when CL =:= undefined ->
+            extract_req_framing(Rest, Up, V, Chunked, Conn);
+        <<"transfer-encoding">> when Chunked =:= false ->
+            IsCh = binary:match(fast_lower(V), <<"chunked">>) =/= nomatch,
+            extract_req_framing(Rest, Up, CL, IsCh, Conn);
+        <<"connection">> when Conn =:= default ->
+            CMode = case fast_lower_hdr(V) of
+                <<"close">> -> close;
+                <<"keep-alive">> -> keep_alive;
+                _ -> default
+            end,
+            extract_req_framing(Rest, Up, CL, Chunked, CMode);
+        _ ->
+            extract_req_framing(Rest, Up, CL, Chunked, Conn)
     end.
 
 read_http_request_nif(Sock, Transport, <<>>, Timeout) ->
@@ -2720,9 +2803,9 @@ read_http_request_nif(Sock, Transport, <<>>, Timeout) ->
         {error, Reason} -> {error, Reason}
     end;
 read_http_request_nif(Sock, Transport, Acc, Timeout) ->
-    case sunbeam_nif:http_parse_request(Acc) of
-        {ok, Method, Target, Ver, Hdrs, RestBin} ->
-            {ok, Method, Target, Ver, Hdrs, RestBin};
+    case sunbeam_nif:http_parse_request_ex(Acc) of
+        {ok, Method, Target, Ver, Hdrs, FramingMeta, RestBin} ->
+            {ok, Method, Target, Ver, Hdrs, FramingMeta, RestBin};
         incomplete ->
             case transport_recv(Transport, Sock, Timeout) of
                 {ok, Chunk} -> read_http_request_nif(Sock, Transport, <<Acc/binary, Chunk/binary>>, Timeout);

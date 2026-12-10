@@ -350,12 +350,12 @@ net_server_unref(This, _Args) ->
 tcp_accept_loop(LSock, ServerObj, IsTls) ->
     case gen_tcp:accept(LSock) of
         {ok, CSock} ->
-            ReaderPid = spawn(fun() ->
+            ReaderPid = spawn_opt(fun() ->
                 receive
                     go -> run_accepted_tcp_conn(CSock, gen_tcp, ServerObj);
                     stop -> ok
                 end
-            end),
+            end, [{min_heap_size, 4096}]),
             case gen_tcp:controlling_process(CSock, ReaderPid) of
                 ok ->
                     ReaderPid ! go;
@@ -449,7 +449,7 @@ net_socket_ctor() ->
 init_socket_obj(This, Transport) ->
     ?EV:init_emitter(This),
     HandleId = {net_socket, erlang:unique_integer([positive])},
-    Counters = atomics:new(2, [{signed, false}]),
+    Counters = counters:new(2, [write_concurrency]),
     ?H:obj_state_put(net_socket, This, #{
         handle_id => HandleId,
         transport => Transport,
@@ -500,13 +500,13 @@ init_socket_obj(This, Transport) ->
 attach_socket_methods(Ctor) ->
     ?H:class_getter(Ctor, <<"bytesRead">>, fun(This, _) ->
         case ?H:obj_state_get(net_socket, This) of
-            #{counters := C} -> atomics:get(C, 1);
+            #{counters := C} -> counters:get(C, 1);
             _ -> 0
         end
     end),
     ?H:class_getter(Ctor, <<"bytesWritten">>, fun(This, _) ->
         case ?H:obj_state_get(net_socket, This) of
-            #{counters := C} -> atomics:get(C, 2);
+            #{counters := C} -> counters:get(C, 2);
             _ -> 0
         end
     end),
@@ -527,6 +527,14 @@ attach_socket_methods(Ctor) ->
                 undefined;
             {1, [], []} ->
                 erlang:erase({net_cork, This}),
+                undefined;
+            {1, [B2, B1], []} ->
+                erlang:erase({net_cork, This}),
+                flush_corked_writes(This, [B1, B2], []),
+                undefined;
+            {1, [B1], []} ->
+                erlang:erase({net_cork, This}),
+                flush_corked_writes(This, B1, []),
                 undefined;
             {1, RevChunks, RevCbs} ->
                 erlang:erase({net_cork, This}),
@@ -668,12 +676,6 @@ upgrade_dispatcher_loop() ->
             end,
             From ! {run_sync_res, Ref, Res},
             upgrade_dispatcher_loop();
-        {dispatch_data, SockObj, Transport, Sock, Data, ReaderPid} ->
-            sunbeam_rt:begin_req_arena(),
-            Res = deliver_socket_data_direct(SockObj, Transport, Sock, Data, true),
-            sunbeam_rt:end_req_arena(false),
-            ReaderPid ! {data_done, Res},
-            upgrade_dispatcher_loop();
         {dispatch_end, SockObj, Transport, Sock, HadErr, Reason, ReaderPid} ->
             Res = deliver_socket_end_direct(SockObj, Transport, Sock, HadErr, Reason, true),
             ReaderPid ! {end_done, Res},
@@ -684,10 +686,12 @@ upgrade_dispatcher_loop() ->
 
 wrap_upgraded_socket(CSock, Transport, ReaderPid, DispPid) ->
     SockObj = wrap_accepted_socket(CSock, Transport, ReaderPid, undefined),
-    WriterPid = spawn(fun() ->
-        upgraded_writer_loop(CSock, Transport, SockObj, ReaderPid, [], 0)
-    end),
     St = ?H:obj_state_get(net_socket, SockObj),
+    Counters = maps:get(counters, St, undefined),
+    WriterPid = spawn_opt(fun() ->
+        erlang:put({net_sock_fast, SockObj}, {self(), Counters}),
+        upgraded_writer_loop(CSock, Transport, SockObj, ReaderPid)
+    end, [{min_heap_size, 4096}]),
     ?H:obj_state_put(net_socket, SockObj, St#{
         upgraded => true,
         disp_pid => DispPid,
@@ -695,14 +699,17 @@ wrap_upgraded_socket(CSock, Transport, ReaderPid, DispPid) ->
     }),
     SockObj.
 
--define(WS_COALESCE_BYTES, 8192).
+-define(WS_COALESCE_BYTES, 16384).
+-define(WS_COALESCE_MAX_MSGS, 256).
 
 %% Dedicated per-socket BEAM writer actor:
 %% - Owns serialized outbound framing for THIS destination socket (100% race-free!)
 %% - Runs unmodified protocol Sender.send() inside its own reusable Request Arena
-%% - Coalesces outgoing frames up to 8KB / 1ms into batched gen_tcp:send syscalls
-%% - Allows all N connection ReaderPids AND all N WriterPids to run simultaneously
-%%   across all 16-64 BEAM schedulers with ZERO lock convoys!
+%% - Greedy strictly-FIFO mailbox drain coalescing up to 8KB (or 1ms tail flush),
+%%   flushing immediately before any control/sync/callback/stop message in strict FIFO!
+upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid) ->
+    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0).
+
 upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes) ->
     EffTimeout = case PendingBytes > 0 of
         true -> 1;
@@ -710,90 +717,164 @@ upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingByt
     end,
     receive
         {ws_send_fast, OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin} ->
+            OptsObj = get_cached_ws_opts(Bin, Mask, Comp, Fin),
             sunbeam_rt:begin_req_arena(),
             erlang:put(sunbeam_ws_writer_buf, PendingRev),
             erlang:put(sunbeam_ws_writer_bytes, PendingBytes),
-            try
-                run_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin),
-                drain_ws_send_fast_batch(31)
+            NextCtrl = try
+                ?EV:invoke_fast(OrigInv, SenderObj, [Data, OptsObj, undefined]),
+                drain_writer_fifo(?WS_COALESCE_MAX_MSGS - 1)
             catch
-                _:_ -> ok
+                _:_ -> none
             after
                 sunbeam_rt:end_req_arena(false)
             end,
             Rev1 = erlang:erase(sunbeam_ws_writer_buf),
             Bytes1 = erlang:erase(sunbeam_ws_writer_bytes),
-            case Bytes1 >= ?WS_COALESCE_BYTES of
-                true ->
+            case NextCtrl of
+                none when Bytes1 < ?WS_COALESCE_BYTES ->
+                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, Rev1, Bytes1);
+                none ->
                     flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
                     upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
-                false ->
-                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, Rev1, Bytes1)
+                Ctrl ->
+                    flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
+                    handle_writer_next(Ctrl, Sock, Transport, SockObj, ReaderPid)
             end;
-        {ws_call_sync, From, Ref, OrigInv, SenderObj, Args} ->
-            erlang:put(sunbeam_ws_writer_buf, PendingRev),
-            erlang:put(sunbeam_ws_writer_bytes, PendingBytes),
-            Res = try
-                {ok, ?EV:invoke_fast(OrigInv, SenderObj, Args)}
-            catch
-                Class:Reason:Stack -> {err, Class, Reason, Stack}
-            end,
-            Rev1 = erlang:erase(sunbeam_ws_writer_buf),
-            _Bytes1 = erlang:erase(sunbeam_ws_writer_bytes),
-            flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
-            From ! {ws_call_sync_res, Ref, Res},
-            upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
         {sock_send, IoData} ->
-            {Rev1, Bytes1} = drain_mailbox_sock_sends([IoData | PendingRev], PendingBytes + iolist_size(IoData), 128),
-            case Bytes1 >= ?WS_COALESCE_BYTES of
-                true ->
+            Sz0 = PendingBytes + fast_chunks_size(IoData),
+            {Rev1, Bytes1, NextCtrl} = drain_raw_sock_fifo([IoData | PendingRev], Sz0, ?WS_COALESCE_MAX_MSGS - 1),
+            case NextCtrl of
+                none when Bytes1 < ?WS_COALESCE_BYTES ->
+                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, Rev1, Bytes1);
+                none ->
                     flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
                     upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
-                false ->
-                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, Rev1, Bytes1)
+                Ctrl ->
+                    flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
+                    handle_writer_next(Ctrl, Sock, Transport, SockObj, ReaderPid)
             end;
-        {sock_send_cb, IoData, Cb} ->
+        Other ->
             flush_writer_sends(Transport, Sock, ReaderPid, PendingRev),
-            SendRes = send_from_writer(Transport, Sock, ReaderPid, IoData),
-            notify_write_cb(SockObj, SendRes, Cb),
-            upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
-        stop ->
-            flush_writer_sends(Transport, Sock, ReaderPid, PendingRev),
-            ok
+            handle_writer_next({msg, Other}, Sock, Transport, SockObj, ReaderPid)
     after EffTimeout ->
         flush_writer_sends(Transport, Sock, ReaderPid, PendingRev),
         upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0)
     end.
 
-run_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin) ->
-    OptsObj = sunbeam_js:new_object_from_map(
-        #{
-            <<"binary">> => {v, Bin},
-            <<"mask">> => {v, Mask},
-            <<"compress">> => {v, Comp},
-            <<"fin">> => {v, Fin}
-        },
-        [<<"binary">>, <<"mask">>, <<"compress">>, <<"fin">>]
-    ),
-    ?EV:invoke_fast(OrigInv, SenderObj, [Data, OptsObj, undefined]).
-
-drain_ws_send_fast_batch(0) ->
+handle_writer_next(none, Sock, Transport, SockObj, ReaderPid) ->
+    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
+handle_writer_next({msg, {ws_call_sync, From, Ref, OrigInv, SenderObj, Args}}, Sock, Transport, SockObj, ReaderPid) ->
+    erlang:put(sunbeam_ws_writer_buf, []),
+    erlang:put(sunbeam_ws_writer_bytes, 0),
+    Res = try
+        {ok, ?EV:invoke_fast(OrigInv, SenderObj, Args)}
+    catch
+        Class:Reason:Stack -> {err, Class, Reason, Stack}
+    end,
+    Rev1 = erlang:erase(sunbeam_ws_writer_buf),
+    _Bytes1 = erlang:erase(sunbeam_ws_writer_bytes),
+    flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
+    From ! {ws_call_sync_res, Ref, Res},
+    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
+handle_writer_next({msg, {sock_send_cb, IoData, Cb}}, Sock, Transport, SockObj, ReaderPid) ->
+    SendRes = send_from_writer(Transport, Sock, ReaderPid, IoData),
+    notify_write_cb(SockObj, SendRes, Cb),
+    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
+handle_writer_next({msg, stop}, _Sock, _Transport, _SockObj, _ReaderPid) ->
     ok;
-drain_ws_send_fast_batch(Left) ->
+handle_writer_next({msg, _Unknown}, Sock, Transport, SockObj, ReaderPid) ->
+    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0).
+
+get_cached_ws_opts(Bin, Mask, Comp, Fin) ->
+    Key = {ws_opts_cache, Bin, Mask, Comp, Fin},
+    case erlang:get(Key) of
+        undefined ->
+            SharedKey = {ws_opts_shared, Bin, Mask, Comp, Fin},
+            OptsObj = case ?H:pt_get(SharedKey) of
+                undefined ->
+                    O = sunbeam_js:new_object_from_map(
+                        #{
+                            <<"binary">> => {v, Bin},
+                            <<"mask">> => {v, Mask},
+                            <<"compress">> => {v, Comp},
+                            <<"fin">> => {v, Fin}
+                        },
+                        [<<"binary">>, <<"mask">>, <<"compress">>, <<"fin">>]
+                    ),
+                    ?H:pt_put(SharedKey, O),
+                    O;
+                Shared ->
+                    Shared
+            end,
+            erlang:put(Key, OptsObj),
+            OptsObj;
+        Cached ->
+            Cached
+    end.
+
+%% Strictly FIFO greedy drain inside an active arena batch:
+%% never skips past control/sync/stop messages!
+drain_writer_fifo(0) ->
+    none;
+drain_writer_fifo(Left) ->
     case erlang:get(sunbeam_ws_writer_bytes) >= ?WS_COALESCE_BYTES of
         true ->
-            ok;
+            none;
         false ->
             receive
                 {ws_send_fast, OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin} ->
-                    run_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin),
-                    drain_ws_send_fast_batch(Left - 1)
+                    OptsObj = case erlang:get({ws_opts_cache, Bin, Mask, Comp, Fin}) of
+                        undefined ->
+                            sunbeam_rt:end_req_arena(false),
+                            O = get_cached_ws_opts(Bin, Mask, Comp, Fin),
+                            sunbeam_rt:begin_req_arena(),
+                            O;
+                        Cached ->
+                            Cached
+                    end,
+                    ?EV:invoke_fast(OrigInv, SenderObj, [Data, OptsObj, undefined]),
+                    drain_writer_fifo(Left - 1);
+                {sock_send, IoData} ->
+                    Sz = fast_chunks_size(IoData),
+                    erlang:put(sunbeam_ws_writer_buf, [IoData | erlang:get(sunbeam_ws_writer_buf)]),
+                    erlang:put(sunbeam_ws_writer_bytes, erlang:get(sunbeam_ws_writer_bytes) + Sz),
+                    drain_writer_fifo(Left - 1);
+                CtrlMsg ->
+                    {msg, CtrlMsg}
             after 0 ->
-                ok
+                none
             end
     end.
 
+drain_raw_sock_fifo(RevAcc, BytesAcc, 0) ->
+    {RevAcc, BytesAcc, none};
+drain_raw_sock_fifo(RevAcc, BytesAcc, _Left) when BytesAcc >= ?WS_COALESCE_BYTES ->
+    {RevAcc, BytesAcc, none};
+drain_raw_sock_fifo(RevAcc, BytesAcc, Left) ->
+    receive
+        {sock_send, More} ->
+            drain_raw_sock_fifo([More | RevAcc], BytesAcc + fast_chunks_size(More), Left - 1);
+        {ws_send_fast, _, _, _, _, _, _, _} = WsMsg ->
+            self() ! WsMsg,
+            {RevAcc, BytesAcc, none};
+        CtrlMsg ->
+            {RevAcc, BytesAcc, {msg, CtrlMsg}}
+    after 0 ->
+        {RevAcc, BytesAcc, none}
+    end.
+
+fast_chunks_size([B1, B2]) when is_binary(B1), is_binary(B2) ->
+    byte_size(B1) + byte_size(B2);
+fast_chunks_size(B) when is_binary(B) ->
+    byte_size(B);
+fast_chunks_size(Io) ->
+    iolist_size(Io).
+
 flush_writer_sends(_Transport, _Sock, _ReaderPid, []) ->
+    ok;
+flush_writer_sends(Transport, Sock, ReaderPid, [Single]) ->
+    _ = send_from_writer(Transport, Sock, ReaderPid, Single),
     ok;
 flush_writer_sends(Transport, Sock, ReaderPid, PendingRev) ->
     _ = send_from_writer(Transport, Sock, ReaderPid, lists:reverse(PendingRev)),
@@ -1061,18 +1142,6 @@ upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeo
         upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout)
     end.
 
-drain_mailbox_sock_sends(RevAcc, BytesAcc, 0) ->
-    {RevAcc, BytesAcc};
-drain_mailbox_sock_sends(RevAcc, BytesAcc, _Left) when BytesAcc >= ?WS_COALESCE_BYTES ->
-    {RevAcc, BytesAcc};
-drain_mailbox_sock_sends(RevAcc, BytesAcc, Left) ->
-    receive
-        {sock_send, More} ->
-            drain_mailbox_sock_sends([More | RevAcc], BytesAcc + iolist_size(More), Left - 1)
-    after 0 ->
-        {RevAcc, BytesAcc}
-    end.
-
 send_direct_raw(gen_tcp, Sock, IoData) ->
     gen_tcp:send(Sock, IoData);
 send_direct_raw(ssl, Sock, IoData) ->
@@ -1233,7 +1302,7 @@ net_socket_write(This, Args) ->
                     Sz = byte_size(Bin),
                     case Counters of
                         undefined -> ok;
-                        C -> atomics:add(C, 2, Sz)
+                        C -> counters:add(C, 2, Sz)
                     end,
                     case {WPid =:= self(), ?H:is_callable(Cb)} of
                         {true, false} ->
@@ -1271,10 +1340,10 @@ net_socket_write(This, Args) ->
 flush_corked_writes(This, Chunks, Cbs) ->
     case erlang:get({net_sock_fast, This}) of
         {WPid, Counters} ->
-            Sz = iolist_size(Chunks),
+            Sz = fast_chunks_size(Chunks),
             case Counters of
                 undefined -> ok;
-                C -> atomics:add(C, 2, Sz)
+                C -> counters:add(C, 2, Sz)
             end,
             dispatch_upgraded_send(WPid, Chunks, Sz, Cbs);
         undefined ->
@@ -1307,7 +1376,7 @@ flush_corked_writes(This, Chunks, Cbs) ->
                                     Sz = iolist_size(Chunks),
                                     case Counters of
                                         undefined -> ok;
-                                        C -> atomics:add(C, 2, Sz)
+                                        C -> counters:add(C, 2, Sz)
                                     end,
                                     dispatch_upgraded_send(WPid, Chunks, Sz, Cbs);
                                 _ ->
@@ -1316,7 +1385,7 @@ flush_corked_writes(This, Chunks, Cbs) ->
                                         ok ->
                                             case maps:get(counters, St, undefined) of
                                                 undefined -> ok;
-                                                C -> atomics:add(C, 2, iolist_size(Chunks))
+                                                C -> counters:add(C, 2, iolist_size(Chunks))
                                             end,
                                             case Cbs of
                                                 [] -> ok;
@@ -1500,7 +1569,7 @@ do_sock_send(This, St, Transport, Sock, Bin, Cb) ->
             erlang:put({net_sock_fast, This}, {WPid, Counters}),
             case Counters of
                 undefined -> ok;
-                C -> atomics:add(C, 2, byte_size(Bin))
+                C -> counters:add(C, 2, byte_size(Bin))
             end,
             case ?H:is_callable(Cb) of
                 false ->
@@ -1524,7 +1593,7 @@ do_sock_send(This, St, Transport, Sock, Bin, Cb) ->
                 ok ->
                     case maps:get(counters, St, undefined) of
                         undefined -> ok;
-                        C -> atomics:add(C, 2, byte_size(Bin))
+                        C -> counters:add(C, 2, byte_size(Bin))
                     end,
                     case ?H:is_callable(Cb) of
                         true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
@@ -1707,7 +1776,7 @@ deliver_socket_data_direct(SockObj, Transport, Sock, Data, IsServerConn) ->
             false ->
                 case maps:get(counters, St, undefined) of
                     undefined -> ok;
-                    C -> atomics:add(C, 1, byte_size(Data))
+                    C -> counters:add(C, 1, byte_size(Data))
                 end,
                 Payload = case maps:get(encoding, St, undefined) of
                     undefined -> sunbeam_node_buffer:from_binary(Data);
