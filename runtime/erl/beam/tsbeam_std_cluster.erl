@@ -568,7 +568,11 @@ run_topology_poll(#{strategy := local_epmd, prefix := Prefix}, _Socks) ->
                 [_Name, H] -> H;
                 _ -> <<"localhost">>
             end,
-            case net_adm:names() of
+            NamesRes = case net_adm:names(binary_to_list(HostPart)) of
+                {ok, _} = Ok -> Ok;
+                _ -> net_adm:names()
+            end,
+            case NamesRes of
                 {ok, Names} ->
                     lists:foreach(
                         fun({NameStr, _Port}) ->
