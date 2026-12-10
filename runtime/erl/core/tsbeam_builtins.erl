@@ -19,6 +19,7 @@
     promise_resolve/2,
     promise_reject/2,
     promise_then/3,
+    promise_attach_erl/2,
     promise_await/1
 ]).
 

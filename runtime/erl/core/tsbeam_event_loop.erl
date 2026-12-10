@@ -26,6 +26,8 @@
     post_callback/1,
     add_ref/1,
     remove_ref/1,
+    enter_active_proc/0,
+    leave_active_proc/0,
     async_started/1,
     async_parked/1,
     async_resumed/1,
@@ -51,6 +53,7 @@
 -define(IDX_ASYNC, 2).
 -define(IDX_TIMERS, 3).
 -define(IDX_PENDING, 4).
+-define(IDX_ACTIVE_PROCS, 5).
 -define(PT_ATOMICS, tsbeam_el_atomics).
 
 -record(state, {
@@ -100,8 +103,8 @@ set_immediate(Fun) when is_function(Fun, 0) ->
     A = get_atomics(),
     Id = erlang:unique_integer([positive]),
     Seq = erlang:unique_integer([monotonic, positive]),
-    ets:insert(tsbeam_el_callbacks, {Seq, {timer_cb, Id, wrap_als(Fun)}}),
     atomics:add(A, ?IDX_PENDING, 1),
+    ets:insert(tsbeam_el_callbacks, {Seq, {timer_cb, Id, wrap_als(Fun)}}),
     wake_waiter(),
     Id.
 
@@ -136,29 +139,44 @@ unref_timer(_) ->
     ok.
 
 %% Lock-free microtask / nextTick / callback enqueueing!
+%% Increment ?IDX_PENDING BEFORE inserting into ETS so concurrent drainers
+%% can never observe a popped item before its counter increment.
 queue_microtask(Fun) when is_function(Fun, 0) ->
     A = get_atomics(),
     Seq = erlang:unique_integer([monotonic, positive]),
-    ets:insert(tsbeam_el_microtasks, {Seq, wrap_als(Fun)}),
     atomics:add(A, ?IDX_PENDING, 1),
+    ets:insert(tsbeam_el_microtasks, {Seq, wrap_als(Fun)}),
     wake_waiter(),
     ok.
 
 next_tick(Fun) when is_function(Fun, 0) ->
     A = get_atomics(),
     Seq = erlang:unique_integer([monotonic, positive]),
-    ets:insert(tsbeam_el_next_ticks, {Seq, wrap_als(Fun)}),
     atomics:add(A, ?IDX_PENDING, 1),
+    ets:insert(tsbeam_el_next_ticks, {Seq, wrap_als(Fun)}),
     wake_waiter(),
     ok.
 
 post_callback(Fun) when is_function(Fun, 0) ->
     A = get_atomics(),
     Seq = erlang:unique_integer([monotonic, positive]),
-    ets:insert(tsbeam_el_callbacks, {Seq, wrap_als(Fun)}),
     atomics:add(A, ?IDX_PENDING, 1),
+    ets:insert(tsbeam_el_callbacks, {Seq, wrap_als(Fun)}),
     wake_waiter(),
     ok.
+
+%% Zero-ETS lock-free active request/handler process tracking across all 16 cores.
+enter_active_proc() ->
+    A = get_atomics(),
+    atomics:add(A, ?IDX_ACTIVE_PROCS, 1),
+    ok.
+
+leave_active_proc() ->
+    A = get_atomics(),
+    case atomics:sub_get(A, ?IDX_ACTIVE_PROCS, 1) of
+        0 -> wake_waiter();
+        _ -> ok
+    end.
 
 %% Lock-free idempotent active handle refcounting!
 add_ref(HandleId) ->
@@ -221,8 +239,8 @@ async_resumed(Pid) when is_pid(Pid) ->
 async_yield_microtask(Pid, WakeFun) when is_pid(Pid), is_function(WakeFun, 0) ->
     A = get_atomics(),
     Seq = erlang:unique_integer([monotonic, positive]),
-    ets:insert(tsbeam_el_microtasks, {Seq, {async_wake, Pid, WakeFun}}),
     atomics:add(A, ?IDX_PENDING, 1),
+    ets:insert(tsbeam_el_microtasks, {Seq, {async_wake, Pid, WakeFun}}),
     async_parked(Pid),
     wake_waiter(),
     ok.
@@ -285,24 +303,25 @@ drain_loop(A) ->
             drain_loop(A);
         empty ->
             %% Register waiter BEFORE double-checking counters to avoid lost wakeups!
-            ets:insert(tsbeam_el_waiter, {waiter, self()}),
+            Self = self(),
+            ets:insert(tsbeam_el_waiter, {Self, true}),
             case has_pending_work(A) of
                 true ->
-                    ets:delete(tsbeam_el_waiter, waiter),
+                    ets:delete(tsbeam_el_waiter, Self),
                     drain_loop(A);
                 false ->
                     case is_active_atomics(A) of
                         true ->
                             receive
                                 tsbeam_loop_wake ->
-                                    ets:delete(tsbeam_el_waiter, waiter),
+                                    ets:delete(tsbeam_el_waiter, Self),
                                     drain_loop(A)
                             after 50 ->
-                                ets:delete(tsbeam_el_waiter, waiter),
+                                ets:delete(tsbeam_el_waiter, Self),
                                 drain_loop(A)
                             end;
                         false ->
-                            ets:delete(tsbeam_el_waiter, waiter),
+                            ets:delete(tsbeam_el_waiter, Self),
                             %% Final check in case work arrived right before delete
                             case has_pending_work(A) orelse is_active_atomics(A) of
                                 true -> drain_loop(A);
@@ -333,21 +352,22 @@ drain_until_loop(WTag, A) ->
                     Fun(),
                     drain_until_loop(WTag, A);
                 empty ->
-                    ets:insert(tsbeam_el_waiter, {waiter, self()}),
+                    Self = self(),
+                    ets:insert(tsbeam_el_waiter, {Self, true}),
                     case has_pending_work(A) of
                         true ->
-                            ets:delete(tsbeam_el_waiter, waiter),
+                            ets:delete(tsbeam_el_waiter, Self),
                             drain_until_loop(WTag, A);
                         false ->
                             receive
                                 {tsbeam_promise_settled, WTag, State, Val} ->
-                                    ets:delete(tsbeam_el_waiter, waiter),
+                                    ets:delete(tsbeam_el_waiter, Self),
                                     {State, Val};
                                 tsbeam_loop_wake ->
-                                    ets:delete(tsbeam_el_waiter, waiter),
+                                    ets:delete(tsbeam_el_waiter, Self),
                                     drain_until_loop(WTag, A)
                             after 25 ->
-                                ets:delete(tsbeam_el_waiter, waiter),
+                                ets:delete(tsbeam_el_waiter, Self),
                                 drain_until_loop(WTag, A)
                             end
                     end
@@ -370,7 +390,7 @@ init([]) ->
     ensure_tab(tsbeam_el_cancelled, SetOpts),
     ensure_tab(tsbeam_el_active_timers, SetOpts),
     ensure_tab(tsbeam_el_waiter, SetOpts),
-    A = atomics:new(4, [{signed, true}]),
+    A = atomics:new(5, [{signed, true}]),
     persistent_term:put(?PT_ATOMICS, A),
     {ok, #state{}}.
 
@@ -403,6 +423,7 @@ handle_call(reset, _From, State) ->
     atomics:put(A, ?IDX_ASYNC, 0),
     atomics:put(A, ?IDX_TIMERS, 0),
     atomics:put(A, ?IDX_PENDING, 0),
+    atomics:put(A, ?IDX_ACTIVE_PROCS, 0),
     {reply, ok, #state{}};
 
 handle_call({set_timer, Id, Kind, Fun, Delay}, _From, State = #state{timers = Timers}) ->
@@ -476,8 +497,8 @@ handle_info({timer_fired, TimerId}, State = #state{timers = Timers}) ->
             Timers1 = Timers#{TimerId => Entry#{tref => NewTRef}},
             A = persistent_term:get(?PT_ATOMICS),
             Seq = erlang:unique_integer([monotonic, positive]),
-            ets:insert(tsbeam_el_callbacks, {Seq, {timer_cb, TimerId, Fun}}),
             atomics:add(A, ?IDX_PENDING, 1),
+            ets:insert(tsbeam_el_callbacks, {Seq, {timer_cb, TimerId, Fun}}),
             wake_waiter(),
             {noreply, State#state{timers = Timers1}};
         {ok, #{cb := Fun, refed := Refed}} ->
@@ -485,8 +506,8 @@ handle_info({timer_fired, TimerId}, State = #state{timers = Timers}) ->
             Timers1 = maps:remove(TimerId, Timers),
             A = persistent_term:get(?PT_ATOMICS),
             Seq = erlang:unique_integer([monotonic, positive]),
-            ets:insert(tsbeam_el_callbacks, {Seq, {timer_cb, TimerId, Fun}}),
             atomics:add(A, ?IDX_PENDING, 1),
+            ets:insert(tsbeam_el_callbacks, {Seq, {timer_cb, TimerId, Fun}}),
             case Refed of
                 true -> atomics:sub(A, ?IDX_TIMERS, 1);
                 false -> ok
@@ -522,19 +543,21 @@ get_atomics() ->
 is_active_atomics(A) ->
     (atomics:get(A, ?IDX_REFS) > 0) orelse
     (atomics:get(A, ?IDX_ASYNC) > 0) orelse
-    (atomics:get(A, ?IDX_TIMERS) > 0).
+    (atomics:get(A, ?IDX_TIMERS) > 0) orelse
+    (atomics:get(A, ?IDX_ACTIVE_PROCS) > 0).
 
 has_pending_work(A) ->
     atomics:get(A, ?IDX_PENDING) > 0.
 
 wake_waiter() ->
-    case ets:lookup(tsbeam_el_waiter, waiter) of
-        [{waiter, Pid}] ->
+    ets:foldl(
+        fun({Pid, true}, _) ->
             Pid ! tsbeam_loop_wake,
-            ok;
-        [] ->
             ok
-    end.
+        end,
+        ok,
+        tsbeam_el_waiter
+    ).
 
 pop_ordered(Tab) ->
     case ets:first(Tab) of

@@ -626,8 +626,12 @@ install_array(GlobalObj, ArrProto) ->
 
     %% Prototype methods
     def_fn(ArrProto, <<"push">>, 1, fun
+        ({ts_arr, _} = This, []) ->
+            tsbeam_js:array_len(This);
         ({ts_arr, _} = This, [V]) ->
             tsbeam_js:array_push_len(This, V);
+        ({ts_arr, _} = This, Args) ->
+            tsbeam_js:array_push_many(This, Args);
         (This, Args) ->
             lists:foreach(fun(V) -> tsbeam_js:array_push(This, V) end, Args),
             tsbeam_js:get_prop(This, <<"length">>)

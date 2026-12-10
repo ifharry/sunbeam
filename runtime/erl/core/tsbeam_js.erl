@@ -25,6 +25,7 @@
     get_own_property_descriptor/2,
     array_push/2,
     array_push_len/2,
+    array_push_many/2,
     array_pop/1,
     array_replace_elems/2,
     array_push_spread/2,
@@ -617,6 +618,27 @@ array_push_len(Obj, Val) ->
     NewLen = Len + 1,
     set_prop(Obj, <<"length">>, NewLen),
     NewLen.
+
+array_push_many({ts_arr, Ref}, []) ->
+    arr_get_len(Ref);
+array_push_many({ts_arr, Ref}, [Val]) ->
+    array_push_len({ts_arr, Ref}, Val);
+array_push_many({ts_arr, Ref} = Arr, Vals) when is_list(Vals) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            Count = length(Vals),
+            NewLen = ets:update_counter(tsbeam_arr_len, Ref, {2, Count}),
+            StartIdx = NewLen - Count,
+            {Rows, _} = list_to_arr_rows(Vals, Ref, StartIdx, []),
+            ets:insert(tsbeam_arr_elems, Rows),
+            NewLen;
+        _ ->
+            lists:foreach(fun(V) -> array_push(Arr, V) end, Vals),
+            arr_get_len(Ref)
+    end;
+array_push_many(Obj, Vals) when is_list(Vals) ->
+    lists:foreach(fun(V) -> array_push(Obj, V) end, Vals),
+    to_uint32(get_prop(Obj, <<"length">>)).
 
 array_pop({ts_arr, Ref}) ->
     case ets:lookup(tsbeam_arr_len, Ref) of

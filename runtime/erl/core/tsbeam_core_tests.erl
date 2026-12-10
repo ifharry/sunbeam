@@ -915,3 +915,152 @@ wave2_perf_correctness_test() ->
     ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_rt:call_method(Dv, <<"getUint32">>, [1, false])),
     ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_rt:call_method(Dv, <<"getUint8">>, [-1])),
     ?assertThrow({ts_throw, {ts_err, _}}, tsbeam_rt:call_method(Dv, <<"setUint32">>, [2, 0, false])).
+
+%%====================================================================
+%% 16. 16-Core Concurrency Stress Tests (Atomic Cells, Array.push, Isolation)
+%%====================================================================
+
+concurrency_16core_test() ->
+    setup(),
+    Parent = self(),
+    Workers = 16,
+    Iters = 1000,
+
+    %% 1. 16 parallel processes x 1,000 atomic cell_post_incr -> exact 16,000 unique values 0..15999
+    PostCell = tsbeam_rt:cell_new(0),
+    PreCell = tsbeam_rt:cell_new(0),
+    AddCell = tsbeam_rt:cell_new(0),
+    lists:foreach(
+        fun(W) ->
+            spawn_link(fun() ->
+                Seen = [
+                    begin
+                        Old = tsbeam_rt:cell_post_incr(PostCell, 1),
+                        _ = tsbeam_rt:cell_pre_incr(PreCell, 1),
+                        _ = tsbeam_rt:cell_add_assign(AddCell, 3),
+                        Old
+                    end || _ <- lists:seq(1, Iters)
+                ],
+                Parent ! {cell_done, W, Seen}
+            end)
+        end,
+        lists:seq(1, Workers)
+    ),
+    AllOlds = lists:flatmap(
+        fun(_) ->
+            receive {cell_done, _, S} -> S after 5000 -> error(cell_stress_timeout) end
+        end,
+        lists:seq(1, Workers)
+    ),
+    ?assertEqual(Workers * Iters, tsbeam_rt:cell_get(PostCell)),
+    ?assertEqual(Workers * Iters, tsbeam_rt:cell_get(PreCell)),
+    ?assertEqual(Workers * Iters * 3, tsbeam_rt:cell_get(AddCell)),
+    ?assertEqual(lists:seq(0, Workers * Iters - 1), lists:sort(AllOlds)),
+
+    %% Non-integer & IEEE-754 boundary semantics for atomic cell helpers
+    StrCell = tsbeam_rt:cell_new(<<"a">>),
+    ?assertEqual(<<"a1">>, tsbeam_rt:cell_add_assign(StrCell, 1)),
+    NumStrCell = tsbeam_rt:cell_new(<<"5">>),
+    ?assertEqual(5, tsbeam_rt:cell_post_incr(NumStrCell, 1)),
+    ?assertEqual(6, tsbeam_rt:cell_get(NumStrCell)),
+    FltCell = tsbeam_rt:cell_new(1.5),
+    ?assertEqual(1.5, tsbeam_rt:cell_post_incr(FltCell, 1)),
+    ?assertEqual(2.5, tsbeam_rt:cell_get(FltCell)),
+    BigCell = tsbeam_rt:cell_new({ts_bigint, 10}),
+    ?assertEqual({ts_bigint, 10}, tsbeam_rt:cell_post_incr(BigCell, 1)),
+    ?assertEqual({ts_bigint, 12}, tsbeam_rt:cell_pre_incr(BigCell, 1)),
+    MaxSafeCell = tsbeam_rt:cell_new(9007199254740991),
+    Rolled = tsbeam_rt:cell_pre_incr(MaxSafeCell, 1),
+    ?assert(is_float(Rolled)),
+
+    %% 2. 16 parallel processes x 1,000 atomic Array.prototype.push -> exact 16,000 elements, 0 lost slots
+    Arr = tsbeam_js:new_array(),
+    lists:foreach(
+        fun(W) ->
+            spawn_link(fun() ->
+                Base = (W - 1) * Iters,
+                lists:foreach(
+                    fun(I) ->
+                        _ = tsbeam_rt:call_method(Arr, <<"push">>, [Base + I])
+                    end,
+                    lists:seq(0, Iters - 1)
+                ),
+                Parent ! {arr_done, W}
+            end)
+        end,
+        lists:seq(1, Workers)
+    ),
+    lists:foreach(
+        fun(_) ->
+            receive {arr_done, _} -> ok after 5000 -> error(arr_stress_timeout) end
+        end,
+        lists:seq(1, Workers)
+    ),
+    ?assertEqual(Workers * Iters, tsbeam_js:array_len(Arr)),
+    ArrList = tsbeam_js:array_to_list(Arr),
+    ?assertEqual(lists:seq(0, Workers * Iters - 1), lists:sort(ArrList)),
+
+    %% Multi-arg atomic push across 16 parallel processes (500 x 2-elem pushes each = 16,000)
+    Arr2 = tsbeam_js:new_array(),
+    lists:foreach(
+        fun(W) ->
+            spawn_link(fun() ->
+                Base = (W - 1) * Iters,
+                lists:foreach(
+                    fun(K) ->
+                        Idx = Base + K * 2,
+                        _ = tsbeam_rt:call_method(Arr2, <<"push">>, [Idx, Idx + 1])
+                    end,
+                    lists:seq(0, (Iters div 2) - 1)
+                ),
+                Parent ! {arr2_done, W}
+            end)
+        end,
+        lists:seq(1, Workers)
+    ),
+    lists:foreach(
+        fun(_) ->
+            receive {arr2_done, _} -> ok after 5000 -> error(arr2_stress_timeout) end
+        end,
+        lists:seq(1, Workers)
+    ),
+    ?assertEqual(Workers * Iters, tsbeam_js:array_len(Arr2)),
+    ?assertEqual(lists:seq(0, Workers * Iters - 1), lists:sort(tsbeam_js:array_to_list(Arr2))),
+
+    %% 3. run_isolated/1 & run_isolated/2 fault isolation (sync throw, Erlang error, async rejection)
+    ?assertEqual({ok, 42}, tsbeam_rt:run_isolated(fun() -> 42 end)),
+    {error, SyncErr} = tsbeam_rt:run_isolated(fun() ->
+        tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"Error">>, <<"boom_sync">>))
+    end),
+    ?assertEqual(<<"boom_sync">>, tsbeam_js:get_prop(SyncErr, <<"message">>)),
+    {error, ErlErr} = tsbeam_rt:run_isolated(fun() -> erlang:error(bad_stuff) end),
+    ?assert(tsbeam_js:is_object_like(ErlErr)),
+
+    AsyncErrCell = tsbeam_rt:cell_new(undefined),
+    {ok, _P} = tsbeam_rt:run_isolated(
+        fun() ->
+            tsbeam_rt:async_spawn(fun() ->
+                tsbeam_rt:throw_js(tsbeam_rt:make_error(<<"Error">>, <<"boom_async">>))
+            end)
+        end,
+        fun(Err) -> tsbeam_rt:cell_set(AsyncErrCell, tsbeam_js:get_prop(Err, <<"message">>)) end
+    ),
+    tsbeam_event_loop:drain(),
+    ?assertEqual(<<"boom_async">>, tsbeam_rt:cell_get(AsyncErrCell)),
+
+    %% 4. Parallel worker processes resolving Promises directly (no post_callback hop!)
+    SumCell = tsbeam_rt:cell_new(0),
+    Tasks = [
+        tsbeam_rt:async_spawn(fun() ->
+            P = tsbeam_builtins:promise_new(),
+            spawn(fun() -> tsbeam_builtins:promise_resolve(P, I) end),
+            V = tsbeam_rt:await(P),
+            tsbeam_rt:cell_add_assign(SumCell, V)
+        end) || I <- lists:seq(1, 64)
+    ],
+    AllP = tsbeam_rt:call_method(tsbeam_rt:get_global(<<"Promise">>), <<"all">>, [tsbeam_js:new_array(Tasks)]),
+    DoneCell = tsbeam_rt:cell_new(false),
+    tsbeam_builtins:promise_attach_erl(AllP, fun(fulfilled, _) -> tsbeam_rt:cell_set(DoneCell, true) end),
+    tsbeam_event_loop:drain(),
+    ?assertEqual(true, tsbeam_rt:cell_get(DoneCell)),
+    ?assertEqual(2080, tsbeam_rt:cell_get(SumCell)).

@@ -53,7 +53,10 @@
 -export([
     cell_new/1,
     cell_get/1,
-    cell_set/2
+    cell_set/2,
+    cell_pre_incr/2,
+    cell_post_incr/2,
+    cell_add_assign/2
 ]).
 
 %% Functions, calls, construction, super
@@ -93,10 +96,13 @@
     format_exception/1
 ]).
 
-%% Async / Await / Generators
+%% Async / Await / Generators / Parallel Isolation
 -export([
     async_spawn/1,
     await/1,
+    run_isolated/1,
+    run_isolated/2,
+    drain_local_microtasks/0,
     gen_create/1,
     async_gen_create/1,
     gen_yield/1,
@@ -1352,6 +1358,130 @@ cell_get({ts_cell, Ref}) ->
 cell_set({ts_cell, Ref}, Val) ->
     ets:update_element(tsbeam_heap, Ref, {3, Val}),
     Val.
+
+%% Lock-free atomic ++x / --x / x += k / x -= k across 16 parallel BEAM cores!
+cell_pre_incr({ts_cell, Ref}, Delta) when is_integer(Delta) ->
+    try ets:update_counter(tsbeam_heap, Ref, {3, Delta}) of
+        NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
+            NewVal;
+        BigVal ->
+            Safe = tsbeam_js:add(BigVal - Delta, Delta),
+            ets:update_element(tsbeam_heap, Ref, {3, Safe}),
+            Safe
+    catch
+        error:badarg ->
+            OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+            NewVal = cell_incr_js(OldVal, Delta),
+            ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+            NewVal
+    end;
+cell_pre_incr({ts_cell, Ref}, Delta) ->
+    OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+    NewVal = cell_incr_js(OldVal, Delta),
+    ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+    NewVal.
+
+cell_post_incr({ts_cell, Ref}, Delta) when is_integer(Delta) ->
+    try ets:update_counter(tsbeam_heap, Ref, {3, Delta}) of
+        NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
+            NewVal - Delta;
+        BigVal ->
+            OldVal = BigVal - Delta,
+            Safe = tsbeam_js:add(OldVal, Delta),
+            ets:update_element(tsbeam_heap, Ref, {3, Safe}),
+            tsbeam_js:to_number(OldVal)
+    catch
+        error:badarg ->
+            OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+            case OldVal of
+                {ts_bigint, I} ->
+                    ets:update_element(tsbeam_heap, Ref, {3, {ts_bigint, I + Delta}}),
+                    OldVal;
+                _ ->
+                    OldNum = tsbeam_js:to_number(OldVal),
+                    NewVal = tsbeam_js:add(OldNum, Delta),
+                    ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+                    OldNum
+            end
+    end;
+cell_post_incr({ts_cell, Ref}, Delta) ->
+    OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+    case OldVal of
+        {ts_bigint, I} ->
+            ets:update_element(tsbeam_heap, Ref, {3, {ts_bigint, I + trunc(Delta)}}),
+            OldVal;
+        _ ->
+            OldNum = tsbeam_js:to_number(OldVal),
+            NewVal = tsbeam_js:add(OldNum, Delta),
+            ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+            OldNum
+    end.
+
+%% Atomic `cell += val` for safe integers with full JS `+` fallback (strings, floats, BigInt).
+cell_add_assign({ts_cell, Ref}, Val) when is_integer(Val) ->
+    try ets:update_counter(tsbeam_heap, Ref, {3, Val}) of
+        NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
+            NewVal;
+        BigVal ->
+            Safe = tsbeam_js:add(BigVal - Val, Val),
+            ets:update_element(tsbeam_heap, Ref, {3, Safe}),
+            Safe
+    catch
+        error:badarg ->
+            OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+            NewVal = tsbeam_js:add(OldVal, Val),
+            ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+            NewVal
+    end;
+cell_add_assign({ts_cell, Ref}, Val) ->
+    OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+    NewVal = tsbeam_js:add(OldVal, Val),
+    ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+    NewVal.
+
+cell_incr_js({ts_bigint, I}, Delta) when is_integer(Delta) ->
+    {ts_bigint, I + Delta};
+cell_incr_js(OldVal, Delta) ->
+    tsbeam_js:add(tsbeam_js:to_number(OldVal), Delta).
+
+%% Execute a JS callback inside an isolated parallel BEAM process (e.g. HTTP/TCP
+%% connection process), keeping the event loop alive while active and catching
+%% all uncaught JS throws or Erlang crashes cleanly without crashing the server.
+run_isolated(Fun) when is_function(Fun, 0) ->
+    tsbeam_event_loop:enter_active_proc(),
+    try
+        Val = Fun(),
+        {ok, Val}
+    catch
+        throw:{ts_throw, JsErr} ->
+            {error, JsErr};
+        Class:Reason:Stack ->
+            {error, catch_error(Class, Reason, Stack)}
+    after
+        tsbeam_event_loop:leave_active_proc()
+    end.
+
+%% Like run_isolated/1, and also routes both sync throws and rejected Promises
+%% (from `async (req, res) => ...` handlers) to OnErrorFun(JsErr).
+run_isolated(Fun, OnErrorFun) when is_function(Fun, 0), is_function(OnErrorFun, 1) ->
+    case run_isolated(Fun) of
+        {ok, {ts_promise, _} = P} ->
+            tsbeam_builtins:promise_attach_erl(P, fun
+                (rejected, Reason) ->
+                    try OnErrorFun(Reason) catch _:_ -> ok end;
+                (fulfilled, _) ->
+                    ok
+            end),
+            {ok, P};
+        {ok, Val} ->
+            {ok, Val};
+        {error, JsErr} ->
+            try OnErrorFun(JsErr) catch _:_ -> ok end,
+            {error, JsErr}
+    end.
+
+drain_local_microtasks() ->
+    tsbeam_event_loop:drain_microtasks().
 
 %%====================================================================
 %% Functions, Calls, Construction, Super
