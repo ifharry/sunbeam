@@ -378,7 +378,9 @@ http_server_listen(This, Args) ->
                 address => AddrObj
             }),
             ?H:set(This, <<"listening">>, true),
-            ?H:post_callback(fun() -> ?EV:emit(This, <<"listening">>, []) end),
+            %% Defer 'listening' by 1ms so async callers (`const s = app.listen(..., () => resolve(s))`)
+            %% finish unwinding and binding `s` before the callback runs on the event loop.
+            _ = tsbeam_event_loop:set_timeout(fun() -> ?EV:emit(This, <<"listening">>, []) end, 1),
             This;
         {error, Reason} ->
             Err = ?H:make_sys_error(?H:posix_code(Reason), <<"listen">>, undefined, ?H:posix_message(Reason)),

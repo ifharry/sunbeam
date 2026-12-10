@@ -309,67 +309,67 @@ promises_exports() ->
             Mod = ?H:make_module([
                 {<<"constants">>, Consts},
                 {<<"readFile">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_read_file(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_read_file(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"readFile">>, 2)},
                 {<<"writeFile">>, ?H:fn(fun(_, A) ->
                     run_promise(fun() -> do_write_file(?H:arg(A, 0), ?H:arg(A, 1), ?H:arg(A, 2)) end)
                 end, <<"writeFile">>, 3)},
                 {<<"appendFile">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_append_file(?H:arg(A, 0), ?H:arg(A, 1), ?H:arg(A, 2)) end)
+                    run_promise_inline(fun() -> do_append_file(?H:arg(A, 0), ?H:arg(A, 1), ?H:arg(A, 2)) end)
                 end, <<"appendFile">>, 3)},
                 {<<"stat">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_stat(?H:arg(A, 0), ?H:arg(A, 1), false) end)
+                    run_promise_inline(fun() -> do_stat(?H:arg(A, 0), ?H:arg(A, 1), false) end)
                 end, <<"stat">>, 2)},
                 {<<"lstat">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_stat(?H:arg(A, 0), ?H:arg(A, 1), true) end)
+                    run_promise_inline(fun() -> do_stat(?H:arg(A, 0), ?H:arg(A, 1), true) end)
                 end, <<"lstat">>, 2)},
                 {<<"mkdir">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_mkdir(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_mkdir(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"mkdir">>, 2)},
                 {<<"readdir">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_readdir(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_readdir(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"readdir">>, 2)},
                 {<<"rm">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_rm(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_rm(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"rm">>, 2)},
                 {<<"unlink">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_unlink(?H:arg(A, 0)) end)
+                    run_promise_inline(fun() -> do_unlink(?H:arg(A, 0)) end)
                 end, <<"unlink">>, 1)},
                 {<<"rmdir">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_rmdir(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_rmdir(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"rmdir">>, 2)},
                 {<<"rename">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_rename(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_rename(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"rename">>, 2)},
                 {<<"copyFile">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_copy_file(?H:arg(A, 0), ?H:arg(A, 1), ?H:arg(A, 2, 0)) end)
+                    run_promise_inline(fun() -> do_copy_file(?H:arg(A, 0), ?H:arg(A, 1), ?H:arg(A, 2, 0)) end)
                 end, <<"copyFile">>, 3)},
                 {<<"cp">>, ?H:fn(fun(_, A) ->
                     run_promise(fun() -> do_cp(?H:arg(A, 0), ?H:arg(A, 1), ?H:arg(A, 2)) end)
                 end, <<"cp">>, 3)},
                 {<<"chmod">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_chmod(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_chmod(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"chmod">>, 2)},
                 {<<"realpath">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_realpath(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_realpath(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"realpath">>, 2)},
                 {<<"readlink">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_readlink(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_readlink(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"readlink">>, 2)},
                 {<<"symlink">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_symlink(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_symlink(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"symlink">>, 3)},
                 {<<"link">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_link(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_link(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"link">>, 2)},
                 {<<"mkdtemp">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_mkdtemp(?H:arg(A, 0), ?H:arg(A, 1)) end)
+                    run_promise_inline(fun() -> do_mkdtemp(?H:arg(A, 0), ?H:arg(A, 1)) end)
                 end, <<"mkdtemp">>, 2)},
                 {<<"access">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_access(?H:arg(A, 0), ?H:arg(A, 1, ?F_OK)) end)
+                    run_promise_inline(fun() -> do_access(?H:arg(A, 0), ?H:arg(A, 1, ?F_OK)) end)
                 end, <<"access">>, 2)},
                 {<<"truncate">>, ?H:fn(fun(_, A) ->
-                    run_promise(fun() -> do_truncate(?H:arg(A, 0), ?H:arg(A, 1, 0)) end)
+                    run_promise_inline(fun() -> do_truncate(?H:arg(A, 0), ?H:arg(A, 1, 0)) end)
                 end, <<"truncate">>, 2)},
                 {<<"open">>, ?H:fn(fun(_, A) ->
                     run_promise(fun() ->
@@ -387,6 +387,17 @@ promises_exports() ->
 %%====================================================================
 %% Async Dispatch Helpers
 %%====================================================================
+
+run_promise_inline(Thunk) ->
+    try
+        Val = Thunk(),
+        ?H:resolved_promise(Val)
+    catch
+        throw:{ts_throw, Err} ->
+            ?H:rejected_promise(Err);
+        Class:Reason:Stack ->
+            ?H:rejected_promise(tsbeam_rt:catch_error(Class, Reason, Stack))
+    end.
 
 run_promise(Thunk) ->
     Promise = tsbeam_builtins:promise_new(),
@@ -580,7 +591,7 @@ do_read_file(PathVal, Opts) ->
     case ReadRes of
         {ok, Bin} ->
             case Enc of
-                undefined -> ?H:from_bytes(Bin);
+                undefined -> ?BUF:from_binary(Bin);
                 _ -> ?H:from_bytes(Bin, Enc)
             end;
         {error, Reason} ->
@@ -594,7 +605,11 @@ do_write_file(PathVal, Data, Opts) ->
         E -> E
     end,
     Flag = opt_flag(Opts, <<"w">>),
-    Bytes = ?H:to_bytes(Data, Enc),
+    Bytes = case Data of
+        B when is_binary(B), (Enc =:= <<"utf8">> orelse Enc =:= <<"utf-8">>) -> B;
+        {ts_buf, _} -> ?BUF:get_bytes(Data);
+        _ -> ?H:to_bytes(Data, Enc)
+    end,
     Modes = flag_to_file_modes(Flag, write),
     case open_write_replace(PathBin, Modes, Bytes) of
         ok ->

@@ -258,9 +258,9 @@ net_server_listen(This, Args) ->
                 address => AddrObj
             }),
             ?H:set(This, <<"listening">>, true),
-            ?H:post_callback(fun() ->
+            _ = tsbeam_event_loop:set_timeout(fun() ->
                 ?EV:emit(This, <<"listening">>, [])
-            end),
+            end, 1),
             This;
         {error, Reason} ->
             Err = ?H:make_sys_error(?H:posix_code(Reason), <<"listen">>, undefined, ?H:posix_message(Reason)),
@@ -1208,9 +1208,9 @@ open_udp_socket(This, Port, Host, EmitListening) ->
             }),
             case EmitListening of
                 true ->
-                    ?H:post_callback(fun() ->
+                    _ = tsbeam_event_loop:set_timeout(fun() ->
                         ?EV:emit(This, <<"listening">>, [])
-                    end);
+                    end, 1);
                 false ->
                     ok
             end,
@@ -2204,7 +2204,7 @@ tls_server_listen(This, Args) ->
                 address => AddrObj
             }),
             ?H:set(This, <<"listening">>, true),
-            ?H:post_callback(fun() -> ?EV:emit(This, <<"listening">>, []) end),
+            _ = tsbeam_event_loop:set_timeout(fun() -> ?EV:emit(This, <<"listening">>, []) end, 1),
             This;
         {error, Reason} ->
             Err = ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("TLS listen error: ~p", [Reason]))),
