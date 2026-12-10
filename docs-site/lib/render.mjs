@@ -5,31 +5,73 @@ export const DOCS_VERSION = "v0.2.0";
 
 export const NAV_GROUPS = [
   {
+    id: "getting-started",
     title: "Getting Started",
+    badge: "Guide",
     items: [
       { slug: "introduction", title: "Introduction" },
       { slug: "basic-types", title: "TypeScript on the BEAM" },
       { slug: "packages-and-express", title: "Packages and HTTP" },
+      { slug: "auto-beam-superpowers", title: "Automatic BEAM Behavior" },
       { slug: "processes", title: "Processes" },
       { slug: "gen-server", title: "GenServer" },
       { slug: "supervisors", title: "Supervisors" },
-      { slug: "ets-and-registry", title: "ETS and Registry" },
+      { slug: "ets-and-registry", title: "ETS, Cache, and PubSub" },
       { slug: "clustering", title: "Clustering" },
       { slug: "hot-code-reloading", title: "Bundling and Hot Upgrades" },
     ],
   },
   {
-    title: "Interop and Reference",
+    id: "how-to",
+    title: "How-To Guides",
+    badge: "How-To",
     items: [
-      { slug: "ffi-and-otp", title: "Erlang FFI and OTP" },
-      { slug: "cli-reference", title: "CLI Reference" },
-      { slug: "nodejs-compatibility", title: "Node.js Compatibility" },
+      { slug: "howto-express-supervised", title: "Supervised Hot-Reloadable Express API" },
+      { slug: "howto-websocket-chat", title: "Multi-Node WebSocket Chat" },
+      { slug: "howto-migrate-from-node-bun", title: "Migrate from Node.js or Bun" },
+      { slug: "howto-erlang-ffi", title: "Write and Call Custom Erlang Modules" },
+      { slug: "howto-native-nifs", title: "Write and Load Native C/Rust NIFs" },
+      { slug: "howto-testing", title: "Testing with sb test and node:test" },
+      { slug: "howto-production-deploy", title: "Bundle and Deploy to Production" },
+    ],
+  },
+  {
+    id: "api-reference",
+    title: "API Reference",
+    badge: "API",
+    items: [
+      { slug: "api-sunbeam-otp", title: "sunbeam: OTP and Supervision" },
+      { slug: "api-sunbeam-state", title: "sunbeam: Processes, State, and PubSub" },
+      { slug: "api-sunbeam-cluster", title: "sunbeam: Cluster and HotReload" },
+      { slug: "api-nodejs-stdlib", title: "Node.js Standard Library" },
+      { slug: "ffi-and-otp", title: "Erlang FFI and otp:*" },
+      { slug: "cli-reference", title: "CLI Reference (sb)" },
+      { slug: "nodejs-compatibility", title: "Compatibility and Benchmarks" },
+    ],
+  },
+  {
+    id: "internals",
+    title: "Internals",
+    badge: "Internals",
+    items: [
+      { slug: "internals-architecture", title: "Architecture Overview" },
+      { slug: "internals-frontend-ir", title: "Frontend and IR" },
+      { slug: "internals-beam-emitter", title: "Pure-Rust OTP 29 BEAM Emitter" },
+      { slug: "internals-codegen", title: "Codegen and BEAM JIT Fast Paths" },
+      { slug: "internals-runtime-heap", title: "Value Representation and ETS Heap" },
+      { slug: "internals-concurrency-supervision", title: "Event Loop, Async, and Supervision" },
+      { slug: "internals-nifs", title: "Native C and SIMD NIF Layer" },
     ],
   },
 ];
 
 export const ALL_CHAPTERS = NAV_GROUPS.flatMap((g) =>
-  g.items.map((item) => ({ ...item, group: g.title }))
+  g.items.map((item) => ({
+    ...item,
+    group: g.title,
+    groupId: g.id,
+    badge: g.badge,
+  }))
 );
 
 export function escapeHtml(str) {
@@ -72,16 +114,26 @@ const ERL_KEYWORDS = new Set([
   "false", "ok", "error", "undefined",
 ]);
 
+const C_RUST_KEYWORDS = new Set([
+  "fn", "pub", "struct", "enum", "impl", "let", "mut", "match", "use", "mod",
+  "const", "static", "return", "if", "else", "for", "while", "loop", "in",
+  "as", "where", "trait", "type", "void", "int", "char", "uint8_t", "uint32_t",
+  "uint64_t", "int64_t", "size_t", "sizeof", "typedef", "extern", "inline",
+  "unsigned", "signed", "long", "short", "double", "float", "bool", "true",
+  "false", "NULL", "Some", "None", "Ok", "Err",
+]);
+
 const BASH_KEYWORDS = new Set([
   "cd", "export", "bash", "cargo", "npm", "node", "erl", "erlc", "epmd",
-  "curl", "sb", "sunbeam", "brew", "git",
+  "curl", "sb", "sunbeam", "brew", "git", "docker", "kubectl", "systemctl",
+  "gcc", "cc", "clang", "mix",
 ]);
 
 export function highlightCode(rawCode, lang = "text") {
   const code = rawCode.replace(/^\n+|\n+$/g, "");
   const l = lang.toLowerCase();
 
-  if (l === "ts" || l === "typescript" || l === "js" || l === "javascript") {
+  if (l === "ts" || l === "typescript" || l === "js" || l === "javascript" || l === "tsx") {
     const tokenRe =
       /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|`(?:\\[\s\S]|[^`\\])*`|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\b0[xX][0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?n?\b|\b[A-Za-z_$][A-Za-z0-9_$]*\b)/g;
     let out = "";
@@ -145,6 +197,38 @@ export function highlightCode(rawCode, lang = "text") {
     return out;
   }
 
+  if (l === "c" || l === "rust" || l === "rs") {
+    const tokenRe =
+      /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|#[a-z_]+\b|\b0[xX][0-9a-fA-F_]+\b|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z0-9_]*\b)/g;
+    let out = "";
+    let last = 0;
+    for (const m of code.matchAll(tokenRe)) {
+      if (m.index > last) out += escapeHtml(code.slice(last, m.index));
+      const tok = m[0];
+      const nextChar = code[m.index + tok.length] || "";
+      if (tok.startsWith("//") || tok.startsWith("/*")) {
+        out += `<span class="tok-comment">${escapeHtml(tok)}</span>`;
+      } else if (tok.startsWith('"') || tok.startsWith("'")) {
+        out += `<span class="tok-str">${escapeHtml(tok)}</span>`;
+      } else if (tok.startsWith("#")) {
+        out += `<span class="tok-atom">${escapeHtml(tok)}</span>`;
+      } else if (/^\d/.test(tok)) {
+        out += `<span class="tok-num">${escapeHtml(tok)}</span>`;
+      } else if (C_RUST_KEYWORDS.has(tok)) {
+        out += `<span class="tok-kw">${escapeHtml(tok)}</span>`;
+      } else if (/^[A-Z][A-Za-z0-9_]*$/.test(tok)) {
+        out += `<span class="tok-type">${escapeHtml(tok)}</span>`;
+      } else if (nextChar === "(") {
+        out += `<span class="tok-fn">${escapeHtml(tok)}</span>`;
+      } else {
+        out += escapeHtml(tok);
+      }
+      last = m.index + tok.length;
+    }
+    if (last < code.length) out += escapeHtml(code.slice(last));
+    return out;
+  }
+
   if (l === "bash" || l === "sh" || l === "shell") {
     return code
       .split("\n")
@@ -181,6 +265,30 @@ export function highlightCode(rawCode, lang = "text") {
         return out;
       })
       .join("\n");
+  }
+
+  if (l === "json") {
+    const tokenRe =
+      /("(?:\\.|[^"\\])*"\s*:|"(?:\\.|[^"\\])*"|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?)/g;
+    let out = "";
+    let last = 0;
+    for (const m of code.matchAll(tokenRe)) {
+      if (m.index > last) out += escapeHtml(code.slice(last, m.index));
+      const tok = m[0];
+      if (tok.endsWith(":")) {
+        const key = tok.slice(0, -1);
+        out += `<span class="tok-type">${escapeHtml(key)}</span>:`;
+      } else if (tok.startsWith('"')) {
+        out += `<span class="tok-str">${escapeHtml(tok)}</span>`;
+      } else if (tok === "true" || tok === "false" || tok === "null") {
+        out += `<span class="tok-kw">${escapeHtml(tok)}</span>`;
+      } else {
+        out += `<span class="tok-num">${escapeHtml(tok)}</span>`;
+      }
+      last = m.index + tok.length;
+    }
+    if (last < code.length) out += escapeHtml(code.slice(last));
+    return out;
   }
 
   return escapeHtml(code);
@@ -250,13 +358,18 @@ export function renderPage(page, outputSlug = page.slug) {
   const { slug, title, group, description, body } = page;
   const headings = extractHeadings(body);
   const idx = ALL_CHAPTERS.findIndex((c) => c.slug === slug);
+  const chapterMeta = idx >= 0 ? ALL_CHAPTERS[idx] : null;
   const prev = idx > 0 ? ALL_CHAPTERS[idx - 1] : null;
   const next = idx >= 0 && idx < ALL_CHAPTERS.length - 1 ? ALL_CHAPTERS[idx + 1] : null;
 
-  const sidebarHtml = NAV_GROUPS.map(
-    (g) => `
-    <div class="nav-group">
-      <div class="nav-group-title">${escapeHtml(g.title)}</div>
+  const sidebarHtml = NAV_GROUPS.map((g) => {
+    const hasActive = g.items.some((item) => item.slug === slug);
+    return `
+    <div class="nav-group${hasActive ? " has-active" : ""}" data-nav-group="${escapeHtml(g.id)}">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>${escapeHtml(g.title)}</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
       <ul class="nav-list">
         ${g.items
           .map(
@@ -267,8 +380,8 @@ export function renderPage(page, outputSlug = page.slug) {
           )
           .join("\n")}
       </ul>
-    </div>`
-  ).join("\n");
+    </div>`;
+  }).join("\n");
 
   const pagerHtml =
     prev || next
@@ -370,9 +483,10 @@ export function renderPage(page, outputSlug = page.slug) {
     href: `${slug}.html`,
     title,
     group,
+    badge: chapterMeta ? chapterMeta.badge : "Guide",
     description,
     headings: headings.map((h) => ({ id: h.id, text: h.text })),
-    text: stripHtml(body).slice(0, 6000),
+    text: stripHtml(body).slice(0, 8000),
   };
 
   return { html, searchEntry };

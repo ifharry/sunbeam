@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>sunbeam: OTP and Supervision — sunbeam v0.2.0</title>
+  <meta name="description" content="API reference for defineServer, GenServer, Supervisor, DynamicSupervisor, and Application in sunbeam.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link active" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>sunbeam: OTP and Supervision</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/api-sunbeam-otp.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  All symbols on this page are exported from the barrel module <code>"sunbeam"</code> as well as their
+  individual subpaths (<code>"sunbeam/gen_server"</code>, <code>"sunbeam/supervisor"</code>, and
+  <code>"sunbeam/application"</code>). Full TypeScript declarations live in <code>types/sunbeam.d.ts</code>
+  (copied into new projects as <code>sunbeam.d.ts</code> by <code>sb init</code>).
+</p>
+
+<h2 id="defineserver-spec">defineServer(spec)<a class="heading-anchor" href="#defineserver-spec" aria-label="Link to defineServer(spec)">#</a></h2>
+<p>
+  Creates a typed OTP <code>gen_server</code> definition with direct call and cast methods on returned
+  handles.
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { defineServer } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> <span class="tok-type">Bank</span> = <span class="tok-fn">defineServer</span>({
+  init: (initial: <span class="tok-kw">number</span>) =&gt; ({ ok: initial }),
+  calls: {
+    balance: (state) =&gt; [state, state],
+    deposit: (state, amount: <span class="tok-kw">number</span>) =&gt; [state + amount, state + amount],
+  },
+  casts: {
+    reset: () =&gt; <span class="tok-num">0</span>,
+  },
+  info: (msg, state) =&gt; state,
+  <span class="tok-kw">continue</span>: (arg, state) =&gt; state,
+  codeChange: (_oldVsn, state, _extra) =&gt; ({ ok: state }),
+  terminate: (_reason, _state) =&gt; {},
+});</code></pre></div>
+
+<h3 id="spec-properties">Spec properties<a class="heading-anchor" href="#spec-properties" aria-label="Link to Spec properties">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Property</th><th>Type</th><th>Description</th></tr></thead><tbody><tr><td><code>init</code></td><td><code>(arg: InitArg) =&gt; GenServerInitResult&lt;State&gt;</code></td><td>Required. Initializes process state.</td></tr>
+<tr><td><code>calls</code></td><td><code>Record&lt;string, (state, ...args) =&gt; GenServerCallResult&gt;</code></td><td>Synchronous handlers exposed as methods returning the reply value.</td></tr>
+<tr><td><code>casts</code></td><td><code>Record&lt;string, (state, ...args) =&gt; GenServerCastResult&gt;</code></td><td>Asynchronous handlers exposed as void methods.</td></tr>
+<tr><td><code>info</code></td><td><code>(msg, state) =&gt; GenServerCastResult&lt;State&gt;</code></td><td>Handles raw mailbox messages, timeouts (<code>"timeout"</code>), and PubSub messages.</td></tr>
+<tr><td><code>continue</code></td><td><code>(arg, state) =&gt; GenServerCastResult&lt;State&gt;</code></td><td>Runs immediately after a transition with <code>{ continue: arg }</code>.</td></tr>
+<tr><td><code>codeChange</code></td><td><code>(oldVsn, state, extra) =&gt; { ok: State } | State</code></td><td>Migrates live state during <code>sb reload</code>.</td></tr>
+<tr><td><code>terminate</code></td><td><code>(reason, state) =&gt; void</code></td><td>Cleanup hook invoked on graceful stop.</td></tr></tbody></table></div>
+
+<h3 id="definedserver-methods">DefinedServer methods<a class="heading-anchor" href="#definedserver-methods" aria-label="Link to DefinedServer methods">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>startLink(arg, opts?)</code></td><td><code>DefinedServerHandle</code></td><td>Starts and links the server to the caller.</td></tr>
+<tr><td><code>start(arg, opts?)</code></td><td><code>DefinedServerHandle</code></td><td>Starts an unlinked server.</td></tr>
+<tr><td><code>childSpec(arg, opts?)</code></td><td><code>ChildSpec</code></td><td>Returns a supervisor child specification.</td></tr>
+<tr><td><code>connect(target)</code></td><td><code>DefinedServerHandle</code></td><td>Wraps an existing local name, <code>Pid</code>, or <code>{ global }</code> target with typed methods.</td></tr>
+<tr><td><code>remote(name, node)</code></td><td><code>DefinedServerHandle</code></td><td>Returns a typed handle targeting <code>{ name, node }</code> over Distributed Erlang.</td></tr></tbody></table></div>
+
+<h2 id="genserver">GenServer<a class="heading-anchor" href="#genserver" aria-label="Link to GenServer">#</a></h2>
+<p>
+  Lower-level interface supporting class constructors (<code>class X implements GenServer&lt;State, Call, Cast&gt;</code>),
+  plain handler objects, and factory functions <code>() =&gt; handler</code>.
+</p>
+
+<h3 id="methods">Methods<a class="heading-anchor" href="#methods" aria-label="Link to Methods">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Signature / Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>GenServer.startLink</code></td><td><code>(handler, initArg?, opts?) =&gt; GenServerRef</code></td><td>Starts and links a GenServer; throws on startup error.</td></tr>
+<tr><td><code>GenServer.start</code></td><td><code>(handler, initArg?, opts?) =&gt; GenServerRef</code></td><td>Starts an unlinked GenServer.</td></tr>
+<tr><td><code>GenServer.call</code></td><td><code>(target, msg, timeoutMs?) =&gt; Reply</code></td><td>Synchronous request (default timeout 5000ms).</td></tr>
+<tr><td><code>GenServer.cast</code></td><td><code>(target, msg) =&gt; void</code></td><td>Asynchronous fire-and-forget message.</td></tr>
+<tr><td><code>GenServer.stop</code></td><td><code>(target, reason?, timeoutMs?) =&gt; void</code></td><td>Stops the server cleanly (default reason <code>"normal"</code>).</td></tr>
+<tr><td><code>GenServer.whereis</code></td><td><code>(name | { name, node } | { global }) =&gt; GenServerRef | null</code></td><td>Resolves a registered server or returns <code>null</code>.</td></tr>
+<tr><td><code>GenServer.reply</code></td><td><code>(from, value) =&gt; void</code> or <code>(reply, state, opts?)</code></td><td>Sends a deferred reply to a <code>GenServerFrom</code> handle, or constructs a <code>{ reply, state }</code> return object.</td></tr>
+<tr><td><code>GenServer.noreply</code></td><td><code>(state, opts?) =&gt; { noreply: state, ... }</code></td><td>Constructs a noreply callback return value with optional <code>continue</code>, <code>timeout</code>, or <code>hibernate</code>.</td></tr>
+<tr><td><code>GenServer.stopResult</code></td><td><code>(reason, state, reply?)</code></td><td>Constructs a stop return value from a callback.</td></tr>
+<tr><td><code>GenServer.childSpec</code></td><td><code>(handler, initArg?, opts?) =&gt; ChildSpec</code></td><td>Creates a child spec for <code>Supervisor</code> or <code>DynamicSupervisor</code>.</td></tr></tbody></table></div>
+
+<h3 id="genserverstartoptions">GenServerStartOptions<a class="heading-anchor" href="#genserverstartoptions" aria-label="Link to GenServerStartOptions">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Option</th><th>Type</th><th>Default</th><th>Description</th></tr></thead><tbody><tr><td><code>name</code></td><td><code>string</code></td><td>—</td><td>Register locally on this node.</td></tr>
+<tr><td><code>global</code></td><td><code>string</code></td><td>—</td><td>Register globally across the cluster via OTP <code>global</code>.</td></tr>
+<tr><td><code>timeout</code></td><td><code>number</code></td><td><code>5000</code></td><td>Startup timeout in milliseconds.</td></tr>
+<tr><td><code>id</code></td><td><code>string</code></td><td>auto</td><td>Child ID when used in <code>childSpec</code>.</td></tr>
+<tr><td><code>restart</code></td><td><code>"permanent" | "transient" | "temporary"</code></td><td><code>"permanent"</code></td><td>Supervision restart policy.</td></tr>
+<tr><td><code>shutdown</code></td><td><code>number | "brutal_kill" | "infinity"</code></td><td><code>5000</code></td><td>Graceful termination timeout in ms.</td></tr></tbody></table></div>
+
+<h3 id="genserveractionoptions">GenServerActionOptions<a class="heading-anchor" href="#genserveractionoptions" aria-label="Link to GenServerActionOptions">#</a></h3>
+<p>
+  Accepted on <code>init</code>, <code>GenServer.reply</code>, and <code>GenServer.noreply</code>:
+</p>
+<ul>
+  <li><code>continue?: unknown</code> — immediately invokes <code>handleContinue(arg, state)</code> before reading the next mailbox message.</li>
+  <li><code>timeout?: number</code> — delivers <code>"timeout"</code> to <code>handleInfo</code> after <code>timeout</code> ms of inactivity.</li>
+  <li><code>hibernate?: boolean</code> — puts the process into BEAM hibernation to minimize idle memory.</li>
+</ul>
+
+<h2 id="supervisor">Supervisor<a class="heading-anchor" href="#supervisor" aria-label="Link to Supervisor">#</a></h2>
+<p>
+  Genuine OTP <code>-behaviour(supervisor)</code> for fixed child trees.
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>Supervisor.startLink(opts)</code></td><td><code>SupervisorRef</code></td><td>Starts and links a supervisor with <code>{ strategy?, maxRestarts?, maxSeconds?, name?, children }</code>.</td></tr>
+<tr><td><code>Supervisor.start(opts)</code></td><td><code>SupervisorRef</code></td><td>Starts an unlinked supervisor.</td></tr>
+<tr><td><code>Supervisor.childSpec(opts)</code></td><td><code>ChildSpec</code></td><td>Creates a nested supervisor child spec (<code>type: "supervisor"</code>).</td></tr>
+<tr><td><code>ref.whichChildren()</code></td><td><code>SupervisorChildInfo[]</code></td><td>Returns <code>{ id, pid, type, restart }</code> for every child.</td></tr>
+<tr><td><code>ref.countChildren()</code></td><td><code>SupervisorCounts</code></td><td>Returns <code>{ specs, active, supervisors, workers }</code>.</td></tr>
+<tr><td><code>ref.startChild(spec)</code></td><td><code>Pid</code></td><td>Adds and starts a child under this supervisor.</td></tr>
+<tr><td><code>ref.terminateChild(id)</code></td><td><code>void</code></td><td>Stops child <code>id</code> without deleting its spec.</td></tr>
+<tr><td><code>ref.restartChild(id)</code></td><td><code>Pid</code></td><td>Restarts a previously terminated child <code>id</code>.</td></tr>
+<tr><td><code>ref.deleteChild(id)</code></td><td><code>void</code></td><td>Deletes a stopped child spec by <code>id</code>.</td></tr>
+<tr><td><code>ref.stop(reason?)</code> / <code>ref.alive()</code></td><td><code>void</code> / <code>boolean</code></td><td>Stops the supervisor tree or checks liveness.</td></tr></tbody></table></div>
+
+<h2 id="dynamicsupervisor">DynamicSupervisor<a class="heading-anchor" href="#dynamicsupervisor" aria-label="Link to DynamicSupervisor">#</a></h2>
+<p>
+  Starts and stops children on demand at runtime using <code>one_for_one</code> restarts.
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>DynamicSupervisor.startLink(opts?)</code></td><td><code>DynamicSupervisorRef</code></td><td>Options: <code>{ name?, maxRestarts?, maxSeconds?, maxChildren? }</code>.</td></tr>
+<tr><td><code>DynamicSupervisor.start(opts?)</code></td><td><code>DynamicSupervisorRef</code></td><td>Starts an unlinked dynamic supervisor.</td></tr>
+<tr><td><code>DynamicSupervisor.childSpec(opts?)</code></td><td><code>ChildSpec</code></td><td>Creates a supervisor child spec to embed inside a parent supervisor.</td></tr>
+<tr><td><code>ref.startChild(childSpec)</code></td><td><code>Pid</code></td><td>Starts a new supervised child process.</td></tr>
+<tr><td><code>ref.terminateChild(pidOrRefOrId)</code></td><td><code>void</code></td><td>Terminates a running dynamic child.</td></tr>
+<tr><td><code>ref.whichChildren()</code> / <code>ref.countChildren()</code></td><td>info / counts</td><td>Inspect active dynamic children.</td></tr>
+<tr><td><code>ref.stop(reason?)</code> / <code>ref.alive()</code></td><td><code>void</code> / <code>boolean</code></td><td>Stops the dynamic supervisor or checks liveness.</td></tr></tbody></table></div>
+
+<h2 id="application">Application<a class="heading-anchor" href="#application" aria-label="Link to Application">#</a></h2>
+<p>
+  Top-level helper for starting an application's supervision tree (optionally prepending a
+  <code>Cluster</code> supervisor child).
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Application</span>, <span class="tok-type">Cluster</span>, <span class="tok-type">Cache</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> app = <span class="tok-type">Application</span>.<span class="tok-fn">start</span>({
+  name: <span class="tok-str">&quot;shop_app&quot;</span>,
+  strategy: <span class="tok-str">&quot;one_for_one&quot;</span>,
+  cluster: {
+    local: <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">LocalEpmd</span>({ prefix: <span class="tok-str">&quot;shop_&quot;</span> }),
+  },
+  children: [
+    <span class="tok-type">Cache</span>.<span class="tok-fn">childSpec</span>({ name: <span class="tok-str">&quot;catalog&quot;</span>, ttlMs: 30_000 }),
+  ],
+});
+
+<span class="tok-comment">// Later:</span>
+app.<span class="tok-fn">stop</span>();</code></pre></div>
+
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>Application.start(opts)</code></td><td><code>{ supervisor: SupervisorRef, stop(reason?) }</code></td><td>Starts the top-level supervisor; if <code>opts.cluster</code> is provided, starts <code>Cluster</code> first.</td></tr>
+<tr><td><code>Application.stop(appOrName, reason?)</code></td><td><code>void</code></td><td>Stops a running application cleanly.</td></tr></tbody></table></div>
+
+<div class="admonition note"><div class="admonition-title">Error handling</div><p>Startup and call failures throw standard JavaScript <code>Error</code> objects with readable messages (for example timeouts, <code>noproc</code>, or invalid options) instead of returning raw Erlang <code>{error, Reason}</code> tuples.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="howto-production-deploy.html">&larr; Bundle and Deploy to Production</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

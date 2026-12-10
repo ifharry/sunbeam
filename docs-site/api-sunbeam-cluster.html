@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>sunbeam: Cluster and HotReload — sunbeam v0.2.0</title>
+  <meta name="description" content="API reference for Cluster, Cluster.Strategy discovery strategies, pg process groups, and HotReload in sunbeam.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link active" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>sunbeam: Cluster and HotReload</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/api-sunbeam-cluster.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  Exported from <code>"sunbeam"</code>, <code>"sunbeam/cluster"</code>, and
+  <code>"sunbeam/hot_reload"</code>.
+</p>
+
+<h2 id="cluster-strategy">Cluster.Strategy<a class="heading-anchor" href="#cluster-strategy" aria-label="Link to Cluster.Strategy">#</a></h2>
+<p>
+  Strategy factories passed inside <code>topologies</code> for <code>Cluster.startLink</code>,
+  <code>Cluster.childSpec</code>, or <code>Application.start({ cluster })</code>:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Factory</th><th>Options</th><th>Discovery mechanism</th></tr></thead><tbody><tr><td><code>Cluster.Strategy.LocalEpmd(opts?)</code></td><td><code>{ prefix?: string, pollingInterval?: number }</code></td><td>Queries local EPMD via <code>net_adm:names()</code> and connects to sibling nodes whose name matches <code>prefix</code>.</td></tr>
+<tr><td><code>Cluster.Strategy.Epmd(opts)</code></td><td><code>{ hosts: string[], pollingInterval?: number }</code></td><td>Connects and maintains links to an explicit list of node names (e.g. <code>"app@10.0.1.10"</code>).</td></tr>
+<tr><td><code>Cluster.Strategy.Gossip(opts?)</code></td><td><code>{ port?, multicastAddr?, secret?, broadcastOnly?, pollingInterval? }</code></td><td>Broadcasts and listens for UDP gossip heartbeats via <code>gen_udp</code> with optional secret verification.</td></tr>
+<tr><td><code>Cluster.Strategy.Dns(opts)</code></td><td><code>{ query: string, nodeBasename: string, pollingInterval?: number }</code></td><td>Polls DNS A/AAAA records via <code>inet_res</code> and connects to <code>&lt;nodeBasename&gt;@&lt;ip&gt;</code>.</td></tr></tbody></table></div>
+
+<h2 id="cluster-lifecycle-and-membership">Cluster lifecycle and membership<a class="heading-anchor" href="#cluster-lifecycle-and-membership" aria-label="Link to Cluster lifecycle and membership">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>Cluster.startLink(opts)</code></td><td><code>ClusterRef</code></td><td>Starts the clustering topology manager: <code>{ topologies, name?, id? }</code>.</td></tr>
+<tr><td><code>Cluster.childSpec(opts)</code></td><td><code>ChildSpec</code></td><td>Creates a supervisor child spec for the topology manager.</td></tr>
+<tr><td><code>Cluster.self()</code></td><td><code>string</code></td><td>Returns this node's name (e.g. <code>"app@host"</code> or <code>"nonode@nohost"</code>).</td></tr>
+<tr><td><code>Cluster.nodes()</code></td><td><code>string[]</code></td><td>Returns all currently connected remote node names.</td></tr>
+<tr><td><code>Cluster.isDistributed()</code></td><td><code>boolean</code></td><td><code>true</code> when started with <code>--sname</code> or <code>--name</code>.</td></tr>
+<tr><td><code>Cluster.connect(nodeName)</code></td><td><code>boolean</code></td><td>Attempts to connect to a peer node via <code>net_adm:ping/1</code>.</td></tr>
+<tr><td><code>Cluster.disconnect(nodeName)</code></td><td><code>boolean</code></td><td>Disconnects from a peer node.</td></tr>
+<tr><td><code>Cluster.onNodeUp(cb)</code></td><td><code>() =&gt; void</code></td><td>Calls <code>cb(nodeName)</code> whenever a peer joins; returns an unsubscribe function.</td></tr>
+<tr><td><code>Cluster.onNodeDown(cb)</code></td><td><code>() =&gt; void</code></td><td>Calls <code>cb(nodeName)</code> whenever a peer leaves; returns an unsubscribe function.</td></tr></tbody></table></div>
+
+<h2 id="cluster-wide-calls-rpc-and-pg">Cluster-wide calls, RPC, and pg<a class="heading-anchor" href="#cluster-wide-calls-rpc-and-pg" aria-label="Link to Cluster-wide calls, RPC, and pg">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>Cluster.callGlobal(name, msg, timeoutMs?)</code></td><td><code>Reply</code></td><td>Calls a globally registered GenServer from any node.</td></tr>
+<tr><td><code>Cluster.castGlobal(name, msg)</code></td><td><code>void</code></td><td>Casts to a globally registered GenServer.</td></tr>
+<tr><td><code>Cluster.broadcastCall(name, msg, timeoutMs?)</code></td><td><code>{ replies: Record&lt;string, Reply&gt;, badNodes: string[] }</code></td><td>Calls local GenServer <code>name</code> across every node in the cluster (including self).</td></tr>
+<tr><td><code>Cluster.pgJoin(group, pidOrRef?)</code></td><td><code>void</code></td><td>Joins an OTP <code>pg</code> distributed process group.</td></tr>
+<tr><td><code>Cluster.pgLeave(group, pidOrRef?)</code></td><td><code>void</code></td><td>Leaves an OTP <code>pg</code> process group.</td></tr>
+<tr><td><code>Cluster.pgMembers(group)</code></td><td><code>Pid[]</code></td><td>Lists all member PIDs across the entire cluster.</td></tr>
+<tr><td><code>Cluster.pgLocalMembers(group)</code></td><td><code>Pid[]</code></td><td>Lists only member PIDs on the local node.</td></tr>
+<tr><td><code>Cluster.pgBroadcast(group, msg)</code></td><td><code>void</code></td><td>Sends <code>msg</code> to every member of <code>group</code> across all nodes.</td></tr>
+<tr><td><code>Cluster.rpc(node, mod, fun, args?)</code></td><td><code>R</code></td><td>Invokes an Erlang MFA on a remote node via <code>rpc:call/4</code>.</td></tr></tbody></table></div>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> stopWatching = <span class="tok-type">Cluster</span>.<span class="tok-fn">onNodeUp</span>((peer) =&gt; {
+  <span class="tok-kw">const</span> remoteNode = <span class="tok-type">Cluster</span>.rpc&lt;<span class="tok-kw">string</span>&gt;(peer, <span class="tok-str">&quot;erlang&quot;</span>, <span class="tok-str">&quot;node&quot;</span>, []);
+  console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Verified peer via RPC:&quot;</span>, remoteNode);
+});
+
+<span class="tok-kw">const</span> { replies, badNodes } = <span class="tok-type">Cluster</span>.<span class="tok-fn">broadcastCall</span>(<span class="tok-str">&quot;health&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;check&quot;</span> }, <span class="tok-num">3000</span>);
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Cluster health:&quot;</span>, replies, <span class="tok-str">&quot;Bad nodes:&quot;</span>, badNodes);
+<span class="tok-fn">stopWatching</span>();</code></pre></div>
+
+<h2 id="hotreload">HotReload<a class="heading-anchor" href="#hotreload" aria-label="Link to HotReload">#</a></h2>
+<p>
+  Programmatic API for loading compiled <code>.beam</code> bytecode into a live node and running
+  <code>codeChange</code> on active <code>GenServer</code> processes without restarting them.
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>HotReload.upgradeModule(modName, beamBytes, opts?)</code></td><td><code>HotReloadResult</code></td><td>Suspends servers for <code>modName</code>, purges/loads <code>beamBytes</code>, refreshes exports, calls <code>codeChange</code>, and resumes.</td></tr>
+<tr><td><code>HotReload.upgradeFromDir(dirPath, opts?)</code></td><td><code>HotReloadResult</code></td><td>Upgrades every updated <code>.beam</code> file found in <code>dirPath</code>.</td></tr></tbody></table></div>
+
+<h3 id="options-and-return-type">Options and return type<a class="heading-anchor" href="#options-and-return-type" aria-label="Link to Options and return type">#</a></h3>
+<ul>
+  <li><code>HotReloadUpgradeOptions</code>: <code>{ oldVsn?: unknown, extra?: unknown, file?: string }</code></li>
+  <li><code>HotReloadResult</code>: <code>{ upgradedModules: string[], upgradedServers: number }</code></li>
+</ul>
+
+<div class="admonition note"><div class="admonition-title">Remote upgrades</div><p>From outside a running node, use the CLI command <code>sb reload --node &lt;target&gt; --cookie &lt;cookie&gt; &lt;entry-or-bundle&gt;</code>, which calls <code>tsbeam_std_hot_reload:apply_remote_upgrade/1</code> over Distributed Erlang.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="api-sunbeam-state.html">&larr; sunbeam: Processes, State, and PubSub</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="api-nodejs-stdlib.html">Node.js Standard Library &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

@@ -49,6 +49,13 @@ ${codeBlock(
   "text"
 )}
 
+<p>
+  <code>sunbeam</code> also supports <code>const enum</code>, merged <code>namespace</code>s,
+  <code>Map</code>, <code>Set</code>, <code>Symbol</code> (including well-known symbols like
+  <code>Symbol.iterator</code> and <code>Symbol.asyncIterator</code>), <code>BigInt</code>,
+  <code>RegExp</code>, <code>Proxy</code>, and JSX/TSX in <code>.tsx</code> files.
+</p>
+
 ${h2("Values on the BEAM")}
 <p>
   Every JavaScript value is represented as an Erlang term. Immutable primitives map directly to BEAM terms,

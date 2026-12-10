@@ -2,8 +2,8 @@ import { codeBlock, h2, h3, table } from "../lib/render.mjs";
 
 export default {
   slug: "cli-reference",
-  title: "CLI Reference",
-  group: "Interop and Reference",
+  title: "CLI Reference (sb)",
+  group: "API Reference",
   description:
     "Command-line reference for sb (sunbeam): running files, scaffolding projects, managing packages, testing, bundling, and hot reloading.",
   body: `
@@ -128,8 +128,27 @@ ${h2("Inspection")}
 ${codeBlock(
 `sb check src/index.ts
 sb disasm 'build/ebin/tsbeam\$mod\$src_index_ts_'*.beam
-sb gen-otp-types -o types/otp`,
+sb gen-otp-types -o types/otp
+sb --version`,
   "bash"
 )}
+
+${h2("Environment variables")}
+${table(
+  ["Variable", "Description"],
+  [
+    ["<code>SUNBEAM_RUNTIME_DIR</code>", "Override path to the <code>runtime/</code> (or <code>runtime/erl</code>) directory. Falls back to <code>TSBEAM_RUNTIME_DIR</code>, then <code>../share/sunbeam/runtime</code> relative to the <code>sb</code> binary."],
+    ["<code>SUNBEAM_CACHE_DIR</code>", "Override directory for compiled runtime <code>.beam</code> files and <code>tsbeam_nif.so</code> (falls back to <code>TSBEAM_CACHE_DIR</code>, then system temp dir). Safe with read-only Homebrew installs."],
+    ["<code>SUNBEAM_ERL</code> / <code>SUNBEAM_ERLC</code>", "Explicit path to <code>erl</code> or <code>erlc</code> if not in <code>PATH</code>, <code>~/.local/bin</code>, or <code>/opt/homebrew/bin</code>."],
+    ["<code>TSBEAM_DEBUG_NIF</code>", "When set, prints compiler diagnostics if building <code>tsbeam_nif.so</code> fails."],
+  ]
+)}
+
+${h2("Exit codes")}
+<ul>
+  <li><code>0</code> — command or script completed normally.</li>
+  <li><code>1</code> — parse error, compilation error, uncaught JavaScript exception, failing test, or unreachable reload target.</li>
+  <li>Custom exit code — calling <code>process.exit(code)</code> forwards <code>code</code> directly as the OS process exit status.</li>
+</ul>
 `,
 };

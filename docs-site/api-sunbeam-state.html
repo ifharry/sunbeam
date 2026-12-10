@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>sunbeam: Processes, State, and PubSub — sunbeam v0.2.0</title>
+  <meta name="description" content="API reference for Process, Task, Agent, ETS, Registry, Cache, and PubSub in sunbeam.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link active" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>sunbeam: Processes, State, and PubSub</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/api-sunbeam-state.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  All symbols on this page are exported from <code>"sunbeam"</code> and from their subpaths:
+  <code>"sunbeam/process"</code>, <code>"sunbeam/task"</code>, <code>"sunbeam/agent"</code>,
+  <code>"sunbeam/ets"</code>, <code>"sunbeam/registry"</code>, <code>"sunbeam/cache"</code>, and
+  <code>"sunbeam/pubsub"</code>.
+</p>
+
+<h2 id="process">Process<a class="heading-anchor" href="#process" aria-label="Link to Process">#</a></h2>
+<p>Direct primitives for BEAM processes, mailboxes, links, monitors, and local naming.</p>
+
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>Process.self()</code></td><td><code>Pid</code></td><td>Returns the current process's PID.</td></tr>
+<tr><td><code>Process.spawn(fn)</code></td><td><code>Pid</code></td><td>Spawns an unlinked BEAM process executing <code>fn</code>.</td></tr>
+<tr><td><code>Process.spawnLink(fn)</code></td><td><code>Pid</code></td><td>Spawns a process linked to the caller.</td></tr>
+<tr><td><code>Process.send(target, msg)</code></td><td><code>void</code></td><td>Sends <code>msg</code> to a <code>Pid</code>, <code>GenServerRef</code>, local string name, or <code>{ name, node }</code>.</td></tr>
+<tr><td><code>Process.receive&lt;T&gt;(timeoutMs?)</code></td><td><code>T | undefined</code></td><td>Reads the next message from the current mailbox (returns <code>undefined</code> on timeout).</td></tr>
+<tr><td><code>Process.monitor(pidOrRef)</code></td><td><code>MonitorRef</code></td><td>Starts monitoring a process for exit.</td></tr>
+<tr><td><code>Process.demonitor(ref)</code></td><td><code>void</code></td><td>Cancels a process monitor.</td></tr>
+<tr><td><code>Process.link(pidOrRef)</code> / <code>unlink(pidOrRef)</code></td><td><code>void</code></td><td>Links or unlinks two processes.</td></tr>
+<tr><td><code>Process.register(name, pid?)</code> / <code>unregister(name)</code></td><td><code>void</code></td><td>Binds or unbinds a local string name (defaults to <code>Process.self()</code>).</td></tr>
+<tr><td><code>Process.whereis(name)</code></td><td><code>Pid | null</code></td><td>Looks up a locally registered process.</td></tr>
+<tr><td><code>Process.alive(pidOrRef)</code></td><td><code>boolean</code></td><td>Checks whether a local process is alive.</td></tr>
+<tr><td><code>Process.exit(pidOrRef, reason?)</code></td><td><code>void</code></td><td>Sends an exit signal (default reason <code>"normal"</code>; <code>"kill"</code> is untrappable).</td></tr>
+<tr><td><code>Process.sleep(ms)</code></td><td><code>void</code></td><td>Suspends the current process for <code>ms</code> milliseconds.</td></tr>
+<tr><td><code>Process.flag(flag, value)</code></td><td><code>unknown</code></td><td>Sets a BEAM process flag such as <code>"trap_exit"</code> and returns the previous value.</td></tr>
+<tr><td><code>Process.info(pid?)</code></td><td><code>Record&lt;string, unknown&gt; | null</code></td><td>Returns BEAM process metadata (heap size, reductions, message queue length).</td></tr></tbody></table></div>
+
+<h2 id="task">Task<a class="heading-anchor" href="#task" aria-label="Link to Task">#</a></h2>
+<p>Structured async computations and bounded-concurrency fan-out across BEAM schedulers.</p>
+
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>Task.async&lt;T&gt;(fn)</code></td><td><code>TaskRef&lt;T&gt;</code></td><td>Runs <code>fn</code> in a linked BEAM process and returns a handle with <code>.await()</code>, <code>.yield()</code>, and <code>.shutdown()</code>.</td></tr>
+<tr><td><code>Task.await(task, timeoutMs?)</code></td><td><code>T</code></td><td>Blocks for the task result (default 5000ms); throws on timeout or task crash.</td></tr>
+<tr><td><code>Task.awaitMany(tasks, timeoutMs?)</code></td><td><code>T[]</code></td><td>Awaits an array of tasks and returns results in order.</td></tr>
+<tr><td><code>Task.yield(task, timeoutMs?)</code></td><td><code>{ ok: T } | { exit: unknown } | null</code></td><td>Polls a task without crashing the caller; returns <code>null</code> if still running.</td></tr>
+<tr><td><code>Task.shutdown(task, timeoutMs?)</code></td><td><code>{ ok: T } | { exit: unknown } | null</code></td><td>Stops a task cleanly and returns its result if it finished just in time.</td></tr>
+<tr><td><code>Task.start(fn)</code> / <code>Task.startLink(fn)</code></td><td><code>Pid</code></td><td>Fire-and-forget task returning its PID.</td></tr>
+<tr><td><code>Task.childSpec(fn, opts?)</code></td><td><code>ChildSpec</code></td><td>Creates a supervisor child spec for a background task.</td></tr>
+<tr><td><code>Task.asyncStream(items, fn, opts?)</code></td><td><code>R[]</code></td><td>Maps <code>items</code> across a worker pool. Options: <code>{ maxConcurrency?, timeout?, ordered? }</code>.</td></tr>
+<tr><td><code>Task.parallel(fns, timeoutMs?)</code></td><td><code>T[]</code></td><td>Runs all functions concurrently and returns their results in order.</td></tr>
+<tr><td><code>Task.race(fns, timeoutMs?)</code></td><td><code>T</code></td><td>Runs all functions concurrently and returns the first completed result.</td></tr></tbody></table></div>
+
+<h2 id="agent">Agent<a class="heading-anchor" href="#agent" aria-label="Link to Agent">#</a></h2>
+<p>Lightweight OTP process holding state updated via functions.</p>
+
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>Agent.startLink(initFn, opts?)</code> / <code>Agent.start</code></td><td><code>AgentRef&lt;T&gt;</code></td><td>Options: <code>{ name?, global?, id?, restart? }</code>.</td></tr>
+<tr><td><code>Agent.childSpec(initFn, opts?)</code></td><td><code>ChildSpec</code></td><td>Returns a supervisor child specification.</td></tr>
+<tr><td><code>ref.get(fn, timeoutMs?)</code></td><td><code>R</code></td><td>Runs <code>fn(state)</code> inside the agent process and returns the result.</td></tr>
+<tr><td><code>ref.update(fn, timeoutMs?)</code></td><td><code>void</code></td><td>Synchronously replaces state with <code>fn(state)</code>.</td></tr>
+<tr><td><code>ref.getAndUpdate(fn, timeoutMs?)</code></td><td><code>R</code></td><td><code>fn(state)</code> returns <code>[reply, nextState]</code> or <code>{ value, state }</code>.</td></tr>
+<tr><td><code>ref.cast(fn)</code></td><td><code>void</code></td><td>Asynchronously updates state without waiting.</td></tr>
+<tr><td><code>ref.stop(reason?)</code> / <code>ref.alive()</code></td><td><code>void</code> / <code>boolean</code></td><td>Stops the agent or checks liveness.</td></tr></tbody></table></div>
+
+<p>Static forms <code>Agent.get(name, fn)</code>, <code>Agent.update(name, fn)</code>, <code>Agent.getAndUpdate(name, fn)</code>, and <code>Agent.stop(name)</code> also accept a local string name.</p>
+
+<h2 id="ets">ETS<a class="heading-anchor" href="#ets" aria-label="Link to ETS">#</a></h2>
+<p>Shared, concurrent in-memory Erlang Term Storage tables.</p>
+
+<div class="table-wrap"><table><thead><tr><th>Method / Property</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>ETS.new&lt;K, V&gt;(opts?)</code> / <code>ETS.create</code></td><td><code>EtsTable&lt;K, V&gt;</code></td><td>Options: <code>{ name?, type?, access?, readConcurrency?, writeConcurrency? }</code>.</td></tr>
+<tr><td><code>ETS.open&lt;K, V&gt;(name)</code></td><td><code>EtsTable&lt;K, V&gt; | null</code></td><td>Opens an existing named ETS table.</td></tr>
+<tr><td><code>tab.get(k)</code> / <code>tab.has(k)</code></td><td><code>V | undefined</code> / <code>boolean</code></td><td>Constant-time lookup (<code>O(log N)</code> for <code>ordered_set</code>).</td></tr>
+<tr><td><code>tab.set(k, v)</code> / <code>tab.put(k, v)</code></td><td><code>void</code></td><td>Inserts or overwrites an entry.</td></tr>
+<tr><td><code>tab.delete(k)</code></td><td><code>boolean</code></td><td>Deletes a key.</td></tr>
+<tr><td><code>tab.keys()</code> / <code>values()</code> / <code>entries()</code></td><td>arrays</td><td>Returns all keys, values, or <code>[k, v]</code> pairs.</td></tr>
+<tr><td><code>tab.size</code> / <code>tab.name</code></td><td><code>number</code> / <code>string | null</code></td><td>Current entry count and optional table name.</td></tr>
+<tr><td><code>tab.updateCounter(k, incr, defaultVal?)</code></td><td><code>number</code></td><td>Atomic integer increment/decrement.</td></tr>
+<tr><td><code>tab.clear()</code> / <code>tab.drop()</code></td><td><code>void</code></td><td>Deletes all entries or destroys the table.</td></tr></tbody></table></div>
+
+<h2 id="registry">Registry<a class="heading-anchor" href="#registry" aria-label="Link to Registry">#</a></h2>
+<p>Dynamic local process registry backed by ETS and process monitors (dead processes unregister automatically).</p>
+
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>Registry.startLink(opts)</code></td><td><code>RegistryRef</code></td><td>Options: <code>{ name: string, keys?: "unique" | "duplicate", id? }</code>.</td></tr>
+<tr><td><code>Registry.childSpec(opts)</code></td><td><code>ChildSpec</code></td><td>Creates a supervisor child spec.</td></tr>
+<tr><td><code>ref.register(key, value?)</code></td><td><code>void</code></td><td>Registers the calling process under <code>key</code>.</td></tr>
+<tr><td><code>ref.unregister(key)</code></td><td><code>void</code></td><td>Removes the calling process's registration for <code>key</code>.</td></tr>
+<tr><td><code>ref.lookup(key)</code></td><td><code>{ pid: Pid, value: V }[]</code></td><td>Returns all live entries for <code>key</code>.</td></tr>
+<tr><td><code>ref.keys(pid?)</code></td><td><code>K[]</code></td><td>Returns all keys registered by <code>pid</code> (default: caller).</td></tr>
+<tr><td><code>ref.dispatch(key, fn)</code></td><td><code>void</code></td><td>Invokes <code>fn(entries)</code> with all entries under <code>key</code>.</td></tr>
+<tr><td><code>ref.count()</code> / <code>ref.stop()</code></td><td><code>number</code> / <code>void</code></td><td>Entry count or clean shutdown.</td></tr></tbody></table></div>
+
+<h2 id="cache">Cache<a class="heading-anchor" href="#cache" aria-label="Link to Cache">#</a></h2>
+<p>TTL-aware ETS cache with a supervised background sweeper and atomic stats.</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cache</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> c = <span class="tok-type">Cache</span>.startLink&lt;<span class="tok-kw">string</span>, <span class="tok-kw">number</span>&gt;({
+  name: <span class="tok-str">&quot;scores&quot;</span>,
+  ttlMs: 60_000,
+  sweepIntervalMs: 5_000,
+});
+
+<span class="tok-kw">const</span> val = c.<span class="tok-fn">fetch</span>(<span class="tok-str">&quot;player:1&quot;</span>, () =&gt; <span class="tok-num">42</span>);
+console.<span class="tok-fn">log</span>(val, c.<span class="tok-fn">stats</span>()); <span class="tok-comment">// 42 { size: 1, hits: 0, misses: 1, evictions: 0 }</span>
+c.<span class="tok-fn">stop</span>();</code></pre></div>
+
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>Cache.startLink(opts?)</code> / <code>start</code> / <code>childSpec</code></td><td><code>CacheRef</code> / <code>ChildSpec</code></td><td>Options: <code>{ name?, ttlMs?, sweepIntervalMs?, id?, restart? }</code>.</td></tr>
+<tr><td><code>ref.get(key)</code> / <code>ref.has(key)</code></td><td><code>V | undefined</code> / <code>boolean</code></td><td>Reads non-expired entry and updates hit/miss stats.</td></tr>
+<tr><td><code>ref.set(key, value, ttlMs?)</code></td><td><code>void</code></td><td>Stores entry with optional per-key TTL override.</td></tr>
+<tr><td><code>ref.fetch(key, computeFn, ttlMs?)</code></td><td><code>V</code></td><td>Returns cached value or computes, stores, and returns <code>computeFn()</code>.</td></tr>
+<tr><td><code>ref.delete(key)</code> / <code>ref.clear()</code></td><td><code>boolean</code> / <code>void</code></td><td>Removes one or all entries.</td></tr>
+<tr><td><code>ref.size()</code> / <code>ref.stats()</code></td><td><code>number</code> / <code>CacheStats</code></td><td><code>CacheStats</code>: <code>{ size, hits, misses, evictions }</code>.</td></tr>
+<tr><td><code>ref.stop(reason?)</code></td><td><code>void</code></td><td>Stops the sweeper and drops the backing ETS table.</td></tr></tbody></table></div>
+
+<p>All <code>Cache</code> operations also have static forms taking a <code>CacheRef</code> or registered string name as the first argument (e.g., <code>Cache.get("scores", "player:1")</code>).</p>
+
+<h2 id="pubsub">PubSub<a class="heading-anchor" href="#pubsub" aria-label="Link to PubSub">#</a></h2>
+<p>Cluster-wide topic pubsub backed by OTP <code>pg</code>.</p>
+
+<div class="table-wrap"><table><thead><tr><th>Method</th><th>Returns</th><th>Description</th></tr></thead><tbody><tr><td><code>PubSub.subscribe(topic, pidOrRef?)</code></td><td><code>void</code></td><td>Subscribes <code>pidOrRef</code> (default: <code>Process.self()</code>) to <code>topic</code>.</td></tr>
+<tr><td><code>PubSub.unsubscribe(topic, pidOrRef?)</code></td><td><code>void</code></td><td>Unsubscribes from <code>topic</code>.</td></tr>
+<tr><td><code>PubSub.broadcast(topic, msg)</code></td><td><code>void</code></td><td>Sends <code>msg</code> to every subscriber of <code>topic</code> across all connected nodes.</td></tr>
+<tr><td><code>PubSub.broadcastFrom(fromPid, topic, msg)</code></td><td><code>void</code></td><td>Sends <code>msg</code> to every subscriber except <code>fromPid</code>.</td></tr>
+<tr><td><code>PubSub.subscribers(topic)</code></td><td><code>Pid[]</code></td><td>Returns all subscriber PIDs across the cluster.</td></tr></tbody></table></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="api-sunbeam-otp.html">&larr; sunbeam: OTP and Supervision</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

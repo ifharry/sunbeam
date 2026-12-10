@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Testing with sb test and node:test — sunbeam v0.2.0</title>
+  <meta name="description" content="Discover and run TypeScript tests with sb test, use node:test suites, hooks, subtests, mocks, and node:assert/strict, and test defineServer actors, Supervisor crash recovery, and HTTP servers.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link active" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>Testing with sb test and node:test</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/howto-testing.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  <code>sb test</code> is a built-in test runner compatible with Node.js's <code>node:test</code>
+  and <code>node:assert/strict</code> modules. Each discovered test file compiles and executes in
+  its own isolated OTP 29 BEAM VM instance, so registered actor names, ETS tables, and timers from
+  one test file never leak into another.
+</p>
+
+<h2 id="1-file-discovery-and-cli-options">1. File discovery and CLI options<a class="heading-anchor" href="#1-file-discovery-and-cli-options" aria-label="Link to 1. File discovery and CLI options">#</a></h2>
+<p>
+  Run <code>sb test</code> from your project root to discover and execute tests automatically:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-comment"># Run all discovered test files</span>
+<span class="tok-kw">sb</span> test
+
+<span class="tok-comment"># Run specific directories or files</span>
+<span class="tok-kw">sb</span> test tests/ src/counter.test.ts
+
+<span class="tok-comment"># Filter by substring in the file path and stop on first failure</span>
+<span class="tok-kw">sb</span> test <span class="tok-atom">--filter</span> <span class="tok-str">&quot;inventory&quot;</span> <span class="tok-atom">--bail</span>
+
+<span class="tok-comment"># Include external Erlang sources used by your tests</span>
+<span class="tok-kw">sb</span> test <span class="tok-atom">--extern-dir</span> erl/</code></pre></div>
+
+<p><code>sb test</code> automatically discovers files matching any of these patterns:</p>
+<ul>
+  <li>Filenames ending in <code>*.test.*</code>, <code>*_test.*</code>, or <code>*.spec.*</code> (for example <code>cart.test.ts</code>, <code>auth.spec.mts</code>).</li>
+  <li>Filenames starting with <code>test-*</code> or named <code>test.*</code>.</li>
+  <li>Any TypeScript or JavaScript file inside a <code>test/</code>, <code>tests/</code>, <code>__tests__/</code>, or <code>test-*/</code> directory.</li>
+</ul>
+<p>
+  Declaration files (<code>*.d.ts</code>) and directories such as <code>node_modules</code>,
+  <code>.git</code>, <code>dist</code>, <code>dist-beam</code>, <code>target</code>,
+  <code>otp-types</code>, and <code>fixtures</code> are skipped automatically.
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Flag</th><th>Description</th></tr></thead><tbody><tr><td><code>-f, --filter &lt;pattern&gt;</code></td><td>Only run test files whose path contains <code>pattern</code>.</td></tr>
+<tr><td><code>--bail</code></td><td>Stop immediately after the first failing test file.</td></tr>
+<tr><td><code>--tsconfig &lt;path&gt;</code></td><td>Use a specific <code>tsconfig.json</code> during compilation.</td></tr>
+<tr><td><code>--extern-dir &lt;dir&gt;</code></td><td>Compile extra <code>.erl</code> modules from <code>dir</code> for the test run.</td></tr></tbody></table></div>
+
+<h2 id="2-writing-suites-hooks-subtests-and-mocks-with-node-test">2. Writing suites, hooks, subtests, and mocks with node:test<a class="heading-anchor" href="#2-writing-suites-hooks-subtests-and-mocks-with-node-test" aria-label="Link to 2. Writing suites, hooks, subtests, and mocks with node:test">#</a></h2>
+<p>
+  <code>node:test</code> exports <code>test</code>, <code>describe</code>, <code>it</code>,
+  lifecycle hooks (<code>before</code>, <code>after</code>, <code>beforeEach</code>,
+  <code>afterEach</code>), test context subtests (<code>t.test</code> and <code>t.after</code>),
+  and function/method mocking (<code>mock.fn</code>, <code>mock.method</code>,
+  <code>mock.reset</code>):
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> {
+  test,
+  describe,
+  it,
+  before,
+  after,
+  beforeEach,
+  afterEach,
+  mock,
+} <span class="tok-kw">from</span> <span class="tok-str">&quot;node:test&quot;</span>;
+<span class="tok-kw">import</span> assert <span class="tok-kw">from</span> <span class="tok-str">&quot;node:assert/strict&quot;</span>;
+
+<span class="tok-fn">describe</span>(<span class="tok-str">&quot;pricing calculator&quot;</span>, () =&gt; {
+  <span class="tok-kw">let</span> taxRate = <span class="tok-num">0</span>;
+
+  <span class="tok-fn">before</span>(() =&gt; {
+    taxRate = <span class="tok-num">0.1</span>;
+  });
+
+  <span class="tok-fn">after</span>(() =&gt; {
+    mock.<span class="tok-fn">reset</span>();
+  });
+
+  <span class="tok-fn">beforeEach</span>(() =&gt; {
+    <span class="tok-comment">// Runs before every `it` in this `describe` block</span>
+  });
+
+  <span class="tok-fn">afterEach</span>(() =&gt; {
+    mock.<span class="tok-fn">restoreAll</span>();
+  });
+
+  <span class="tok-fn">it</span>(<span class="tok-str">&quot;applies percentage discounts and tax&quot;</span>, () =&gt; {
+    <span class="tok-kw">const</span> subtotal = <span class="tok-num">100</span> * (<span class="tok-num">1</span> - <span class="tok-num">0.2</span>);
+    <span class="tok-kw">const</span> total = <span class="tok-type">Math</span>.<span class="tok-fn">round</span>(subtotal * (<span class="tok-num">1</span> + taxRate));
+    assert.<span class="tok-fn">equal</span>(total, <span class="tok-num">88</span>);
+  });
+
+  <span class="tok-fn">it</span>(<span class="tok-str">&quot;records calls with mock.fn and mock.method&quot;</span>, () =&gt; {
+    <span class="tok-kw">const</span> logger = {
+      <span class="tok-fn">log</span>(msg: <span class="tok-kw">string</span>) {
+        <span class="tok-kw">return</span> <span class="tok-str">`live:${msg}`</span>;
+      },
+    };
+
+    <span class="tok-kw">const</span> spy = mock.<span class="tok-fn">method</span>(logger, <span class="tok-str">&quot;log&quot;</span>, (msg: <span class="tok-kw">string</span>) =&gt; <span class="tok-str">`stub:${msg}`</span>);
+    <span class="tok-kw">const</span> notify = mock.<span class="tok-fn">fn</span>((n: <span class="tok-kw">number</span>) =&gt; n * <span class="tok-num">2</span>);
+
+    assert.<span class="tok-fn">equal</span>(logger.<span class="tok-fn">log</span>(<span class="tok-str">&quot;ready&quot;</span>), <span class="tok-str">&quot;stub:ready&quot;</span>);
+    assert.<span class="tok-fn">equal</span>(<span class="tok-fn">notify</span>(<span class="tok-num">21</span>), <span class="tok-num">42</span>);
+    assert.<span class="tok-fn">equal</span>(spy.mock.<span class="tok-fn">callCount</span>(), <span class="tok-num">1</span>);
+    assert.<span class="tok-fn">deepEqual</span>(spy.mock.calls[<span class="tok-num">0</span>].arguments, [<span class="tok-str">&quot;ready&quot;</span>]);
+    assert.<span class="tok-fn">equal</span>(notify.mock.calls[<span class="tok-num">0</span>].result, <span class="tok-num">42</span>);
+
+    <span class="tok-comment">// Restores the original `logger.log` method</span>
+    spy.mock.<span class="tok-fn">restore</span>();
+    assert.<span class="tok-fn">equal</span>(logger.<span class="tok-fn">log</span>(<span class="tok-str">&quot;back&quot;</span>), <span class="tok-str">&quot;live:back&quot;</span>);
+  });
+});
+
+<span class="tok-fn">test</span>(<span class="tok-str">&quot;subtests and per-test cleanup&quot;</span>, <span class="tok-kw">async</span> (t) =&gt; {
+  <span class="tok-kw">const</span> events: <span class="tok-kw">string</span>[] = [];
+  t.<span class="tok-fn">after</span>(() =&gt; {
+    events.<span class="tok-fn">push</span>(<span class="tok-str">&quot;cleaned&quot;</span>);
+  });
+
+  <span class="tok-kw">await</span> t.<span class="tok-fn">test</span>(<span class="tok-str">&quot;parses positive integers&quot;</span>, () =&gt; {
+    assert.<span class="tok-fn">equal</span>(<span class="tok-type">Number</span>.<span class="tok-fn">parseInt</span>(<span class="tok-str">&quot;42&quot;</span>, <span class="tok-num">10</span>), <span class="tok-num">42</span>);
+  });
+
+  <span class="tok-kw">await</span> t.<span class="tok-fn">test</span>(<span class="tok-str">&quot;rejects invalid JSON&quot;</span>, () =&gt; {
+    assert.<span class="tok-fn">throws</span>(() =&gt; <span class="tok-type">JSON</span>.<span class="tok-fn">parse</span>(<span class="tok-str">&quot;{bad&quot;</span>), <span class="tok-type">SyntaxError</span>);
+  });
+});</code></pre></div>
+
+<h2 id="3-testing-defineserver-actors">3. Testing defineServer actors<a class="heading-anchor" href="#3-testing-defineserver-actors" aria-label="Link to 3. Testing defineServer actors">#</a></h2>
+<p>
+  Test <code>defineServer</code> actors directly by starting a fresh instance in each test (without
+  registering a shared global name, or by stopping it inside <code>t.after</code> /
+  <code>afterEach</code>). Synchronous calls return immediately, while asynchronous casts can be
+  verified with a subsequent call because BEAM processes handle mailbox messages strictly in FIFO
+  order:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { describe, it, afterEach } <span class="tok-kw">from</span> <span class="tok-str">&quot;node:test&quot;</span>;
+<span class="tok-kw">import</span> assert <span class="tok-kw">from</span> <span class="tok-str">&quot;node:assert/strict&quot;</span>;
+<span class="tok-kw">import</span> { defineServer, <span class="tok-kw">type</span> <span class="tok-type">DefinedServerHandle</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> <span class="tok-type">Cart</span> = <span class="tok-fn">defineServer</span>({
+  init: (initial: <span class="tok-kw">string</span>[]) =&gt; [...initial],
+  calls: {
+    items: (state) =&gt; [state, state],
+    add: (state, sku: <span class="tok-kw">string</span>) =&gt; {
+      <span class="tok-kw">const</span> next = [...state, sku];
+      <span class="tok-kw">return</span> [next.length, next];
+    },
+  },
+  casts: {
+    clear: () =&gt; [],
+  },
+});
+
+<span class="tok-fn">describe</span>(<span class="tok-str">&quot;Cart server&quot;</span>, () =&gt; {
+  <span class="tok-kw">let</span> cart: <span class="tok-type">ReturnType</span>&lt;<span class="tok-kw">typeof</span> <span class="tok-type">Cart</span>.startLink&gt; | <span class="tok-kw">null</span> = <span class="tok-kw">null</span>;
+
+  <span class="tok-fn">afterEach</span>(() =&gt; {
+    <span class="tok-kw">if</span> (cart &amp;&amp; cart.<span class="tok-fn">alive</span>()) {
+      cart.<span class="tok-fn">stop</span>();
+    }
+    cart = <span class="tok-kw">null</span>;
+  });
+
+  <span class="tok-fn">it</span>(<span class="tok-str">&quot;tracks items across calls and casts&quot;</span>, () =&gt; {
+    cart = <span class="tok-type">Cart</span>.<span class="tok-fn">startLink</span>([<span class="tok-str">&quot;mug&quot;</span>]);
+
+    assert.<span class="tok-fn">equal</span>(cart.<span class="tok-fn">add</span>(<span class="tok-str">&quot;shirt&quot;</span>), <span class="tok-num">2</span>);
+    assert.<span class="tok-fn">deepEqual</span>(cart.<span class="tok-fn">items</span>(), [<span class="tok-str">&quot;mug&quot;</span>, <span class="tok-str">&quot;shirt&quot;</span>]);
+
+    <span class="tok-comment">// Casts are processed before the next synchronous call</span>
+    cart.<span class="tok-fn">clear</span>();
+    assert.<span class="tok-fn">deepEqual</span>(cart.<span class="tok-fn">items</span>(), []);
+  });
+});</code></pre></div>
+
+<h2 id="4-testing-supervisor-crash-recovery-with-process-exit">4. Testing Supervisor crash recovery with Process.exit<a class="heading-anchor" href="#4-testing-supervisor-crash-recovery-with-process-exit" aria-label="Link to 4. Testing Supervisor crash recovery with Process.exit">#</a></h2>
+<p>
+  To verify that your supervision tree actually recovers from faults, kill a child process using
+  <code>Process.exit(pid, "kill")</code>, wait briefly for OTP to restart it, and assert that the
+  registered actor has a brand-new PID and clean initial state:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { test } <span class="tok-kw">from</span> <span class="tok-str">&quot;node:test&quot;</span>;
+<span class="tok-kw">import</span> assert <span class="tok-kw">from</span> <span class="tok-str">&quot;node:assert/strict&quot;</span>;
+<span class="tok-kw">import</span> { defineServer, <span class="tok-type">Supervisor</span>, <span class="tok-type">Process</span>, <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> <span class="tok-type">Counter</span> = <span class="tok-fn">defineServer</span>({
+  init: (start: <span class="tok-kw">number</span>) =&gt; start,
+  calls: {
+    get: (n) =&gt; [n, n],
+    inc: (n, by: <span class="tok-kw">number</span>) =&gt; [n + by, n + by],
+  },
+});
+
+<span class="tok-fn">test</span>(<span class="tok-str">&quot;Supervisor restarts a killed child with fresh state&quot;</span>, (t) =&gt; {
+  <span class="tok-kw">const</span> sup = <span class="tok-type">Supervisor</span>.<span class="tok-fn">startLink</span>({
+    strategy: <span class="tok-str">&quot;one_for_one&quot;</span>,
+    maxRestarts: <span class="tok-num">5</span>,
+    maxSeconds: <span class="tok-num">5</span>,
+    children: [<span class="tok-type">Counter</span>.<span class="tok-fn">childSpec</span>(<span class="tok-num">10</span>, { name: <span class="tok-str">&quot;test_counter&quot;</span> })],
+  });
+  t.<span class="tok-fn">after</span>(() =&gt; sup.<span class="tok-fn">stop</span>());
+
+  <span class="tok-kw">const</span> counter = <span class="tok-type">Counter</span>.<span class="tok-fn">connect</span>(<span class="tok-str">&quot;test_counter&quot;</span>);
+  assert.<span class="tok-fn">equal</span>(counter.<span class="tok-fn">inc</span>(<span class="tok-num">7</span>), <span class="tok-num">17</span>);
+
+  <span class="tok-kw">const</span> beforeRef = <span class="tok-type">GenServer</span>.<span class="tok-fn">whereis</span>(<span class="tok-str">&quot;test_counter&quot;</span>);
+  assert.<span class="tok-fn">ok</span>(beforeRef, <span class="tok-str">&quot;expected counter to be registered&quot;</span>);
+  <span class="tok-kw">const</span> oldPid = beforeRef.pid;
+
+  <span class="tok-comment">// Force an untrappable kill signal to simulate a hard crash</span>
+  <span class="tok-type">Process</span>.<span class="tok-fn">exit</span>(oldPid, <span class="tok-str">&quot;kill&quot;</span>);
+
+  <span class="tok-comment">// Poll until OTP restarts the child under the same registered name</span>
+  <span class="tok-kw">let</span> restartedPid = oldPid;
+  <span class="tok-kw">for</span> (<span class="tok-kw">let</span> i = <span class="tok-num">0</span>; i &lt; <span class="tok-num">40</span>; i++) {
+    <span class="tok-kw">const</span> current = <span class="tok-type">GenServer</span>.<span class="tok-fn">whereis</span>(<span class="tok-str">&quot;test_counter&quot;</span>);
+    <span class="tok-kw">if</span> (current &amp;&amp; current.pid !== oldPid) {
+      restartedPid = current.pid;
+      <span class="tok-kw">break</span>;
+    }
+    <span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">10</span>);
+  }
+
+  assert.<span class="tok-fn">notEqual</span>(restartedPid, oldPid, <span class="tok-str">&quot;supervisor should start a new process&quot;</span>);
+  assert.<span class="tok-fn">equal</span>(counter.<span class="tok-fn">get</span>(), <span class="tok-num">10</span>, <span class="tok-str">&quot;restarted worker should reset to init arg&quot;</span>);
+});</code></pre></div>
+
+<h2 id="5-testing-http-apis-with-server-listen-0-and-fetch">5. Testing HTTP APIs with server.listen(0) and fetch<a class="heading-anchor" href="#5-testing-http-apis-with-server-listen-0-and-fetch" aria-label="Link to 5. Testing HTTP APIs with server.listen(0) and fetch">#</a></h2>
+<p>
+  Bind test HTTP servers to port <code>0</code> on <code>127.0.0.1</code> so the OS assigns an
+  ephemeral free port and tests never collide in CI. Read the bound port from
+  <code>server.address()</code>, send real HTTP requests with <code>fetch</code>, and close the
+  server in <code>t.after</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> http <span class="tok-kw">from</span> <span class="tok-str">&quot;node:http&quot;</span>;
+<span class="tok-kw">import</span> <span class="tok-kw">type</span> { <span class="tok-type">AddressInfo</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;node:net&quot;</span>;
+<span class="tok-kw">import</span> { test } <span class="tok-kw">from</span> <span class="tok-str">&quot;node:test&quot;</span>;
+<span class="tok-kw">import</span> assert <span class="tok-kw">from</span> <span class="tok-str">&quot;node:assert/strict&quot;</span>;
+
+<span class="tok-kw">function</span> <span class="tok-fn">createApiServer</span>() {
+  <span class="tok-kw">return</span> http.<span class="tok-fn">createServer</span>((req, res) =&gt; {
+    <span class="tok-kw">if</span> (req.method === <span class="tok-str">&quot;GET&quot;</span> &amp;&amp; req.url === <span class="tok-str">&quot;/ping&quot;</span>) {
+      res.<span class="tok-fn">writeHead</span>(<span class="tok-num">200</span>, { <span class="tok-str">&quot;content-type&quot;</span>: <span class="tok-str">&quot;application/json&quot;</span> });
+      res.<span class="tok-fn">end</span>(<span class="tok-type">JSON</span>.<span class="tok-fn">stringify</span>({ ok: <span class="tok-kw">true</span> }));
+      <span class="tok-kw">return</span>;
+    }
+    res.<span class="tok-fn">writeHead</span>(<span class="tok-num">404</span>, { <span class="tok-str">&quot;content-type&quot;</span>: <span class="tok-str">&quot;application/json&quot;</span> });
+    res.<span class="tok-fn">end</span>(<span class="tok-type">JSON</span>.<span class="tok-fn">stringify</span>({ error: <span class="tok-str">&quot;not_found&quot;</span> }));
+  });
+}
+
+<span class="tok-fn">test</span>(<span class="tok-str">&quot;GET /ping returns 200 JSON and unknown routes return 404&quot;</span>, <span class="tok-kw">async</span> (t) =&gt; {
+  <span class="tok-kw">const</span> server = <span class="tok-fn">createApiServer</span>();
+
+  <span class="tok-kw">await</span> <span class="tok-kw">new</span> <span class="tok-type">Promise</span>&lt;<span class="tok-kw">void</span>&gt;((resolve) =&gt; {
+    server.<span class="tok-fn">listen</span>(<span class="tok-num">0</span>, <span class="tok-str">&quot;127.0.0.1&quot;</span>, () =&gt; <span class="tok-fn">resolve</span>());
+  });
+  t.<span class="tok-fn">after</span>(() =&gt; <span class="tok-kw">new</span> <span class="tok-type">Promise</span>&lt;<span class="tok-kw">void</span>&gt;((resolve) =&gt; server.<span class="tok-fn">close</span>(() =&gt; <span class="tok-fn">resolve</span>())));
+
+  <span class="tok-kw">const</span> { port } = server.<span class="tok-fn">address</span>() <span class="tok-kw">as</span> <span class="tok-type">AddressInfo</span>;
+  <span class="tok-kw">const</span> baseUrl = <span class="tok-str">`http://127.0.0.1:${port}`</span>;
+
+  <span class="tok-kw">const</span> okRes = <span class="tok-kw">await</span> <span class="tok-fn">fetch</span>(<span class="tok-str">`${baseUrl}/ping`</span>);
+  assert.<span class="tok-fn">equal</span>(okRes.status, <span class="tok-num">200</span>);
+  assert.<span class="tok-fn">deepEqual</span>(<span class="tok-kw">await</span> okRes.<span class="tok-fn">json</span>(), { ok: <span class="tok-kw">true</span> });
+
+  <span class="tok-kw">const</span> missRes = <span class="tok-kw">await</span> <span class="tok-fn">fetch</span>(<span class="tok-str">`${baseUrl}/missing`</span>);
+  assert.<span class="tok-fn">equal</span>(missRes.status, <span class="tok-num">404</span>);
+});</code></pre></div>
+
+<p>Running <code>sb test</code> prints per-file timings and a summary:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>PASS tests/pricing.test.ts (184ms)
+PASS tests/cart.test.ts (162ms)
+PASS tests/supervisor.test.ts (215ms)
+PASS tests/http.test.ts (198ms)
+
+Tests: 4 passed, 0 failed, 4 total (0.76s)</code></pre></div>
+
+<div class="admonition tip"><div class="admonition-title">Avoid hanging test files</div><p>Always stop long-lived servers, supervisors, HTTP listeners, and <code>setInterval</code> timers in <code>after</code>, <code>afterEach</code>, or <code>t.after</code>. Leaving an open HTTP listener or active interval running can keep the test file's BEAM process alive longer than expected.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="howto-native-nifs.html">&larr; Write and Load Native C/Rust NIFs</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="howto-production-deploy.html">Bundle and Deploy to Production &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

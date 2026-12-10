@@ -2,7 +2,7 @@ import { codeBlock, admonition, h2, h3, table } from "../lib/render.mjs";
 
 export default {
   slug: "ets-and-registry",
-  title: "ETS and Registry",
+  title: "ETS, Cache, and PubSub",
   group: "Getting Started",
   description:
     "Store shared in-memory data in ETS tables and TTL-aware Caches, look up dynamic processes with Registry, and broadcast topics with PubSub.",

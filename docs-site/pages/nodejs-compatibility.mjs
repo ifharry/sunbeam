@@ -2,14 +2,15 @@ import { codeBlock, h2, h3, table } from "../lib/render.mjs";
 
 export default {
   slug: "nodejs-compatibility",
-  title: "Node.js Compatibility",
-  group: "Interop and Reference",
+  title: "Compatibility and Benchmarks",
+  group: "API Reference",
   description:
     "Supported Node.js standard library modules, upstream test coverage, and benchmark measurements against Bun and Node.js.",
   body: `
 <p>
   <code>sunbeam</code> implements the Node.js v24.22.3 standard library on top of Erlang/OTP 29 and
-  native C NIFs. This page summarizes supported modules, test coverage, and benchmark results.
+  native C NIFs. For a module-by-module API list, see <a href="api-nodejs-stdlib.html">Node.js Standard Library</a>.
+  This page summarizes test coverage and benchmark results.
 </p>
 
 ${h2("Supported node:* modules")}

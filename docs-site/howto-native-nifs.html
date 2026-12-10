@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Write and Load Native C/Rust NIFs — sunbeam v0.2.0</title>
+  <meta name="description" content="Practical OTP 29 NIF guide: erl_nif.h, Erlang -on_load stub modules, dirty-CPU and dirty-IO scheduler flags, GC-managed resource objects, building shared libraries, calling from TypeScript, and Rustler safety notes.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link active" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>Write and Load Native C/Rust NIFs</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/howto-native-nifs.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  A NIF (Native Implemented Function) is a C or Rust function compiled into a shared library and
+  loaded directly into the BEAM VM address space. <code>sunbeam</code> itself uses an OTP 29 C NIF
+  (<code>runtime/nif/tsbeam_nif.c</code>) for OpenSSL crypto, zlib compression, POSIX filesystem
+  calls, and SQLite.
+</p>
+<p>
+  This guide shows how to write, compile, and call your own OTP 29 NIF from TypeScript using an
+  Erlang stub module.
+</p>
+
+<h2 id="1-locate-erl-nif-h-on-otp-29">1. Locate erl_nif.h on OTP 29<a class="heading-anchor" href="#1-locate-erl-nif-h-on-otp-29" aria-label="Link to 1. Locate erl_nif.h on OTP 29">#</a></h2>
+<p>
+  Every Erlang/OTP installation ships <code>erl_nif.h</code> under
+  <code>&lt;code:root_dir()&gt;/usr/include</code>. Ask <code>erl</code> for the exact path rather
+  than hardcoding it in build scripts:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>ERL_INCLUDE_DIR=<span class="tok-type">$(erl</span> <span class="tok-atom">-noshell</span> <span class="tok-atom">-eval</span> <span class="tok-str">'io:format(&quot;~s&quot;, [filename:join([code:root_dir(), &quot;usr&quot;, &quot;include&quot;])]), halt().'</span>)
+ls <span class="tok-str">&quot;$ERL_INCLUDE_DIR/erl_nif.h&quot;</span></code></pre></div>
+
+<p>Project layout for this guide:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>nif-demo/
+├── native/
+│   ├── fast_hash.c          # C NIF implementation
+│   └── build_nif.sh         # Compiles native/fast_hash_nif.so
+└── src/
+    ├── fast_hash_nif.erl    # Erlang -on_load stub
+    └── index.ts             # TypeScript caller</code></pre></div>
+
+<h2 id="2-write-the-c-nif-with-dirty-schedulers-and-resource-objects">2. Write the C NIF with dirty schedulers and resource objects<a class="heading-anchor" href="#2-write-the-c-nif-with-dirty-schedulers-and-resource-objects" aria-label="Link to 2. Write the C NIF with dirty schedulers and resource objects">#</a></h2>
+<p>
+  Create <code>native/fast_hash.c</code>. This example demonstrates three essential OTP 29 NIF
+  patterns:
+</p>
+<ol>
+  <li>A fast normal NIF (<code>fnv1a/1</code>) that completes in microseconds on a regular BEAM scheduler.</li>
+  <li>A CPU-intensive NIF (<code>heavy_mix/2</code>) flagged with <code>ERL_NIF_DIRTY_JOB_CPU_BOUND</code> so it never starves normal BEAM schedulers.</li>
+  <li>A stateful native <strong>resource object</strong> (<code>new_acc/0</code>, <code>acc_update/2</code>, <code>acc_digest/1</code>) allocated with <code>enif_open_resource_type</code> so the BEAM garbage collector frees the C struct automatically when no Erlang or TypeScript reference remains.</li>
+</ol>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-atom">#include</span> &lt;erl_nif.h&gt;
+<span class="tok-atom">#include</span> &lt;stdint.h&gt;
+<span class="tok-atom">#include</span> &lt;string.h&gt;
+
+<span class="tok-comment">/* GC-managed native resource for incremental hashing */</span>
+<span class="tok-kw">typedef</span> <span class="tok-kw">struct</span> {
+    <span class="tok-kw">uint64_t</span> state;
+    <span class="tok-kw">uint64_t</span> bytes_seen;
+} <span class="tok-type">HashAcc</span>;
+
+<span class="tok-kw">static</span> <span class="tok-type">ErlNifResourceType</span> *<span class="tok-type">ACC_RES_TYPE</span> = <span class="tok-kw">NULL</span>;
+
+<span class="tok-kw">static</span> <span class="tok-kw">void</span> <span class="tok-fn">acc_destructor</span>(<span class="tok-type">ErlNifEnv</span> *env, <span class="tok-kw">void</span> *obj) {
+    (<span class="tok-kw">void</span>)env;
+    <span class="tok-type">HashAcc</span> *acc = (<span class="tok-type">HashAcc</span> *)obj;
+    <span class="tok-comment">/* Release any nested heap allocations here; BEAM frees `acc` itself */</span>
+    acc-&gt;state = <span class="tok-num">0</span>;
+}
+
+<span class="tok-kw">static</span> <span class="tok-kw">int</span> <span class="tok-fn">on_load</span>(<span class="tok-type">ErlNifEnv</span> *env, <span class="tok-kw">void</span> **priv_data, <span class="tok-type">ERL_NIF_TERM</span> load_info) {
+    (<span class="tok-kw">void</span>)priv_data;
+    (<span class="tok-kw">void</span>)load_info;
+    <span class="tok-type">ACC_RES_TYPE</span> = <span class="tok-fn">enif_open_resource_type</span>(
+        env,
+        <span class="tok-kw">NULL</span>,
+        <span class="tok-str">&quot;fast_hash_acc&quot;</span>,
+        acc_destructor,
+        <span class="tok-type">ERL_NIF_RT_CREATE</span> | <span class="tok-type">ERL_NIF_RT_TAKEOVER</span>,
+        <span class="tok-kw">NULL</span>
+    );
+    <span class="tok-kw">return</span> <span class="tok-type">ACC_RES_TYPE</span> == <span class="tok-kw">NULL</span> ? -<span class="tok-num">1</span> : <span class="tok-num">0</span>;
+}
+
+<span class="tok-kw">static</span> <span class="tok-kw">uint64_t</span> <span class="tok-fn">fnv1a_step</span>(<span class="tok-kw">uint64_t</span> h, <span class="tok-kw">const</span> <span class="tok-kw">unsigned</span> <span class="tok-kw">char</span> *data, <span class="tok-kw">size_t</span> len) {
+    <span class="tok-kw">for</span> (<span class="tok-kw">size_t</span> i = <span class="tok-num">0</span>; i &lt; len; i++) {
+        h ^= (<span class="tok-kw">uint64_t</span>)data[i];
+        h *= 1099511628211ULL;
+    }
+    <span class="tok-kw">return</span> h;
+}
+
+<span class="tok-comment">/* Regular fast NIF: must finish well under 1 millisecond */</span>
+<span class="tok-kw">static</span> <span class="tok-type">ERL_NIF_TERM</span> <span class="tok-fn">nif_fnv1a</span>(<span class="tok-type">ErlNifEnv</span> *env, <span class="tok-kw">int</span> argc, <span class="tok-kw">const</span> <span class="tok-type">ERL_NIF_TERM</span> argv[]) {
+    <span class="tok-type">ErlNifBinary</span> bin;
+    <span class="tok-kw">if</span> (argc != <span class="tok-num">1</span> || !<span class="tok-fn">enif_inspect_binary</span>(env, argv[<span class="tok-num">0</span>], &amp;bin)) {
+        <span class="tok-kw">return</span> <span class="tok-fn">enif_make_badarg</span>(env);
+    }
+    <span class="tok-kw">uint64_t</span> h = <span class="tok-fn">fnv1a_step</span>(14695981039346656037ULL, bin.data, bin.size);
+    <span class="tok-kw">return</span> <span class="tok-fn">enif_make_uint64</span>(env, h);
+}
+
+<span class="tok-comment">/* Dirty-CPU NIF: safe to run for tens of milliseconds without blocking schedulers */</span>
+<span class="tok-kw">static</span> <span class="tok-type">ERL_NIF_TERM</span> <span class="tok-fn">nif_heavy_mix</span>(<span class="tok-type">ErlNifEnv</span> *env, <span class="tok-kw">int</span> argc, <span class="tok-kw">const</span> <span class="tok-type">ERL_NIF_TERM</span> argv[]) {
+    <span class="tok-type">ErlNifBinary</span> bin;
+    <span class="tok-kw">unsigned</span> <span class="tok-kw">int</span> rounds = <span class="tok-num">0</span>;
+    <span class="tok-kw">if</span> (argc != <span class="tok-num">2</span> ||
+        !<span class="tok-fn">enif_inspect_binary</span>(env, argv[<span class="tok-num">0</span>], &amp;bin) ||
+        !<span class="tok-fn">enif_get_uint</span>(env, argv[<span class="tok-num">1</span>], &amp;rounds)) {
+        <span class="tok-kw">return</span> <span class="tok-fn">enif_make_badarg</span>(env);
+    }
+    <span class="tok-kw">uint64_t</span> h = 14695981039346656037ULL;
+    <span class="tok-kw">for</span> (<span class="tok-kw">unsigned</span> <span class="tok-kw">int</span> r = <span class="tok-num">0</span>; r &lt; rounds; r++) {
+        h = <span class="tok-fn">fnv1a_step</span>(h, bin.data, bin.size);
+    }
+    <span class="tok-kw">return</span> <span class="tok-fn">enif_make_uint64</span>(env, h);
+}
+
+<span class="tok-kw">static</span> <span class="tok-type">ERL_NIF_TERM</span> <span class="tok-fn">nif_new_acc</span>(<span class="tok-type">ErlNifEnv</span> *env, <span class="tok-kw">int</span> argc, <span class="tok-kw">const</span> <span class="tok-type">ERL_NIF_TERM</span> argv[]) {
+    (<span class="tok-kw">void</span>)argc;
+    (<span class="tok-kw">void</span>)argv;
+    <span class="tok-type">HashAcc</span> *acc = <span class="tok-fn">enif_alloc_resource</span>(<span class="tok-type">ACC_RES_TYPE</span>, <span class="tok-kw">sizeof</span>(<span class="tok-type">HashAcc</span>));
+    <span class="tok-kw">if</span> (!acc) <span class="tok-kw">return</span> <span class="tok-fn">enif_make_badarg</span>(env);
+    acc-&gt;state = 14695981039346656037ULL;
+    acc-&gt;bytes_seen = <span class="tok-num">0</span>;
+    <span class="tok-type">ERL_NIF_TERM</span> term = <span class="tok-fn">enif_make_resource</span>(env, acc);
+    <span class="tok-comment">/* Transfer ownership exclusively to the BEAM GC term */</span>
+    <span class="tok-fn">enif_release_resource</span>(acc);
+    <span class="tok-kw">return</span> term;
+}
+
+<span class="tok-kw">static</span> <span class="tok-type">ERL_NIF_TERM</span> <span class="tok-fn">nif_acc_update</span>(<span class="tok-type">ErlNifEnv</span> *env, <span class="tok-kw">int</span> argc, <span class="tok-kw">const</span> <span class="tok-type">ERL_NIF_TERM</span> argv[]) {
+    <span class="tok-type">HashAcc</span> *acc = <span class="tok-kw">NULL</span>;
+    <span class="tok-type">ErlNifBinary</span> bin;
+    <span class="tok-kw">if</span> (argc != <span class="tok-num">2</span> ||
+        !<span class="tok-fn">enif_get_resource</span>(env, argv[<span class="tok-num">0</span>], <span class="tok-type">ACC_RES_TYPE</span>, (<span class="tok-kw">void</span> **)&amp;acc) ||
+        !<span class="tok-fn">enif_inspect_binary</span>(env, argv[<span class="tok-num">1</span>], &amp;bin)) {
+        <span class="tok-kw">return</span> <span class="tok-fn">enif_make_badarg</span>(env);
+    }
+    acc-&gt;state = <span class="tok-fn">fnv1a_step</span>(acc-&gt;state, bin.data, bin.size);
+    acc-&gt;bytes_seen += bin.size;
+    <span class="tok-kw">return</span> <span class="tok-fn">enif_make_uint64</span>(env, acc-&gt;bytes_seen);
+}
+
+<span class="tok-kw">static</span> <span class="tok-type">ERL_NIF_TERM</span> <span class="tok-fn">nif_acc_digest</span>(<span class="tok-type">ErlNifEnv</span> *env, <span class="tok-kw">int</span> argc, <span class="tok-kw">const</span> <span class="tok-type">ERL_NIF_TERM</span> argv[]) {
+    <span class="tok-type">HashAcc</span> *acc = <span class="tok-kw">NULL</span>;
+    <span class="tok-kw">if</span> (argc != <span class="tok-num">1</span> || !<span class="tok-fn">enif_get_resource</span>(env, argv[<span class="tok-num">0</span>], <span class="tok-type">ACC_RES_TYPE</span>, (<span class="tok-kw">void</span> **)&amp;acc)) {
+        <span class="tok-kw">return</span> <span class="tok-fn">enif_make_badarg</span>(env);
+    }
+    <span class="tok-kw">return</span> <span class="tok-fn">enif_make_uint64</span>(env, acc-&gt;state);
+}
+
+<span class="tok-kw">static</span> <span class="tok-type">ErlNifFunc</span> nif_funcs[] = {
+    {<span class="tok-str">&quot;fnv1a&quot;</span>,      <span class="tok-num">1</span>, nif_fnv1a,      <span class="tok-num">0</span>},
+    {<span class="tok-str">&quot;heavy_mix&quot;</span>,  <span class="tok-num">2</span>, nif_heavy_mix,  <span class="tok-type">ERL_NIF_DIRTY_JOB_CPU_BOUND</span>},
+    {<span class="tok-str">&quot;new_acc&quot;</span>,    <span class="tok-num">0</span>, nif_new_acc,    <span class="tok-num">0</span>},
+    {<span class="tok-str">&quot;acc_update&quot;</span>, <span class="tok-num">2</span>, nif_acc_update, <span class="tok-num">0</span>},
+    {<span class="tok-str">&quot;acc_digest&quot;</span>, <span class="tok-num">1</span>, nif_acc_digest, <span class="tok-num">0</span>}
+};
+
+<span class="tok-comment">/* First argument MUST match the Erlang -module(...) name */</span>
+<span class="tok-type">ERL_NIF_INIT</span>(fast_hash_nif, nif_funcs, on_load, <span class="tok-kw">NULL</span>, <span class="tok-kw">NULL</span>, <span class="tok-kw">NULL</span>)</code></pre></div>
+
+<h3 id="choosing-the-right-scheduler-flag">Choosing the right scheduler flag<a class="heading-anchor" href="#choosing-the-right-scheduler-flag" aria-label="Link to Choosing the right scheduler flag">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Flag</th><th>When to use it</th></tr></thead><tbody><tr><td><code>0</code> (normal scheduler)</td><td>Work guaranteed to finish well under 1 ms (small buffers, hash steps, quick parsers).</td></tr>
+<tr><td><code>ERL_NIF_DIRTY_JOB_CPU_BOUND</code></td><td>CPU-heavy computation lasting > 1 ms (large compression, cryptography, image processing, SIMD loops).</td></tr>
+<tr><td><code>ERL_NIF_DIRTY_JOB_IO_BOUND</code></td><td>Blocking OS calls (POSIX file I/O, SQLite queries, blocking C client libraries).</td></tr></tbody></table></div>
+
+<h2 id="3-write-the-erlang-on-load-stub-module">3. Write the Erlang -on_load stub module<a class="heading-anchor" href="#3-write-the-erlang-on-load-stub-module" aria-label="Link to 3. Write the Erlang -on_load stub module">#</a></h2>
+<p>
+  Create <code>src/fast_hash_nif.erl</code>. The <code>-on_load(init/0)</code> directive runs
+  <code>erlang:load_nif/2</code> automatically when the module is first loaded. Each exported
+  function defines a stub body calling <code>erlang:nif_error(nif_not_loaded)</code> which is
+  replaced by the C implementation once the library loads:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">-module</span>(fast_hash_nif).
+<span class="tok-kw">-on_load</span>(init/<span class="tok-num">0</span>).
+
+<span class="tok-kw">-export</span>([
+    fnv1a/<span class="tok-num">1</span>,
+    heavy_mix/<span class="tok-num">2</span>,
+    new_acc/<span class="tok-num">0</span>,
+    acc_update/<span class="tok-num">2</span>,
+    acc_digest/<span class="tok-num">1</span>
+]).
+
+<span class="tok-fn">init</span>() -&gt;
+    <span class="tok-comment">%% Look for native/fast_hash_nif.so relative to the project root,</span>
+    <span class="tok-comment">%% or next to this compiled .beam file in a release bundle.</span>
+    <span class="tok-type">SoBase</span> = <span class="tok-kw">case</span> <span class="tok-fn">os</span>:<span class="tok-fn">getenv</span>(<span class="tok-str">&quot;FAST_HASH_NIF_PATH&quot;</span>) <span class="tok-kw">of</span>
+        <span class="tok-kw">false</span> -&gt;
+            <span class="tok-type">BeamDir</span> = <span class="tok-fn">filename</span>:<span class="tok-fn">dirname</span>(<span class="tok-fn">code</span>:<span class="tok-fn">which</span>(<span class="tok-atom">?MODULE</span>)),
+            <span class="tok-type">Candidate</span> = <span class="tok-fn">filename</span>:<span class="tok-fn">join</span>(<span class="tok-type">BeamDir</span>, <span class="tok-str">&quot;fast_hash_nif&quot;</span>),
+            <span class="tok-kw">case</span> <span class="tok-fn">filelib</span>:<span class="tok-fn">is_file</span>(<span class="tok-type">Candidate</span> ++ <span class="tok-str">&quot;.so&quot;</span>) <span class="tok-kw">of</span>
+                <span class="tok-kw">true</span> -&gt; <span class="tok-type">Candidate</span>;
+                <span class="tok-kw">false</span> -&gt; <span class="tok-fn">filename</span>:<span class="tok-fn">join</span>([<span class="tok-str">&quot;native&quot;</span>, <span class="tok-str">&quot;fast_hash_nif&quot;</span>])
+            <span class="tok-kw">end</span>;
+        <span class="tok-type">EnvPath</span> -&gt;
+            <span class="tok-type">EnvPath</span>
+    <span class="tok-kw">end</span>,
+    <span class="tok-fn">erlang</span>:<span class="tok-fn">load_nif</span>(<span class="tok-type">SoBase</span>, <span class="tok-num">0</span>).
+
+<span class="tok-fn">fnv1a</span>(<span class="tok-type">_Bin</span>) -&gt; <span class="tok-fn">erlang</span>:<span class="tok-fn">nif_error</span>(nif_not_loaded).
+<span class="tok-fn">heavy_mix</span>(<span class="tok-type">_Bin</span>, <span class="tok-type">_Rounds</span>) -&gt; <span class="tok-fn">erlang</span>:<span class="tok-fn">nif_error</span>(nif_not_loaded).
+<span class="tok-fn">new_acc</span>() -&gt; <span class="tok-fn">erlang</span>:<span class="tok-fn">nif_error</span>(nif_not_loaded).
+<span class="tok-fn">acc_update</span>(<span class="tok-type">_Acc</span>, <span class="tok-type">_Bin</span>) -&gt; <span class="tok-fn">erlang</span>:<span class="tok-fn">nif_error</span>(nif_not_loaded).
+<span class="tok-fn">acc_digest</span>(<span class="tok-type">_Acc</span>) -&gt; <span class="tok-fn">erlang</span>:<span class="tok-fn">nif_error</span>(nif_not_loaded).</code></pre></div>
+
+<p>
+  Note that <code>erlang:load_nif/2</code> takes the shared library path <em>without</em> the
+  <code>.so</code> extension—OTP appends <code>.so</code> automatically on both Linux and macOS (and
+  <code>.dll</code> on Windows).
+</p>
+
+<h2 id="4-build-the-shared-library">4. Build the shared library<a class="heading-anchor" href="#4-build-the-shared-library" aria-label="Link to 4. Build the shared library">#</a></h2>
+<p>
+  Create <code>native/build_nif.sh</code> to compile <code>fast_hash.c</code> on Linux or macOS:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-comment">#!/usr/bin/env bash</span>
+set <span class="tok-atom">-euo</span> pipefail
+
+ERL_INCLUDE_DIR=<span class="tok-str">&quot;$(erl -noshell -eval 'io:format(&quot;</span>~s<span class="tok-str">&quot;, [filename:join([code:root_dir(), &quot;</span>usr<span class="tok-str">&quot;, &quot;</span>include<span class="tok-str">&quot;])]), halt().')&quot;</span>
+mkdir <span class="tok-atom">-p</span> native
+
+if [[ <span class="tok-str">&quot;$(uname -s)&quot;</span> == <span class="tok-str">&quot;Darwin&quot;</span> ]]; then
+  <span class="tok-kw">cc</span> <span class="tok-atom">-O3</span> <span class="tok-atom">-fPIC</span> <span class="tok-atom">-dynamiclib</span> <span class="tok-atom">-undefined</span> dynamic_lookup \
+    <span class="tok-atom">-I</span><span class="tok-str">&quot;$ERL_INCLUDE_DIR&quot;</span> \
+    native/fast_hash.c <span class="tok-atom">-o</span> native/fast_hash_nif.so
+else
+  <span class="tok-kw">cc</span> <span class="tok-atom">-O3</span> <span class="tok-atom">-fPIC</span> <span class="tok-atom">-shared</span> \
+    <span class="tok-atom">-I</span><span class="tok-str">&quot;$ERL_INCLUDE_DIR&quot;</span> \
+    native/fast_hash.c <span class="tok-atom">-o</span> native/fast_hash_nif.so
+fi
+
+echo <span class="tok-str">&quot;Built native/fast_hash_nif.so&quot;</span></code></pre></div>
+
+<p>Make it executable and build the NIF:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>chmod +x native/build_nif.sh
+./native/build_nif.sh</code></pre></div>
+
+<h2 id="5-call-the-nif-from-typescript">5. Call the NIF from TypeScript<a class="heading-anchor" href="#5-call-the-nif-from-typescript" aria-label="Link to 5. Call the NIF from TypeScript">#</a></h2>
+<p>
+  Import <code>./fast_hash_nif.erl</code> directly in <code>src/index.ts</code>. Because
+  <code>fnv1a/1</code> returns a 64-bit unsigned integer, you can call it with a string or
+  <code>Buffer</code> and inspect the result immediately:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> * <span class="tok-kw">as</span> fastHash <span class="tok-kw">from</span> <span class="tok-str">&quot;./fast_hash_nif.erl&quot;</span>;
+
+<span class="tok-comment">// Fast normal NIF call</span>
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;fnv1a:&quot;</span>, fastHash.<span class="tok-fn">fnv1a</span>(<span class="tok-str">&quot;sunbeam&quot;</span>));
+
+<span class="tok-comment">// Dirty-CPU NIF call (safe under concurrent HTTP traffic)</span>
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;heavy_mix:&quot;</span>, fastHash.<span class="tok-fn">heavy_mix</span>(<span class="tok-type">Buffer</span>.<span class="tok-kw">from</span>(<span class="tok-str">&quot;payload&quot;</span>), 50_000));
+
+<span class="tok-comment">// Stateful GC-managed resource object</span>
+<span class="tok-kw">const</span> acc = fastHash.<span class="tok-fn">new_acc</span>();
+fastHash.<span class="tok-fn">acc_update</span>(acc, <span class="tok-str">&quot;hello &quot;</span>);
+<span class="tok-kw">const</span> seen = fastHash.<span class="tok-fn">acc_update</span>(acc, <span class="tok-str">&quot;beam&quot;</span>);
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;bytes:&quot;</span>, seen, <span class="tok-str">&quot;digest:&quot;</span>, fastHash.<span class="tok-fn">acc_digest</span>(acc));</code></pre></div>
+
+<p>Run it:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> src/index.ts</code></pre></div>
+
+<p>
+  When packaging with <code>sb bundle</code>, copy <code>native/fast_hash_nif.so</code> into
+  <code>dist/ebin/</code> so the <code>init/0</code> fallback finds it next to
+  <code>fast_hash_nif.beam</code> inside the self-contained release directory:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> bundle src/index.ts <span class="tok-atom">-o</span> dist <span class="tok-atom">--name</span> nif-demo
+cp native/fast_hash_nif.so dist/ebin/
+./dist/nif-demo</code></pre></div>
+
+<h2 id="6-writing-nifs-in-rust-with-rustler">6. Writing NIFs in Rust with Rustler<a class="heading-anchor" href="#6-writing-nifs-in-rust-with-rustler" aria-label="Link to 6. Writing NIFs in Rust with Rustler">#</a></h2>
+<p>
+  If you prefer Rust over C for memory safety and Cargo dependencies,
+  <strong>Rustler</strong> generates the <code>ERL_NIF_INIT</code> glue, validates argument types,
+  and wraps Rust structs as BEAM resource objects automatically:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">use</span> rustler::{<span class="tok-type">Binary</span>, <span class="tok-type">NifResult</span>};
+
+#[rustler::<span class="tok-fn">nif</span>(schedule = <span class="tok-str">&quot;DirtyCpu&quot;</span>)]
+<span class="tok-kw">fn</span> <span class="tok-fn">heavy_mix</span>(data: <span class="tok-type">Binary</span>, rounds: u32) -&gt; <span class="tok-type">NifResult</span>&lt;u64&gt; {
+    <span class="tok-kw">let</span> <span class="tok-kw">mut</span> h: u64 = <span class="tok-num">14695981039346656037</span>;
+    <span class="tok-kw">for</span> _ <span class="tok-kw">in</span> <span class="tok-num">0</span>..rounds {
+        <span class="tok-kw">for</span> &amp;b <span class="tok-kw">in</span> data.<span class="tok-fn">as_slice</span>() {
+            h ^= b <span class="tok-kw">as</span> u64;
+            h = h.<span class="tok-fn">wrapping_mul</span>(<span class="tok-num">1099511628211</span>);
+        }
+    }
+    <span class="tok-kw">Ok</span>(h)
+}
+
+rustler::init!(<span class="tok-str">&quot;fast_hash_nif&quot;</span>);</code></pre></div>
+
+<p>
+  Compile with <code>cargo build --release</code> (crate type <code>["cdylib"]</code>) and copy
+  <code>target/release/libfast_hash_nif.so</code> (or <code>.dylib</code> renamed to
+  <code>.so</code> on macOS) to <code>native/fast_hash_nif.so</code>. Your Erlang stub and
+  TypeScript import remain identical.
+</p>
+
+<div class="admonition warning"><div class="admonition-title">NIF safety and crash isolation trade-off</div><p>A NIF runs inside the BEAM OS process. A C segmentation fault, double free, or uncaught native abort crashes the <strong>entire BEAM VM</strong>, bypassing OTP supervisors completely. Keep NIFs small and pure, always mark long-running work with <code>ERL_NIF_DIRTY_JOB_CPU_BOUND</code> or <code>ERL_NIF_DIRTY_JOB_IO_BOUND</code>, protect mutable resource fields with a mutex if shared across processes, and prefer pure Erlang or an OS subprocess (<code>node:child_process</code> / Erlang Port) when wrapping untrusted or crash-prone C libraries.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="howto-erlang-ffi.html">&larr; Write and Call Custom Erlang Modules</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="howto-testing.html">Testing with sb test and node:test &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

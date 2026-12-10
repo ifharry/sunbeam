@@ -2,8 +2,8 @@ import { codeBlock, admonition, h2, h3, table } from "../lib/render.mjs";
 
 export default {
   slug: "ffi-and-otp",
-  title: "Erlang FFI and OTP",
-  group: "Interop and Reference",
+  title: "Erlang FFI and otp:*",
+  group: "API Reference",
   description:
     "Import custom .erl files from TypeScript, call installed OTP modules via otp:*, generate type declarations, and understand JS to Erlang value mapping.",
   body: `
@@ -142,8 +142,8 @@ ${codeBlock(
 
 ${admonition(
   "note",
-  "Native NIFs",
-  `<p><code>sunbeam</code> also includes a C NIF library in <code>runtime/nif/tsbeam_nif.c</code> using Erlang dirty-CPU and dirty-IO schedulers for POSIX filesystem calls, mutable SIMD buffers, OpenSSL crypto, libdeflate/zlib, HTTP response building, and libsqlite3.</p>`
+  "Guides and internals",
+  `<p>For step-by-step walkthroughs, see <a href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a> and <a href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a>. For details on the built-in C/SIMD NIF layer, see <a href="internals-nifs.html">Native C and SIMD NIF Layer</a>.</p>`
 )}
 `,
 };

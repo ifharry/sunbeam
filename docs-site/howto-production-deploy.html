@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bundle and Deploy to Production — sunbeam v0.2.0</title>
+  <meta name="description" content="Package a sunbeam release with sb bundle and deploy it via multi-stage Docker, systemd, Kubernetes headless Services with Cluster.Strategy.Dns, Fly.io .internal DNS, firewall rules, and live sb reload.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link active" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>Bundle and Deploy to Production</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/howto-production-deploy.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  Production deployments do not need the Rust <code>sb</code> compiler, <code>node_modules</code>,
+  or TypeScript source files on the runtime host. <code>sb bundle</code> compiles everything into
+  <code>.beam</code> bytecode and writes a self-contained release directory that runs directly on
+  Erlang/OTP 29.
+</p>
+
+<h2 id="1-build-and-inspect-an-sb-bundle-release">1. Build and inspect an sb bundle release<a class="heading-anchor" href="#1-build-and-inspect-an-sb-bundle-release" aria-label="Link to 1. Build and inspect an sb bundle release">#</a></h2>
+<p>
+  Generate a release directory with an explicit application name and version:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> bundle src/index.ts <span class="tok-atom">-o</span> dist <span class="tok-atom">--name</span> orders-api <span class="tok-atom">--version</span> 1.2.0</code></pre></div>
+
+<p>The output directory contains everything needed to start the node:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>dist/
+├── orders-api      # Executable POSIX launcher script (chmod +x)
+├── manifest.json   # Release metadata, entry module atom, module &amp; extern list
+├── ebin/           # Compiled .beam files for your app, npm deps, and .erl externs
+└── rt/             # sunbeam runtime .beam files and tsbeam_nif.so</code></pre></div>
+
+<p>
+  The generated launcher automatically passes <code>-noshell +P 1048576 +SDio 32</code> to
+  <code>erl</code>, starts <code>epmd -daemon</code> when distribution is enabled, and accepts the
+  following runtime flags:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Launcher flag</th><th>Effect</th></tr></thead><tbody><tr><td><code>--name &lt;node@host&gt;</code></td><td>Start a long-name distributed BEAM node (required across hosts/containers).</td></tr>
+<tr><td><code>--sname &lt;short&gt;</code></td><td>Start a short-name distributed BEAM node (single host / local LAN).</td></tr>
+<tr><td><code>--cookie &lt;secret&gt;</code></td><td>Set the Distributed Erlang cluster cookie (<code>-setcookie</code>).</td></tr>
+<tr><td><code>--erl-arg &lt;arg&gt;</code></td><td>Append raw Erlang VM flags (repeatable), such as kernel port ranges or IPv6 distribution.</td></tr>
+<tr><td><code>-- &lt;args...&gt;</code></td><td>Forward remaining arguments to your application's <code>process.argv</code>.</td></tr></tbody></table></div>
+
+<h2 id="2-multi-stage-dockerfile">2. Multi-stage Dockerfile<a class="heading-anchor" href="#2-multi-stage-dockerfile" aria-label="Link to 2. Multi-stage Dockerfile">#</a></h2>
+<p>
+  Use a multi-stage build so the final container only ships Erlang/OTP 29, OpenSSL/zlib runtime
+  libraries, and your <code>dist/</code> bundle—no Rust toolchain, C compiler, or source code:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code># Stage 1: build sunbeam bundle with OTP 29 + Rust/sb
+FROM erlang:29-slim AS builder
+
+RUN apt-get update &amp;&amp; apt-get install -y --no-install-recommends \
+    ca-certificates curl build-essential pkg-config libssl-dev zlib1g-dev \
+    &amp;&amp; rm -rf /var/lib/apt/lists/*
+
+# Install sb (replace with pinned release binary or cargo install in your CI)
+COPY --from=ghcr.io/ifharry/sunbeam:latest /usr/local/bin/sb /usr/local/bin/sb
+
+WORKDIR /app
+COPY package.json package-lock.json* tsconfig.json sunbeam.d.ts ./
+RUN sb install
+COPY src ./src
+RUN sb bundle src/index.ts -o /app/dist --name orders-api --version 1.2.0
+
+# Stage 2: minimal OTP 29 runtime image
+FROM erlang:29-slim AS runtime
+
+RUN apt-get update &amp;&amp; apt-get install -y --no-install-recommends \
+    ca-certificates libssl3 zlib1g tini \
+    &amp;&amp; rm -rf /var/lib/apt/lists/* \
+    &amp;&amp; useradd --system --create-home appuser
+
+WORKDIR /srv/orders-api
+COPY --from=builder --chown=appuser:appuser /app/dist ./
+
+USER appuser
+EXPOSE 3000 4369 9100-9155
+
+ENTRYPOINT [&quot;/usr/bin/tini&quot;, &quot;--&quot;]
+CMD [&quot;./orders-api&quot;, &quot;--erl-arg&quot;, &quot;-kernel&quot;, &quot;--erl-arg&quot;, &quot;inet_dist_listen_min&quot;, &quot;--erl-arg&quot;, &quot;9100&quot;, &quot;--erl-arg&quot;, &quot;inet_dist_listen_max&quot;, &quot;--erl-arg&quot;, &quot;9155&quot;]</code></pre></div>
+
+<div class="admonition note"><div class="admonition-title">Match the OTP and libc ABI between builder and runtime</div><p>Because <code>dist/rt/tsbeam_nif.so</code> is a native shared library linked against OpenSSL and zlib, always use the same base Linux distribution and OTP major version in both Docker stages (for example, <code>erlang:29-slim</code> for both).</p></div>
+
+<h2 id="3-deploy-with-systemd-on-a-linux-vm">3. Deploy with systemd on a Linux VM<a class="heading-anchor" href="#3-deploy-with-systemd-on-a-linux-vm" aria-label="Link to 3. Deploy with systemd on a Linux VM">#</a></h2>
+<p>
+  Copy <code>dist/</code> to <code>/opt/orders-api</code>, store secrets in an environment file
+  readable only by the service user (<code>chmod 600 /etc/orders-api.env</code>), and configure a
+  <code>systemd</code> unit:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code># /etc/orders-api.env
+PORT=3000
+RELEASE_NODE=orders@10.0.1.12
+RELEASE_COOKIE=replace_with_long_random_secret</code></pre></div>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code># /etc/systemd/system/orders-api.service
+[Unit]
+Description=orders-api (sunbeam BEAM service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=orders
+Group=orders
+WorkingDirectory=/opt/orders-api
+EnvironmentFile=/etc/orders-api.env
+LimitNOFILE=1048576
+Restart=on-failure
+RestartSec=3
+
+ExecStart=/opt/orders-api/orders-api \
+  --name ${RELEASE_NODE} \
+  --cookie ${RELEASE_COOKIE} \
+  --erl-arg +P --erl-arg 1048576 \
+  --erl-arg +SDio --erl-arg 32 \
+  --erl-arg -kernel --erl-arg inet_dist_listen_min --erl-arg 9100 \
+  --erl-arg -kernel --erl-arg inet_dist_listen_max --erl-arg 9155
+
+[Install]
+WantedBy=multi-user.target</code></pre></div>
+
+<p>Enable and start the service:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>sudo systemctl daemon-reload
+sudo systemctl enable <span class="tok-atom">--now</span> orders-api
+sudo journalctl <span class="tok-atom">-u</span> orders-api <span class="tok-atom">-f</span></code></pre></div>
+
+<h2 id="4-kubernetes-clustering-with-cluster-strategy-dns">4. Kubernetes clustering with Cluster.Strategy.Dns<a class="heading-anchor" href="#4-kubernetes-clustering-with-cluster-strategy-dns" aria-label="Link to 4. Kubernetes clustering with Cluster.Strategy.Dns">#</a></h2>
+<p>
+  In Kubernetes, a <strong>headless Service</strong> (<code>clusterIP: None</code>) publishes A/AAAA
+  DNS records for every Ready pod IP. Point <code>Cluster.Strategy.Dns</code> at the headless
+  Service DNS name in your application:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Application</span>, <span class="tok-type">Cluster</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> dnsQuery = process.env.<span class="tok-type">CLUSTER_DNS_QUERY</span>;
+
+<span class="tok-type">Application</span>.<span class="tok-fn">start</span>({
+  name: <span class="tok-str">&quot;orders_app&quot;</span>,
+  strategy: <span class="tok-str">&quot;one_for_one&quot;</span>,
+  cluster: dnsQuery
+    ? {
+        k8s: <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">Dns</span>({
+          query: dnsQuery,
+          nodeBasename: process.env.<span class="tok-type">CLUSTER_NODE_BASENAME</span> ?? <span class="tok-str">&quot;orders&quot;</span>,
+          pollingInterval: 5_000,
+        }),
+      }
+    : <span class="tok-kw">undefined</span>,
+  children: [
+    <span class="tok-comment">// your supervised servers and caches</span>
+  ],
+});</code></pre></div>
+
+<p>
+  Deploy a headless Service alongside a Deployment or StatefulSet that sets each pod's
+  <code>--name</code> from its own pod IP (via the Downward API):
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>apiVersion: v1
+kind: Service
+metadata:
+  name: orders-headless
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  selector:
+    app: orders-api
+  ports:
+    - name: epmd
+      port: 4369
+    - name: http
+      port: 3000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orders-api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: orders-api
+  template:
+    metadata:
+      labels:
+        app: orders-api
+    spec:
+      containers:
+        - name: orders-api
+          image: ghcr.io/acme/orders-api:1.2.0
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: RELEASE_COOKIE
+              valueFrom:
+                secretKeyRef:
+                  name: beam-cluster
+                  key: cookie
+            - name: CLUSTER_DNS_QUERY
+              value: &quot;orders-headless.default.svc.cluster.local&quot;
+            - name: CLUSTER_NODE_BASENAME
+              value: &quot;orders&quot;
+          command: [&quot;/usr/bin/tini&quot;, &quot;--&quot;, &quot;/bin/sh&quot;, &quot;-c&quot;]
+          args:
+            - &gt;
+              exec ./orders-api
+              --name &quot;orders@${POD_IP}&quot;
+              --cookie &quot;${RELEASE_COOKIE}&quot;
+              --erl-arg -kernel --erl-arg inet_dist_listen_min --erl-arg 9100
+              --erl-arg -kernel --erl-arg inet_dist_listen_max --erl-arg 9155
+          ports:
+            - containerPort: 3000
+            - containerPort: 4369
+            - containerPort: 9100
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            periodSeconds: 5</code></pre></div>
+
+<h2 id="5-fly-io-internal-dns-clustering">5. Fly.io .internal DNS clustering<a class="heading-anchor" href="#5-fly-io-internal-dns-clustering" aria-label="Link to 5. Fly.io .internal DNS clustering">#</a></h2>
+<p>
+  Fly.io assigns every machine a private IPv6 address (<code>FLY_PRIVATE_IP</code>) and publishes
+  AAAA records for all machines in the app at <code>&lt;FLY_APP_NAME&gt;.internal</code>. Because
+  Fly's private network uses IPv6, pass <code>-proto_dist inet6_tcp</code> to the BEAM VM:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-comment"># In your Fly entrypoint script (or CMD):</span>
+exec ./orders-api \
+  <span class="tok-atom">--name</span> <span class="tok-str">&quot;${FLY_APP_NAME}@${FLY_PRIVATE_IP}&quot;</span> \
+  <span class="tok-atom">--cookie</span> <span class="tok-str">&quot;${RELEASE_COOKIE}&quot;</span> \
+  <span class="tok-atom">--erl-arg</span> <span class="tok-atom">-proto_dist</span> <span class="tok-atom">--erl-arg</span> inet6_tcp \
+  <span class="tok-atom">--erl-arg</span> <span class="tok-atom">-kernel</span> <span class="tok-atom">--erl-arg</span> inet_dist_listen_min <span class="tok-atom">--erl-arg</span> 9100 \
+  <span class="tok-atom">--erl-arg</span> <span class="tok-atom">-kernel</span> <span class="tok-atom">--erl-arg</span> inet_dist_listen_max <span class="tok-atom">--erl-arg</span> 9155</code></pre></div>
+
+<p>Configure <code>Cluster.Strategy.Dns</code> to poll <code>${FLY_APP_NAME}.internal</code>:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">Dns</span>({
+  query: <span class="tok-str">`${process.env.FLY_APP_NAME}.internal`</span>,
+  nodeBasename: process.env.<span class="tok-type">FLY_APP_NAME</span> ?? <span class="tok-str">&quot;orders&quot;</span>,
+  pollingInterval: 5_000,
+})</code></pre></div>
+
+<h2 id="6-firewall-and-epmd-ports">6. Firewall and EPMD ports<a class="heading-anchor" href="#6-firewall-and-epmd-ports" aria-label="Link to 6. Firewall and EPMD ports">#</a></h2>
+<p>
+  Distributed Erlang uses two network channels between cluster nodes. Restrict both strictly to your
+  private VPC, Kubernetes pod network, or WireGuard mesh—never expose them to the public internet:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Port</th><th>Protocol</th><th>Purpose</th></tr></thead><tbody><tr><td><code>4369</code></td><td>TCP</td><td>EPMD (Erlang Port Mapper Daemon) — resolves node names to distribution ports.</td></tr>
+<tr><td><code>9100–9155</code></td><td>TCP</td><td>Pinned Distributed Erlang range (set via <code>-kernel inet_dist_listen_min 9100 inet_dist_listen_max 9155</code>).</td></tr></tbody></table></div>
+
+<p>
+  Always generate a high-entropy <code>--cookie</code> (at least 32 random bytes) and inject it
+  through your secret manager. Any process that can reach port 4369 + the distribution port range
+  with a matching cookie has full RPC access to the node.
+</p>
+
+<h2 id="7-live-zero-downtime-sb-reload-in-production">7. Live zero-downtime sb reload in production<a class="heading-anchor" href="#7-live-zero-downtime-sb-reload-in-production" aria-label="Link to 7. Live zero-downtime sb reload in production">#</a></h2>
+<p>
+  <code>sb reload</code> accepts either a TypeScript entry file <em>or</em> a pre-built
+  <code>sb bundle</code> directory (it reads <code>dist/ebin/*.beam</code> directly without needing
+  source code or recompilation on the production host).
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-comment"># Build the v1.3.0 release bundle in CI</span>
+<span class="tok-kw">sb</span> bundle src/index.ts <span class="tok-atom">-o</span> dist-v1.3.0 <span class="tok-atom">--name</span> orders-api <span class="tok-atom">--version</span> 1.3.0
+
+<span class="tok-comment"># Ship dist-v1.3.0 to the host (or admin pod on the private network) and hot-reload</span>
+<span class="tok-kw">sb</span> reload <span class="tok-atom">--node</span> orders@10.0.1.12 <span class="tok-atom">--cookie</span> <span class="tok-str">&quot;$RELEASE_COOKIE&quot;</span> ./dist-v1.3.0</code></pre></div>
+
+<p>
+  When upgrading a multi-node cluster, roll through the peer list one node at a time, verifying
+  <code>/health</code> after each reload, and remember to replace the on-disk release directory
+  (<code>/opt/orders-api</code>) so future restarts boot on the upgraded version too.
+</p>
+
+<div class="admonition warning"><div class="admonition-title">When to do a full restart instead of sb reload</div><p><code>sb reload</code> upgrades compiled TypeScript and <code>.erl</code> modules in memory while preserving GenServer PIDs and state. Perform a normal rolling restart whenever you upgrade Erlang/OTP itself, change native NIF shared libraries (<code>tsbeam_nif.so</code> or custom C/Rust NIFs), or modify startup VM flags.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="howto-testing.html">&larr; Testing with sb test and node:test</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="api-sunbeam-otp.html">sunbeam: OTP and Supervision &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

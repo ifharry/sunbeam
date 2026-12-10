@@ -1,0 +1,320 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Native C and SIMD NIF Layer — sunbeam v0.2.0</title>
+  <meta name="description" content="Inside runtime/nif: build flags, dynamic dirty-CPU and dirty-IO scheduler thresholds, mutbuf with AVX2 SIMD, OpenSSL 3.5.5 crypto and TLS 1.3 memory-BIOs, libdeflate/zlib, libsqlite3, POSIX fs, HTTP wire building, and pure-Erlang fallback.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link active" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>Native C and SIMD NIF Layer</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/internals-nifs.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  <code>runtime/nif/tsbeam_nif.c</code> and its Erlang wrapper <code>runtime/nif/tsbeam_nif.erl</code>
+  provide an optional C11/SIMD NIF shared library (<code>tsbeam_nif.so</code>) that accelerates
+  byte buffers, cryptography, TLS 1.3, compression, SQLite, direct POSIX filesystem calls, URL and
+  query parsing, HTTP/1.1 framing, and WebSocket masking. Every NIF is thread-safe with zero global
+  mutable state (reusable contexts live in <code>pthread_key_t</code> thread-local storage), and
+  every caller falls back cleanly to pure Erlang when <code>tsbeam_nif:is_loaded/0</code> returns
+  <code>false</code>.
+</p>
+
+<h2 id="compilation-flags-and-incremental-build">Compilation flags and incremental build<a class="heading-anchor" href="#compilation-flags-and-incremental-build" aria-label="Link to Compilation flags and incremental build">#</a></h2>
+<p>
+  <code>runtime/nif/build_nif.sh</code> compiles <code>tsbeam_nif.c</code> into a temporary file
+  and atomically renames it to <code>tsbeam_nif.so</code> so concurrent readers never observe a
+  partially linked shared object:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-str">&quot;$CC_BIN&quot;</span> <span class="tok-atom">-O3</span> <span class="tok-atom">-march</span>=native <span class="tok-atom">-flto</span>=auto <span class="tok-atom">-shared</span> <span class="tok-atom">-fPIC</span> \
+    <span class="tok-atom">-Wall</span> <span class="tok-atom">-Wextra</span> <span class="tok-atom">-Werror</span> \
+    <span class="tok-atom">-I</span><span class="tok-str">&quot;$ERL_INCLUDE_DIR&quot;</span> <span class="tok-type">$EXTRA_CFLAGS</span> \
+    <span class="tok-str">&quot;$SRC_C&quot;</span> <span class="tok-atom">-o</span> <span class="tok-str">&quot;$TMP_SO&quot;</span> <span class="tok-type">$EXTRA_LIBS</span>
+mv <span class="tok-atom">-f</span> <span class="tok-str">&quot;$TMP_SO&quot;</span> <span class="tok-str">&quot;$OUT_SO&quot;</span></code></pre></div>
+
+<ul>
+  <li><code>-O3 -march=native -flto=auto</code> enables host-specific SIMD instruction sets (including AVX2 on x86-64) and link-time optimization across the compilation unit.</li>
+  <li><code>-lssl -lcrypto -lz</code> (resolved via <code>pkg-config openssl zlib</code> when available) link OpenSSL and zlib directly; optional accelerators <code>libdeflate.so.0</code> and <code>libsqlite3.so.0</code> are loaded dynamically at runtime via <code>dlopen</code> so machines without those packages still build and load <code>tsbeam_nif.so</code>.</li>
+  <li><code>crates/tsbeam-cli/src/erl.rs</code> copies a pre-built <code>tsbeam_nif.so</code> into the writable runtime cache directory when fresh, or invokes <code>build_nif.sh &lt;out_rt_dir&gt;</code> without ever writing into a read-only installation prefix.</li>
+</ul>
+
+<h2 id="dynamic-dirty-cpu-and-dirty-io-threshold-dispatch">Dynamic dirty-CPU and dirty-IO threshold dispatch<a class="heading-anchor" href="#dynamic-dirty-cpu-and-dirty-io-threshold-dispatch" aria-label="Link to Dynamic dirty-CPU and dirty-IO threshold dispatch">#</a></h2>
+<p>
+  Marking a NIF statically as dirty forces a scheduler migration even for tiny inputs, while running
+  large I/O or cryptographic workloads on a normal BEAM scheduler starves other processes. All
+  entries in <code>nif_funcs[]</code> are registered with flag <code>0</code> (normal scheduler) and
+  dynamically re-schedule themselves onto OTP's dirty pools via <code>enif_schedule_nif/5</code> only
+  when input sizes exceed empirically chosen thresholds:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Workload</th><th>Threshold Macro</th><th>Dirty Pool</th><th>Behavior Below Threshold</th></tr></thead><tbody><tr><td><code>fs_read_file</code></td><td><code>FS_DIRTY_READ_THRESHOLD</code> (256 KiB) or non-regular file</td><td><code>ERL_NIF_DIRTY_JOB_IO_BOUND</code></td><td>Inline <code>open</code> / <code>fstat</code> / <code>read</code> on normal scheduler.</td></tr>
+<tr><td><code>fs_write_file</code>, <code>fs_append_file</code></td><td><code>FS_DIRTY_WRITE_THRESHOLD</code> (64 KiB)</td><td><code>ERL_NIF_DIRTY_JOB_IO_BOUND</code></td><td>Inline POSIX write loop with <code>EINTR</code> retry.</td></tr>
+<tr><td>SHA-256, general hash, HMAC, AES-GCM (binary &amp; <code>mutbuf</code>)</td><td><code>CRYPTO_DIRTY_BYTES</code> (64 KiB)</td><td><code>ERL_NIF_DIRTY_JOB_CPU_BOUND</code></td><td>Inline OpenSSL EVP call; accounts reductions via <code>enif_consume_timeslice</code> for inputs &gt;= 8 KiB.</td></tr>
+<tr><td><code>crypto_pbkdf2</code></td><td><code>PBKDF2_DIRTY_ITERS</code> (1,000 iterations)</td><td><code>ERL_NIF_DIRTY_JOB_CPU_BOUND</code></td><td>Inline <code>PKCS5_PBKDF2_HMAC</code>.</td></tr>
+<tr><td><code>zlib_gzip</code>, <code>gunzip</code>, <code>deflate</code>, <code>inflate</code>, <code>unzip</code></td><td><code>ZLIB_DIRTY_BYTES</code> (32 KiB)</td><td><code>ERL_NIF_DIRTY_JOB_CPU_BOUND</code></td><td>Inline thread-local <code>libdeflate</code> or <code>z_stream</code> execution.</td></tr></tbody></table></div>
+
+<h2 id="mutable-native-byte-buffer-mutbuf-and-avx2-simd">Mutable native byte buffer (mutbuf) and AVX2 SIMD<a class="heading-anchor" href="#mutable-native-byte-buffer-mutbuf-and-avx2-simd" aria-label="Link to Mutable native byte buffer (mutbuf) and AVX2 SIMD">#</a></h2>
+<p>
+  Erlang binaries are immutable, so mutating a single byte of a Node.js <code>Buffer</code> or
+  <code>TypedArray</code> in pure Erlang would allocate a full copy of the buffer.
+  <code>tsbeam_nif.c</code> introduces a reference-counted NIF resource type
+  (<code>g_mutbuf_rt</code>, <code>MutBufRes { unsigned char *data; size_t len; }</code>) that backs
+  <code>Buffer</code>, <code>ArrayBuffer</code>, and <code>TypedArray</code> views with O(1) in-place
+  reads and writes and zero-copy subarray slicing:
+</p>
+<ul>
+  <li>
+    <strong>Typed scalar accessors</strong>: <code>mutbuf_get_u8</code>/<code>set_u8</code>,
+    <code>read/write_u16_{be,le}</code>, <code>read/write_{u32,i32,f64}_{be,le}</code>, plus
+    <code>mutbuf_copy</code>, <code>mutbuf_write_bytes</code>, <code>mutbuf_equals</code>, and
+    <code>mutbuf_compare</code>.
+  </li>
+  <li>
+    <strong>AVX2 <code>vpshufb</code> hex encoding</strong>: both <code>buf_hex_encode</code> and
+    <code>mutbuf_hex_encode</code> split 16 input bytes into high/low nibbles, interleave them with
+    <code>_mm_unpacklo_epi8</code> / <code>_mm_unpackhi_epi8</code>, and translate 32 ASCII hex bytes
+    per iteration using <code>_mm256_shuffle_epi8</code> (<code>vpshufb</code>) against a broadcast
+    <code>"0123456789abcdef"</code> LUT, falling back to 2-byte LUT table copies for tails.
+  </li>
+  <li>
+    <strong>Base64, byte-swapping, fill, search, and WebSocket unmasking</strong>:
+    <code>buf_b64_encode</code>/<code>decode</code> and <code>mutbuf_b64_encode</code> support both
+    standard and URL-safe alphabets; <code>mutbuf_swap{16,32,64}</code> and <code>mutbuf_fill</code>
+    mutate slices in place; <code>mutbuf_index_of</code> dispatches to <code>memchr</code> (1-byte
+    needle) or glibc <code>memmem</code>; and <code>ws_unmask</code> / <code>ws_unmask_mutbuf</code>
+    apply RFC 6455 4-byte XOR masks with AVX2 vectors.
+  </li>
+</ul>
+
+<h2 id="openssl-3-5-5-crypto-and-tls-1-3-memory-bios">OpenSSL 3.5.5 crypto and TLS 1.3 memory-BIOs<a class="heading-anchor" href="#openssl-3-5-5-crypto-and-tls-1-3-memory-bios" aria-label="Link to OpenSSL 3.5.5 crypto and TLS 1.3 memory-BIOs">#</a></h2>
+<p>
+  All cryptographic operations call OpenSSL 3.5.5 EVP interfaces directly and reuse per-thread
+  <code>EVP_CIPHER_CTX</code> handles cached inside <code>TlsCache</code> (keyed by
+  <code>g_tls_key</code>) to avoid repeated context allocations:
+</p>
+<ul>
+  <li>
+    <strong>Fused one-shot hashing and <code>mutbuf</code> crypto</strong>:
+    <code>crypto_sha256_hex/1</code>, <code>crypto_hash_hex/2</code>, and
+    <code>crypto_hmac_hex/3</code> run <code>EVP_Digest</code> / <code>HMAC</code> and AVX2
+    <code>hex_encode_bytes</code> in a single NIF call without allocating an intermediate raw digest
+    binary. Matching <code>*_mutbuf</code> and <code>*_mutbuf_hex</code> variants (including
+    <code>crypto_aes_gcm_enc_mutbuf/7</code> and <code>crypto_aes_gcm_dec_mutbuf/8</code>) read
+    directly from <code>r-&gt;data + off</code> with zero binary copy.
+  </li>
+  <li>
+    <strong>OpenSSL TLS 1.3 memory-BIOs</strong>: <code>tls_ctx_new/2</code>,
+    <code>tls_client_ctx_new/0</code>, <code>tls_new/1</code>, <code>tls_new_client/1</code>,
+    <code>tls_feed_and_read/2</code>, <code>tls_write/2</code>, <code>tls_shutdown/1</code>, and
+    <code>tls_version/1</code> wrap <code>SSL_CTX</code> (<code>g_tls_ctx_rt</code>) and
+    <code>SSL</code> + paired memory <code>BIO</code>s (<code>rbio</code> / <code>wbio</code>,
+    <code>g_tls_ssl_rt</code>, protected by a per-session <code>pthread_mutex_t</code>). Server
+    contexts configure <code>TLS1_2_VERSION..TLS1_3_VERSION</code>, parse PEM certificate chains and
+    private keys from in-memory <code>BIO_new_mem_buf</code>, and enable
+    <code>SSL_OP_NO_COMPRESSION</code>, <code>SSL_SESS_CACHE_SERVER</code>, and
+    <code>SSL_MODE_RELEASE_BUFFERS</code>. Because all socket I/O stays in Erlang's
+    <code>gen_tcp</code> while encryption/decryption runs inside memory BIOs, TLS connections scale
+    across all BEAM schedulers without per-connection Erlang <code>ssl</code> state-machine overhead.
+  </li>
+</ul>
+
+<h2 id="compression-libdeflate-zlib-and-sqlite3">Compression (libdeflate + zlib) and SQLite3<a class="heading-anchor" href="#compression-libdeflate-zlib-and-sqlite3" aria-label="Link to Compression (libdeflate + zlib) and SQLite3">#</a></h2>
+<p>
+  Two external C libraries are loaded lazily via <code>dlopen</code> inside <code>nif_load</code>:
+</p>
+<ul>
+  <li>
+    <strong><code>libdeflate</code> with <code>libz</code> fallback</strong>:
+    <code>init_libdeflate_dl()</code> opens <code>libdeflate.so.0</code> (or
+    <code>libdeflate.so</code>) and caches per-thread <code>libdeflate_compressor</code> and
+    <code>libdeflate_decompressor</code> instances inside <code>TlsCache</code>. Single-member gzip,
+    zlib, and raw deflate payloads execute on <code>libdeflate</code>'s SIMD encoder/decoder and
+    fall back transparently to thread-local <code>z_stream</code> handles when
+    <code>libdeflate</code> is absent or encounters multi-member gzip streams.
+  </li>
+  <li>
+    <strong><code>libsqlite3</code> prepared statement caching</strong>:
+    <code>init_sqlite3_dl()</code> loads <code>libsqlite3.so.0</code> and exposes two NIF resource
+    types: <code>SqliteDbRes</code> (opened with <code>SQLITE_OPEN_NOMUTEX</code> because
+    <code>SqliteDbRes.mu</code> serializes access without double-locking) and
+    <code>SqliteStmtRes</code> (holding a compiled <code>sqlite3_stmt *</code>,
+    <code>needs_clear</code> reset flag, parameter count, and pre-cached column name strings and
+    lengths populated once by <code>sqlite_stmt_cache_cols</code>). Batch execution
+    (<code>sqlite_exec_batch/2</code>) and row extraction (<code>sqlite_get_map</code>,
+    <code>sqlite_all_maps</code>, <code>sqlite_get_vals</code>, <code>sqlite_all_vals</code>) reuse
+    the prepared statement across calls and finalize safely in <code>sqlite_stmt_dtor</code>.
+  </li>
+</ul>
+
+<h2 id="direct-posix-fs-and-zero-copy-http-1-1-wire-builder">Direct POSIX fs and zero-copy HTTP/1.1 wire builder<a class="heading-anchor" href="#direct-posix-fs-and-zero-copy-http-1-1-wire-builder" aria-label="Link to Direct POSIX fs and zero-copy HTTP/1.1 wire builder">#</a></h2>
+<p>
+  Standard Erlang <code>file:read_file/1</code> and <code>file:read_file_info/1</code> route requests
+  through the single registered <code>file_server_2</code> process, which becomes a serialization
+  bottleneck under concurrent multi-core workloads. <code>tsbeam_nif</code>'s direct filesystem NIFs
+  (<code>fs_read_file</code>, <code>fs_write_file</code>, <code>fs_append_file</code>,
+  <code>fs_stat</code>, <code>fs_lstat</code>, <code>fs_stat_full</code>, <code>fs_lstat_full</code>,
+  <code>fs_exists</code>, <code>fs_readdir</code>) invoke POSIX <code>open(O_CLOEXEC)</code>,
+  <code>fstat</code>, <code>read</code>, <code>write</code>, <code>stat</code>/<code>lstat</code>,
+  and <code>opendir</code>/<code>readdir</code> directly on the calling scheduler (or dirty I/O
+  scheduler above threshold), bypassing <code>file_server_2</code> entirely.
+</p>
+<p>
+  For HTTP/1.1 servers, <code>http_parse_request/1</code>, <code>http_parse_response/1</code>, and
+  <code>http_build_response/4</code> eliminate Erlang iolist construction and repeated binary
+  concatenation. <code>nif_http_build_response(StatusCode, StatusMsg, HeadersList, BodyBin)</code>
+  performs a two-pass assembly:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Pass 1: walk StatusCode, StatusMsg, HeadersList, and BodyBin
+        -&gt; detect Content-Length / Transfer-Encoding (ASCII case-insensitive)
+        -&gt; skip body &amp; Content-Length for 1xx / 204 / 304 responses
+        -&gt; compute exact total byte count
+Pass 2: single enif_make_new_binary(env, total, &amp;res)
+        -&gt; linear memcpy of status line, headers, auto Content-Length, CRLF, and body</code></pre></div>
+
+<h2 id="pure-erlang-fallback-guarantees-is-loaded-0">Pure-Erlang fallback guarantees (is_loaded/0)<a class="heading-anchor" href="#pure-erlang-fallback-guarantees-is-loaded-0" aria-label="Link to Pure-Erlang fallback guarantees (is_loaded/0)">#</a></h2>
+<p>
+  <code>tsbeam_nif.erl</code> registers <code>-on_load(init/0)</code>, which searches for
+  <code>tsbeam_nif.so</code> in <code>TSBEAM_NIF_PATH</code>, alongside <code>tsbeam_nif.beam</code>,
+  in <code>../nif/</code>, in <code>code:priv_dir(tsbeam)</code>, and in
+  <code>runtime/nif/tsbeam_nif</code>. Critically, <code>init/0</code> <em>always returns
+  <code>ok</code></em> even if no shared library is found. When loaded, the C function
+  <code>nif_is_loaded</code> atomically replaces the Erlang stub <code>is_loaded() -&gt; false</code>
+  with <code>true</code>. Every module in <code>runtime/erl/node/</code> guards NIF calls behind
+  <code>tsbeam_nif:is_loaded()</code> (and <code>tsbeam_nif:sqlite_available()</code> for SQLite),
+  guaranteeing that <code>sunbeam</code> remains functional on environments without a C compiler.
+</p>
+
+<div class="admonition note"><div class="admonition-title">Inspecting NIF availability at runtime</div><p>You can verify whether the native library is active from any Erlang shell or <code>otp:tsbeam_nif</code> import by checking <code>tsbeam_nif:is_loaded()</code> and <code>tsbeam_nif:sqlite_available()</code>. Set <code>TSBEAM_DEBUG_NIF=1</code> during <code>sb run</code> to print compiler diagnostics if an automatic NIF build is skipped.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="internals-concurrency-supervision.html">&larr; Event Loop, Async, and Supervision</a></div>
+      <div></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

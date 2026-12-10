@@ -1,8 +1,9 @@
 (function () {
   "use strict";
 
-  // Theme toggle (light default, cycles Light / Dark, persisted in localStorage)
+  // 1. Theme toggle (light default, Light / Dark persisted in localStorage)
   const STORAGE_KEY = "sunbeam-docs-theme";
+  const NAV_STORAGE_KEY = "sunbeam-docs-nav-collapsed";
   const root = document.documentElement;
 
   function getTheme() {
@@ -32,7 +33,43 @@
     });
   });
 
-  // Mobile sidebar drawer
+  // 2. Collapsible sidebar groups (state remembered; active page group always opens)
+  function loadCollapsed() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(NAV_STORAGE_KEY) || "[]");
+      return new Set(Array.isArray(raw) ? raw : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  function saveCollapsed(set) {
+    try {
+      localStorage.setItem(NAV_STORAGE_KEY, JSON.stringify([...set]));
+    } catch {}
+  }
+
+  const collapsed = loadCollapsed();
+  document.querySelectorAll(".nav-group[data-nav-group]").forEach((group) => {
+    const id = group.getAttribute("data-nav-group");
+    const btn = group.querySelector(".nav-group-toggle");
+    const hasActive = group.classList.contains("has-active");
+    if (collapsed.has(id) && !hasActive) {
+      group.classList.add("collapsed");
+      if (btn) btn.setAttribute("aria-expanded", "false");
+    }
+    if (btn) {
+      btn.addEventListener("click", () => {
+        const isNowCollapsed = group.classList.toggle("collapsed");
+        btn.setAttribute("aria-expanded", String(!isNowCollapsed));
+        if (isNowCollapsed) collapsed.add(id);
+        else collapsed.delete(id);
+        saveCollapsed(collapsed);
+      });
+    }
+  });
+
+  // 3. Mobile sidebar drawer
   const sidebar = document.getElementById("sidebar");
   const backdrop = document.getElementById("sidebar-backdrop");
   const menuBtn = document.getElementById("mobile-menu-btn");
@@ -53,7 +90,7 @@
     backdrop.addEventListener("click", () => setSidebarOpen(false));
   }
 
-  // Copy buttons on code blocks
+  // 4. Copy buttons on code blocks
   document.querySelectorAll(".copy-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const wrap = btn.closest(".code-wrap");
@@ -81,7 +118,7 @@
     });
   });
 
-  // Client-side search
+  // 5. Client-side search across all pages + headings with category badges
   const searchInput = document.getElementById("search-input");
   const searchResults = document.getElementById("search-results");
   let searchIndex = null;
@@ -141,11 +178,12 @@
     for (const page of searchIndex || []) {
       const titleLow = page.title.toLowerCase();
       const textLow = page.text.toLowerCase();
+      const badge = page.badge || "Guide";
 
       if (terms.every((t) => titleLow.includes(t) || textLow.includes(t))) {
         let score = 0;
         for (const t of terms) {
-          if (titleLow.includes(t)) score += 20;
+          if (titleLow.includes(t)) score += 22;
           if (textLow.includes(t)) score += 4;
         }
         const idx = textLow.indexOf(terms[0]);
@@ -157,6 +195,7 @@
         matches.push({
           href: page.href,
           title: page.title,
+          badge,
           meta: page.group,
           snippet,
           score,
@@ -168,11 +207,12 @@
         if (terms.every((t) => hLow.includes(t) || titleLow.includes(t))) {
           let score = 10;
           for (const t of terms) {
-            if (hLow.includes(t)) score += 14;
+            if (hLow.includes(t)) score += 15;
           }
           matches.push({
             href: `${page.href}#${h.id}`,
             title: h.text,
+            badge,
             meta: page.title,
             snippet: "",
             score,
@@ -182,7 +222,7 @@
     }
 
     matches.sort((a, b) => b.score - a.score);
-    const top = matches.slice(0, 8);
+    const top = matches.slice(0, 12);
     selectedIdx = -1;
 
     if (!top.length) {
@@ -195,7 +235,10 @@
       .map(
         (m) => `
       <a class="search-result-item" href="${escapeHtml(m.href)}">
-        <div class="search-result-title">${highlight(m.title, terms)}</div>
+        <div class="search-result-head">
+          <div class="search-result-title">${highlight(m.title, terms)}</div>
+          <span class="search-result-badge">${escapeHtml(m.badge)}</span>
+        </div>
         <div class="search-result-meta">${escapeHtml(m.meta)}</div>
         ${m.snippet ? `<div class="search-result-snippet">${highlight(m.snippet, terms)}</div>` : ""}
       </a>`
@@ -229,12 +272,14 @@
         links.forEach((el, i) =>
           el.classList.toggle("selected", i === selectedIdx)
         );
+        links[selectedIdx].scrollIntoView({ block: "nearest" });
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         selectedIdx = (selectedIdx - 1 + links.length) % links.length;
         links.forEach((el, i) =>
           el.classList.toggle("selected", i === selectedIdx)
         );
+        links[selectedIdx].scrollIntoView({ block: "nearest" });
       } else if (e.key === "Enter" && selectedIdx >= 0) {
         e.preventDefault();
         window.location.href = links[selectedIdx].getAttribute("href");

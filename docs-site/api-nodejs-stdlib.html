@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Node.js Standard Library — sunbeam v0.2.0</title>
+  <meta name="description" content="Reference for all Node.js standard library modules and globals implemented in sunbeam on Erlang/OTP 29.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link active" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>Node.js Standard Library</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/api-nodejs-stdlib.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  <code>sunbeam</code> implements the Node.js v24.22.3 standard library in <code>runtime/erl/node/</code>
+  (backed by native C NIFs in <code>runtime/nif/</code> where available). Every module can be imported
+  using either the <code>"node:&lt;name&gt;"</code> prefix or the bare name (both ESM <code>import</code>
+  and CommonJS <code>require</code>).
+</p>
+
+<h2 id="globals">Globals<a class="heading-anchor" href="#globals" aria-label="Link to Globals">#</a></h2>
+<p>Installed on <code>globalThis</code> before module execution:</p>
+<ul>
+  <li><code>console</code>, <code>process</code>, <code>Buffer</code>, <code>URL</code>, <code>URLSearchParams</code></li>
+  <li><code>TextEncoder</code>, <code>TextDecoder</code>, <code>atob</code>, <code>btoa</code>, <code>structuredClone</code></li>
+  <li><code>fetch</code>, <code>Headers</code>, <code>Request</code>, <code>Response</code>, <code>FormData</code>, <code>Blob</code>, <code>File</code></li>
+  <li><code>AbortController</code>, <code>AbortSignal</code>, <code>Event</code>, <code>EventTarget</code>, <code>CustomEvent</code></li>
+  <li><code>setTimeout</code>, <code>clearTimeout</code>, <code>setInterval</code>, <code>clearInterval</code>, <code>setImmediate</code>, <code>clearImmediate</code>, <code>queueMicrotask</code></li>
+  <li><code>performance</code>, <code>crypto</code> (WebCrypto), <code>ReadableStream</code>, <code>WritableStream</code>, <code>TransformStream</code></li>
+</ul>
+
+<h2 id="files-paths-and-os">Files, Paths, and OS<a class="heading-anchor" href="#files-paths-and-os" aria-label="Link to Files, Paths, and OS">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Module</th><th>Key exports and behavior</th></tr></thead><tbody><tr><td><code>node:fs</code>, <code>node:fs/promises</code></td><td><code>readFileSync</code>, <code>writeFileSync</code>, <code>appendFileSync</code>, <code>statSync</code>, <code>lstatSync</code>, <code>readdirSync</code>, <code>mkdirSync</code>, <code>rmSync</code>, <code>unlinkSync</code>, <code>renameSync</code>, <code>copyFileSync</code>, <code>existsSync</code>, <code>accessSync</code>, <code>realpathSync</code>, <code>symlinkSync</code>, <code>createReadStream</code>, <code>createWriteStream</code>, <code>watch</code>, plus Promise equivalents. Uses direct POSIX NIF syscalls.</td></tr>
+<tr><td><code>node:path</code>, <code>path/posix</code>, <code>path/win32</code></td><td><code>join</code>, <code>resolve</code>, <code>normalize</code>, <code>dirname</code>, <code>basename</code>, <code>extname</code>, <code>parse</code>, <code>format</code>, <code>relative</code>, <code>isAbsolute</code>, <code>sep</code>, <code>delimiter</code>.</td></tr>
+<tr><td><code>node:os</code></td><td><code>platform</code>, <code>arch</code>, <code>cpus</code>, <code>hostname</code>, <code>homedir</code>, <code>tmpdir</code>, <code>endianness</code>, <code>freemem</code>, <code>totalmem</code>, <code>uptime</code>, <code>networkInterfaces</code>, <code>EOL</code>, <code>constants</code>.</td></tr>
+<tr><td><code>node:process</code></td><td><code>argv</code>, <code>env</code>, <code>cwd</code>, <code>chdir</code>, <code>exit</code>, <code>pid</code>, <code>ppid</code>, <code>platform</code>, <code>arch</code>, <code>version</code>, <code>versions</code>, <code>hrtime.bigint</code>, <code>nextTick</code>, <code>stdout</code>, <code>stderr</code>, <code>stdin</code>, <code>memoryUsage</code>, <code>on</code>.</td></tr></tbody></table></div>
+
+<h2 id="networking-and-http">Networking and HTTP<a class="heading-anchor" href="#networking-and-http" aria-label="Link to Networking and HTTP">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Module</th><th>Key exports and behavior</th></tr></thead><tbody><tr><td><code>node:http</code></td><td><code>createServer</code>, <code>Server</code>, <code>IncomingMessage</code>, <code>ServerResponse</code>, <code>request</code>, <code>get</code>, <code>Agent</code>, <code>STATUS_CODES</code>, <code>METHODS</code>. Multi-acceptor supervised under <code>tsbeam_node_sup</code> with parallel per-connection BEAM processes and <code>'upgrade'</code> socket handoff.</td></tr>
+<tr><td><code>node:https</code>, <code>node:http2</code></td><td><code>https.createServer({ key, cert }, handler)</code>, <code>https.request</code>, <code>https.get</code>. TLS 1.3 backed by OpenSSL 3.5.5.</td></tr>
+<tr><td><code>node:net</code></td><td><code>createServer</code>, <code>createConnection</code> / <code>connect</code>, <code>Server</code>, <code>Socket</code>, <code>isIP</code>, <code>isIPv4</code>, <code>isIPv6</code>. Supervised multi-acceptor TCP with per-socket crash isolation.</td></tr>
+<tr><td><code>node:tls</code></td><td><code>createServer</code>, <code>connect</code>, <code>TLSSocket</code>, <code>createSecureContext</code>.</td></tr>
+<tr><td><code>node:dgram</code></td><td><code>createSocket("udp4" | "udp6")</code>, <code>bind</code>, <code>send</code>, <code>address</code>, <code>close</code>.</td></tr>
+<tr><td><code>node:dns</code>, <code>dns/promises</code></td><td><code>lookup</code>, <code>resolve</code>, <code>resolve4</code>, <code>resolve6</code>, <code>resolveTxt</code>, <code>resolveSrv</code>, <code>reverse</code>.</td></tr>
+<tr><td><code>node:url</code>, <code>node:querystring</code></td><td><code>URL</code>, <code>URLSearchParams</code>, <code>fileURLToPath</code>, <code>pathToFileURL</code>, <code>parse</code>, <code>format</code>; <code>querystring.parse</code> and <code>stringify</code> (single-pass C NIF).</td></tr></tbody></table></div>
+
+<h2 id="buffers-streams-events-and-compression">Buffers, Streams, Events, and Compression<a class="heading-anchor" href="#buffers-streams-events-and-compression" aria-label="Link to Buffers, Streams, Events, and Compression">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Module</th><th>Key exports and behavior</th></tr></thead><tbody><tr><td><code>node:buffer</code></td><td><code>Buffer.from</code>, <code>alloc</code>, <code>allocUnsafe</code>, <code>concat</code>, <code>compare</code>, <code>isBuffer</code>, <code>byteLength</code>, scalar <code>read*</code>/<code>write*</code>, <code>subarray</code>, <code>slice</code>, <code>fill</code>, <code>swap16/32/64</code>, <code>indexOf</code>, <code>toString("utf8" | "hex" | "base64" | "base64url" | "latin1")</code>. Backed by native C <code>mutbuf</code> + AVX2 NIFs.</td></tr>
+<tr><td><code>node:events</code></td><td><code>EventEmitter</code> (<code>on</code>, <code>once</code>, <code>off</code>, <code>emit</code>, <code>removeAllListeners</code>, <code>listeners</code>, <code>setMaxListeners</code>), <code>events.once</code>, <code>EventTarget</code>.</td></tr>
+<tr><td><code>node:stream</code>, <code>stream/promises</code>, <code>stream/web</code>, <code>stream/consumers</code></td><td><code>Readable</code>, <code>Writable</code>, <code>Duplex</code>, <code>Transform</code>, <code>PassThrough</code>, <code>pipeline</code>, <code>finished</code>, Web Streams, and stream consumers (<code>text</code>, <code>json</code>, <code>buffer</code>, <code>arrayBuffer</code>).</td></tr>
+<tr><td><code>node:string_decoder</code></td><td><code>StringDecoder</code> handling multi-byte UTF-8 and UTF-16 chunk boundaries.</td></tr>
+<tr><td><code>node:zlib</code></td><td><code>gzip</code>, <code>gzipSync</code>, <code>gunzip</code>, <code>gunzipSync</code>, <code>deflate</code>, <code>deflateSync</code>, <code>inflate</code>, <code>inflateSync</code>, <code>deflateRaw</code>, <code>inflateRaw</code>, <code>brotliCompress</code>, <code>createGzip</code>, <code>createGunzip</code>. Backed by dirty-CPU <code>libdeflate</code>/zlib NIFs.</td></tr></tbody></table></div>
+
+<h2 id="crypto-and-sqlite">Crypto and SQLite<a class="heading-anchor" href="#crypto-and-sqlite" aria-label="Link to Crypto and SQLite">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Module</th><th>Key exports and behavior</th></tr></thead><tbody><tr><td><code>node:crypto</code></td><td><code>createHash</code>, <code>createHmac</code>, <code>createCipheriv</code>, <code>createDecipheriv</code>, <code>pbkdf2</code>, <code>pbkdf2Sync</code>, <code>scrypt</code>, <code>scryptSync</code>, <code>randomBytes</code>, <code>randomUUID</code>, <code>randomInt</code>, <code>timingSafeEqual</code>, <code>generateKeyPairSync</code>, <code>sign</code>, <code>verify</code>, <code>webcrypto</code>. Backed by OpenSSL 3.5.5 NIFs.</td></tr>
+<tr><td><code>node:sqlite</code></td><td><code>DatabaseSync</code> (<code>new DatabaseSync(":memory:" | path)</code>, <code>exec</code>, <code>prepare</code>, <code>StatementSync</code> <code>run</code>/<code>get</code>/<code>all</code>, <code>close</code>). Supports SQLite3 NIF with prepared statement caching and ETS fallback.</td></tr></tbody></table></div>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">DatabaseSync</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;node:sqlite&quot;</span>;
+
+<span class="tok-kw">const</span> db = <span class="tok-kw">new</span> <span class="tok-type">DatabaseSync</span>(<span class="tok-str">&quot;:memory:&quot;</span>);
+db.<span class="tok-fn">exec</span>(<span class="tok-str">&quot;CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)&quot;</span>);
+<span class="tok-kw">const</span> insert = db.<span class="tok-fn">prepare</span>(<span class="tok-str">&quot;INSERT INTO items (name) VALUES (?)&quot;</span>);
+insert.<span class="tok-fn">run</span>(<span class="tok-str">&quot;alpha&quot;</span>);
+insert.<span class="tok-fn">run</span>(<span class="tok-str">&quot;beta&quot;</span>);
+
+<span class="tok-kw">const</span> rows = db.<span class="tok-fn">prepare</span>(<span class="tok-str">&quot;SELECT id, name FROM items ORDER BY id&quot;</span>).<span class="tok-fn">all</span>();
+console.<span class="tok-fn">log</span>(rows); <span class="tok-comment">// [ { id: 1, name: 'alpha' }, { id: 2, name: 'beta' } ]</span>
+db.<span class="tok-fn">close</span>();</code></pre></div>
+
+<h2 id="concurrency-processes-timers-and-async-context">Concurrency, Processes, Timers, and Async Context<a class="heading-anchor" href="#concurrency-processes-timers-and-async-context" aria-label="Link to Concurrency, Processes, Timers, and Async Context">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Module</th><th>Key exports and behavior</th></tr></thead><tbody><tr><td><code>node:worker_threads</code></td><td><code>Worker</code>, <code>isMainThread</code>, <code>parentPort</code>, <code>workerData</code>, <code>threadId</code>, <code>MessageChannel</code>, <code>MessagePort</code>. Each <code>Worker</code> runs as a lightweight BEAM process.</td></tr>
+<tr><td><code>node:child_process</code></td><td><code>spawn</code>, <code>spawnSync</code>, <code>exec</code>, <code>execSync</code>, <code>execFile</code>, <code>execFileSync</code>, <code>fork</code>.</td></tr>
+<tr><td><code>node:timers</code>, <code>timers/promises</code></td><td><code>setTimeout</code>, <code>setInterval</code>, <code>setImmediate</code>, plus Promise-based <code>timers/promises.setTimeout</code> and <code>setImmediate</code>.</td></tr>
+<tr><td><code>node:async_hooks</code></td><td><code>AsyncLocalStorage</code> (<code>run</code>, <code>enterWith</code>, <code>getStore</code>, <code>exit</code>), <code>AsyncResource</code>.</td></tr>
+<tr><td><code>node:perf_hooks</code></td><td><code>performance.now</code>, <code>mark</code>, <code>measure</code>, <code>PerformanceObserver</code>.</td></tr>
+<tr><td><code>node:cluster</code></td><td><code>isPrimary</code>, <code>isMaster</code>, <code>isWorker</code>, <code>fork</code>, <code>workers</code>.</td></tr></tbody></table></div>
+
+<h2 id="testing-utilities-and-runtime-introspection">Testing, Utilities, and Runtime Introspection<a class="heading-anchor" href="#testing-utilities-and-runtime-introspection" aria-label="Link to Testing, Utilities, and Runtime Introspection">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Module</th><th>Key exports and behavior</th></tr></thead><tbody><tr><td><code>node:test</code>, <code>test/reporters</code></td><td><code>test</code>, <code>describe</code>, <code>it</code>, <code>before</code>, <code>after</code>, <code>beforeEach</code>, <code>afterEach</code>, <code>mock</code> (<code>mock.fn</code>, <code>mock.method</code>), subtests.</td></tr>
+<tr><td><code>node:assert</code>, <code>assert/strict</code></td><td><code>ok</code>, <code>strictEqual</code>, <code>notStrictEqual</code>, <code>deepStrictEqual</code>, <code>notDeepStrictEqual</code>, <code>throws</code>, <code>rejects</code>, <code>match</code>, <code>fail</code>, <code>AssertionError</code>.</td></tr>
+<tr><td><code>node:util</code>, <code>util/types</code></td><td><code>format</code>, <code>inspect</code>, <code>promisify</code>, <code>callbackify</code>, <code>inherits</code>, <code>deprecate</code>, <code>parseArgs</code>, <code>stripVTControlCharacters</code>, <code>types.is*</code>.</td></tr>
+<tr><td><code>node:vm</code>, <code>node:module</code>, <code>node:v8</code></td><td><code>vm.runInNewContext</code> / <code>Script</code>; <code>module.createRequire</code>, <code>builtinModules</code>, <code>isBuiltin</code>; <code>v8.serialize</code>, <code>deserialize</code>, <code>getHeapStatistics</code>.</td></tr>
+<tr><td><code>node:readline</code>, <code>readline/promises</code>, <code>node:tty</code></td><td><code>createInterface</code>, <code>isatty</code>, <code>ReadStream</code>, <code>WriteStream</code>.</td></tr>
+<tr><td><code>node:diagnostics_channel</code>, <code>node:constants</code>, <code>node:punycode</code>, <code>node:console</code></td><td>Pub/sub diagnostic channels, OS/errno/fs constants, Punycode encoding, <code>Console</code> class.</td></tr></tbody></table></div>
+
+<div class="admonition note"><div class="admonition-title">Compatibility details</div><p>See <a href="nodejs-compatibility.html">Compatibility and Benchmarks</a> for upstream test counts (122/122 unmodified official <code>nodejs/node</code> v24.22.3 tests and 20/20 differential tests) and measured performance against Bun and Node.js.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="api-sunbeam-cluster.html">&larr; sunbeam: Cluster and HotReload</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="ffi-and-otp.html">Erlang FFI and otp:* &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

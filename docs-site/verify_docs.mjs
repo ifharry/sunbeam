@@ -1,28 +1,15 @@
 #!/usr/bin/env node
-// Static site verifier for tsbeam docs-site/ & .github/workflows/pages.yml.
+// Static site verifier for sunbeam docs-site/ & .github/workflows/pages.yml.
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { ALL_CHAPTERS } from "./lib/render.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-const EXPECTED_CHAPTERS = [
-  "introduction.html",
-  "basic-types.html",
-  "packages-and-express.html",
-  "processes.html",
-  "gen-server.html",
-  "supervisors.html",
-  "ets-and-registry.html",
-  "clustering.html",
-  "hot-code-reloading.html",
-  "ffi-and-otp.html",
-  "cli-reference.html",
-  "nodejs-compatibility.html",
-];
-
+const EXPECTED_CHAPTERS = ALL_CHAPTERS.map((c) => `${c.slug}.html`);
 const ALL_EXPECTED_HTML = ["index.html", ...EXPECTED_CHAPTERS];
 
 const BANNED_PHRASES = [
@@ -124,7 +111,7 @@ for (const [file, content] of htmlByFile.entries()) {
   }
 }
 
-// 3. Verify search-index.json covers all 12 chapters
+// 3. Verify search-index.json covers all chapters
 const searchPath = path.join(__dirname, "assets", "search-index.json");
 if (!fs.existsSync(searchPath)) {
   fail("Missing assets/search-index.json");
@@ -207,5 +194,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `DOCS VERIFICATION PASSED: ${ALL_EXPECTED_HTML.length} HTML pages, ${checkedLinks} internal links/anchors verified (0 broken), ${EXPECTED_CHAPTERS.length}/12 chapters indexed in search-index.json, 0 legacy references, 0 hype buzzwords, pages.yml valid.`
+  `DOCS VERIFICATION PASSED: ${ALL_EXPECTED_HTML.length} HTML pages, ${checkedLinks} internal links/anchors verified (0 broken), ${EXPECTED_CHAPTERS.length}/${EXPECTED_CHAPTERS.length} chapters indexed in search-index.json, 0 legacy references, 0 hype buzzwords, pages.yml valid.`
 );

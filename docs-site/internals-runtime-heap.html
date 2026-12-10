@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Runtime Value Representation and ETS Heap — sunbeam v0.2.0</title>
+  <meta name="description" content="Inside runtime/erl/core: JsVal Erlang term layout, lock-free ETS heap tables, O(1) ETS arrays with atomic push, persistent_term caches with atomic invalidation, and cycle-safe disterl marshaling.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link active" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>Runtime Value Representation and ETS Heap</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/internals-runtime-heap.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  Every JavaScript value in <code>sunbeam</code> is a standard Erlang term, and every mutable
+  JavaScript object lives in shared, lock-free ETS tables owned by a dedicated
+  <code>tsbeam_ets_owner</code> process. This design allows lightweight BEAM processes (HTTP
+  handlers, <code>async</code> tasks, generators, and OTP workers) to share JavaScript objects and
+  closures concurrently without copying entire object graphs between process heaps.
+</p>
+
+<h2 id="jsval-erlang-term-layout">JsVal Erlang term layout<a class="heading-anchor" href="#jsval-erlang-term-layout" aria-label="Link to JsVal Erlang term layout">#</a></h2>
+<p>
+  Primitive values are represented directly as immediate or heap Erlang terms with zero ETS
+  indirection, while mutable objects carry a tagged <code>pos_integer()</code> reference allocated
+  via <code>erlang:unique_integer([positive])</code>:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>JavaScript Value</th><th>Erlang Term Representation</th><th>Storage</th></tr></thead><tbody><tr><td><code>undefined</code>, <code>null</code>, <code>true</code>, <code>false</code></td><td>Atoms <code>undefined</code>, <code>null</code>, <code>true</code>, <code>false</code></td><td>Immediate BEAM atom</td></tr>
+<tr><td>Finite Number</td><td>BEAM <code>integer()</code> or <code>float()</code></td><td>Immediate small int or boxed float</td></tr>
+<tr><td><code>NaN</code>, <code>+Infinity</code>, <code>-Infinity</code></td><td><code>{ts_num, nan}</code>, <code>{ts_num, inf}</code>, <code>{ts_num, neg_inf}</code></td><td>2-tuple (BEAM floats are strictly finite)</td></tr>
+<tr><td>String</td><td>UTF-8 BEAM <code>binary()</code> (e.g. <code>&lt;&lt;"hello"&gt;&gt;</code>)</td><td>Refc or heap binary</td></tr>
+<tr><td><code>BigInt</code></td><td><code>{ts_bigint, Int}</code></td><td>2-tuple wrapping native arbitrary-precision integer</td></tr>
+<tr><td><code>Symbol</code></td><td><code>{ts_sym, Id, Desc}</code> (well-known atom, <code>{global, KeyBin}</code>, or unique int)</td><td>3-tuple</td></tr>
+<tr><td>Plain Object / Prototype</td><td><code>{ts_obj, Ref}</code></td><td>ETS <code>tsbeam_heap</code></td></tr>
+<tr><td>Array</td><td><code>{ts_arr, Ref}</code></td><td>ETS <code>tsbeam_heap</code> + <code>tsbeam_arr_len</code> + <code>tsbeam_arr_elems</code></td></tr>
+<tr><td>Function / Closure / Class</td><td><code>{ts_fn, Ref}</code></td><td>ETS <code>tsbeam_heap</code> + <code>tsbeam_fn_call</code> + <code>persistent_term</code></td></tr>
+<tr><td>Mutable Closure Cell</td><td><code>{ts_cell, Ref}</code></td><td>ETS <code>tsbeam_heap</code> row <code>{Ref, cell, Val}</code></td></tr>
+<tr><td>Promise, Buffer, TypedArray, Map, Set, RegExp, Date, Generator, Error, Proxy</td><td><code>{ts_promise, Ref}</code>, <code>{ts_buf, Ref}</code>, <code>{ts_typed_arr, Ref}</code>, <code>{ts_map, Ref}</code>, <code>{ts_set, Ref}</code>, <code>{ts_regexp, Ref}</code>, <code>{ts_date, Ref}</code>, <code>{ts_gen, Ref}</code>, <code>{ts_err, Ref}</code>, <code>{ts_proxy, Ref}</code></td><td>ETS <code>tsbeam_heap</code></td></tr>
+<tr><td>OTP Interop Wrappers &amp; BEAM Handles</td><td><code>{ts_otp_atom, A}</code>, <code>{ts_otp_tuple, T}</code>, <code>{ts_otp_charlist, L}</code>, <code>{ts_otp_bin, B}</code>, <code>{ts_otp_list, L}</code>, raw <code>pid()</code> / <code>reference()</code> / <code>port()</code></td><td>Passed directly across OTP/extern FFI boundaries</td></tr></tbody></table></div>
+
+<h2 id="lock-free-ets-heap-tables">Lock-free ETS heap tables<a class="heading-anchor" href="#lock-free-ets-heap-tables" aria-label="Link to Lock-free ETS heap tables">#</a></h2>
+<p>
+  On VM startup, <code>tsbeam_rt:init/0</code> spawns a registered <code>tsbeam_ets_owner</code>
+  process so table ownership is never tied to a short-lived worker. All eleven core runtime tables
+  are created with identical high-concurrency OTP 29 options:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-type">Opts</span> = [
+    named_table,
+    public,
+    set,
+    {read_concurrency, <span class="tok-kw">true</span>},
+    {write_concurrency, auto},
+    {decentralized_counters, <span class="tok-kw">true</span>}
+]</code></pre></div>
+
+<p>
+  <code>{write_concurrency, auto}</code> lets OTP dynamically adapt lock striping per table under
+  multi-scheduler contention, while <code>{decentralized_counters, true}</code> eliminates global
+  table-size counter contention on inserts and deletes.
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>ETS Table</th><th>Key / Row Shape</th><th>Purpose</th></tr></thead><tbody><tr><td><code>tsbeam_heap</code></td><td><code>{Ref, EntryMap}</code> or <code>{Ref, cell, Val}</code></td><td>Primary object/function/collection metadata store and mutable closure cells.</td></tr>
+<tr><td><code>tsbeam_arr_len</code></td><td><code>{Ref, Len, Flags}</code></td><td>O(1) array length and fast/slow flag (<code>0</code> = fast dense path, <code>1</code> = custom descriptor/non-extensible slow path).</td></tr>
+<tr><td><code>tsbeam_arr_elems</code></td><td><code>{{Ref, Index}, Val}</code></td><td>O(1) per-element array storage keyed by <code>{Ref, 0..Len-1}</code>.</td></tr>
+<tr><td><code>tsbeam_modules</code></td><td><code>{ModAtom, loading | loaded, ExportsObj, ModuleObj}</code></td><td>ESM/CJS module cache enabling circular imports to observe live <code>module.exports</code>.</td></tr>
+<tr><td><code>tsbeam_state</code></td><td><code>{Key, Val}</code></td><td>Runtime singletons (built-in prototypes, constructors, OTP module wrappers, CJS require maps).</td></tr>
+<tr><td><code>tsbeam_fn_call</code></td><td><code>{FRef, Kind, CallSpec}</code></td><td>Fast-path callable dispatch table separating callable execution metadata from object properties.</td></tr>
+<tr><td><code>tsbeam_proto_cache</code> / <code>tsbeam_cached_protos</code></td><td><code>{{PRef, Key}, Val}</code> / <code>{PRef, true}</code></td><td>Dynamic prototype lookup cache and tracked prototype membership for invalidation.</td></tr>
+<tr><td><code>tsbeam_promoted_protos</code> / <code>tsbeam_promoted_refs</code> / <code>tsbeam_promoted_fns</code></td><td><code>{{pc, PRef}, true}</code>, <code>{{proto|static, Ref}, true}</code>, <code>{FRef, true}</code></td><td>Tracking tables recording which heap refs have been promoted into <code>persistent_term</code>.</td></tr></tbody></table></div>
+
+<h2 id="o-1-ets-arrays-and-atomic-push">O(1) ETS arrays and atomic push<a class="heading-anchor" href="#o-1-ets-arrays-and-atomic-push" aria-label="Link to O(1) ETS arrays and atomic push">#</a></h2>
+<p>
+  Storing a JavaScript array inside a single Erlang map or list in <code>tsbeam_heap</code> would
+  require copying the entire array on every <code>arr[i] = v</code> or <code>arr.push(v)</code>
+  write. Instead, <code>tsbeam_js</code> splits array storage across three tables:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>{ts_arr, Ref}
+  ├── tsbeam_heap:      {Ref, #{type =&gt; arr, props =&gt; #{}, order =&gt; [], proto =&gt; ArrProto, extensible =&gt; true}}
+  ├── tsbeam_arr_len:   {Ref, Len, Flags}            % Flags = 0 (fast) | 1 (slow)
+  └── tsbeam_arr_elems: {{Ref, 0}, V0}, {{Ref, 1}, V1}, ...</code></pre></div>
+
+<ul>
+  <li>
+    <strong>Bulk construction</strong>: <code>tsbeam_js:new_array(Elems)</code> builds a list of
+    <code>{{Ref, Idx}, Val}</code> tuples and inserts all elements in one batched
+    <code>ets:insert(tsbeam_arr_elems, Rows)</code> call.
+  </li>
+  <li>
+    <strong>Atomic <code>push</code></strong>: on the fast path (<code>Flags =:= 0</code>),
+    <code>array_push_len/2</code> executes <code>NewLen = ets:update_counter(tsbeam_arr_len, Ref, {2, 1})</code>
+    and inserts <code>{{Ref, NewLen - 1}, Val}</code> into <code>tsbeam_arr_elems</code> in O(1)
+    time without reading or rewriting existing elements.
+  </li>
+  <li>
+    <strong>Truncation</strong>: shrinking <code>arr.length</code> deletes individual keys when
+    fewer than 256 elements are removed, and switches to a single <code>ets:select_delete</code>
+    match-spec sweep for larger truncations.
+  </li>
+</ul>
+
+<h2 id="persistent-term-caches-and-atomic-invalidation-guards">persistent_term caches and atomic invalidation guards<a class="heading-anchor" href="#persistent-term-caches-and-atomic-invalidation-guards" aria-label="Link to persistent_term caches and atomic invalidation guards">#</a></h2>
+<p>
+  Even with <code>{read_concurrency, true}</code>, every ETS lookup copies the returned term onto
+  the calling process heap. To eliminate ETS reads and heap copies on hot built-in lookups
+  (<code>Math</code>, <code>JSON</code>, <code>Buffer</code>, <code>Array.prototype</code>,
+  <code>String.prototype</code>, and built-in methods), <code>tsbeam_rt:snapshot_init_caches/1</code>
+  promotes immutable-by-default runtime structures into OTP's zero-copy <code>persistent_term</code>
+  storage after bootstrap completes:
+</p>
+<ul>
+  <li><strong>Global snapshot</strong> (<code>{tsbeam_pt, global_snap}</code>): plain data properties on <code>globalThis</code>.</li>
+  <li><strong>Static namespace caches</strong> (<code>{tsbeam_pt, {sc, Ref}}</code>): pre-resolved method slots for <code>Math</code>, <code>JSON</code>, <code>Object</code>, <code>Array</code>, <code>Promise</code>, <code>Buffer</code>, <code>console</code>, <code>performance</code>, and primitive constructors.</li>
+  <li><strong>Flattened prototype chains</strong> (<code>{tsbeam_pt, {pc, PRef}}</code>, plus direct shortcuts <code>arr_proto_pc</code> and <code>str_proto_pc</code>): resolves method dispatch on arrays, strings, and built-in instances with a single <code>persistent_term:get</code> and map lookup.</li>
+  <li><strong>Promoted functions</strong> (<code>{tsbeam_pt, {fn, FRef}}</code>): caches built-in and hot function call specs (capped via atomics slot 8) for zero-ETS <code>call/3</code> and <code>call0..3</code> invocation.</li>
+  <li><strong>Precompiled split patterns</strong> (<code>{tsbeam_pt, {split_pat, Sep}}</code>): stores <code>binary:compile_pattern/1</code> handles for common delimiters (<code>/</code>, <code>&amp;</code>, <code>=</code>, <code>?</code>, <code>\n</code>, <code>\r\n</code>, <code>,</code>, space, <code>:</code>, <code>.</code>, <code>-</code>, <code>_</code>).</li>
+</ul>
+
+<h3 id="atomic-invalidation-protocol">Atomic invalidation protocol<a class="heading-anchor" href="#atomic-invalidation-protocol" aria-label="Link to Atomic invalidation protocol">#</a></h3>
+<p>
+  Because JavaScript allows user code to monkey-patch prototypes or globals at runtime
+  (<code>Array.prototype.foo = ...</code> or <code>globalThis.Math = ...</code>), every promoted
+  object is marked <code>watched =&gt; true</code> in <code>tsbeam_heap</code>. An 8-slot unsigned
+  <code>atomics</code> array stored at <code>{tsbeam_pt, cache_atomics}</code> coordinates
+  invalidation so repeated writes never trigger redundant <code>persistent_term:erase</code> global
+  GC scans:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Atomics Slot</th><th>Field</th><th>Role</th></tr></thead><tbody><tr><td>1</td><td><code>global_dirty</code></td><td>CAS <code>0 -&gt; 1</code> in <code>invalidate_global_snap/0</code> before erasing <code>global_snap</code>.</td></tr>
+<tr><td>2</td><td><code>static_dirty</code></td><td>Tracks static cache invalidation state.</td></tr>
+<tr><td>3</td><td><code>proto_dirty</code></td><td>CAS <code>0 -&gt; 1</code> in <code>invalidate_promoted_protos/0</code> before erasing all <code>{pc, PRef}</code>, <code>arr_proto_pc</code>, <code>str_proto_pc</code>, and <code>buf_fast_dispatch</code> entries.</td></tr>
+<tr><td>4 / 5 / 6</td><td><code>max_proto_ref</code> / <code>max_static_ref</code> / <code>max_fn_ref</code></td><td>High-water Ref bounds to short-circuit promotion checks.</td></tr>
+<tr><td>7 / 8</td><td><code>promoted_proto_count</code> / <code>promoted_fn_count</code></td><td>Caps total <code>persistent_term</code> entries to prevent unbounded memory growth.</td></tr></tbody></table></div>
+
+<p>
+  When <code>tsbeam_js:put_heap/2</code> writes to an entry with <code>watched := true</code>, it
+  calls <code>invalidate_proto_cache/1</code> (or <code>invalidate_prop_write/2</code>), which checks
+  <code>tsbeam_promoted_refs</code> and triggers the corresponding CAS-guarded invalidation before
+  falling back cleanly to live ETS traversal.
+</p>
+
+<h2 id="cycle-safe-zero-ets-ref-disterl-marshaling">Cycle-safe zero-ETS-ref disterl marshaling<a class="heading-anchor" href="#cycle-safe-zero-ets-ref-disterl-marshaling" aria-label="Link to Cycle-safe zero-ETS-ref disterl marshaling">#</a></h2>
+<p>
+  ETS references such as <code>{ts_obj, 42}</code> are meaningful only on the BEAM node that owns
+  that <code>tsbeam_heap</code> entry. Sending a raw <code>JsVal</code> over distributed Erlang
+  (<code>disterl</code>) to a remote node would arrive as a dangling integer reference.
+</p>
+<p>
+  <code>tsbeam_otp:to_erlang_disterl/1</code> and <code>from_erlang_disterl/1</code> solve this by
+  converting every cross-node message into pure, self-contained Erlang terms with zero ETS
+  references:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Source JsVal</th><th>Wire Term (to_erlang_disterl/1)</th><th>Restored JsVal (from_erlang_disterl/1)</th></tr></thead><tbody><tr><td><code>{ts_obj, Ref}</code></td><td>Erlang <code>map()</code> of enumerable non-function own properties</td><td>Fresh local <code>{ts_obj, NewRef}</code></td></tr>
+<tr><td><code>{ts_arr, Ref}</code></td><td>Proper Erlang <code>list()</code></td><td>Fresh local <code>{ts_arr, NewRef}</code></td></tr>
+<tr><td><code>{ts_buf, Ref}</code> / <code>{ts_typed_arr, Ref}</code></td><td><code>{tsbeam_wire_buf, Bin}</code></td><td>Node <code>Buffer</code> (or <code>Uint8Array</code>)</td></tr>
+<tr><td><code>{ts_map, Ref}</code> / <code>{ts_set, Ref}</code></td><td><code>{tsbeam_wire_map, [{K, V}]}</code> / <code>{tsbeam_wire_set, [V]}</code></td><td>Fresh JS <code>Map</code> / <code>Set</code> preserving insertion order</td></tr>
+<tr><td><code>{ts_date, Ref}</code> / <code>{ts_err, Ref}</code></td><td><code>{tsbeam_wire_date, Ms}</code> / <code>{tsbeam_wire_err, Name, Msg}</code></td><td>Fresh JS <code>Date</code> / <code>Error</code></td></tr>
+<tr><td><code>{ts_num, S}</code> / <code>{ts_bigint, I}</code></td><td><code>{tsbeam_wire_num, S}</code> / <code>{tsbeam_wire_bigint, I}</code></td><td>Exact <code>NaN</code>/<code>Infinity</code> or <code>BigInt</code></td></tr>
+<tr><td><code>{ts_fn, Ref}</code></td><td><code>undefined</code> (functions omitted from object properties)</td><td><code>undefined</code></td></tr>
+<tr><td><code>pid()</code>, <code>reference()</code>, <code>port()</code></td><td>Passed through unchanged (location-transparent in BEAM)</td><td>Same handle</td></tr></tbody></table></div>
+
+<p>
+  During recursive traversal of objects, arrays, maps, and sets, <code>to_disterl/2</code> threads a
+  <code>Seen</code> map of active ancestor <code>Ref</code>s along the current path. If a reference
+  appears in its own ancestor set, <code>check_disterl_cycle/2</code> throws a JavaScript
+  <code>TypeError("Cannot serialize circular structure across BEAM nodes")</code> rather than
+  looping infinitely. Local <code>GenServer</code> state stays inside the owning node's ETS heap and
+  never incurs wire serialization.
+</p>
+
+<div class="admonition note"><div class="admonition-title">Local FFI vs cross-node disterl</div><p>Local OTP/extern FFI uses <code>tsbeam_otp:to_erlang/1</code> and <code>from_erlang/1</code>, which additionally wrap JavaScript closures into arity-0..8 Erlang <code>fun</code>s (with arity hints for <code>lists:*</code>, <code>maps:*</code>, <code>erlang:spawn*</code>, and <code>timer:tc</code>) and preserve Erlang tuples as iterable <code>{ts_otp_tuple, Tuple}</code> handles.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="internals-codegen.html">&larr; Codegen and BEAM JIT Fast Paths</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

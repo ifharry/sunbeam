@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Migrate from Node.js or Bun — sunbeam v0.2.0</title>
+  <meta name="description" content="Practical checklist for moving an existing Node.js or Bun TypeScript project to sunbeam: CLI mapping, tsconfig, module resolution, automatic BEAM gains, trade-offs, and incremental OTP adoption.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link active" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>Migrate from Node.js or Bun</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/howto-migrate-from-node-bun.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  You do not need to rewrite a Node.js or Bun application into OTP actors on day one.
+  <code>sunbeam</code> compiles standard TypeScript and JavaScript (including <code>node_modules</code>)
+  to BEAM bytecode and implements 61 <code>node:*</code> standard library modules. Most services can
+  run with minimal changes first, and then adopt <code>defineServer</code>, <code>Supervisor</code>,
+  <code>Cache</code>, and <code>PubSub</code> where they help most.
+</p>
+
+<h2 id="1-cli-command-mapping">1. CLI command mapping<a class="heading-anchor" href="#1-cli-command-mapping" aria-label="Link to 1. CLI command mapping">#</a></h2>
+<p>
+  <code>sb</code> (and its identical alias <code>sunbeam</code>) covers project execution, package
+  management, testing, and release bundling:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Task</th><th>Node.js / npm</th><th>Bun</th><th>sunbeam (sb)</th></tr></thead><tbody><tr><td>Run a file</td><td><code>node src/index.ts</code></td><td><code>bun src/index.ts</code></td><td><code>sb src/index.ts</code></td></tr>
+<tr><td>Watch &amp; restart</td><td><code>node --watch src/index.ts</code></td><td><code>bun --watch src/index.ts</code></td><td><code>sb dev src/index.ts</code></td></tr>
+<tr><td>Run package script</td><td><code>npm run start</code></td><td><code>bun run start</code></td><td><code>sb run start</code></td></tr>
+<tr><td>Install dependencies</td><td><code>npm install</code></td><td><code>bun install</code></td><td><code>sb install</code> (or <code>sb i</code>)</td></tr>
+<tr><td>Add a package</td><td><code>npm install express</code></td><td><code>bun add express</code></td><td><code>sb add express</code></td></tr>
+<tr><td>Add dev dependency</td><td><code>npm install -D pkg</code></td><td><code>bun add -d pkg</code></td><td><code>sb add -D pkg</code></td></tr>
+<tr><td>Remove a package</td><td><code>npm uninstall pkg</code></td><td><code>bun remove pkg</code></td><td><code>sb remove pkg</code></td></tr>
+<tr><td>Run tests</td><td><code>node --test</code></td><td><code>bun test</code></td><td><code>sb test</code></td></tr>
+<tr><td>Type / syntax check</td><td><code>tsc --noEmit</code></td><td><code>tsc --noEmit</code></td><td><code>sb check src/index.ts</code></td></tr>
+<tr><td>Build release</td><td><code>npm run build</code></td><td><code>bun build</code></td><td><code>sb bundle src/index.ts -o dist</code></td></tr></tbody></table></div>
+
+<h2 id="2-update-package-json-and-tsconfig-json">2. Update package.json and tsconfig.json<a class="heading-anchor" href="#2-update-package-json-and-tsconfig-json" aria-label="Link to 2. Update package.json and tsconfig.json">#</a></h2>
+<p>
+  Run <code>sb init</code> inside an existing repository (without <code>--force</code>) to drop
+  <code>sunbeam.d.ts</code> into the root without overwriting your existing
+  <code>package.json</code> or <code>tsconfig.json</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> init</code></pre></div>
+
+<p>
+  Then include <code>sunbeam.d.ts</code> in <code>tsconfig.json</code> so your editor gets full
+  types for <code>"sunbeam"</code>, and point your scripts at <code>sb</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>{
+  <span class="tok-type">&quot;compilerOptions&quot;</span>: {
+    <span class="tok-type">&quot;target&quot;</span>: <span class="tok-str">&quot;ES2022&quot;</span>,
+    <span class="tok-type">&quot;module&quot;</span>: <span class="tok-str">&quot;ESNext&quot;</span>,
+    <span class="tok-type">&quot;moduleResolution&quot;</span>: <span class="tok-str">&quot;bundler&quot;</span>,
+    <span class="tok-type">&quot;strict&quot;</span>: <span class="tok-kw">true</span>,
+    <span class="tok-type">&quot;noEmit&quot;</span>: <span class="tok-kw">true</span>,
+    <span class="tok-type">&quot;skipLibCheck&quot;</span>: <span class="tok-kw">true</span>,
+    <span class="tok-type">&quot;esModuleInterop&quot;</span>: <span class="tok-kw">true</span>
+  },
+  <span class="tok-type">&quot;include&quot;</span>: [<span class="tok-str">&quot;src/**/*&quot;</span>, <span class="tok-str">&quot;sunbeam.d.ts&quot;</span>]
+}</code></pre></div>
+
+<p>
+  Update the <code>"scripts"</code> section of <code>package.json</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>{
+  <span class="tok-type">&quot;scripts&quot;</span>: {
+    <span class="tok-type">&quot;start&quot;</span>: <span class="tok-str">&quot;sb src/index.ts&quot;</span>,
+    <span class="tok-type">&quot;dev&quot;</span>: <span class="tok-str">&quot;sb dev src/index.ts&quot;</span>,
+    <span class="tok-type">&quot;test&quot;</span>: <span class="tok-str">&quot;sb test&quot;</span>,
+    <span class="tok-type">&quot;check&quot;</span>: <span class="tok-str">&quot;sb check src/index.ts&quot;</span>,
+    <span class="tok-type">&quot;bundle&quot;</span>: <span class="tok-str">&quot;sb bundle src/index.ts -o dist&quot;</span>
+  }
+}</code></pre></div>
+
+<h2 id="3-check-esm-commonjs-and-node-modules">3. Check ESM, CommonJS, and node_modules<a class="heading-anchor" href="#3-check-esm-commonjs-and-node-modules" aria-label="Link to 3. Check ESM, CommonJS, and node_modules">#</a></h2>
+<p>
+  <code>sunbeam</code> resolves dependencies via <code>oxc_resolver</code>, supporting ESM,
+  CommonJS, <code>package.json</code> <code>exports</code> maps, <code>imports</code> subpath
+  maps, JSON imports, and circular <code>require()</code> graphs. Run <code>sb check</code> first
+  to catch unresolved specifiers or unsupported packages quickly:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> check src/index.ts</code></pre></div>
+
+<p>Common migration snags to look out for:</p>
+<ul>
+  <li><strong>Bun-specific globals (<code>Bun.serve</code>, <code>Bun.file</code>, <code>bun:sqlite</code>)</strong> — replace these with standard Node.js equivalents (<code>node:http</code>, <code>node:fs/promises</code>, <code>node:sqlite</code>), which work on both Node.js and <code>sunbeam</code>.</li>
+  <li><strong>Native N-API / node-gyp C++ addons (<code>.node</code> binaries)</strong> — V8 native addons cannot load inside the BEAM VM. Replace them with built-in modules (<code>node:crypto</code>, <code>node:zlib</code>, <code>node:sqlite</code> are already backed by native OTP 29 NIFs), pure JS packages, or a BEAM NIF (see <a href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a>).</li>
+  <li><strong>Process-global mutable singletons</strong> — avoid assuming only one HTTP request runs at a time. On the BEAM, request handlers execute in parallel across cores.</li>
+</ul>
+
+<h2 id="4-what-changes-automatically-on-the-beam">4. What changes automatically on the BEAM<a class="heading-anchor" href="#4-what-changes-automatically-on-the-beam" aria-label="Link to 4. What changes automatically on the BEAM">#</a></h2>
+<p>
+  Even before importing a single symbol from <code>"sunbeam"</code>, moving an HTTP or TCP service
+  to <code>sb</code> changes its runtime behavior in three concrete ways:
+</p>
+<ol>
+  <li><strong>Parallel per-connection processes</strong> — every incoming <code>node:http</code>, Express, or <code>node:net</code> connection runs in its own preemptively scheduled BEAM process across all CPU cores. Synchronous CPU work (such as <code>crypto.pbkdf2Sync</code> or <code>zlib.gzipSync</code>) in one request no longer blocks <code>/health</code> or other clients.</li>
+  <li><strong>Automatic crash isolation</strong> — servers run under OTP's <code>tsbeam_node_sup</code> supervisor. An uncaught throw in one request returns HTTP 500 for that request while the listener and all other active requests continue unaffected.</li>
+  <li><strong>Atomic counters and arrays</strong> — closure counters (<code>++count</code>) and array mutations (<code>items.push(x)</code>) stay consistent across concurrent request processes.</li>
+</ol>
+
+<h2 id="5-node-js-api-parity-and-performance-trade-offs">5. Node.js API parity and performance trade-offs<a class="heading-anchor" href="#5-node-js-api-parity-and-performance-trade-offs" aria-label="Link to 5. Node.js API parity and performance trade-offs">#</a></h2>
+<p>
+  <code>sunbeam</code> implements the Node.js v24.22.3 standard library across 61 built-in
+  specifiers (including <code>fs</code>, <code>http</code>, <code>https</code>, <code>net</code>,
+  <code>crypto</code>, <code>zlib</code>, <code>sqlite</code>, <code>worker_threads</code>,
+  <code>child_process</code>, <code>stream</code>, <code>events</code>, <code>test</code>, and
+  <code>assert</code>) plus Web globals (<code>fetch</code>, <code>URL</code>, <code>Buffer</code>,
+  <code>AbortController</code>, <code>structuredClone</code>).
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Workload</th><th>Expected behavior on sunbeam</th></tr></thead><tbody><tr><td>Concurrent HTTP / TCP / WebSockets</td><td>Strong advantage: per-connection BEAM processes avoid event-loop stalls and keep tail latency flat under CPU load.</td></tr>
+<tr><td><code>worker_threads</code> fan-out</td><td>Strong advantage: each worker maps to a lightweight BEAM process rather than an OS thread + V8 isolate.</td></tr>
+<tr><td>Mixed I/O + crypto / compression pipelines</td><td>Strong advantage: OpenSSL crypto and zlib run on OTP dirty-CPU schedulers in parallel.</td></tr>
+<tr><td>Tight single-threaded JS loops (parsers, 100k+ tiny object ops)</td><td>Slower than V8 / JavaScriptCore because mutable JS objects are stored in concurrent ETS tables. Offload hot loops to Erlang modules or C/Rust NIFs when needed.</td></tr></tbody></table></div>
+
+<p>
+  For detailed measurements across 18 benchmarks, see
+  <a href="nodejs-compatibility.html">Node.js Compatibility</a>.
+</p>
+
+<h2 id="6-incrementally-adopt-beam-primitives">6. Incrementally adopt BEAM primitives<a class="heading-anchor" href="#6-incrementally-adopt-beam-primitives" aria-label="Link to 6. Incrementally adopt BEAM primitives">#</a></h2>
+<p>
+  Once your existing tests pass under <code>sb test</code> and your server runs under
+  <code>sb</code>, you can replace brittle Node.js patterns one piece at a time:
+</p>
+
+<h3 id="replace-ad-hoc-in-memory-maps-with-cache">Replace ad-hoc in-memory Maps with Cache<a class="heading-anchor" href="#replace-ad-hoc-in-memory-maps-with-cache" aria-label="Link to Replace ad-hoc in-memory Maps with Cache">#</a></h3>
+<p>
+  Instead of managing manual <code>setTimeout</code> eviction timers around a <code>Map</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-comment">// Before (Node.js): manual Map + TTL cleanup</span>
+<span class="tok-kw">const</span> cache = <span class="tok-kw">new</span> <span class="tok-type">Map</span>&lt;<span class="tok-kw">string</span>, { val: <span class="tok-type">User</span>; exp: <span class="tok-kw">number</span> }&gt;();
+
+<span class="tok-comment">// After (sunbeam): supervised TTL cache with built-in hit/miss stats</span>
+<span class="tok-kw">import</span> { <span class="tok-type">Application</span>, <span class="tok-type">Cache</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-type">Application</span>.<span class="tok-fn">start</span>({
+  children: [<span class="tok-type">Cache</span>.<span class="tok-fn">childSpec</span>({ name: <span class="tok-str">&quot;users&quot;</span>, ttlMs: 60_000 })],
+});
+
+<span class="tok-kw">const</span> user = <span class="tok-type">Cache</span>.<span class="tok-fn">fetch</span>(<span class="tok-str">&quot;users&quot;</span>, id, () =&gt; <span class="tok-fn">loadUserFromDb</span>(id));</code></pre></div>
+
+<h3 id="replace-background-intervals-and-queues-with-defineserver-supervisor">Replace background intervals and queues with defineServer + Supervisor<a class="heading-anchor" href="#replace-background-intervals-and-queues-with-defineserver-supervisor" aria-label="Link to Replace background intervals and queues with defineServer + Supervisor">#</a></h3>
+<p>
+  Wrap stateful background workers in a <code>defineServer</code> under <code>Application.start</code>
+  so crashes trigger clean restarts instead of silent zombie timers:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Application</span>, defineServer } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> <span class="tok-type">RateLimiter</span> = <span class="tok-fn">defineServer</span>({
+  init: (limit: <span class="tok-kw">number</span>) =&gt; ({ limit, counts: {} <span class="tok-kw">as</span> <span class="tok-type">Record</span>&lt;<span class="tok-kw">string</span>, <span class="tok-kw">number</span>&gt; }),
+  calls: {
+    allow: (state, ip: <span class="tok-kw">string</span>) =&gt; {
+      <span class="tok-kw">const</span> n = (state.counts[ip] ?? <span class="tok-num">0</span>) + <span class="tok-num">1</span>;
+      <span class="tok-kw">const</span> next = { ...state, counts: { ...state.counts, [ip]: n } };
+      <span class="tok-kw">return</span> [n &lt;= state.limit, next];
+    },
+  },
+  casts: {
+    reset: (state) =&gt; ({ ...state, counts: {} }),
+  },
+});
+
+<span class="tok-type">Application</span>.<span class="tok-fn">start</span>({
+  strategy: <span class="tok-str">&quot;one_for_one&quot;</span>,
+  children: [<span class="tok-type">RateLimiter</span>.<span class="tok-fn">childSpec</span>(<span class="tok-num">100</span>, { name: <span class="tok-str">&quot;rate_limiter&quot;</span> })],
+});</code></pre></div>
+
+<h3 id="replace-redis-pub-sub-with-pubsub-cluster">Replace Redis pub/sub with PubSub + Cluster<a class="heading-anchor" href="#replace-redis-pub-sub-with-pubsub-cluster" aria-label="Link to Replace Redis pub/sub with PubSub + Cluster">#</a></h3>
+<p>
+  When scaling horizontally, replace Redis pub/sub client boilerplate with
+  <code>Cluster.Strategy.Dns</code> and <code>PubSub.subscribe</code> /
+  <code>PubSub.broadcast</code>. See <a href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a>
+  for a complete walkthrough.
+</p>
+
+<div class="admonition note"><div class="admonition-title">Incremental migration strategy</div><p>Start by getting <code>sb test</code> green with zero <code>"sunbeam"</code> imports. Deploy a bundled single node with <code>sb bundle</code>, measure latency and memory, and only introduce <code>defineServer</code>, <code>Cache</code>, <code>PubSub</code>, or clustering where they remove operational complexity.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="howto-websocket-chat.html">&larr; Multi-Node WebSocket Chat</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

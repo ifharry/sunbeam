@@ -138,7 +138,10 @@ sb disasm 'build/tsbeam\$mod\$hello_ts_'*.beam`,
 
 <p>
   Now that <code>sb</code> is working on your machine, let's look at how TypeScript types, values,
-  functions, and async code behave on the BEAM in the next chapter.
+  functions, and async code behave on the BEAM in <a href="basic-types.html">TypeScript on the BEAM</a>.
+  If you are migrating an existing Node.js or Bun project, you can also jump straight to
+  <a href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a> or browse the
+  <a href="api-sunbeam-otp.html">API Reference</a> and <a href="internals-architecture.html">Internals</a>.
 </p>
 `,
 };

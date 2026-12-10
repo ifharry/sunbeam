@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Multi-Node WebSocket Chat — sunbeam v0.2.0</title>
+  <meta name="description" content="Build a clustered WebSocket chat server with ws, http.createServer upgrade handling, PubSub topic fan-out, ETS/Cache room state, and LocalEpmd clustering.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link active" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>Multi-Node WebSocket Chat</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/howto-websocket-chat.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  In a traditional Node.js stack, broadcasting WebSocket messages across multiple server instances
+  requires an external pub/sub broker such as Redis. On the BEAM, OTP's distributed process groups
+  (<code>pg</code>) already replicate topic subscriptions across every connected node.
+</p>
+<p>
+  This guide combines the npm <code>ws</code> package with <code>node:http</code>,
+  <code>PubSub</code>, <code>Cache</code>, <code>ETS</code>, and
+  <code>Cluster.Strategy.LocalEpmd</code> to run a multi-node chat server on your laptop with zero
+  external infrastructure.
+</p>
+
+<h2 id="1-set-up-the-project-and-install-ws">1. Set up the project and install ws<a class="heading-anchor" href="#1-set-up-the-project-and-install-ws" aria-label="Link to 1. Set up the project and install ws">#</a></h2>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> init beam-chat
+<span class="tok-kw">cd</span> beam-chat
+<span class="tok-kw">sb</span> add ws
+<span class="tok-kw">sb</span> add <span class="tok-atom">-D</span> @types/ws</code></pre></div>
+
+<h2 id="2-track-room-history-and-local-presence">2. Track room history and local presence<a class="heading-anchor" href="#2-track-room-history-and-local-presence" aria-label="Link to 2. Track room history and local presence">#</a></h2>
+<p>
+  Create <code>src/rooms.ts</code> to hold two pieces of fast in-memory state:
+</p>
+<ul>
+  <li>An <code>ETS</code> table for atomic per-room connection counters on the local node.</li>
+  <li>A supervised <code>Cache</code> (configured in <code>Application.start</code>) for recent room message history with a TTL so idle rooms expire automatically.</li>
+</ul>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cache</span>, <span class="tok-type">ETS</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">export</span> <span class="tok-kw">interface</span> <span class="tok-type">ChatEvent</span> {
+  <span class="tok-kw">type</span>: <span class="tok-str">&quot;message&quot;</span> | <span class="tok-str">&quot;join&quot;</span> | <span class="tok-str">&quot;leave&quot;</span>;
+  room: <span class="tok-kw">string</span>;
+  user: <span class="tok-kw">string</span>;
+  text?: <span class="tok-kw">string</span>;
+  node: <span class="tok-kw">string</span>;
+  ts: <span class="tok-kw">number</span>;
+}
+
+<span class="tok-kw">export</span> <span class="tok-kw">const</span> <span class="tok-type">HISTORY_CACHE</span> = <span class="tok-str">&quot;chat_history&quot;</span>;
+<span class="tok-kw">const</span> <span class="tok-type">MAX_HISTORY</span> = <span class="tok-num">50</span>;
+
+<span class="tok-comment">// Public ETS table for atomic local presence counts</span>
+<span class="tok-kw">const</span> presenceTable = <span class="tok-type">ETS</span>.create&lt;<span class="tok-kw">string</span>, <span class="tok-kw">number</span>&gt;({
+  name: <span class="tok-str">&quot;room_presence&quot;</span>,
+  <span class="tok-kw">type</span>: <span class="tok-str">&quot;set&quot;</span>,
+  access: <span class="tok-str">&quot;public&quot;</span>,
+  readConcurrency: <span class="tok-kw">true</span>,
+  writeConcurrency: <span class="tok-kw">true</span>,
+});
+
+<span class="tok-kw">export</span> <span class="tok-kw">function</span> <span class="tok-fn">incrementPresence</span>(room: <span class="tok-kw">string</span>): <span class="tok-kw">number</span> {
+  <span class="tok-kw">return</span> presenceTable.<span class="tok-fn">updateCounter</span>(room, <span class="tok-num">1</span>, <span class="tok-num">0</span>);
+}
+
+<span class="tok-kw">export</span> <span class="tok-kw">function</span> <span class="tok-fn">decrementPresence</span>(room: <span class="tok-kw">string</span>): <span class="tok-kw">number</span> {
+  <span class="tok-kw">const</span> next = presenceTable.<span class="tok-fn">updateCounter</span>(room, -<span class="tok-num">1</span>, <span class="tok-num">0</span>);
+  <span class="tok-kw">if</span> (next &lt; <span class="tok-num">0</span>) {
+    presenceTable.<span class="tok-fn">set</span>(room, <span class="tok-num">0</span>);
+    <span class="tok-kw">return</span> <span class="tok-num">0</span>;
+  }
+  <span class="tok-kw">return</span> next;
+}
+
+<span class="tok-kw">export</span> <span class="tok-kw">function</span> <span class="tok-fn">localPresence</span>(room: <span class="tok-kw">string</span>): <span class="tok-kw">number</span> {
+  <span class="tok-kw">return</span> presenceTable.<span class="tok-fn">get</span>(room) ?? <span class="tok-num">0</span>;
+}
+
+<span class="tok-kw">export</span> <span class="tok-kw">function</span> <span class="tok-fn">appendHistory</span>(room: <span class="tok-kw">string</span>, event: <span class="tok-type">ChatEvent</span>): <span class="tok-kw">void</span> {
+  <span class="tok-kw">const</span> current = <span class="tok-type">Cache</span>.get&lt;<span class="tok-kw">string</span>, <span class="tok-type">ChatEvent</span>[]&gt;(<span class="tok-type">HISTORY_CACHE</span>, room) ?? [];
+  <span class="tok-kw">const</span> next = [...current.<span class="tok-fn">slice</span>(-(<span class="tok-type">MAX_HISTORY</span> - <span class="tok-num">1</span>)), event];
+  <span class="tok-type">Cache</span>.<span class="tok-fn">set</span>(<span class="tok-type">HISTORY_CACHE</span>, room, next, <span class="tok-num">15</span> * 60_000);
+}
+
+<span class="tok-kw">export</span> <span class="tok-kw">function</span> <span class="tok-fn">getHistory</span>(room: <span class="tok-kw">string</span>): <span class="tok-type">ChatEvent</span>[] {
+  <span class="tok-kw">return</span> <span class="tok-type">Cache</span>.get&lt;<span class="tok-kw">string</span>, <span class="tok-type">ChatEvent</span>[]&gt;(<span class="tok-type">HISTORY_CACHE</span>, room) ?? [];
+}</code></pre></div>
+
+<h2 id="3-create-a-per-connection-pubsub-relay-actor">3. Create a per-connection PubSub relay actor<a class="heading-anchor" href="#3-create-a-per-connection-pubsub-relay-actor" aria-label="Link to 3. Create a per-connection PubSub relay actor">#</a></h2>
+<p>
+  <code>PubSub.subscribe(topic)</code> delivers published messages directly to a BEAM process
+  mailbox (for both local and remote nodes). The cleanest way to bridge a WebSocket connection to
+  <code>PubSub</code> is a lightweight <code>defineServer</code> relay process started when the
+  socket opens and stopped when it closes:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">WebSocket</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;ws&quot;</span>;
+<span class="tok-kw">import</span> { defineServer, <span class="tok-type">PubSub</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+<span class="tok-kw">import</span> <span class="tok-kw">type</span> { <span class="tok-type">ChatEvent</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;./rooms.ts&quot;</span>;
+
+<span class="tok-kw">interface</span> <span class="tok-type">RelayInit</span> {
+  room: <span class="tok-kw">string</span>;
+  ws: <span class="tok-type">WebSocket</span>;
+}
+
+<span class="tok-kw">interface</span> <span class="tok-type">RelayState</span> {
+  topic: <span class="tok-kw">string</span>;
+  ws: <span class="tok-type">WebSocket</span>;
+}
+
+<span class="tok-kw">export</span> <span class="tok-kw">const</span> <span class="tok-type">SocketRelay</span> = <span class="tok-fn">defineServer</span>({
+  init: ({ room, ws }: <span class="tok-type">RelayInit</span>): <span class="tok-type">RelayState</span> =&gt; {
+    <span class="tok-kw">const</span> topic = <span class="tok-str">`room:${room}`</span>;
+    <span class="tok-type">PubSub</span>.<span class="tok-fn">subscribe</span>(topic);
+    <span class="tok-kw">return</span> { topic, ws };
+  },
+
+  <span class="tok-comment">// Triggered whenever any node broadcasts to `room:&lt;room&gt;`</span>
+  info: (event: <span class="tok-type">ChatEvent</span>, state: <span class="tok-type">RelayState</span>) =&gt; {
+    <span class="tok-kw">if</span> (state.ws.readyState === <span class="tok-type">WebSocket</span>.<span class="tok-type">OPEN</span>) {
+      state.ws.<span class="tok-fn">send</span>(<span class="tok-type">JSON</span>.<span class="tok-fn">stringify</span>(event));
+    }
+    <span class="tok-kw">return</span> state;
+  },
+
+  terminate: (_reason, state) =&gt; {
+    <span class="tok-type">PubSub</span>.<span class="tok-fn">unsubscribe</span>(state.topic);
+  },
+});</code></pre></div>
+
+<p>
+  Because OTP <code>pg</code> monitors every subscribed process, even if a connection process exits
+  abnormally without running <code>terminate</code>, OTP removes its PID from the topic group
+  automatically.
+</p>
+
+<h2 id="4-attach-websocketserver-to-http-createserver-and-cluster-nodes">4. Attach WebSocketServer to http.createServer and cluster nodes<a class="heading-anchor" href="#4-attach-websocketserver-to-http-createserver-and-cluster-nodes" aria-label="Link to 4. Attach WebSocketServer to http.createServer and cluster nodes">#</a></h2>
+<p>
+  Now write <code>src/index.ts</code>. Start the <code>Cache</code> and local EPMD discovery under
+  <code>Application.start</code>, handle HTTP <code>upgrade</code> events explicitly so you can
+  validate the room path and username, and use <code>PubSub.broadcastFrom</code> so senders do not
+  receive duplicate echoes of their own messages:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> http <span class="tok-kw">from</span> <span class="tok-str">&quot;node:http&quot;</span>;
+<span class="tok-kw">import</span> { <span class="tok-type">WebSocketServer</span>, <span class="tok-kw">type</span> <span class="tok-type">WebSocket</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;ws&quot;</span>;
+<span class="tok-kw">import</span> { <span class="tok-type">Application</span>, <span class="tok-type">Cache</span>, <span class="tok-type">Cluster</span>, <span class="tok-type">PubSub</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+<span class="tok-kw">import</span> {
+  <span class="tok-type">HISTORY_CACHE</span>,
+  appendHistory,
+  decrementPresence,
+  getHistory,
+  incrementPresence,
+  localPresence,
+  <span class="tok-kw">type</span> <span class="tok-type">ChatEvent</span>,
+} <span class="tok-kw">from</span> <span class="tok-str">&quot;./rooms.ts&quot;</span>;
+<span class="tok-kw">import</span> { <span class="tok-type">SocketRelay</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;./relay.ts&quot;</span>;
+
+<span class="tok-comment">// Start cluster discovery and history cache under supervision</span>
+<span class="tok-type">Application</span>.<span class="tok-fn">start</span>({
+  name: <span class="tok-str">&quot;beam_chat&quot;</span>,
+  strategy: <span class="tok-str">&quot;one_for_one&quot;</span>,
+  cluster: {
+    local: <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">LocalEpmd</span>({ prefix: <span class="tok-str">&quot;chat_&quot;</span>, pollingInterval: <span class="tok-num">1000</span> }),
+  },
+  children: [
+    <span class="tok-type">Cache</span>.<span class="tok-fn">childSpec</span>({ name: <span class="tok-type">HISTORY_CACHE</span>, ttlMs: <span class="tok-num">15</span> * 60_000, sweepIntervalMs: 30_000 }),
+  ],
+});
+
+<span class="tok-type">Cluster</span>.<span class="tok-fn">onNodeUp</span>((peer) =&gt; console.<span class="tok-fn">log</span>(<span class="tok-str">`[cluster] joined ${peer}`</span>));
+<span class="tok-type">Cluster</span>.<span class="tok-fn">onNodeDown</span>((peer) =&gt; console.<span class="tok-fn">log</span>(<span class="tok-str">`[cluster] lost ${peer}`</span>));
+
+<span class="tok-kw">const</span> wss = <span class="tok-kw">new</span> <span class="tok-type">WebSocketServer</span>({ noServer: <span class="tok-kw">true</span> });
+
+<span class="tok-kw">const</span> server = http.<span class="tok-fn">createServer</span>((req, res) =&gt; {
+  <span class="tok-kw">const</span> url = <span class="tok-kw">new</span> <span class="tok-type">URL</span>(req.url ?? <span class="tok-str">&quot;/&quot;</span>, <span class="tok-str">&quot;http://127.0.0.1&quot;</span>);
+
+  <span class="tok-kw">if</span> (url.pathname === <span class="tok-str">&quot;/status&quot;</span>) {
+    <span class="tok-kw">const</span> room = url.searchParams.<span class="tok-fn">get</span>(<span class="tok-str">&quot;room&quot;</span>) ?? <span class="tok-str">&quot;lobby&quot;</span>;
+    res.<span class="tok-fn">writeHead</span>(<span class="tok-num">200</span>, { <span class="tok-str">&quot;content-type&quot;</span>: <span class="tok-str">&quot;application/json&quot;</span> });
+    res.<span class="tok-fn">end</span>(
+      <span class="tok-type">JSON</span>.<span class="tok-fn">stringify</span>({
+        node: <span class="tok-type">Cluster</span>.<span class="tok-fn">self</span>(),
+        peers: <span class="tok-type">Cluster</span>.<span class="tok-fn">nodes</span>(),
+        room,
+        localConnections: <span class="tok-fn">localPresence</span>(room),
+        clusterSubscribers: <span class="tok-type">PubSub</span>.<span class="tok-fn">subscribers</span>(<span class="tok-str">`room:${room}`</span>).length,
+      }),
+    );
+    <span class="tok-kw">return</span>;
+  }
+
+  res.<span class="tok-fn">writeHead</span>(<span class="tok-num">200</span>, { <span class="tok-str">&quot;content-type&quot;</span>: <span class="tok-str">&quot;text/plain&quot;</span> });
+  res.<span class="tok-fn">end</span>(<span class="tok-str">&quot;Connect via ws://&lt;host&gt;:&lt;port&gt;/rooms/&lt;room&gt;?user=&lt;name&gt;\n&quot;</span>);
+});
+
+server.<span class="tok-fn">on</span>(<span class="tok-str">&quot;upgrade&quot;</span>, (req, socket, head) =&gt; {
+  <span class="tok-kw">const</span> url = <span class="tok-kw">new</span> <span class="tok-type">URL</span>(req.url ?? <span class="tok-str">&quot;/&quot;</span>, <span class="tok-str">&quot;http://127.0.0.1&quot;</span>);
+  <span class="tok-kw">const</span> match = url.pathname.<span class="tok-fn">match</span>(/^\/rooms\/([a-zA-<span class="tok-type">Z0</span>-9_-]+)$/);
+  <span class="tok-kw">if</span> (!match) {
+    socket.<span class="tok-fn">write</span>(<span class="tok-str">&quot;HTTP/1.1 404 Not Found\r\n\r\n&quot;</span>);
+    socket.<span class="tok-fn">destroy</span>();
+    <span class="tok-kw">return</span>;
+  }
+
+  <span class="tok-kw">const</span> room = match[<span class="tok-num">1</span>];
+  <span class="tok-kw">const</span> user = url.searchParams.<span class="tok-fn">get</span>(<span class="tok-str">&quot;user&quot;</span>)?.<span class="tok-fn">trim</span>() || <span class="tok-str">&quot;anon&quot;</span>;
+
+  wss.<span class="tok-fn">handleUpgrade</span>(req, socket, head, (ws) =&gt; {
+    wss.<span class="tok-fn">emit</span>(<span class="tok-str">&quot;connection&quot;</span>, ws, req, { room, user });
+  });
+});
+
+wss.<span class="tok-fn">on</span>(<span class="tok-str">&quot;connection&quot;</span>, (ws: <span class="tok-type">WebSocket</span>, _req: http.<span class="tok-type">IncomingMessage</span>, meta: { room: <span class="tok-kw">string</span>; user: <span class="tok-kw">string</span> }) =&gt; {
+  <span class="tok-kw">const</span> { room, user } = meta;
+  <span class="tok-kw">const</span> topic = <span class="tok-str">`room:${room}`</span>;
+  <span class="tok-kw">const</span> relay = <span class="tok-type">SocketRelay</span>.<span class="tok-fn">start</span>({ room, ws });
+
+  <span class="tok-fn">incrementPresence</span>(room);
+
+  <span class="tok-comment">// Send local recent history to the newly joined client</span>
+  <span class="tok-kw">const</span> recent = <span class="tok-fn">getHistory</span>(room);
+  <span class="tok-kw">if</span> (recent.length &gt; <span class="tok-num">0</span>) {
+    ws.<span class="tok-fn">send</span>(<span class="tok-type">JSON</span>.<span class="tok-fn">stringify</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;history&quot;</span>, room, events: recent }));
+  }
+
+  <span class="tok-kw">const</span> joinEvent: <span class="tok-type">ChatEvent</span> = {
+    <span class="tok-kw">type</span>: <span class="tok-str">&quot;join&quot;</span>,
+    room,
+    user,
+    node: <span class="tok-type">Cluster</span>.<span class="tok-fn">self</span>(),
+    ts: <span class="tok-type">Date</span>.<span class="tok-fn">now</span>(),
+  };
+  <span class="tok-type">PubSub</span>.<span class="tok-fn">broadcast</span>(topic, joinEvent);
+
+  ws.<span class="tok-fn">on</span>(<span class="tok-str">&quot;message&quot;</span>, (raw) =&gt; {
+    <span class="tok-kw">const</span> text = <span class="tok-type">String</span>(raw).<span class="tok-fn">trim</span>();
+    <span class="tok-kw">if</span> (!text) <span class="tok-kw">return</span>;
+
+    <span class="tok-kw">const</span> event: <span class="tok-type">ChatEvent</span> = {
+      <span class="tok-kw">type</span>: <span class="tok-str">&quot;message&quot;</span>,
+      room,
+      user,
+      text,
+      node: <span class="tok-type">Cluster</span>.<span class="tok-fn">self</span>(),
+      ts: <span class="tok-type">Date</span>.<span class="tok-fn">now</span>(),
+    };
+    <span class="tok-fn">appendHistory</span>(room, event);
+    <span class="tok-comment">// Deliver to every subscriber in the cluster except this sender's relay</span>
+    <span class="tok-type">PubSub</span>.<span class="tok-fn">broadcastFrom</span>(relay, topic, event);
+  });
+
+  ws.<span class="tok-fn">on</span>(<span class="tok-str">&quot;close&quot;</span>, () =&gt; {
+    <span class="tok-fn">decrementPresence</span>(room);
+    relay.<span class="tok-fn">stop</span>();
+    <span class="tok-type">PubSub</span>.<span class="tok-fn">broadcast</span>(topic, {
+      <span class="tok-kw">type</span>: <span class="tok-str">&quot;leave&quot;</span>,
+      room,
+      user,
+      node: <span class="tok-type">Cluster</span>.<span class="tok-fn">self</span>(),
+      ts: <span class="tok-type">Date</span>.<span class="tok-fn">now</span>(),
+    } <span class="tok-kw">satisfies</span> <span class="tok-type">ChatEvent</span>);
+  });
+});
+
+<span class="tok-kw">const</span> port = <span class="tok-type">Number</span>(process.env.<span class="tok-type">PORT</span> ?? <span class="tok-num">4001</span>);
+server.<span class="tok-fn">listen</span>(port, <span class="tok-str">&quot;127.0.0.1&quot;</span>, () =&gt; {
+  console.<span class="tok-fn">log</span>(<span class="tok-str">`[${Cluster.self()}] chat node listening on ws://127.0.0.1:${port}`</span>);
+});</code></pre></div>
+
+<h2 id="5-run-two-clustered-nodes-locally">5. Run two clustered nodes locally<a class="heading-anchor" href="#5-run-two-clustered-nodes-locally" aria-label="Link to 5. Run two clustered nodes locally">#</a></h2>
+<p>
+  Open two terminals and launch two nodes with matching <code>chat_</code> prefixes and the same
+  <code>--cookie</code>, bound to different HTTP ports:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-comment"># Terminal 1</span>
+PORT=4001 sb run <span class="tok-atom">--sname</span> chat_1 <span class="tok-atom">--cookie</span> chat_secret src/index.ts
+
+<span class="tok-comment"># Terminal 2</span>
+PORT=4002 sb run <span class="tok-atom">--sname</span> chat_2 <span class="tok-atom">--cookie</span> chat_secret src/index.ts</code></pre></div>
+
+<p>
+  Within one second, <code>LocalEpmd</code> discovers the sibling node and prints:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>[chat_1@myhost] chat node listening on ws://127.0.0.1:4001
+[cluster] joined chat_2@myhost</code></pre></div>
+
+<p>
+  Connect one WebSocket client to port <code>4001</code> and another to port <code>4002</code>
+  (using <code>websocat</code>, <code>wscat</code>, or a small script):
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-comment"># Client A on node 1</span>
+websocat <span class="tok-str">&quot;ws://127.0.0.1:4001/rooms/general?user=alice&quot;</span>
+
+<span class="tok-comment"># Client B on node 2</span>
+websocat <span class="tok-str">&quot;ws://127.0.0.1:4002/rooms/general?user=bob&quot;</span></code></pre></div>
+
+<p>
+  Typing <code>hello from node 1</code> in Client A's terminal immediately delivers this JSON frame
+  to Client B on node 2:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>{&quot;type&quot;:&quot;message&quot;,&quot;room&quot;:&quot;general&quot;,&quot;user&quot;:&quot;alice&quot;,&quot;text&quot;:&quot;hello from node 1&quot;,&quot;node&quot;:&quot;chat_1@myhost&quot;,&quot;ts&quot;:1765390000000}</code></pre></div>
+
+<p>
+  Check cluster-wide subscriber count via <code>/status</code> on either node:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">curl</span> <span class="tok-atom">-s</span> <span class="tok-str">&quot;http://127.0.0.1:4001/status?room=general&quot;</span>
+<span class="tok-comment"># {&quot;node&quot;:&quot;chat_1@myhost&quot;,&quot;peers&quot;:[&quot;chat_2@myhost&quot;],&quot;room&quot;:&quot;general&quot;,&quot;localConnections&quot;:1,&quot;clusterSubscribers&quot;:2}</span></code></pre></div>
+
+<h2 id="edge-cases-and-production-notes">Edge cases and production notes<a class="heading-anchor" href="#edge-cases-and-production-notes" aria-label="Link to Edge cases and production notes">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Topic</th><th>Recommendation</th></tr></thead><tbody><tr><td>Serializable payloads</td><td><code>PubSub.broadcast</code> sends plain data across Distributed Erlang. Keep broadcasted messages to plain JSON-like objects, strings, numbers, arrays, and booleans—do not include open sockets or class instances.</td></tr>
+<tr><td>Keepalive pings</td><td>Reverse proxies often drop idle WebSockets after 60 seconds. Run a periodic <code>setInterval</code> ping on <code>wss.clients</code> and terminate sockets that miss a pong.</td></tr>
+<tr><td>History consistency</td><td><code>Cache</code> is local to each node. If every node needs identical scrollback history, either have a single cluster-wide history actor (<code>{ global: "history" }</code>) or persist messages to a database.</td></tr>
+<tr><td>Multi-host discovery</td><td>Swap <code>Cluster.Strategy.LocalEpmd</code> for <code>Cluster.Strategy.Dns</code> on Kubernetes or Fly.io, or <code>Cluster.Strategy.Gossip</code> on a private VPC. See <a href="clustering.html">Clustering</a>.</td></tr></tbody></table></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="howto-express-supervised.html">&larr; Supervised Hot-Reloadable Express API</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

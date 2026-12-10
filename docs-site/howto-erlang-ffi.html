@@ -1,0 +1,402 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Write and Call Custom Erlang Modules — sunbeam v0.2.0</title>
+  <meta name="description" content="Write custom .erl modules and OTP gen_servers, import them from TypeScript, pass TS callbacks as Erlang funs, call otp:mnesia/dets/lists/timer, use otp:interop, and organize code with --extern-dir.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group has-active" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link active" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>Write and Call Custom Erlang Modules</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/howto-erlang-ffi.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  Because <code>sunbeam</code> compiles TypeScript straight to BEAM bytecode, calling an Erlang
+  module does not cross a serialization bridge or spawn a subprocess—it compiles to a direct
+  BEAM external call. You can keep application orchestration in TypeScript while reaching into
+  custom <code>.erl</code> modules for binary protocol parsing, pattern matching, or OTP
+  applications such as <code>dets</code> and <code>mnesia</code>.
+</p>
+
+<h2 id="1-write-and-import-a-custom-erl-module">1. Write and import a custom .erl module<a class="heading-anchor" href="#1-write-and-import-a-custom-erl-module" aria-label="Link to 1. Write and import a custom .erl module">#</a></h2>
+<p>
+  Create <code>src/packet_parser.erl</code> alongside your TypeScript files. The
+  <code>-module(...)</code> name must match the filename stem:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">-module</span>(packet_parser).
+<span class="tok-kw">-export</span>([parse_frame/<span class="tok-num">1</span>, sum_matching/<span class="tok-num">2</span>, word_counts/<span class="tok-num">1</span>]).
+
+<span class="tok-comment">%% Match a 2-byte big-endian version, 2-byte length, and payload binary</span>
+<span class="tok-fn">parse_frame</span>(&lt;&lt;<span class="tok-type">Version</span>:<span class="tok-num">16</span>/big<span class="tok-kw">-unsigned</span>, <span class="tok-type">Len</span>:<span class="tok-num">16</span>/big<span class="tok-kw">-unsigned</span>, <span class="tok-type">Payload</span>:<span class="tok-type">Len</span>/binary, <span class="tok-type">Rest</span>/binary&gt;&gt;) -&gt;
+    #{
+        &lt;&lt;<span class="tok-str">&quot;ok&quot;</span>&gt;&gt; =&gt; <span class="tok-kw">true</span>,
+        &lt;&lt;<span class="tok-str">&quot;version&quot;</span>&gt;&gt; =&gt; <span class="tok-type">Version</span>,
+        &lt;&lt;<span class="tok-str">&quot;payload&quot;</span>&gt;&gt; =&gt; <span class="tok-type">Payload</span>,
+        &lt;&lt;<span class="tok-str">&quot;remaining&quot;</span>&gt;&gt; =&gt; <span class="tok-fn">byte_size</span>(<span class="tok-type">Rest</span>)
+    };
+<span class="tok-fn">parse_frame</span>(<span class="tok-type">_</span>) -&gt;
+    #{&lt;&lt;<span class="tok-str">&quot;ok&quot;</span>&gt;&gt; =&gt; <span class="tok-kw">false</span>, &lt;&lt;<span class="tok-str">&quot;error&quot;</span>&gt;&gt; =&gt; &lt;&lt;<span class="tok-str">&quot;invalid_frame&quot;</span>&gt;&gt;}.
+
+<span class="tok-comment">%% Accept a TypeScript predicate callback as a regular Erlang fun/1</span>
+<span class="tok-fn">sum_matching</span>(<span class="tok-type">Items</span>, <span class="tok-type">Pred</span>) <span class="tok-kw">when</span> <span class="tok-fn">is_list</span>(<span class="tok-type">Items</span>), <span class="tok-fn">is_function</span>(<span class="tok-type">Pred</span>, <span class="tok-num">1</span>) -&gt;
+    <span class="tok-fn">lists</span>:<span class="tok-fn">foldl</span>(
+        <span class="tok-kw">fun</span>(<span class="tok-type">Item</span>, <span class="tok-type">Acc</span>) -&gt;
+            <span class="tok-kw">case</span> <span class="tok-type">Pred</span>(<span class="tok-type">Item</span>) <span class="tok-kw">of</span>
+                <span class="tok-kw">true</span> -&gt; <span class="tok-type">Acc</span> + <span class="tok-type">Item</span>;
+                <span class="tok-type">_</span> -&gt; <span class="tok-type">Acc</span>
+            <span class="tok-kw">end</span>
+        <span class="tok-kw">end</span>,
+        <span class="tok-num">0</span>,
+        <span class="tok-type">Items</span>
+    ).
+
+<span class="tok-comment">%% Count occurrences of words in a binary map</span>
+<span class="tok-fn">word_counts</span>(<span class="tok-type">Words</span>) <span class="tok-kw">when</span> <span class="tok-fn">is_list</span>(<span class="tok-type">Words</span>) -&gt;
+    <span class="tok-fn">lists</span>:<span class="tok-fn">foldl</span>(
+        <span class="tok-kw">fun</span>(<span class="tok-type">W</span>, <span class="tok-type">Acc</span>) -&gt;
+            <span class="tok-fn">maps</span>:<span class="tok-fn">update_with</span>(<span class="tok-type">W</span>, <span class="tok-kw">fun</span>(<span class="tok-type">N</span>) -&gt; <span class="tok-type">N</span> + <span class="tok-num">1</span> <span class="tok-kw">end</span>, <span class="tok-num">1</span>, <span class="tok-type">Acc</span>)
+        <span class="tok-kw">end</span>,
+        #{},
+        <span class="tok-type">Words</span>
+    ).</code></pre></div>
+
+<p>
+  Import the <code>.erl</code> file from TypeScript using a relative path. <code>sb</code> invokes
+  <code>erlc</code> automatically during compilation and links the resulting <code>.beam</code>
+  file into your build and bundle:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> * <span class="tok-kw">as</span> parser <span class="tok-kw">from</span> <span class="tok-str">&quot;./packet_parser.erl&quot;</span>;
+
+<span class="tok-comment">// Build a binary frame: version=1 (0x0001), len=4 (0x0004), payload=&quot;beam&quot;</span>
+<span class="tok-kw">const</span> frame = <span class="tok-type">Buffer</span>.<span class="tok-kw">from</span>([<span class="tok-num">0x00</span>, <span class="tok-num">0x01</span>, <span class="tok-num">0x00</span>, <span class="tok-num">0x04</span>, <span class="tok-num">0x62</span>, <span class="tok-num">0x65</span>, <span class="tok-num">0x61</span>, <span class="tok-num">0x6d</span>]);
+console.<span class="tok-fn">log</span>(parser.<span class="tok-fn">parse_frame</span>(frame));
+
+<span class="tok-comment">// Pass a TypeScript closure as an Erlang fun/1</span>
+<span class="tok-kw">const</span> evenSum = parser.<span class="tok-fn">sum_matching</span>([<span class="tok-num">1</span>, <span class="tok-num">2</span>, <span class="tok-num">3</span>, <span class="tok-num">4</span>, <span class="tok-num">5</span>, <span class="tok-num">6</span>], (n: <span class="tok-kw">number</span>) =&gt; n % <span class="tok-num">2</span> === <span class="tok-num">0</span>);
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;evenSum:&quot;</span>, evenSum);
+
+console.<span class="tok-fn">log</span>(parser.<span class="tok-fn">word_counts</span>([<span class="tok-str">&quot;otp&quot;</span>, <span class="tok-str">&quot;beam&quot;</span>, <span class="tok-str">&quot;otp&quot;</span>, <span class="tok-str">&quot;ts&quot;</span>]));</code></pre></div>
+
+<p>Run with <code>sb src/index.ts</code>:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>{ ok: true, payload: 'beam', remaining: 0, version: 1 }
+evenSum: 12
+{ beam: 1, otp: 2, ts: 1 }</code></pre></div>
+
+<p>
+  Notice how Erlang maps with binary keys (<code>&lt;&lt;"ok"&gt;&gt; =&gt; true</code>) convert
+  directly into plain TypeScript objects, lists convert to arrays, and TypeScript closures pass
+  through as callable Erlang funs (up to arity 8).
+</p>
+
+<h2 id="2-write-an-otp-gen-server-in-erlang-and-call-it-from-typescript">2. Write an OTP gen_server in Erlang and call it from TypeScript<a class="heading-anchor" href="#2-write-an-otp-gen-server-in-erlang-and-call-it-from-typescript" aria-label="Link to 2. Write an OTP gen_server in Erlang and call it from TypeScript">#</a></h2>
+<p>
+  When you want a process written directly in Erlang—for instance to reuse an existing OTP
+  <code>gen_server</code>—expose thin helper functions that accept binary keys or return maps so
+  TypeScript callers stay clean:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">-module</span>(rate_bucket).
+<span class="tok-kw">-behaviour</span>(gen_server).
+
+<span class="tok-kw">-export</span>([start_link/<span class="tok-num">2</span>, take/<span class="tok-num">2</span>, stats/<span class="tok-num">1</span>, stop/<span class="tok-num">1</span>]).
+<span class="tok-kw">-export</span>([init/<span class="tok-num">1</span>, handle_call/<span class="tok-num">3</span>, handle_cast/<span class="tok-num">2</span>]).
+
+<span class="tok-fn">start_link</span>(<span class="tok-type">Name</span>, <span class="tok-type">Capacity</span>) <span class="tok-kw">when</span> <span class="tok-fn">is_binary</span>(<span class="tok-type">Name</span>), <span class="tok-fn">is_integer</span>(<span class="tok-type">Capacity</span>) -&gt;
+    <span class="tok-type">AtomName</span> = <span class="tok-fn">binary_to_atom</span>(<span class="tok-type">Name</span>, utf8),
+    {<span class="tok-kw">ok</span>, <span class="tok-type">Pid</span>} = <span class="tok-fn">gen_server</span>:<span class="tok-fn">start_link</span>({local, <span class="tok-type">AtomName</span>}, <span class="tok-atom">?MODULE</span>, <span class="tok-type">Capacity</span>, []),
+    <span class="tok-type">Pid</span>.
+
+<span class="tok-fn">take</span>(<span class="tok-type">Name</span>, <span class="tok-type">Tokens</span>) <span class="tok-kw">when</span> <span class="tok-fn">is_binary</span>(<span class="tok-type">Name</span>), <span class="tok-fn">is_integer</span>(<span class="tok-type">Tokens</span>) -&gt;
+    <span class="tok-fn">gen_server</span>:<span class="tok-fn">call</span>(<span class="tok-fn">binary_to_atom</span>(<span class="tok-type">Name</span>, utf8), {take, <span class="tok-type">Tokens</span>}).
+
+<span class="tok-fn">stats</span>(<span class="tok-type">Name</span>) <span class="tok-kw">when</span> <span class="tok-fn">is_binary</span>(<span class="tok-type">Name</span>) -&gt;
+    <span class="tok-fn">gen_server</span>:<span class="tok-fn">call</span>(<span class="tok-fn">binary_to_atom</span>(<span class="tok-type">Name</span>, utf8), stats).
+
+<span class="tok-fn">stop</span>(<span class="tok-type">Name</span>) <span class="tok-kw">when</span> <span class="tok-fn">is_binary</span>(<span class="tok-type">Name</span>) -&gt;
+    <span class="tok-fn">gen_server</span>:<span class="tok-fn">stop</span>(<span class="tok-fn">binary_to_atom</span>(<span class="tok-type">Name</span>, utf8)).
+
+<span class="tok-fn">init</span>(<span class="tok-type">Capacity</span>) -&gt;
+    {<span class="tok-kw">ok</span>, #{capacity =&gt; <span class="tok-type">Capacity</span>, remaining =&gt; <span class="tok-type">Capacity</span>}}.
+
+<span class="tok-fn">handle_call</span>({take, <span class="tok-type">N</span>}, <span class="tok-type">_From</span>, #{remaining := <span class="tok-type">Rem</span>} = <span class="tok-type">State</span>) <span class="tok-kw">when</span> <span class="tok-type">Rem</span> &gt;= <span class="tok-type">N</span> -&gt;
+    <span class="tok-type">Next</span> = <span class="tok-type">State</span>#{remaining =&gt; <span class="tok-type">Rem</span> - <span class="tok-type">N</span>},
+    {reply, #{&lt;&lt;<span class="tok-str">&quot;allowed&quot;</span>&gt;&gt; =&gt; <span class="tok-kw">true</span>, &lt;&lt;<span class="tok-str">&quot;remaining&quot;</span>&gt;&gt; =&gt; <span class="tok-type">Rem</span> - <span class="tok-type">N</span>}, <span class="tok-type">Next</span>};
+<span class="tok-fn">handle_call</span>({take, <span class="tok-type">_N</span>}, <span class="tok-type">_From</span>, #{remaining := <span class="tok-type">Rem</span>} = <span class="tok-type">State</span>) -&gt;
+    {reply, #{&lt;&lt;<span class="tok-str">&quot;allowed&quot;</span>&gt;&gt; =&gt; <span class="tok-kw">false</span>, &lt;&lt;<span class="tok-str">&quot;remaining&quot;</span>&gt;&gt; =&gt; <span class="tok-type">Rem</span>}, <span class="tok-type">State</span>};
+<span class="tok-fn">handle_call</span>(stats, <span class="tok-type">_From</span>, #{capacity := <span class="tok-type">Cap</span>, remaining := <span class="tok-type">Rem</span>} = <span class="tok-type">State</span>) -&gt;
+    {reply, #{&lt;&lt;<span class="tok-str">&quot;capacity&quot;</span>&gt;&gt; =&gt; <span class="tok-type">Cap</span>, &lt;&lt;<span class="tok-str">&quot;remaining&quot;</span>&gt;&gt; =&gt; <span class="tok-type">Rem</span>}, <span class="tok-type">State</span>}.
+
+<span class="tok-fn">handle_cast</span>(<span class="tok-type">_Msg</span>, <span class="tok-type">State</span>) -&gt;
+    {noreply, <span class="tok-type">State</span>}.</code></pre></div>
+
+<p>Call it from TypeScript:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> * <span class="tok-kw">as</span> bucket <span class="tok-kw">from</span> <span class="tok-str">&quot;./rate_bucket.erl&quot;</span>;
+
+bucket.<span class="tok-fn">start_link</span>(<span class="tok-str">&quot;api_bucket&quot;</span>, <span class="tok-num">5</span>);
+console.<span class="tok-fn">log</span>(bucket.<span class="tok-fn">take</span>(<span class="tok-str">&quot;api_bucket&quot;</span>, <span class="tok-num">3</span>));
+console.<span class="tok-fn">log</span>(bucket.<span class="tok-fn">take</span>(<span class="tok-str">&quot;api_bucket&quot;</span>, <span class="tok-num">4</span>));
+console.<span class="tok-fn">log</span>(bucket.<span class="tok-fn">stats</span>(<span class="tok-str">&quot;api_bucket&quot;</span>));
+bucket.<span class="tok-fn">stop</span>(<span class="tok-str">&quot;api_bucket&quot;</span>);</code></pre></div>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>{ allowed: true, remaining: 2 }
+{ allowed: false, remaining: 2 }
+{ capacity: 5, remaining: 2 }</code></pre></div>
+
+<h2 id="3-explicit-erlang-terms-with-otp-interop">3. Explicit Erlang terms with otp:interop<a class="heading-anchor" href="#3-explicit-erlang-terms-with-otp-interop" aria-label="Link to 3. Explicit Erlang terms with otp:interop">#</a></h2>
+<p>
+  JavaScript strings convert to Erlang UTF-8 binaries by default, and JavaScript arrays convert to
+  Erlang lists. Many classic OTP modules—including <code>dets</code>, <code>mnesia</code>, and
+  <code>file</code>—specifically expect Erlang <strong>atoms</strong>, <strong>tuples</strong>, or
+  <strong>charlists</strong>. Use <code>"otp:interop"</code> to construct and inspect them
+  explicitly:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Function</th><th>Purpose</th></tr></thead><tbody><tr><td><code>interop.atom(str)</code></td><td>Create an Erlang atom (e.g., <code>ok</code>, <code>set</code>, <code>ram_copies</code>).</td></tr>
+<tr><td><code>interop.tuple(...items)</code></td><td>Create an Erlang tuple. Returned tuples are array-like and destructurable (<code>const [tag, val] = res</code>).</td></tr>
+<tr><td><code>interop.charlist(str)</code></td><td>Create an Erlang character list (<code>list()</code> of codepoints) for legacy path/pattern APIs.</td></tr>
+<tr><td><code>interop.binary(val)</code></td><td>Wrap a string, <code>Buffer</code>, or byte array explicitly as an Erlang binary.</td></tr>
+<tr><td><code>interop.list(...items)</code></td><td>Construct an explicit Erlang list term.</td></tr>
+<tr><td><code>interop.isTuple / isAtom / isPid / isRef / isBinary</code></td><td>Type guards for inspecting opaque Erlang return values.</td></tr></tbody></table></div>
+
+<h2 id="4-call-installed-otp-modules-lists-timer-dets-mnesia">4. Call installed OTP modules (lists, timer, dets, mnesia)<a class="heading-anchor" href="#4-call-installed-otp-modules-lists-timer-dets-mnesia" aria-label="Link to 4. Call installed OTP modules (lists, timer, dets, mnesia)">#</a></h2>
+<p>
+  Every module in your OTP 29 installation is importable with the <code>"otp:&lt;module&gt;"</code>
+  specifier.
+</p>
+
+<h3 id="otp-lists-and-otp-timer">otp:lists and otp:timer<a class="heading-anchor" href="#otp-lists-and-otp-timer" aria-label="Link to otp:lists and otp:timer">#</a></h3>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> * <span class="tok-kw">as</span> lists <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:lists&quot;</span>;
+<span class="tok-kw">import</span> * <span class="tok-kw">as</span> timer <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:timer&quot;</span>;
+
+<span class="tok-kw">const</span> [microseconds, sorted] = timer.<span class="tok-fn">tc</span>(() =&gt;
+  lists.<span class="tok-fn">sort</span>([<span class="tok-num">42</span>, <span class="tok-num">7</span>, <span class="tok-num">19</span>, <span class="tok-num">3</span>, <span class="tok-num">99</span>]),
+);
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;sorted:&quot;</span>, sorted, <span class="tok-str">&quot;in&quot;</span>, microseconds, <span class="tok-str">&quot;us&quot;</span>);</code></pre></div>
+
+<h3 id="disk-backed-key-value-storage-with-otp-dets">Disk-backed key-value storage with otp:dets<a class="heading-anchor" href="#disk-backed-key-value-storage-with-otp-dets" aria-label="Link to Disk-backed key-value storage with otp:dets">#</a></h3>
+<p>
+  <code>dets</code> provides durable disk-backed ETS tables built into OTP. Pass explicit atoms and
+  tuples for its option list and records:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> * <span class="tok-kw">as</span> dets <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:dets&quot;</span>;
+<span class="tok-kw">import</span> * <span class="tok-kw">as</span> interop <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:interop&quot;</span>;
+
+<span class="tok-kw">const</span> tableName = interop.<span class="tok-fn">atom</span>(<span class="tok-str">&quot;sessions_dets&quot;</span>);
+<span class="tok-kw">const</span> [openTag] = dets.<span class="tok-fn">open_file</span>(tableName, [
+  interop.<span class="tok-fn">tuple</span>(interop.<span class="tok-fn">atom</span>(<span class="tok-str">&quot;file&quot;</span>), interop.<span class="tok-fn">charlist</span>(<span class="tok-str">&quot;/tmp/sessions.dets&quot;</span>)),
+  interop.<span class="tok-fn">tuple</span>(interop.<span class="tok-fn">atom</span>(<span class="tok-str">&quot;type&quot;</span>), interop.<span class="tok-fn">atom</span>(<span class="tok-str">&quot;set&quot;</span>)),
+]);
+
+<span class="tok-kw">if</span> (<span class="tok-type">String</span>(openTag) !== <span class="tok-str">&quot;ok&quot;</span>) {
+  <span class="tok-kw">throw</span> <span class="tok-kw">new</span> <span class="tok-type">Error</span>(<span class="tok-str">`Failed to open dets table: ${openTag}`</span>);
+}
+
+dets.<span class="tok-fn">insert</span>(tableName, interop.<span class="tok-fn">tuple</span>(<span class="tok-str">&quot;sess_101&quot;</span>, { userId: <span class="tok-num">42</span>, role: <span class="tok-str">&quot;admin&quot;</span> }));
+<span class="tok-kw">const</span> rows = dets.<span class="tok-fn">lookup</span>(tableName, <span class="tok-str">&quot;sess_101&quot;</span>);
+<span class="tok-kw">const</span> [_key, record] = rows[<span class="tok-num">0</span>];
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;loaded from dets:&quot;</span>, record);
+
+dets.<span class="tok-fn">sync</span>(tableName);
+dets.<span class="tok-fn">close</span>(tableName);</code></pre></div>
+
+<h3 id="transactional-tables-with-otp-mnesia">Transactional tables with otp:mnesia<a class="heading-anchor" href="#transactional-tables-with-otp-mnesia" aria-label="Link to Transactional tables with otp:mnesia">#</a></h3>
+<p>
+  OTP's distributed database <code>mnesia</code> is also directly callable via
+  <code>"otp:mnesia"</code> and <code>"otp:interop"</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> * <span class="tok-kw">as</span> mnesia <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:mnesia&quot;</span>;
+<span class="tok-kw">import</span> * <span class="tok-kw">as</span> interop <span class="tok-kw">from</span> <span class="tok-str">&quot;otp:interop&quot;</span>;
+
+mnesia.<span class="tok-fn">start</span>();
+
+<span class="tok-kw">const</span> table = interop.<span class="tok-fn">atom</span>(<span class="tok-str">&quot;kv_store&quot;</span>);
+mnesia.<span class="tok-fn">create_table</span>(table, [
+  interop.<span class="tok-fn">tuple</span>(interop.<span class="tok-fn">atom</span>(<span class="tok-str">&quot;attributes&quot;</span>), [
+    interop.<span class="tok-fn">atom</span>(<span class="tok-str">&quot;key&quot;</span>),
+    interop.<span class="tok-fn">atom</span>(<span class="tok-str">&quot;value&quot;</span>),
+  ]),
+]);
+
+<span class="tok-comment">// Run an ACID transaction using a TypeScript closure</span>
+<span class="tok-kw">const</span> [txStatus, value] = mnesia.<span class="tok-fn">transaction</span>(() =&gt; {
+  mnesia.<span class="tok-fn">write</span>(interop.<span class="tok-fn">tuple</span>(table, <span class="tok-str">&quot;theme&quot;</span>, <span class="tok-str">&quot;dark&quot;</span>));
+  <span class="tok-kw">const</span> [row] = mnesia.<span class="tok-fn">read</span>(table, <span class="tok-str">&quot;theme&quot;</span>);
+  <span class="tok-kw">const</span> [_tbl, _k, val] = row;
+  <span class="tok-kw">return</span> val;
+});
+
+console.<span class="tok-fn">log</span>(<span class="tok-type">String</span>(txStatus), value); <span class="tok-comment">// atomic dark</span>
+mnesia.<span class="tok-fn">stop</span>();</code></pre></div>
+
+<h2 id="5-generate-otp-typescript-declarations-with-sb-gen-otp-types">5. Generate OTP TypeScript declarations with sb gen-otp-types<a class="heading-anchor" href="#5-generate-otp-typescript-declarations-with-sb-gen-otp-types" aria-label="Link to 5. Generate OTP TypeScript declarations with sb gen-otp-types">#</a></h2>
+<p>
+  To get autocomplete and type checking for all 1,300+ modules in your installed OTP release, run
+  <code>sb gen-otp-types</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> gen-otp-types <span class="tok-atom">-o</span> types/otp</code></pre></div>
+
+<p>
+  Then include <code>types/otp/**/*</code> in <code>tsconfig.json</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>{
+  <span class="tok-type">&quot;include&quot;</span>: [<span class="tok-str">&quot;src/**/*&quot;</span>, <span class="tok-str">&quot;sunbeam.d.ts&quot;</span>, <span class="tok-str">&quot;types/otp/**/*&quot;</span>]
+}</code></pre></div>
+
+<h2 id="6-organize-shared-erlang-sources-with-extern-dir">6. Organize shared Erlang sources with --extern-dir<a class="heading-anchor" href="#6-organize-shared-erlang-sources-with-extern-dir" aria-label="Link to 6. Organize shared Erlang sources with --extern-dir">#</a></h2>
+<p>
+  If you keep a directory of Erlang modules that call each other (for example, an internal helper
+  module not imported directly from TypeScript), pass <code>--extern-dir</code> to
+  <code>sb run</code>, <code>sb build</code>, <code>sb bundle</code>, <code>sb test</code>, or
+  <code>sb reload</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> run <span class="tok-atom">--extern-dir</span> erl/ src/index.ts
+<span class="tok-kw">sb</span> bundle <span class="tok-atom">--extern-dir</span> erl/ src/index.ts <span class="tok-atom">-o</span> dist <span class="tok-atom">--name</span> my_app
+<span class="tok-kw">sb</span> test <span class="tok-atom">--extern-dir</span> erl/</code></pre></div>
+
+<p>
+  Every <code>.erl</code> file under <code>erl/</code> is compiled with <code>erlc</code> and placed
+  on the BEAM code path (and inside <code>dist/ebin/</code> when bundling), so both your TypeScript
+  files and other Erlang modules can call them immediately.
+</p>
+
+<div class="admonition warning"><div class="admonition-title">Common interop pitfalls</div><p>Three things cause most FFI errors: (1) forgetting <code>interop.atom(...)</code> when an OTP function matches an atom instead of a binary string; (2) calling a function with the wrong arity (<code>undef</code> error—check the Erlang module's <code>-export([...])</code> list); and (3) returning an improper list or raw binary containing invalid UTF-8 without converting or wrapping it.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="howto-migrate-from-node-bun.html">&larr; Migrate from Node.js or Bun</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="howto-native-nifs.html">Write and Load Native C/Rust NIFs &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Automatic BEAM Behavior — sunbeam v0.2.0</title>
+  <meta name="description" content="How standard node:http, express, and node:net code runs with multi-core parallelism, OTP supervision, crash isolation, and atomic counters without importing sunbeam.">
+  <link rel="stylesheet" href="assets/style.css">
+  <script>
+    (function(){
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <header class="mobile-header">
+    <div class="mobile-header-left">
+      <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+      </button>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
+    </div>
+    <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+  </header>
+
+  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
+
+  <div class="layout">
+    <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
+      <div class="sidebar-header">
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
+      </div>
+
+      <div class="sidebar-search">
+        <input id="search-input" class="search-input" type="search" placeholder="Press / to search" autocomplete="off" aria-label="Search documentation">
+        <div id="search-results" class="search-results" role="listbox" aria-label="Search results"></div>
+      </div>
+
+      <nav class="sidebar-nav">
+        
+    <div class="nav-group has-active" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="introduction.html">Introduction</a></li>
+<li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
+<li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link active" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
+<li><a class="nav-link" href="processes.html">Processes</a></li>
+<li><a class="nav-link" href="gen-server.html">GenServer</a></li>
+<li><a class="nav-link" href="supervisors.html">Supervisors</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
+<li><a class="nav-link" href="clustering.html">Clustering</a></li>
+<li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
+      </ul>
+    </div>
+      </nav>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <main class="content">
+        <div class="page-header">
+          <h1>Automatic BEAM Behavior</h1>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/auto-beam-superpowers.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+        </div>
+
+        
+<p>
+  You do not have to rewrite an existing Node.js application to benefit from the BEAM VM. Even when a
+  file imports only standard <code>node:*</code> modules or <code>express</code>, <code>sunbeam</code>
+  applies Erlang's concurrency and fault-isolation model automatically.
+</p>
+
+<h2 id="1-multi-core-http-and-tcp-connections">1. Multi-core HTTP and TCP connections<a class="heading-anchor" href="#1-multi-core-http-and-tcp-connections" aria-label="Link to 1. Multi-core HTTP and TCP connections">#</a></h2>
+<p>
+  In Node.js and Bun, incoming HTTP and TCP handlers execute on one JavaScript event loop thread. If a
+  route runs synchronous CPU work — such as password hashing, JSON serialization, or compression — every
+  other request on that server waits behind it.
+</p>
+<p>
+  In <code>sunbeam</code>, <code>http.createServer</code>, <code>https.createServer</code>,
+  <code>express()</code>, and <code>net.createServer</code> use a Ranch-style pool of acceptor processes
+  supervised by <code>tsbeam_node_sup</code>. Each accepted connection runs in its own BEAM process
+  scheduled preemptively across all available CPU cores.
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> http <span class="tok-kw">from</span> <span class="tok-str">&quot;node:http&quot;</span>;
+<span class="tok-kw">import</span> crypto <span class="tok-kw">from</span> <span class="tok-str">&quot;node:crypto&quot;</span>;
+
+<span class="tok-kw">const</span> server = http.<span class="tok-fn">createServer</span>((req, res) =&gt; {
+  <span class="tok-kw">if</span> (req.url === <span class="tok-str">&quot;/heavy&quot;</span>) {
+    <span class="tok-kw">const</span> dk = crypto.<span class="tok-fn">pbkdf2Sync</span>(<span class="tok-str">&quot;input&quot;</span>, <span class="tok-str">&quot;salt&quot;</span>, <span class="tok-num">50000</span>, <span class="tok-num">32</span>, <span class="tok-str">&quot;sha256&quot;</span>).<span class="tok-fn">toString</span>(<span class="tok-str">&quot;hex&quot;</span>);
+    res.<span class="tok-fn">writeHead</span>(<span class="tok-num">200</span>, { <span class="tok-str">&quot;content-type&quot;</span>: <span class="tok-str">&quot;application/json&quot;</span> });
+    res.<span class="tok-fn">end</span>(<span class="tok-type">JSON</span>.<span class="tok-fn">stringify</span>({ digest: dk.<span class="tok-fn">slice</span>(<span class="tok-num">0</span>, <span class="tok-num">16</span>) }));
+    <span class="tok-kw">return</span>;
+  }
+
+  res.<span class="tok-fn">writeHead</span>(<span class="tok-num">200</span>, { <span class="tok-str">&quot;content-type&quot;</span>: <span class="tok-str">&quot;text/plain&quot;</span> });
+  res.<span class="tok-fn">end</span>(<span class="tok-str">&quot;pong&quot;</span>);
+});
+
+server.<span class="tok-fn">listen</span>(<span class="tok-num">3000</span>, <span class="tok-str">&quot;127.0.0.1&quot;</span>);</code></pre></div>
+
+<p>
+  In our <code>17-http-no-blocking</code> benchmark (64 concurrent <code>/ping</code> requests running
+  alongside 16 synchronous <code>pbkdf2Sync(50000)</code> requests), <code>/ping</code> tail latency
+  stays low because the heavy requests execute on separate BEAM schedulers:
+</p>
+
+<div class="table-wrap"><table><thead><tr><th>Runtime</th><th class="num">/ping p95</th><th class="num">/ping max</th></tr></thead><tbody><tr><td><code>sunbeam</code></td><td class="num">14.83 ms</td><td class="num">16.05 ms</td></tr>
+<tr><td>Bun 1.4.4</td><td class="num">84.77 ms</td><td class="num">84.81 ms</td></tr>
+<tr><td>Node.js v24.22.3</td><td class="num">105.32 ms</td><td class="num">105.59 ms</td></tr></tbody></table></div>
+
+<h2 id="2-per-request-crash-isolation-and-supervision">2. Per-request crash isolation and supervision<a class="heading-anchor" href="#2-per-request-crash-isolation-and-supervision" aria-label="Link to 2. Per-request crash isolation and supervision">#</a></h2>
+<p>
+  Every HTTP and TCP listener started through <code>node:http</code>, <code>node:https</code>,
+  <code>express</code>, or <code>node:net</code> runs under the OTP supervisor
+  <code>tsbeam_node_sup</code>. Because each connection runs inside its own BEAM process, an uncaught
+  exception stays contained to that single request or socket:
+</p>
+<ul>
+  <li>An uncaught synchronous <code>throw</code> inside an HTTP handler closes that request with <code>500 Internal Server Error</code> while the listener and all other clients keep serving <code>200 OK</code>.</li>
+  <li>An unhandled rejection inside an <code>async</code> HTTP handler is isolated in the same way and returns <code>500</code> without terminating the VM.</li>
+  <li>An uncaught error inside a <code>net.Socket</code> <code>"data"</code> callback tears down only that client socket; the TCP listener and other connected sockets stay alive.</li>
+</ul>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> http <span class="tok-kw">from</span> <span class="tok-str">&quot;node:http&quot;</span>;
+
+<span class="tok-kw">const</span> server = http.<span class="tok-fn">createServer</span>((req, res) =&gt; {
+  <span class="tok-kw">if</span> (req.url === <span class="tok-str">&quot;/crash-sync&quot;</span>) {
+    <span class="tok-kw">throw</span> <span class="tok-kw">new</span> <span class="tok-type">Error</span>(<span class="tok-str">&quot;sync failure&quot;</span>);
+  }
+
+  <span class="tok-kw">if</span> (req.url === <span class="tok-str">&quot;/crash-async&quot;</span>) {
+    <span class="tok-kw">return</span> (<span class="tok-kw">async</span> () =&gt; {
+      <span class="tok-kw">await</span> <span class="tok-type">Promise</span>.<span class="tok-fn">resolve</span>();
+      <span class="tok-kw">throw</span> <span class="tok-kw">new</span> <span class="tok-type">Error</span>(<span class="tok-str">&quot;async failure&quot;</span>);
+    })();
+  }
+
+  res.<span class="tok-fn">writeHead</span>(<span class="tok-num">200</span>, { <span class="tok-str">&quot;content-type&quot;</span>: <span class="tok-str">&quot;application/json&quot;</span> });
+  res.<span class="tok-fn">end</span>(<span class="tok-type">JSON</span>.<span class="tok-fn">stringify</span>({ ok: <span class="tok-kw">true</span> }));
+});
+
+server.<span class="tok-fn">listen</span>(<span class="tok-num">3000</span>, <span class="tok-str">&quot;127.0.0.1&quot;</span>);</code></pre></div>
+
+<p>Try sending all three requests in a row:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">curl</span> <span class="tok-atom">-s</span> <span class="tok-atom">-o</span> /dev/null <span class="tok-atom">-w</span> <span class="tok-str">&quot;%{http_code}\n&quot;</span> http://127.0.0.1:3000/crash-sync
+<span class="tok-comment"># 500</span>
+
+<span class="tok-kw">curl</span> <span class="tok-atom">-s</span> <span class="tok-atom">-o</span> /dev/null <span class="tok-atom">-w</span> <span class="tok-str">&quot;%{http_code}\n&quot;</span> http://127.0.0.1:3000/crash-async
+<span class="tok-comment"># 500</span>
+
+<span class="tok-kw">curl</span> <span class="tok-atom">-s</span> http://127.0.0.1:3000/
+<span class="tok-comment"># {&quot;ok&quot;:true}</span></code></pre></div>
+
+<h2 id="3-atomic-concurrent-counters-and-arrays">3. Atomic concurrent counters and arrays<a class="heading-anchor" href="#3-atomic-concurrent-counters-and-arrays" aria-label="Link to 3. Atomic concurrent counters and arrays">#</a></h2>
+<p>
+  Because request handlers run in parallel across CPU cores, naive read-modify-write updates on a shared
+  JavaScript counter would normally lose increments under contention. In <code>sunbeam</code>, captured
+  numeric counters (<code>count++</code>, <code>++count</code>, <code>count--</code>) compile to atomic
+  ETS counter operations (<code>cell_post_incr</code> / <code>cell_pre_incr</code>), and
+  <code>Array.prototype.push</code> uses atomic ETS length allocation:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> http <span class="tok-kw">from</span> <span class="tok-str">&quot;node:http&quot;</span>;
+
+<span class="tok-kw">let</span> served = <span class="tok-num">0</span>;
+<span class="tok-kw">const</span> log: <span class="tok-kw">number</span>[] = [];
+
+<span class="tok-kw">const</span> server = http.<span class="tok-fn">createServer</span>((_req, res) =&gt; {
+  <span class="tok-kw">const</span> seq = ++served;
+  log.<span class="tok-fn">push</span>(seq);
+  res.<span class="tok-fn">writeHead</span>(<span class="tok-num">200</span>, { <span class="tok-str">&quot;content-type&quot;</span>: <span class="tok-str">&quot;application/json&quot;</span> });
+  res.<span class="tok-fn">end</span>(<span class="tok-type">JSON</span>.<span class="tok-fn">stringify</span>({ seq, totalLogged: log.length }));
+});
+
+server.<span class="tok-fn">listen</span>(<span class="tok-num">3000</span>, <span class="tok-str">&quot;127.0.0.1&quot;</span>);</code></pre></div>
+
+<p>
+  If 32 clients hit this endpoint simultaneously across 16 cores, every client receives a unique
+  <code>seq</code> from <code>1</code> through <code>32</code> and <code>served</code> equals exactly
+  <code>32</code>.
+</p>
+
+<h2 id="4-lightweight-worker-threads">4. Lightweight worker_threads<a class="heading-anchor" href="#4-lightweight-worker-threads" aria-label="Link to 4. Lightweight worker_threads">#</a></h2>
+<p>
+  The standard <code>node:worker_threads</code> module maps each <code>new Worker(...)</code> onto a
+  BEAM process instead of an OS thread with a separate V8 isolate. Spawning 512 or 1,024 workers takes
+  tens of milliseconds instead of seconds while keeping the exact Node.js <code>Worker</code> and
+  <code>MessageChannel</code> API.
+</p>
+
+<h2 id="when-to-reach-for-the-sunbeam-standard-library">When to reach for the sunbeam standard library<a class="heading-anchor" href="#when-to-reach-for-the-sunbeam-standard-library" aria-label="Link to When to reach for the sunbeam standard library">#</a></h2>
+<p>
+  Automatic BEAM behavior covers standard HTTP, TCP, and worker code with zero changes. Reach for
+  explicit <code>"sunbeam"</code> imports when you need:
+</p>
+<ul>
+  <li><strong>Multi-step serialized state</strong> — use <code>defineServer</code> or <code>GenServer</code> when updates touch multiple fields that must change atomically together.</li>
+  <li><strong>Custom restart policies</strong> — use <code>Supervisor</code>, <code>DynamicSupervisor</code>, or <code>Application.start</code> to supervise your own background workers and state processes.</li>
+  <li><strong>Shared caches and multi-node communication</strong> — use <code>ETS</code>, <code>Cache</code>, <code>PubSub</code>, and <code>Cluster</code>.</li>
+  <li><strong>Live state migration</strong> — implement <code>codeChange</code> and run <code>sb reload</code>.</li>
+</ul>
+
+<div class="admonition note"><div class="admonition-title">More detail</div><p>To inspect how the multi-acceptor supervisor, atomic cells, and lock-free ETS arrays are implemented, see <a href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a> and <a href="internals-runtime-heap.html">Value Representation and ETS Heap</a>.</p></div>
+
+
+        <nav class="pager" aria-label="Chapter navigation">
+      <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="packages-and-express.html">&larr; Packages and HTTP</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="processes.html">Processes &rarr;</a></div>
+    </nav>
+
+        <footer class="site-footer">
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

@@ -41,27 +41,70 @@
 
       <nav class="sidebar-nav">
         
-    <div class="nav-group">
-      <div class="nav-group-title">Getting Started</div>
+    <div class="nav-group has-active" data-nav-group="getting-started">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Getting Started</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
       <ul class="nav-list">
         <li><a class="nav-link" href="introduction.html">Introduction</a></li>
 <li><a class="nav-link" href="basic-types.html">TypeScript on the BEAM</a></li>
 <li><a class="nav-link" href="packages-and-express.html">Packages and HTTP</a></li>
+<li><a class="nav-link" href="auto-beam-superpowers.html">Automatic BEAM Behavior</a></li>
 <li><a class="nav-link" href="processes.html">Processes</a></li>
 <li><a class="nav-link" href="gen-server.html">GenServer</a></li>
 <li><a class="nav-link active" href="supervisors.html">Supervisors</a></li>
-<li><a class="nav-link" href="ets-and-registry.html">ETS and Registry</a></li>
+<li><a class="nav-link" href="ets-and-registry.html">ETS, Cache, and PubSub</a></li>
 <li><a class="nav-link" href="clustering.html">Clustering</a></li>
 <li><a class="nav-link" href="hot-code-reloading.html">Bundling and Hot Upgrades</a></li>
       </ul>
     </div>
 
-    <div class="nav-group">
-      <div class="nav-group-title">Interop and Reference</div>
+    <div class="nav-group" data-nav-group="how-to">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>How-To Guides</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
       <ul class="nav-list">
-        <li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and OTP</a></li>
-<li><a class="nav-link" href="cli-reference.html">CLI Reference</a></li>
-<li><a class="nav-link" href="nodejs-compatibility.html">Node.js Compatibility</a></li>
+        <li><a class="nav-link" href="howto-express-supervised.html">Supervised Hot-Reloadable Express API</a></li>
+<li><a class="nav-link" href="howto-websocket-chat.html">Multi-Node WebSocket Chat</a></li>
+<li><a class="nav-link" href="howto-migrate-from-node-bun.html">Migrate from Node.js or Bun</a></li>
+<li><a class="nav-link" href="howto-erlang-ffi.html">Write and Call Custom Erlang Modules</a></li>
+<li><a class="nav-link" href="howto-native-nifs.html">Write and Load Native C/Rust NIFs</a></li>
+<li><a class="nav-link" href="howto-testing.html">Testing with sb test and node:test</a></li>
+<li><a class="nav-link" href="howto-production-deploy.html">Bundle and Deploy to Production</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="api-reference">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>API Reference</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="api-sunbeam-otp.html">sunbeam: OTP and Supervision</a></li>
+<li><a class="nav-link" href="api-sunbeam-state.html">sunbeam: Processes, State, and PubSub</a></li>
+<li><a class="nav-link" href="api-sunbeam-cluster.html">sunbeam: Cluster and HotReload</a></li>
+<li><a class="nav-link" href="api-nodejs-stdlib.html">Node.js Standard Library</a></li>
+<li><a class="nav-link" href="ffi-and-otp.html">Erlang FFI and otp:*</a></li>
+<li><a class="nav-link" href="cli-reference.html">CLI Reference (sb)</a></li>
+<li><a class="nav-link" href="nodejs-compatibility.html">Compatibility and Benchmarks</a></li>
+      </ul>
+    </div>
+
+    <div class="nav-group" data-nav-group="internals">
+      <button class="nav-group-toggle" type="button" aria-expanded="true">
+        <span>Internals</span>
+        <span class="nav-chevron" aria-hidden="true">&#9662;</span>
+      </button>
+      <ul class="nav-list">
+        <li><a class="nav-link" href="internals-architecture.html">Architecture Overview</a></li>
+<li><a class="nav-link" href="internals-frontend-ir.html">Frontend and IR</a></li>
+<li><a class="nav-link" href="internals-beam-emitter.html">Pure-Rust OTP 29 BEAM Emitter</a></li>
+<li><a class="nav-link" href="internals-codegen.html">Codegen and BEAM JIT Fast Paths</a></li>
+<li><a class="nav-link" href="internals-runtime-heap.html">Value Representation and ETS Heap</a></li>
+<li><a class="nav-link" href="internals-concurrency-supervision.html">Event Loop, Async, and Supervision</a></li>
+<li><a class="nav-link" href="internals-nifs.html">Native C and SIMD NIF Layer</a></li>
       </ul>
     </div>
       </nav>
@@ -222,7 +265,7 @@ Active after stop: 1</code></pre></div>
 
         <nav class="pager" aria-label="Chapter navigation">
       <div class="pager-prev"><span class="pager-label">Previous Page</span><a href="gen-server.html">&larr; GenServer</a></div>
-      <div class="pager-next"><span class="pager-label">Next Page</span><a href="ets-and-registry.html">ETS and Registry &rarr;</a></div>
+      <div class="pager-next"><span class="pager-label">Next Page</span><a href="ets-and-registry.html">ETS, Cache, and PubSub &rarr;</a></div>
     </nav>
 
         <footer class="site-footer">

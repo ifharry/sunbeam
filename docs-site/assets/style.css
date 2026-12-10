@@ -273,10 +273,26 @@ a:hover {
   text-decoration: none;
 }
 
+.search-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .search-result-title {
   font-size: 13.5px;
   font-weight: 600;
   color: var(--text-heading);
+}
+
+.search-result-badge {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+  flex-shrink: 0;
 }
 
 .search-result-meta {
@@ -312,16 +328,42 @@ a:hover {
 }
 
 .nav-group {
-  margin-bottom: 18px;
+  margin-bottom: 12px;
 }
 
-.nav-group-title {
+.nav-group-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: none;
+  border: none;
+  font-family: var(--font-sans);
   font-size: 11px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
   color: var(--text-subtle);
   padding: 6px 20px 5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.nav-group-toggle:hover {
+  color: var(--text-heading);
+}
+
+.nav-chevron {
+  font-size: 10px;
+  transition: transform 0.14s ease;
+}
+
+.nav-group.collapsed .nav-chevron {
+  transform: rotate(-90deg);
+}
+
+.nav-group.collapsed .nav-list {
+  display: none;
 }
 
 .nav-list {
@@ -696,7 +738,7 @@ a:hover {
   .sidebar-search {
     padding: 4px 12px 10px;
   }
-  .nav-group-title {
+  .nav-group-toggle {
     padding: 5px 14px 4px;
   }
   .nav-link {
