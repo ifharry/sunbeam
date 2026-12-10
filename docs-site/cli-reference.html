@@ -135,6 +135,7 @@
 <tr><td><code>sb remove &lt;pkgs...&gt;</code></td><td>Uninstall npm packages (alias: <code>rm</code>).</td></tr>
 <tr><td><code>sb install</code></td><td>Install dependencies from <code>package.json</code> (alias: <code>i</code>).</td></tr>
 <tr><td><code>sb run &lt;file-or-script&gt;</code></td><td>Run a file with optional BEAM flags, or run a script from <code>package.json</code>.</td></tr>
+<tr><td><code>sb watch &lt;file.ts&gt;</code></td><td>Run a file and automatically hot-reload changed modules on save without restarting (pass <code>--restart</code> to restart instead).</td></tr>
 <tr><td><code>sb dev &lt;file.ts&gt;</code></td><td>Watch source files and restart automatically on change.</td></tr>
 <tr><td><code>sb test [paths...]</code></td><td>Discover and run tests (<code>node:test</code> compatible).</td></tr>
 <tr><td><code>sb build &lt;entry&gt;</code></td><td>Compile a project into <code>.beam</code> bytecode files.</td></tr>
@@ -178,6 +179,25 @@
 <tr><td><code>--extern-dir &lt;dir&gt;</code></td><td>Include additional <code>.erl</code> files from a directory.</td></tr>
 <tr><td><code>-o, --out-dir &lt;dir&gt;</code></td><td>Write compiled <code>.beam</code> files to a specific directory.</td></tr>
 <tr><td><code>--erl-arg &lt;arg&gt;</code></td><td>Pass an extra flag to <code>erl</code> (repeatable).</td></tr></tbody></table></div>
+
+<h3 id="sb-watch-file-ts-options-args">sb watch &lt;file.ts&gt; [options] [-- args...]<a class="heading-anchor" href="#sb-watch-file-ts-options-args" aria-label="Link to sb watch &lt;file.ts&gt; [options] [-- args...]">#</a></h3>
+<p>
+  Starts your program as a local distributed BEAM node and watches project source files
+  (<code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.mjs</code>, <code>.cjs</code>,
+  <code>.erl</code>, <code>.hrl</code>, <code>.json</code>). On save, <code>sb watch</code> recompiles,
+  diffs <code>.beam</code> hashes, and pushes only the changed modules live via
+  <code>tsbeam_std_hot_reload:apply_remote_upgrade/1</code> without restarting processes or dropping
+  connections. If a save contains a syntax or compile error, the error is printed while the running node
+  stays alive.
+</p>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-comment"># Live zero-downtime hot reload on save (default)</span>
+<span class="tok-kw">sb</span> watch src/index.ts
+
+<span class="tok-comment"># With explicit node name and cookie</span>
+<span class="tok-kw">sb</span> watch src/index.ts <span class="tok-atom">--sname</span> dev_app <span class="tok-atom">--cookie</span> dev_secret
+
+<span class="tok-comment"># Restart the VM on save instead of hot-reloading</span>
+<span class="tok-kw">sb</span> watch src/index.ts <span class="tok-atom">--restart</span></code></pre></div>
 
 <h3 id="sb-dev-file-ts">sb dev &lt;file.ts&gt;<a class="heading-anchor" href="#sb-dev-file-ts" aria-label="Link to sb dev &lt;file.ts&gt;">#</a></h3>
 <p>Watch project <code>.ts</code>, <code>.tsx</code>, <code>.js</code>, and <code>.erl</code> files and restart on save:</p>

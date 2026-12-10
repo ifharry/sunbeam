@@ -313,6 +313,12 @@ app.<span class="tok-fn">listen</span>(port, <span class="tok-str">&quot;127.0.0
 
 <div class="admonition tip"><div class="admonition-title">Why connect by registered name</div><p>Calling <code>Inventory.connect("inventory")</code> resolves the actor by its registered OTP name on every request rather than pinning a single PID. If the supervisor restarts <code>inventory</code> after a fault, your Express routes immediately talk to the new process.</p></div>
 
+<p>
+  During local development, run <code>sb watch src/index.ts</code> to automatically hot-reload changed
+  modules on save while keeping the Express server and live actor state running. For production releases,
+  bundle and reload explicitly as shown below.
+</p>
+
 <h2 id="4-bundle-and-run-as-a-named-beam-node">4. Bundle and run as a named BEAM node<a class="heading-anchor" href="#4-bundle-and-run-as-a-named-beam-node" aria-label="Link to 4. Bundle and run as a named BEAM node">#</a></h2>
 <p>
   Package the application into a release directory with <code>sb bundle</code>, then start the

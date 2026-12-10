@@ -22,6 +22,7 @@ ${table(
     ["<code>sb remove &lt;pkgs...&gt;</code>", "Uninstall npm packages (alias: <code>rm</code>)."],
     ["<code>sb install</code>", "Install dependencies from <code>package.json</code> (alias: <code>i</code>)."],
     ["<code>sb run &lt;file-or-script&gt;</code>", "Run a file with optional BEAM flags, or run a script from <code>package.json</code>."],
+    ["<code>sb watch &lt;file.ts&gt;</code>", "Run a file and automatically hot-reload changed modules on save without restarting (pass <code>--restart</code> to restart instead)."],
     ["<code>sb dev &lt;file.ts&gt;</code>", "Watch source files and restart automatically on change."],
     ["<code>sb test [paths...]</code>", "Discover and run tests (<code>node:test</code> compatible)."],
     ["<code>sb build &lt;entry&gt;</code>", "Compile a project into <code>.beam</code> bytecode files."],
@@ -83,6 +84,28 @@ ${table(
     ["<code>-o, --out-dir &lt;dir&gt;</code>", "Write compiled <code>.beam</code> files to a specific directory."],
     ["<code>--erl-arg &lt;arg&gt;</code>", "Pass an extra flag to <code>erl</code> (repeatable)."],
   ]
+)}
+
+${h3("sb watch <file.ts> [options] [-- args...]")}
+<p>
+  Starts your program as a local distributed BEAM node and watches project source files
+  (<code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.mjs</code>, <code>.cjs</code>,
+  <code>.erl</code>, <code>.hrl</code>, <code>.json</code>). On save, <code>sb watch</code> recompiles,
+  diffs <code>.beam</code> hashes, and pushes only the changed modules live via
+  <code>tsbeam_std_hot_reload:apply_remote_upgrade/1</code> without restarting processes or dropping
+  connections. If a save contains a syntax or compile error, the error is printed while the running node
+  stays alive.
+</p>
+${codeBlock(
+`# Live zero-downtime hot reload on save (default)
+sb watch src/index.ts
+
+# With explicit node name and cookie
+sb watch src/index.ts --sname dev_app --cookie dev_secret
+
+# Restart the VM on save instead of hot-reloading
+sb watch src/index.ts --restart`,
+  "bash"
 )}
 
 ${h3("sb dev <file.ts>")}
