@@ -14,7 +14,7 @@ export function createApp(publicDir: string) {
   app.use("/static", express.static(publicDir));
 
   app.get("/health", (req: any, res: any) => {
-    res.json({ status: "ok", runtime: "tsbeam-otp29", requestId: req.requestId });
+    res.json({ status: "ok", runtime: "sunbeam-otp29", requestId: req.requestId });
   });
 
   app.post("/echo-form", (req: any, res: any) => {
@@ -41,7 +41,7 @@ export function createApp(publicDir: string) {
 
 async function runSelfTest(baseUrl: string) {
   const authHeaders = {
-    "x-api-key": "tsbeam-secret",
+    "x-api-key": "sunbeam-secret",
     "content-type": "application/json",
   };
 
@@ -52,7 +52,7 @@ async function runSelfTest(baseUrl: string) {
   strictAssert.ok(reqId && reqId.startsWith("req-"), "x-request-id header present");
   const healthBody = (await healthRes.json()) as any;
   strictAssert.strictEqual(healthBody.status, "ok");
-  strictAssert.strictEqual(healthBody.runtime, "tsbeam-otp29");
+  strictAssert.strictEqual(healthBody.runtime, "sunbeam-otp29");
 
   // 2. Static file serving (express.static)
   const staticRes = await fetch(`${baseUrl}/static/hello.txt`);
@@ -142,7 +142,7 @@ async function runSelfTest(baseUrl: string) {
 async function main() {
   const publicDir = path.resolve(process.cwd(), "examples/express-api/public");
   const fallbackPublic = path.resolve(process.cwd(), "public");
-  const staticDir = process.env.TSBEAM_EXPRESS_PUBLIC || (
+  const staticDir = process.env.SUNBEAM_EXPRESS_PUBLIC || (
     (await import("node:fs")).default.existsSync(publicDir) ? publicDir : fallbackPublic
   );
 

@@ -165,7 +165,7 @@ Active after stop: 1`,
 ${admonition(
   "tip",
   "Tip",
-  `<p>Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code> servers are already supervised automatically under <code>tsbeam_node_sup</code>. Use explicit <code>Application.start</code> and <code>Supervisor</code> trees for your own stateful workers and caches.</p>`
+  `<p>Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code> servers are already supervised automatically under <code>sunbeam_node_sup</code>. Use explicit <code>Application.start</code> and <code>Supervisor</code> trees for your own stateful workers and caches.</p>`
 )}
 
 <p>

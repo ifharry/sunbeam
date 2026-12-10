@@ -9,25 +9,25 @@ NODE_BIN="${NODE_BIN:-/home/harry/.local/bin/node}"
 ERL_BIN="${ERL_BIN:-/home/harry/.local/bin/erl}"
 BENCH_RUNS="${BENCH_RUNS:-1}"
 BENCH_TIMEOUT="${BENCH_TIMEOUT:-120}"
-BUILD_ROOT="${BENCH_BUILD_DIR:-/tmp/tsbeam-bench-build}"
-TSBEAM_ERL_FLAGS="${TSBEAM_ERL_FLAGS:-+P 1048576 +SDio 32}"
+BUILD_ROOT="${BENCH_BUILD_DIR:-/tmp/sunbeam-bench-build}"
+SUNBEAM_ERL_FLAGS="${SUNBEAM_ERL_FLAGS:-+P 1048576 +SDio 32}"
 
 if [[ -n "${SUNBEAM_BIN:-}" ]]; then
-  TSBEAM="$SUNBEAM_BIN"
-elif [[ -n "${TSBEAM_BIN:-}" ]]; then
-  TSBEAM="$TSBEAM_BIN"
+  SUNBEAM="$SUNBEAM_BIN"
+elif [[ -n "${SUNBEAM_BIN:-}" ]]; then
+  SUNBEAM="$SUNBEAM_BIN"
 elif [[ -x "$REPO_ROOT/target/release/sb" ]]; then
-  TSBEAM="$REPO_ROOT/target/release/sb"
+  SUNBEAM="$REPO_ROOT/target/release/sb"
 elif [[ -x "$REPO_ROOT/target/release/sunbeam" ]]; then
-  TSBEAM="$REPO_ROOT/target/release/sunbeam"
-elif [[ -x "$REPO_ROOT/target/release/tsbeam" ]]; then
-  TSBEAM="$REPO_ROOT/target/release/tsbeam"
+  SUNBEAM="$REPO_ROOT/target/release/sunbeam"
+elif [[ -x "$REPO_ROOT/target/release/sunbeam" ]]; then
+  SUNBEAM="$REPO_ROOT/target/release/sunbeam"
 elif [[ -x "$REPO_ROOT/target/debug/sb" ]]; then
-  TSBEAM="$REPO_ROOT/target/debug/sb"
-elif [[ -x "$REPO_ROOT/target/debug/tsbeam" ]]; then
-  TSBEAM="$REPO_ROOT/target/debug/tsbeam"
+  SUNBEAM="$REPO_ROOT/target/debug/sb"
+elif [[ -x "$REPO_ROOT/target/debug/sunbeam" ]]; then
+  SUNBEAM="$REPO_ROOT/target/debug/sunbeam"
 else
-  echo "ERROR: sb/sunbeam/tsbeam binary not found in target/release or target/debug" >&2
+  echo "ERROR: sb/sunbeam/sunbeam binary not found in target/release or target/debug" >&2
   exit 1
 fi
 
@@ -61,9 +61,9 @@ echo "=== sunbeam (sb) vs Bun vs Node.js Honest Stdlib Benchmark Suite ==="
 echo "Bun:     $($BUN_BIN --version)"
 echo "Node:    $($NODE_BIN --version)"
 echo "BEAM:    $($ERL_BIN -noshell -eval 'io:format("OTP ~s schedulers=~p jit=~p", [erlang:system_info(otp_release), erlang:system_info(schedulers), erlang:system_info(emu_flavor)]), halt().')"
-echo "sunbeam: $TSBEAM ($("$TSBEAM" --version 2>/dev/null || echo unknown))"
+echo "sunbeam: $SUNBEAM ($("$SUNBEAM" --version 2>/dev/null || echo unknown))"
 echo "Runs:    $BENCH_RUNS (median)"
-[[ -n "$TSBEAM_ERL_FLAGS" ]] && echo "ErlFlags: $TSBEAM_ERL_FLAGS"
+[[ -n "$SUNBEAM_ERL_FLAGS" ]] && echo "ErlFlags: $SUNBEAM_ERL_FLAGS"
 echo ""
 
 # Pre-build all selected benchmarks once (compilation excluded from runtime timings)
@@ -80,15 +80,15 @@ for bench in "${BENCHES[@]}"; do
   out_dir="$BUILD_ROOT/$base"
   mkdir -p "$out_dir"
   if [[ "$RT_BUILT" -eq 0 ]]; then
-    "$TSBEAM" build "$bench" -o "$out_dir" >/dev/null
+    "$SUNBEAM" build "$bench" -o "$out_dir" >/dev/null
     # Sync runtime dir into shared _rt (and keep out_dir/rt)
     rm -rf "$RT_DIR"
     cp -a "$out_dir/rt" "$RT_DIR"
     RT_BUILT=1
   else
-    "$TSBEAM" build "$bench" -o "$out_dir" --no-runtime >/dev/null
+    "$SUNBEAM" build "$bench" -o "$out_dir" --no-runtime >/dev/null
   fi
-  mod_atom="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["entry_module"])' "$out_dir/tsbeam-manifest.json")"
+  mod_atom="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["entry_module"])' "$out_dir/sunbeam-manifest.json")"
   BENCH_DIR_MAP["$bench"]="$out_dir"
   BENCH_MOD_MAP["$bench"]="$mod_atom"
 done
@@ -97,7 +97,7 @@ echo ""
 
 # Extra NIF path if built in runtime/nif and not yet bundled into _rt
 EXTRA_PA=()
-if [[ ! -f "$RT_DIR/tsbeam_nif.beam" && -f "$REPO_ROOT/runtime/nif/tsbeam_nif.beam" ]]; then
+if [[ ! -f "$RT_DIR/sunbeam_nif.beam" && -f "$REPO_ROOT/runtime/nif/sunbeam_nif.beam" ]]; then
   EXTRA_PA+=("-pa" "$REPO_ROOT/runtime/nif")
 fi
 
@@ -173,7 +173,7 @@ run_timed() {
 }
 
 printf "| %-26s | %10s | %10s | %11s | %14s | %18s | %-18s |\n" \
-  "Benchmark" "Bun (ms)" "Node (ms)" "tsbeam (ms)" "Speedup vs Bun" "Wall tsbeam/Bun" "Checksum Match"
+  "Benchmark" "Bun (ms)" "Node (ms)" "sunbeam (ms)" "Speedup vs Bun" "Wall sunbeam/Bun" "Checksum Match"
 printf "|-%-26s-|-%10s-|-%10s-|-%11s-|-%14s-|-%18s-|-%-18s-|\n" \
   "--------------------------" "----------" "----------" "-----------" "--------------" "------------------" "------------------"
 
@@ -192,15 +192,15 @@ for bench in "${BENCHES[@]}"; do
 
   # Build erl command
   # shellcheck disable=SC2206
-  erl_extra=( $TSBEAM_ERL_FLAGS )
-  tsb_res="$(run_timed tsbeam "$ERL_BIN" -noshell "${erl_extra[@]}" -pa "$out_dir" -pa "$RT_DIR" "${EXTRA_PA[@]}" -eval "tsbeam_rt:run_entry('${mod_atom}')")"
+  erl_extra=( $SUNBEAM_ERL_FLAGS )
+  tsb_res="$(run_timed sunbeam "$ERL_BIN" -noshell "${erl_extra[@]}" -pa "$out_dir" -pa "$RT_DIR" "${EXTRA_PA[@]}" -eval "sunbeam_rt:run_entry('${mod_atom}')")"
 
   IFS='|' read -r bun_st bun_cs bun_ms bun_wall bun_ops bun_note <<< "$bun_res"
   IFS='|' read -r node_st node_cs node_ms node_wall node_ops node_note <<< "$node_res"
   IFS='|' read -r tsb_st tsb_cs tsb_ms tsb_wall tsb_ops tsb_note <<< "$tsb_res"
 
   if [[ -n "${bun_note:-}" || -n "${node_note:-}" || -n "${tsb_note:-}" ]]; then
-    EXTRA_NOTES+=("[$name] Bun: ${bun_note:-N/A} | Node: ${node_note:-N/A} | tsbeam: ${tsb_note:-N/A}")
+    EXTRA_NOTES+=("[$name] Bun: ${bun_note:-N/A} | Node: ${node_note:-N/A} | sunbeam: ${tsb_note:-N/A}")
   fi
 
   speedup="N/A"
@@ -210,12 +210,12 @@ for bench in "${BENCHES[@]}"; do
   if [[ "$bun_st" != "OK" || "$node_st" != "OK" || "$tsb_st" != "OK" ]]; then
     FAILURES=$((FAILURES + 1))
     cs_status="FAIL"
-    DETAILS+=("FAIL [$name]: bun=($bun_res) node=($node_res) tsbeam=($tsb_res)")
+    DETAILS+=("FAIL [$name]: bun=($bun_res) node=($node_res) sunbeam=($tsb_res)")
   else
     if [[ "$tsb_cs" != "$bun_cs" || "$tsb_cs" != "$node_cs" ]]; then
       FAILURES=$((FAILURES + 1))
       cs_status="MISMATCH!"
-      DETAILS+=("MISMATCH [$name]: bun=$bun_cs node=$node_cs tsbeam=$tsb_cs")
+      DETAILS+=("MISMATCH [$name]: bun=$bun_cs node=$node_cs sunbeam=$tsb_cs")
     fi
     speedup="$(python3 -c "b=float('$bun_ms'); t=float('$tsb_ms'); print(f'{b/t:.2f}x' if t>0 else 'inf')")"
     wall_col="${tsb_wall}/${bun_wall}"
@@ -229,7 +229,7 @@ done
 echo ""
 if [[ ${#SPEEDUPS[@]} -gt 0 ]]; then
   geomean="$(python3 -c 'import math,sys; vals=[float(x) for x in sys.argv[1:] if float(x)>0]; print(f"{math.exp(sum(math.log(v) for v in vals)/len(vals)):.2f}x")' "${SPEEDUPS[@]}")"
-  echo "Geometric mean speedup (tsbeam vs Bun, ${#SPEEDUPS[@]} passing benchmarks): $geomean"
+  echo "Geometric mean speedup (sunbeam vs Bun, ${#SPEEDUPS[@]} passing benchmarks): $geomean"
 fi
 
 if [[ ${#EXTRA_NOTES[@]} -gt 0 ]]; then

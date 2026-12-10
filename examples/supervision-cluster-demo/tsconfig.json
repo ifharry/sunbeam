@@ -4,5 +4,5 @@
     "module": "ESNext",
     "strict": true
   },
-  "include": ["src/**/*", "../../types/tsbeam.d.ts"]
+  "include": ["src/**/*", "../../types/sunbeam.d.ts"]
 }

@@ -12,7 +12,7 @@ const t0 = performance.now();
 
 let checksum = 0;
 for (let i = 0; i < ITERS; i++) {
-  const b1 = Buffer.from(`payload-${i}-TSBEAM-data-${i & 255}`, 'utf8');
+  const b1 = Buffer.from(`payload-${i}-SUNBEAM-data-${i & 255}`, 'utf8');
   const hex = b1.toString('hex');
   const fromHex = Buffer.from(hex, 'hex');
   const b64 = fromHex.toString('base64');

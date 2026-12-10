@@ -8,19 +8,19 @@ export default {
     "Inside runtime/nif: build flags, dynamic dirty-CPU and dirty-IO scheduler thresholds, mutbuf with AVX2 SIMD, OpenSSL 3.5.5 crypto and TLS 1.3 memory-BIOs, libdeflate/zlib, libsqlite3, POSIX fs, HTTP wire building, and pure-Erlang fallback.",
   body: `
 <p>
-  <code>runtime/nif/tsbeam_nif.c</code> and its Erlang wrapper <code>runtime/nif/tsbeam_nif.erl</code>
-  provide an optional C11/SIMD NIF shared library (<code>tsbeam_nif.so</code>) that accelerates
+  <code>runtime/nif/sunbeam_nif.c</code> and its Erlang wrapper <code>runtime/nif/sunbeam_nif.erl</code>
+  provide an optional C11/SIMD NIF shared library (<code>sunbeam_nif.so</code>) that accelerates
   byte buffers, cryptography, TLS 1.3, compression, SQLite, direct POSIX filesystem calls, URL and
   query parsing, HTTP/1.1 framing, and WebSocket masking. Every NIF is thread-safe with zero global
   mutable state (reusable contexts live in <code>pthread_key_t</code> thread-local storage), and
-  every caller falls back cleanly to pure Erlang when <code>tsbeam_nif:is_loaded/0</code> returns
+  every caller falls back cleanly to pure Erlang when <code>sunbeam_nif:is_loaded/0</code> returns
   <code>false</code>.
 </p>
 
 ${h2("Compilation flags and incremental build")}
 <p>
-  <code>runtime/nif/build_nif.sh</code> compiles <code>tsbeam_nif.c</code> into a temporary file
-  and atomically renames it to <code>tsbeam_nif.so</code> so concurrent readers never observe a
+  <code>runtime/nif/build_nif.sh</code> compiles <code>sunbeam_nif.c</code> into a temporary file
+  and atomically renames it to <code>sunbeam_nif.so</code> so concurrent readers never observe a
   partially linked shared object:
 </p>
 
@@ -35,8 +35,8 @@ mv -f "$TMP_SO" "$OUT_SO"`,
 
 <ul>
   <li><code>-O3 -march=native -flto=auto</code> enables host-specific SIMD instruction sets (including AVX2 on x86-64) and link-time optimization across the compilation unit.</li>
-  <li><code>-lssl -lcrypto -lz</code> (resolved via <code>pkg-config openssl zlib</code> when available) link OpenSSL and zlib directly; optional accelerators <code>libdeflate.so.0</code> and <code>libsqlite3.so.0</code> are loaded dynamically at runtime via <code>dlopen</code> so machines without those packages still build and load <code>tsbeam_nif.so</code>.</li>
-  <li><code>crates/tsbeam-cli/src/erl.rs</code> copies a pre-built <code>tsbeam_nif.so</code> into the writable runtime cache directory when fresh, or invokes <code>build_nif.sh &lt;out_rt_dir&gt;</code> without ever writing into a read-only installation prefix.</li>
+  <li><code>-lssl -lcrypto -lz</code> (resolved via <code>pkg-config openssl zlib</code> when available) link OpenSSL and zlib directly; optional accelerators <code>libdeflate.so.0</code> and <code>libsqlite3.so.0</code> are loaded dynamically at runtime via <code>dlopen</code> so machines without those packages still build and load <code>sunbeam_nif.so</code>.</li>
+  <li><code>crates/sunbeam-cli/src/erl.rs</code> copies a pre-built <code>sunbeam_nif.so</code> into the writable runtime cache directory when fresh, or invokes <code>build_nif.sh &lt;out_rt_dir&gt;</code> without ever writing into a read-only installation prefix.</li>
 </ul>
 
 ${h2("Dynamic dirty-CPU and dirty-IO threshold dispatch")}
@@ -88,7 +88,7 @@ ${h2("Mutable native byte buffer (mutbuf) and AVX2 SIMD")}
 <p>
   Erlang binaries are immutable, so mutating a single byte of a Node.js <code>Buffer</code> or
   <code>TypedArray</code> in pure Erlang would allocate a full copy of the buffer.
-  <code>tsbeam_nif.c</code> introduces a reference-counted NIF resource type
+  <code>sunbeam_nif.c</code> introduces a reference-counted NIF resource type
   (<code>g_mutbuf_rt</code>, <code>MutBufRes { unsigned char *data; size_t len; }</code>) that backs
   <code>Buffer</code>, <code>ArrayBuffer</code>, and <code>TypedArray</code> views with O(1) in-place
   reads and writes and zero-copy subarray slicing:
@@ -181,7 +181,7 @@ ${h2("Direct POSIX fs and zero-copy HTTP/1.1 wire builder")}
 <p>
   Standard Erlang <code>file:read_file/1</code> and <code>file:read_file_info/1</code> route requests
   through the single registered <code>file_server_2</code> process, which becomes a serialization
-  bottleneck under concurrent multi-core workloads. <code>tsbeam_nif</code>'s direct filesystem NIFs
+  bottleneck under concurrent multi-core workloads. <code>sunbeam_nif</code>'s direct filesystem NIFs
   (<code>fs_read_file</code>, <code>fs_write_file</code>, <code>fs_append_file</code>,
   <code>fs_stat</code>, <code>fs_lstat</code>, <code>fs_stat_full</code>, <code>fs_lstat_full</code>,
   <code>fs_exists</code>, <code>fs_readdir</code>) invoke POSIX <code>open(O_CLOEXEC)</code>,
@@ -208,21 +208,21 @@ Pass 2: single enif_make_new_binary(env, total, &res)
 
 ${h2("Pure-Erlang fallback guarantees (is_loaded/0)")}
 <p>
-  <code>tsbeam_nif.erl</code> registers <code>-on_load(init/0)</code>, which searches for
-  <code>tsbeam_nif.so</code> in <code>TSBEAM_NIF_PATH</code>, alongside <code>tsbeam_nif.beam</code>,
-  in <code>../nif/</code>, in <code>code:priv_dir(tsbeam)</code>, and in
-  <code>runtime/nif/tsbeam_nif</code>. Critically, <code>init/0</code> <em>always returns
+  <code>sunbeam_nif.erl</code> registers <code>-on_load(init/0)</code>, which searches for
+  <code>sunbeam_nif.so</code> in <code>SUNBEAM_NIF_PATH</code>, alongside <code>sunbeam_nif.beam</code>,
+  in <code>../nif/</code>, in <code>code:priv_dir(sunbeam)</code>, and in
+  <code>runtime/nif/sunbeam_nif</code>. Critically, <code>init/0</code> <em>always returns
   <code>ok</code></em> even if no shared library is found. When loaded, the C function
   <code>nif_is_loaded</code> atomically replaces the Erlang stub <code>is_loaded() -&gt; false</code>
   with <code>true</code>. Every module in <code>runtime/erl/node/</code> guards NIF calls behind
-  <code>tsbeam_nif:is_loaded()</code> (and <code>tsbeam_nif:sqlite_available()</code> for SQLite),
+  <code>sunbeam_nif:is_loaded()</code> (and <code>sunbeam_nif:sqlite_available()</code> for SQLite),
   guaranteeing that <code>sunbeam</code> remains functional on environments without a C compiler.
 </p>
 
 ${admonition(
   "note",
   "Inspecting NIF availability at runtime",
-  `<p>You can verify whether the native library is active from any Erlang shell or <code>otp:tsbeam_nif</code> import by checking <code>tsbeam_nif:is_loaded()</code> and <code>tsbeam_nif:sqlite_available()</code>. Set <code>TSBEAM_DEBUG_NIF=1</code> during <code>sb run</code> to print compiler diagnostics if an automatic NIF build is skipped.</p>`
+  `<p>You can verify whether the native library is active from any Erlang shell or <code>otp:sunbeam_nif</code> import by checking <code>sunbeam_nif:is_loaded()</code> and <code>sunbeam_nif:sqlite_available()</code>. Set <code>SUNBEAM_DEBUG_NIF=1</code> during <code>sb run</code> to print compiler diagnostics if an automatic NIF build is skipped.</p>`
 )}
 `,
 };

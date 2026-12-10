@@ -55,7 +55,7 @@ ${codeBlock(
 ├── my_app          # Executable launcher
 ├── manifest.json   # App metadata and compiled module list
 ├── ebin/           # Your compiled .beam files
-└── rt/             # Runtime .beam files and tsbeam_nif.so`,
+└── rt/             # Runtime .beam files and sunbeam_nif.so`,
   "text"
 )}
 
@@ -167,8 +167,8 @@ ${codeBlock(
 `import { HotReload } from "sunbeam";
 import fs from "node:fs";
 
-const bytes = fs.readFileSync("./dist/ebin/tsbeam$mod$src_counter_ts_a1b2c3d4.beam");
-const res = HotReload.upgradeModule("tsbeam$mod$src_counter_ts_a1b2c3d4", bytes);
+const bytes = fs.readFileSync("./dist/ebin/sunbeam$mod$src_counter_ts_a1b2c3d4.beam");
+const res = HotReload.upgradeModule("sunbeam$mod$src_counter_ts_a1b2c3d4", bytes);
 console.log(res.upgradedModules, res.upgradedServers);
 
 // Or upgrade every module in a directory

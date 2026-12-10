@@ -152,7 +152,7 @@ function walkFiles(dir) {
   return out;
 }
 
-const FORBIDDEN = ["tsbeam", "gen", "server"].join("_");
+const FORBIDDEN = ["sunbeam", "gen", "server"].join("_");
 for (const f of walkFiles(__dirname)) {
   if (path.basename(f) === "verify_docs.mjs") continue;
   const text = fs.readFileSync(f, "utf8");

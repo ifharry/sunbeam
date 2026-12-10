@@ -9,7 +9,7 @@ const CONCURRENCY = 32;
 const REQS_PER_CLIENT = 4;
 const PBKDF2_ITERS = 8000;
 
-const payloadTemplate = 'tsbeam-parallel-http-cpu-workload-record-0123456789abcdef\n'.repeat(36); // ~2KB
+const payloadTemplate = 'sunbeam-parallel-http-cpu-workload-record-0123456789abcdef\n'.repeat(36); // ~2KB
 
 const server = http.createServer((req, res) => {
   const url = req.url || '/';

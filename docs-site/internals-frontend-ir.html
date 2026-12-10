@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Frontend and Intermediate Representation — sunbeam v0.2.0</title>
-  <meta name="description" content="How tsbeam-frontend parses and transforms TypeScript with OXC, resolves modules, unboxes immutable captures, promotes mutable cells, and validates tsbeam-ir.">
+  <meta name="description" content="How sunbeam-frontend parses and transforms TypeScript with OXC, resolves modules, unboxes immutable captures, promotes mutable cells, and validates sunbeam-ir.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
@@ -124,9 +124,9 @@
 
         
 <p>
-  <code>crates/tsbeam-frontend</code> turns a TypeScript or JavaScript entry file and its entire
+  <code>crates/sunbeam-frontend</code> turns a TypeScript or JavaScript entry file and its entire
   transitive dependency graph into a validated <code>IrProject</code> defined in
-  <code>crates/tsbeam-ir</code>. This chapter covers parsing, TypeScript and JSX stripping, module
+  <code>crates/sunbeam-ir</code>. This chapter covers parsing, TypeScript and JSX stripping, module
   resolution, lexical scope and closure capture analysis, CommonJS interop, JSON modules, and IR
   structural validation.
 </p>
@@ -134,7 +134,7 @@
 <h2 id="oxc-parsing-semantic-analysis-and-transformation">OXC parsing, semantic analysis, and transformation<a class="heading-anchor" href="#oxc-parsing-semantic-analysis-and-transformation" aria-label="Link to OXC parsing, semantic analysis, and transformation">#</a></h2>
 <p>
   Each source file is processed inside a dedicated arena (<code>oxc_allocator::Allocator</code>) in
-  <code>crates/tsbeam-frontend/src/parser.rs</code>:
+  <code>crates/sunbeam-frontend/src/parser.rs</code>:
 </p>
 
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Source text
@@ -212,23 +212,23 @@ Pure JavaScript AST (Program&lt;'a&gt;) + LineIndex</code></pre></div>
 
 <h2 id="importsource-classification-and-dual-mode-oxc-resolver">ImportSource classification and dual-mode oxc_resolver<a class="heading-anchor" href="#importsource-classification-and-dual-mode-oxc-resolver" aria-label="Link to ImportSource classification and dual-mode oxc_resolver">#</a></h2>
 <p>
-  <code>ModuleResolver</code> (<code>crates/tsbeam-frontend/src/resolver.rs</code>) wraps two
+  <code>ModuleResolver</code> (<code>crates/sunbeam-frontend/src/resolver.rs</code>) wraps two
   <code>oxc_resolver::Resolver</code> instances sharing an underlying filesystem cache:
-  <code>oxc_esm</code> (export conditions <code>["tsbeam", "node", "import", "require", "default"]</code>,
+  <code>oxc_esm</code> (export conditions <code>["sunbeam", "node", "import", "require", "default"]</code>,
   <code>main_fields: ["module", "main"]</code>) and <code>oxc_cjs</code> (conditions
-  <code>["tsbeam", "node", "require", "default"]</code>,
+  <code>["sunbeam", "node", "require", "default"]</code>,
   <code>main_fields: ["main", "module"]</code>). Both configure TypeScript ESM
   <code>extension_alias</code> remapping (<code>.js</code> to <code>.ts</code>/<code>.tsx</code>/<code>.js</code>/<code>.jsx</code>,
   <code>.mjs</code> to <code>.mts</code>/<code>.mjs</code>, <code>.cjs</code> to <code>.cts</code>/<code>.cjs</code>).
 </p>
 <p>
-  Every specifier is classified into one of five <code>tsbeam_ir::ImportSource</code> variants in
+  Every specifier is classified into one of five <code>sunbeam_ir::ImportSource</code> variants in
   fixed precedence order:
 </p>
 
-<div class="table-wrap"><table><thead><tr><th>Priority</th><th>ImportSource Variant</th><th>Matched Specifiers</th><th>Notes</th></tr></thead><tbody><tr><td>1</td><td><code>OtpModule { module_atom }</code></td><td><code>"otp:&lt;module&gt;"</code> (e.g. <code>"otp:lists"</code>, <code>"otp:interop"</code>)</td><td>Resolved at runtime via <code>tsbeam_rt:import_otp/1</code>; not added to the TS build graph.</td></tr>
+<div class="table-wrap"><table><thead><tr><th>Priority</th><th>ImportSource Variant</th><th>Matched Specifiers</th><th>Notes</th></tr></thead><tbody><tr><td>1</td><td><code>OtpModule { module_atom }</code></td><td><code>"otp:&lt;module&gt;"</code> (e.g. <code>"otp:lists"</code>, <code>"otp:interop"</code>)</td><td>Resolved at runtime via <code>sunbeam_rt:import_otp/1</code>; not added to the TS build graph.</td></tr>
 <tr><td>2</td><td><code>ErlExtern { module_atom, source_path: None }</code></td><td><code>"erl:&lt;module&gt;"</code></td><td>References an Erlang module already on the BEAM code path.</td></tr>
-<tr><td>3</td><td><code>TsbeamBuiltin(canonical)</code></td><td><code>"sunbeam"</code>, <code>"sunbeam/*"</code> (13 modules in <code>SUNBEAM_BUILTINS</code>) and legacy <code>"tsbeam"</code> / <code>"tsbeam/*"</code> aliases</td><td>Normalized by <code>normalize_sunbeam_builtin/1</code> to canonical <code>"sunbeam*"</code> names. Unknown subpaths fail at compile time.</td></tr>
+<tr><td>3</td><td><code>SunbeamBuiltin(canonical)</code></td><td><code>"sunbeam"</code>, <code>"sunbeam/*"</code> (13 modules in <code>SUNBEAM_BUILTINS</code>) and legacy <code>"sunbeam"</code> / <code>"sunbeam/*"</code> aliases</td><td>Normalized by <code>normalize_sunbeam_builtin/1</code> to canonical <code>"sunbeam*"</code> names. Unknown subpaths fail at compile time.</td></tr>
 <tr><td>4</td><td><code>NodeBuiltin { specifier }</code></td><td><code>"node:*"</code> or any of the 58 sorted bare names in <code>NODE_BUILTINS</code></td><td>Leading <code>node:</code> prefix is stripped; checked via binary search on <code>NODE_BUILTINS</code>.</td></tr>
 <tr><td>5</td><td><code>ErlExtern { module_atom, source_path: Some(path) }</code></td><td>Relative or <code>tsconfig</code>-aliased paths ending in <code>.erl</code></td><td>Parses <code>-module(Name).</code> (comment-aware) to obtain <code>module_atom</code> and records an <code>ErlExternFile</code> for <code>erlc</code>.</td></tr>
 <tr><td>6</td><td><code>Relative { module_atom, resolved_path }</code></td><td>Relative files, <code>node_modules</code> packages, <code>package.json</code> <code>exports</code>/<code>imports</code>, and <code>tsconfig</code> <code>paths</code>/<code>baseUrl</code></td><td>Resolved via <code>oxc_esm</code>/<code>oxc_cjs</code> (with in-memory <code>tsconfig</code> fallback) and queued in the BFS project worklist.</td></tr></tbody></table></div>
@@ -238,7 +238,7 @@ Pure JavaScript AST (Program&lt;'a&gt;) + LineIndex</code></pre></div>
   BEAM terms are immutable, whereas JavaScript closures can observe and mutate variables in enclosing
   lexical scopes. Boxing every captured variable into an ETS heap cell (<code>{ts_cell, Ref}</code>)
   would force an ETS lookup on every read of immutable constants, imported bindings, and helper
-  functions captured by closures. <code>crates/tsbeam-frontend/src/scope.rs</code> avoids this by
+  functions captured by closures. <code>crates/sunbeam-frontend/src/scope.rs</code> avoids this by
   tracking capture mutability precisely across two stages.
 </p>
 
@@ -329,7 +329,7 @@ for each dirty function f:
     <code>createRequire(...)("spec")</code>, it resolves the specifier with <code>resolve_cjs</code>,
     enqueues any discovered local file into the BFS project queue, and appends
     <code>(spec, ImportSource)</code> to <code>IrModule::require_map</code>. Codegen embeds
-    <code>require_map</code> as a constant literal passed to <code>tsbeam_rt:cjs_init/3</code>.
+    <code>require_map</code> as a constant literal passed to <code>sunbeam_rt:cjs_init/3</code>.
     Unresolved optional dependencies (such as <code>try { require("bufferutil") } catch {}</code>)
     are intentionally omitted from <code>require_map</code> so runtime <code>cjs_require/2</code>
     throws an <code>Error</code> with <code>code = "MODULE_NOT_FOUND"</code> instead of aborting the
@@ -339,8 +339,8 @@ for each dirty function f:
     <strong>Circular imports</strong>: The BFS worklist in <code>compile_project</code> tracks
     canonicalized file paths in a <code>visited</code> set, terminating immediately on cycles while
     recording the deterministic <code>module_atom</code> edge. At runtime,
-    <code>tsbeam_rt:import_mod/1</code> registers <code>{ModAtom, loading, ExportsObj, ModuleObj}</code>
-    in ETS before calling <code>'__tsbeam_init'/0</code>, so circular importers receive the live
+    <code>sunbeam_rt:import_mod/1</code> registers <code>{ModAtom, loading, ExportsObj, ModuleObj}</code>
+    in ETS before calling <code>'__sunbeam_init'/0</code>, so circular importers receive the live
     <code>ModuleObj.exports</code> reference.
   </li>
   <li>
@@ -350,13 +350,13 @@ for each dirty function f:
     time, the module emits a single <code>IrExprKind::JsonLiteral(raw_source)</code> assigned to
     <code>module.exports</code>. Codegen stores the UTF-8 JSON bytes as one compressed literal in the
     BEAM <code>LitT</code> chunk and parses it once at module load via
-    <code>tsbeam_js:json_parse/1</code>, avoiding massive object-construction bytecode and stack frames.
+    <code>sunbeam_js:json_parse/1</code>, avoiding massive object-construction bytecode and stack frames.
   </li>
 </ul>
 
 <h2 id="ir-structural-validation">IR structural validation<a class="heading-anchor" href="#ir-structural-validation" aria-label="Link to IR structural validation">#</a></h2>
 <p>
-  Every lowered module passes through <code>tsbeam_ir::validate_module(&amp;IrModule)</code> before
+  Every lowered module passes through <code>sunbeam_ir::validate_module(&amp;IrModule)</code> before
   reaching codegen. Validation enforces six structural invariants and returns typed
   <code>IrValidationError</code> variants on violation:
 </p>

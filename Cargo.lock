@@ -1230,6 +1230,65 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
+name = "sunbeam-beam"
+version = "0.2.0"
+dependencies = [
+ "flate2",
+ "thiserror",
+]
+
+[[package]]
+name = "sunbeam-cli"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "sunbeam-codegen",
+ "sunbeam-frontend",
+ "sunbeam-ir",
+]
+
+[[package]]
+name = "sunbeam-codegen"
+version = "0.2.0"
+dependencies = [
+ "sunbeam-beam",
+ "sunbeam-ir",
+ "thiserror",
+]
+
+[[package]]
+name = "sunbeam-frontend"
+version = "0.2.0"
+dependencies = [
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_diagnostics",
+ "oxc_parser",
+ "oxc_resolver",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_syntax",
+ "oxc_transformer",
+ "serde",
+ "serde_json",
+ "sunbeam-ir",
+ "thiserror",
+]
+
+[[package]]
+name = "sunbeam-ir"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1333,65 +1392,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
-]
-
-[[package]]
-name = "tsbeam-beam"
-version = "0.2.0"
-dependencies = [
- "flate2",
- "thiserror",
-]
-
-[[package]]
-name = "tsbeam-cli"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "clap",
- "serde",
- "serde_json",
- "tsbeam-codegen",
- "tsbeam-frontend",
- "tsbeam-ir",
-]
-
-[[package]]
-name = "tsbeam-codegen"
-version = "0.2.0"
-dependencies = [
- "thiserror",
- "tsbeam-beam",
- "tsbeam-ir",
-]
-
-[[package]]
-name = "tsbeam-frontend"
-version = "0.2.0"
-dependencies = [
- "oxc_allocator",
- "oxc_ast",
- "oxc_ast_visit",
- "oxc_diagnostics",
- "oxc_parser",
- "oxc_resolver",
- "oxc_semantic",
- "oxc_span",
- "oxc_syntax",
- "oxc_transformer",
- "serde",
- "serde_json",
- "thiserror",
- "tsbeam-ir",
-]
-
-[[package]]
-name = "tsbeam-ir"
-version = "0.2.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]

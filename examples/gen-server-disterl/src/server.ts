@@ -1,4 +1,4 @@
-import { Cluster } from "tsbeam";
+import { Cluster } from "sunbeam";
 import { startCounterServer } from "./counter_server.ts";
 
 // Keepalive timer keeps Node A's event loop running until a remote node sends "shutdown".

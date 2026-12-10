@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Event Loop, Async, and Supervision — sunbeam v0.2.0</title>
-  <meta name="description" content="Inside tsbeam_event_loop, 16-way sharded promise_mgr, BEAM-process async/await and generator coroutines, tsbeam_node_sup multi-acceptor pools, crash containment, and hot code upgrades.">
+  <meta name="description" content="Inside sunbeam_event_loop, 16-way sharded promise_mgr, BEAM-process async/await and generator coroutines, sunbeam_node_sup multi-acceptor pools, crash containment, and hot code upgrades.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
@@ -130,42 +130,42 @@
   public ETS tables, sharded promise workers, and OTP supervision trees.
 </p>
 
-<h2 id="lock-free-atomics-event-loop-tsbeam-event-loop">Lock-free atomics event loop (tsbeam_event_loop)<a class="heading-anchor" href="#lock-free-atomics-event-loop-tsbeam-event-loop" aria-label="Link to Lock-free atomics event loop (tsbeam_event_loop)">#</a></h2>
+<h2 id="lock-free-atomics-event-loop-sunbeam-event-loop">Lock-free atomics event loop (sunbeam_event_loop)<a class="heading-anchor" href="#lock-free-atomics-event-loop-sunbeam-event-loop" aria-label="Link to Lock-free atomics event loop (sunbeam_event_loop)">#</a></h2>
 <p>
-  <code>runtime/erl/core/tsbeam_event_loop.erl</code> is a <code>gen_server</code> solely for timer
+  <code>runtime/erl/core/sunbeam_event_loop.erl</code> is a <code>gen_server</code> solely for timer
   wheel ownership (<code>setTimeout</code> / <code>setInterval</code> via
   <code>erlang:send_after/3</code>) and ETS table lifecycle. Every high-frequency operation
   (<code>queue_microtask/1</code>, <code>next_tick/1</code>, <code>post_callback/1</code>,
   <code>set_immediate/1</code>, <code>add_ref/1</code>, <code>remove_ref/1</code>,
   <code>enter_active_proc/0</code>, <code>leave_active_proc/0</code>, and async lifecycle hooks)
   bypasses the <code>gen_server</code> mailbox completely, updating a 6-slot signed
-  <code>atomics</code> array stored in <code>persistent_term</code> (<code>tsbeam_el_atomics</code>)
+  <code>atomics</code> array stored in <code>persistent_term</code> (<code>sunbeam_el_atomics</code>)
   alongside ordered-set ETS queues:
 </p>
 
-<div class="table-wrap"><table><thead><tr><th>Atomics Slot</th><th>Macro</th><th>Tracks</th></tr></thead><tbody><tr><td>1</td><td><code>?IDX_REFS</code></td><td>Active refed handles (open servers, sockets, watchers) via idempotent <code>tsbeam_el_refs</code>.</td></tr>
-<tr><td>2</td><td><code>?IDX_ASYNC</code></td><td>Currently running (non-parked) <code>async</code> BEAM processes tracked via CAS in <code>tsbeam_el_async</code>.</td></tr>
+<div class="table-wrap"><table><thead><tr><th>Atomics Slot</th><th>Macro</th><th>Tracks</th></tr></thead><tbody><tr><td>1</td><td><code>?IDX_REFS</code></td><td>Active refed handles (open servers, sockets, watchers) via idempotent <code>sunbeam_el_refs</code>.</td></tr>
+<tr><td>2</td><td><code>?IDX_ASYNC</code></td><td>Currently running (non-parked) <code>async</code> BEAM processes tracked via CAS in <code>sunbeam_el_async</code>.</td></tr>
 <tr><td>3</td><td><code>?IDX_TIMERS</code></td><td>Active refed <code>setTimeout</code> / <code>setInterval</code> timers.</td></tr>
-<tr><td>4</td><td><code>?IDX_PENDING</code></td><td>Queued items across <code>tsbeam_el_next_ticks</code>, <code>tsbeam_el_microtasks</code>, and <code>tsbeam_el_callbacks</code>.</td></tr>
+<tr><td>4</td><td><code>?IDX_PENDING</code></td><td>Queued items across <code>sunbeam_el_next_ticks</code>, <code>sunbeam_el_microtasks</code>, and <code>sunbeam_el_callbacks</code>.</td></tr>
 <tr><td>5</td><td><code>?IDX_ACTIVE_PROCS</code></td><td>In-flight HTTP/TCP connection handler processes (zero ETS overhead via <code>enter_active_proc</code> / <code>leave_active_proc</code>).</td></tr>
-<tr><td>6</td><td><code>?IDX_WAITERS</code></td><td>Count of sleeping drainers registered in <code>tsbeam_el_waiter</code>.</td></tr></tbody></table></div>
+<tr><td>6</td><td><code>?IDX_WAITERS</code></td><td>Count of sleeping drainers registered in <code>sunbeam_el_waiter</code>.</td></tr></tbody></table></div>
 
 <h3 id="dekker-ordered-wakeup-guard-idx-waiters">Dekker-ordered wakeup guard (?IDX_WAITERS)<a class="heading-anchor" href="#dekker-ordered-wakeup-guard-idx-waiters" aria-label="Link to Dekker-ordered wakeup guard (?IDX_WAITERS)">#</a></h3>
 <p>
   When <code>drain/0</code> or <code>drain_until_settled/1</code> finds no pending microtasks or
   callbacks, it must sleep without missing a wakeup from another scheduler core, while producers must
-  avoid scanning <code>tsbeam_el_waiter</code> when nobody is sleeping. Both sides enforce a strict
+  avoid scanning <code>sunbeam_el_waiter</code> when nobody is sleeping. Both sides enforce a strict
   Dekker ordering over <code>?IDX_PENDING</code> and <code>?IDX_WAITERS</code>:
 </p>
 
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Producer (any core)                           Drainer (main / awaiting process)
 ──────────────────────────────────────────    ──────────────────────────────────────────
-1. atomics:add(A, ?IDX_PENDING, 1)            1. ets:insert(tsbeam_el_waiter, {Self, true})
+1. atomics:add(A, ?IDX_PENDING, 1)            1. ets:insert(sunbeam_el_waiter, {Self, true})
 2. ets:insert(QueueTab, {Seq, Fun})           2. atomics:add(A, ?IDX_WAITERS, 1)
 3. if atomics:get(A, ?IDX_WAITERS) &gt; 0:       3. if atomics:get(A, ?IDX_PENDING) &gt; 0:
-     send tsbeam_loop_wake to waiters              unregister &amp; continue draining
+     send sunbeam_loop_wake to waiters              unregister &amp; continue draining
                                               4. else if is_active_atomics(A):
-                                                   receive tsbeam_loop_wake (50ms fallback)</code></pre></div>
+                                                   receive sunbeam_loop_wake (50ms fallback)</code></pre></div>
 
 <p>
   Because the producer increments <code>?IDX_PENDING</code> <em>before</em> reading
@@ -176,7 +176,7 @@
 </p>
 <p>
   Microtask draining (<code>drain_microtasks_loop/1</code>) always drains
-  <code>tsbeam_el_next_ticks</code> before <code>tsbeam_el_microtasks</code> (matching Node.js's
+  <code>sunbeam_el_next_ticks</code> before <code>sunbeam_el_microtasks</code> (matching Node.js's
   <code>process.nextTick</code> priority), popping strictly monotonic keys via
   <code>ets:first/1</code> + <code>ets:take/2</code>. Every queued callback is wrapped with
   <code>wrap_als/1</code> so <code>AsyncLocalStorage</code> contexts propagate across asynchronous
@@ -187,9 +187,9 @@
 <p>
   Promise settlement and reaction registration must be atomic so a promise can never settle twice or
   drop a <code>.then()</code> handler racing with resolution. Rather than using a single global
-  serializer, <code>tsbeam_builtins:start_promise_mgr_pool/0</code> spawns a 16-process pool
+  serializer, <code>sunbeam_builtins:start_promise_mgr_pool/0</code> spawns a 16-process pool
   (<code>?PMGR_SHARDS = 16</code>) stored as a 16-tuple in <code>persistent_term</code>
-  (<code>tsbeam_pmgr_shards</code>).
+  (<code>sunbeam_pmgr_shards</code>).
 </p>
 <p>
   Every promise operation routes deterministically by bitmask on its heap <code>Ref</code>:
@@ -202,7 +202,7 @@
   <code>pending -&gt; fulfilled | rejected</code> transitions and ordered reaction lists), while
   independent promises across concurrent HTTP requests settle in parallel across all 16 shards.
   When <code>add_waiter</code> runs on an already-settled promise, it calls
-  <code>tsbeam_event_loop:async_yield_microtask/2</code>, which enqueues the wakeup microtask
+  <code>sunbeam_event_loop:async_yield_microtask/2</code>, which enqueues the wakeup microtask
   <em>before</em> parking the awaiting process so <code>pending + running</code> never dips to zero
   prematurely.
 </p>
@@ -218,16 +218,16 @@
     <strong><code>async_spawn/1</code> and JS sync-prefix ordering</strong>: Calling an
     <code>async</code> function creates a Promise, captures <code>AsyncLocalStorage</code>, and
     spawns a process that runs the synchronous prefix of the function body immediately while the
-    caller blocks on <code>receive {tsbeam_async_yielded, Tag}</code>. At the first
+    caller blocks on <code>receive {sunbeam_async_yielded, Tag}</code>. At the first
     <code>await</code> (or completion/throw), <code>notify_async_caller/0</code> releases the caller
     with the Promise handle, preserving ECMAScript's synchronous-prefix execution order.
   </li>
   <li>
     <strong><code>await/1</code></strong>: For a <code>{ts_promise, Ref}</code>, the process
     registers a waiter with the promise's shard, transitions its state in
-    <code>tsbeam_el_async</code> from <code>running</code> to <code>parked</code> via
+    <code>sunbeam_el_async</code> from <code>running</code> to <code>parked</code> via
     <code>ets:select_replace</code>, and suspends in a selective <code>receive</code>. Fulfillment
-    returns the value directly; rejection calls <code>tsbeam_rt:throw_js/1</code> so native BEAM
+    returns the value directly; rejection calls <code>sunbeam_rt:throw_js/1</code> so native BEAM
     <code>try</code>/<code>catch</code> blocks catch rejected promises directly without extra
     wrapping. Non-promise thenables are assimilated via <code>.then(resolve, reject)</code>, and
     plain values yield one microtask tick.
@@ -245,16 +245,16 @@
   </li>
 </ul>
 
-<h2 id="ranch-style-multi-acceptor-supervision-tsbeam-node-sup">Ranch-style multi-acceptor supervision (tsbeam_node_sup)<a class="heading-anchor" href="#ranch-style-multi-acceptor-supervision-tsbeam-node-sup" aria-label="Link to Ranch-style multi-acceptor supervision (tsbeam_node_sup)">#</a></h2>
+<h2 id="ranch-style-multi-acceptor-supervision-sunbeam-node-sup">Ranch-style multi-acceptor supervision (sunbeam_node_sup)<a class="heading-anchor" href="#ranch-style-multi-acceptor-supervision-sunbeam-node-sup" aria-label="Link to Ranch-style multi-acceptor supervision (sunbeam_node_sup)">#</a></h2>
 <p>
   Every <code>http.createServer().listen(...)</code>, <code>https.createServer().listen(...)</code>,
   <code>net.createServer().listen(...)</code>, <code>tls.createServer().listen(...)</code>, and
   <code>dgram.createSocket().bind(...)</code> automatically runs under a real OTP
-  <code>-behaviour(supervisor)</code> tree (<code>tsbeam_node_sup</code>, strategy
+  <code>-behaviour(supervisor)</code> tree (<code>sunbeam_node_sup</code>, strategy
   <code>one_for_one</code>, intensity <code>200</code> restarts per <code>10</code> seconds):
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>tsbeam_node_sup (OTP one_for_one supervisor, intensity: 200 / 10s)
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>sunbeam_node_sup (OTP one_for_one supervisor, intensity: 200 / 10s)
   ├── {lsock_holder, Ref}              (temporary) Owns the listen socket so acceptor
   │                                    restarts never close the bound port
   ├── {acceptor, PoolTag, Ref, 1}      (transient) Blocking gen_tcp:accept / ssl:transport_accept
@@ -268,20 +268,20 @@
                          └── HTTP/1.1 keep-alive loop (5s idle timeout)</code></pre></div>
 
 <p>
-  <code>tsbeam_node_sup:acceptor_count/0</code> sizes each pool to
+  <code>sunbeam_node_sup:acceptor_count/0</code> sizes each pool to
   <code>min(max(1, erlang:system_info(schedulers_online)), 8)</code> concurrent acceptors. Because
   the listen socket is owned by the dedicated <code>lsock_holder</code> child rather than any
   individual acceptor, an unexpected acceptor crash is restarted by OTP without dropping the
   listening port, while closing the server causes acceptors to exit normally (and
   <code>restart =&gt; transient</code> prevents restart). Four unsigned <code>atomics</code>
-  counters in <code>tsbeam_node_sup:stats/0</code> track <code>requests_served</code>,
+  counters in <code>sunbeam_node_sup:stats/0</code> track <code>requests_served</code>,
   <code>crashes_isolated</code>, <code>supervised_servers</code>, and
   <code>connections_served</code> lock-free.
 </p>
 
 <h3 id="per-connection-isolation-and-sync-async-crash-containment">Per-connection isolation and sync/async crash containment<a class="heading-anchor" href="#per-connection-isolation-and-sync-async-crash-containment" aria-label="Link to Per-connection isolation and sync/async crash containment">#</a></h3>
 <p>
-  In <code>tsbeam_node_http.erl</code>, each accepted TCP/TLS connection executes in its own unlinked
+  In <code>sunbeam_node_http.erl</code>, each accepted TCP/TLS connection executes in its own unlinked
   BEAM process across all schedulers. Request handlers run directly inside the connection process
   wrapped in two containment layers:
 </p>
@@ -297,33 +297,33 @@
   <li>
     <strong>Asynchronous crashes</strong>: If a request listener is an <code>async</code> function
     returning <code>{ts_promise, PRef}</code>, <code>maybe_attach_async_crash_guard/2</code> attaches
-    an internal Erlang reaction via <code>tsbeam_builtins:promise_attach_erl/2</code>. An unhandled
+    an internal Erlang reaction via <code>sunbeam_builtins:promise_attach_erl/2</code>. An unhandled
     rejection routes into the exact same <code>handle_isolated_http_crash/4</code> path.
   </li>
 </ul>
 
-<h2 id="zero-downtime-hot-code-upgrades-tsbeam-std-hot-reload">Zero-downtime hot code upgrades (tsbeam_std_hot_reload)<a class="heading-anchor" href="#zero-downtime-hot-code-upgrades-tsbeam-std-hot-reload" aria-label="Link to Zero-downtime hot code upgrades (tsbeam_std_hot_reload)">#</a></h2>
+<h2 id="zero-downtime-hot-code-upgrades-sunbeam-std-hot-reload">Zero-downtime hot code upgrades (sunbeam_std_hot_reload)<a class="heading-anchor" href="#zero-downtime-hot-code-upgrades-sunbeam-std-hot-reload" aria-label="Link to Zero-downtime hot code upgrades (sunbeam_std_hot_reload)">#</a></h2>
 <p>
-  <code>runtime/erl/beam/tsbeam_std_hot_reload.erl</code> implements live module replacement for both
+  <code>runtime/erl/beam/sunbeam_std_hot_reload.erl</code> implements live module replacement for both
   local <code>HotReload.upgradeModule</code> / <code>upgradeFromDir</code> calls and remote
   <code>sb reload --node &lt;target&gt; --cookie &lt;cookie&gt;</code> RPC calls
   (<code>apply_remote_upgrade/1,2</code>). Live TypeScript <code>GenServer</code> processes are
-  registered in the <code>tsbeam_gs_registry</code> ETS table with their backing module atom so the
+  registered in the <code>sunbeam_gs_registry</code> ETS table with their backing module atom so the
   upgrader can coordinate OTP's exact six-step protocol:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>1. Discover:    scan tsbeam_gs_registry for live Pids belonging to any upgraded ModAtom
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>1. Discover:    scan sunbeam_gs_registry for live Pids belonging to any upgraded ModAtom
 2. Suspend:     sys:suspend(Pid, 5000) for every affected GenServer (queues incoming calls)
 3. Load:        code:soft_purge(Mod) (falling back to code:purge(Mod))
                 -&gt; code:load_binary(Mod, FileStr, BeamBin)
-4. Refresh JS:  clear upgraded batch from tsbeam_modules
+4. Refresh JS:  clear upgraded batch from sunbeam_modules
                 -&gt; invalidate promoted static &amp; prototype persistent_term caches
-                -&gt; tsbeam_rt:reload_module(Mod) to re-evaluate updated exports
-5. Migrate:     sys:change_code(Pid, tsbeam_std_gen_server, OldVsn, Extra, 5000)
+                -&gt; sunbeam_rt:reload_module(Mod) to re-evaluate updated exports
+5. Migrate:     sys:change_code(Pid, sunbeam_std_gen_server, OldVsn, Extra, 5000)
                 -&gt; invokes upgraded handler's codeChange(oldVsn, state, extra)
 6. Resume:      sys:resume(Pid, 5000) inside an after block (always runs even on error)</code></pre></div>
 
-<div class="admonition note"><div class="admonition-title">Batch export invalidation and side-effect entrypoints</div><p>In step 4, <code>refresh_js_modules/2</code> evicts every module in the upgrade batch from <code>tsbeam_modules</code> <em>before</em> re-running any <code>'__tsbeam_init'/0</code> so cross-module imports inside the batch immediately bind to the newly loaded siblings. Side-effect-only entrypoints that have no live GenServers and zero own exports are skipped during re-evaluation so reloading an application never re-executes top-level startup scripts.</p></div>
+<div class="admonition note"><div class="admonition-title">Batch export invalidation and side-effect entrypoints</div><p>In step 4, <code>refresh_js_modules/2</code> evicts every module in the upgrade batch from <code>sunbeam_modules</code> <em>before</em> re-running any <code>'__sunbeam_init'/0</code> so cross-module imports inside the batch immediately bind to the newly loaded siblings. Side-effect-only entrypoints that have no live GenServers and zero own exports are skipped during re-evaluation so reloading an application never re-executes top-level startup scripts.</p></div>
 
 
         <nav class="pager" aria-label="Chapter navigation">

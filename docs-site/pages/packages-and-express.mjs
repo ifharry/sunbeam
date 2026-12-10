@@ -114,7 +114,7 @@ ${h2("Automatic parallelism and crash isolation")}
 </p>
 <ul>
   <li><strong>Parallel per-connection processes across all CPU cores</strong> — each incoming connection runs in its own BEAM process, so CPU-heavy work in one route does not block health checks or other requests.</li>
-  <li><strong>Automatic OTP supervision and crash isolation</strong> — servers run under OTP's <code>tsbeam_node_sup</code> supervisor. An uncaught synchronous or asynchronous throw inside an HTTP handler returns HTTP 500 for that request while the server and all other clients keep running. Likewise, a crashing TCP connection handler does not take down the TCP listener.</li>
+  <li><strong>Automatic OTP supervision and crash isolation</strong> — servers run under OTP's <code>sunbeam_node_sup</code> supervisor. An uncaught synchronous or asynchronous throw inside an HTTP handler returns HTTP 500 for that request while the server and all other clients keep running. Likewise, a crashing TCP connection handler does not take down the TCP listener.</li>
   <li><strong>Atomic concurrent counters and arrays</strong> — shared closure counters (<code>++count</code>) and array mutations (<code>arr.push(...)</code>) stay consistent across parallel request handlers.</li>
 </ul>
 

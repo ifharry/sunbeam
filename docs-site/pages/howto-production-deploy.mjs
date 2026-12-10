@@ -31,7 +31,7 @@ ${codeBlock(
 ├── orders-api      # Executable POSIX launcher script (chmod +x)
 ├── manifest.json   # Release metadata, entry module atom, module & extern list
 ├── ebin/           # Compiled .beam files for your app, npm deps, and .erl externs
-└── rt/             # sunbeam runtime .beam files and tsbeam_nif.so`,
+└── rt/             # sunbeam runtime .beam files and sunbeam_nif.so`,
   "text"
 )}
 
@@ -97,7 +97,7 @@ CMD ["./orders-api", "--erl-arg", "-kernel", "--erl-arg", "inet_dist_listen_min"
 ${admonition(
   "note",
   "Match the OTP and libc ABI between builder and runtime",
-  `<p>Because <code>dist/rt/tsbeam_nif.so</code> is a native shared library linked against OpenSSL and zlib, always use the same base Linux distribution and OTP major version in both Docker stages (for example, <code>erlang:29-slim</code> for both).</p>`
+  `<p>Because <code>dist/rt/sunbeam_nif.so</code> is a native shared library linked against OpenSSL and zlib, always use the same base Linux distribution and OTP major version in both Docker stages (for example, <code>erlang:29-slim</code> for both).</p>`
 )}
 
 ${h2("3. Deploy with systemd on a Linux VM")}
@@ -331,7 +331,7 @@ sb reload --node orders@10.0.1.12 --cookie "$RELEASE_COOKIE" ./dist-v1.3.0`,
 ${admonition(
   "warning",
   "When to do a full restart instead of sb reload",
-  `<p><code>sb reload</code> upgrades compiled TypeScript and <code>.erl</code> modules in memory while preserving GenServer PIDs and state. Perform a normal rolling restart whenever you upgrade Erlang/OTP itself, change native NIF shared libraries (<code>tsbeam_nif.so</code> or custom C/Rust NIFs), or modify startup VM flags.</p>`
+  `<p><code>sb reload</code> upgrades compiled TypeScript and <code>.erl</code> modules in memory while preserving GenServer PIDs and state. Perform a normal rolling restart whenever you upgrade Erlang/OTP itself, change native NIF shared libraries (<code>sunbeam_nif.so</code> or custom C/Rust NIFs), or modify startup VM flags.</p>`
 )}
 `,
 };

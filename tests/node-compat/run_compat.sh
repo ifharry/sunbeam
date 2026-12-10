@@ -4,7 +4,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 NODE_BIN="${NODE_BIN:-/home/harry/.local/bin/node}"
-TSBEAM_BIN="${TSBEAM_BIN:-$ROOT/target/debug/tsbeam}"
+SUNBEAM_BIN="${SUNBEAM_BIN:-$ROOT/target/debug/sunbeam}"
 TIMEOUT_SECS="${TIMEOUT_SECS:-30}"
 
 MODE="both"
@@ -12,9 +12,9 @@ FILTERS=()
 for arg in "$@"; do
   case "$arg" in
     --node-only) MODE="node" ;;
-    --tsbeam-only) MODE="tsbeam" ;;
+    --sunbeam-only) MODE="sunbeam" ;;
     --help|-h)
-      echo "Usage: $0 [--node-only|--tsbeam-only] [test-substring...]"
+      echo "Usage: $0 [--node-only|--sunbeam-only] [test-substring...]"
       exit 0
       ;;
     *) FILTERS+=("$arg") ;;
@@ -26,8 +26,8 @@ if [ ! -x "$NODE_BIN" ]; then
   exit 1
 fi
 
-if [ "$MODE" != "node" ] && [ ! -x "$TSBEAM_BIN" ]; then
-  echo "ERROR: tsbeam binary not found at $TSBEAM_BIN (run cargo build --bin tsbeam)" >&2
+if [ "$MODE" != "node" ] && [ ! -x "$SUNBEAM_BIN" ]; then
+  echo "ERROR: sunbeam binary not found at $SUNBEAM_BIN (run cargo build --bin sunbeam)" >&2
   exit 1
 fi
 
@@ -59,21 +59,21 @@ if [ "${#TESTS[@]}" -eq 0 ]; then
   exit 1
 fi
 
-TMP_LOGS="$(mktemp -d "${TMPDIR:-/tmp}/tsbeam-compat-XXXXXX")"
+TMP_LOGS="$(mktemp -d "${TMPDIR:-/tmp}/sunbeam-compat-XXXXXX")"
 trap 'rm -rf "$TMP_LOGS"' EXIT
 
 NODE_VER="$("$NODE_BIN" --version)"
 echo "================================================================"
-echo "tsbeam Differential Node.js Compatibility Test Suite"
+echo "sunbeam Differential Node.js Compatibility Test Suite"
 echo "Node.js : $NODE_BIN ($NODE_VER)"
-echo "tsbeam  : $TSBEAM_BIN"
+echo "sunbeam  : $SUNBEAM_BIN"
 echo "Tests   : ${#TESTS[@]} files (timeout ${TIMEOUT_SECS}s/file)"
 echo "================================================================"
 
 NODE_PASS=0
 NODE_FAIL=0
-TSBEAM_PASS=0
-TSBEAM_FAIL=0
+SUNBEAM_PASS=0
+SUNBEAM_FAIL=0
 PARITY_PASS=0
 TOTAL="${#TESTS[@]}"
 
@@ -91,26 +91,26 @@ run_with_timeout() {
   fi
 }
 
-# Check if `tsbeam test` subcommand exists
-HAS_TSBEAM_TEST=0
-if [ "$MODE" != "node" ] && "$TSBEAM_BIN" test --help >/dev/null 2>&1; then
-  HAS_TSBEAM_TEST=1
+# Check if `sunbeam test` subcommand exists
+HAS_SUNBEAM_TEST=0
+if [ "$MODE" != "node" ] && "$SUNBEAM_BIN" test --help >/dev/null 2>&1; then
+  HAS_SUNBEAM_TEST=1
 fi
 
-printf "%-30s | %-10s | %-10s\n" "Test File" "Node.js" "tsbeam"
+printf "%-30s | %-10s | %-10s\n" "Test File" "Node.js" "sunbeam"
 printf "%-30s-+-%-10s-+-%-10s\n" "------------------------------" "----------" "----------"
 
 for test_file in "${TESTS[@]}"; do
   base="$(basename "$test_file")"
   node_status="SKIP"
-  tsbeam_status="SKIP"
+  sunbeam_status="SKIP"
   node_rc=0
-  tsbeam_rc=0
+  sunbeam_rc=0
 
   node_log="$TMP_LOGS/${base}.node.log"
-  tsbeam_log="$TMP_LOGS/${base}.tsbeam.log"
+  sunbeam_log="$TMP_LOGS/${base}.sunbeam.log"
 
-  if [ "$MODE" != "tsbeam" ]; then
+  if [ "$MODE" != "sunbeam" ]; then
     run_with_timeout "$node_log" "$NODE_BIN" "$test_file"
     node_rc=$?
     if [ "$node_rc" -eq 0 ]; then
@@ -126,46 +126,46 @@ for test_file in "${TESTS[@]}"; do
   fi
 
   if [ "$MODE" != "node" ]; then
-    if [[ "$base" == "17-node-test-runner.mjs" ]] && [ "$HAS_TSBEAM_TEST" -eq 1 ]; then
-      run_with_timeout "$tsbeam_log" "$TSBEAM_BIN" test "$test_file"
+    if [[ "$base" == "17-node-test-runner.mjs" ]] && [ "$HAS_SUNBEAM_TEST" -eq 1 ]; then
+      run_with_timeout "$sunbeam_log" "$SUNBEAM_BIN" test "$test_file"
     else
-      run_with_timeout "$tsbeam_log" "$TSBEAM_BIN" run "$test_file"
+      run_with_timeout "$sunbeam_log" "$SUNBEAM_BIN" run "$test_file"
     fi
-    tsbeam_rc=$?
-    if [ "$tsbeam_rc" -eq 0 ]; then
-      tsbeam_status="PASS"
-      TSBEAM_PASS=$((TSBEAM_PASS + 1))
-    elif [ "$tsbeam_rc" -eq 124 ]; then
-      tsbeam_status="TIMEOUT"
-      TSBEAM_FAIL=$((TSBEAM_FAIL + 1))
+    sunbeam_rc=$?
+    if [ "$sunbeam_rc" -eq 0 ]; then
+      sunbeam_status="PASS"
+      SUNBEAM_PASS=$((SUNBEAM_PASS + 1))
+    elif [ "$sunbeam_rc" -eq 124 ]; then
+      sunbeam_status="TIMEOUT"
+      SUNBEAM_FAIL=$((SUNBEAM_FAIL + 1))
     else
-      tsbeam_status="FAIL($tsbeam_rc)"
-      TSBEAM_FAIL=$((TSBEAM_FAIL + 1))
+      sunbeam_status="FAIL($sunbeam_rc)"
+      SUNBEAM_FAIL=$((SUNBEAM_FAIL + 1))
     fi
   fi
 
-  if [ "$MODE" = "both" ] && [ "$node_rc" -eq 0 ] && [ "$tsbeam_rc" -eq 0 ]; then
+  if [ "$MODE" = "both" ] && [ "$node_rc" -eq 0 ] && [ "$sunbeam_rc" -eq 0 ]; then
     PARITY_PASS=$((PARITY_PASS + 1))
   fi
 
-  printf "%-30s | %-10s | %-10s\n" "$base" "$node_status" "$tsbeam_status"
+  printf "%-30s | %-10s | %-10s\n" "$base" "$node_status" "$sunbeam_status"
 
-  if [ "$MODE" != "tsbeam" ] && [ "$node_rc" -ne 0 ]; then
+  if [ "$MODE" != "sunbeam" ] && [ "$node_rc" -ne 0 ]; then
     FAIL_DETAILS+=("=== NODE BASELINE FAILURE: $base (exit $node_rc) ==="$'\n'"$(tail -n 60 "$node_log")")
   fi
-  if [ "$MODE" != "node" ] && [ "$tsbeam_rc" -ne 0 ]; then
-    FAIL_DETAILS+=("=== TSBEAM FAILURE: $base (exit $tsbeam_rc) ==="$'\n'"$(tail -n 80 "$tsbeam_log")")
+  if [ "$MODE" != "node" ] && [ "$sunbeam_rc" -ne 0 ]; then
+    FAIL_DETAILS+=("=== SUNBEAM FAILURE: $base (exit $sunbeam_rc) ==="$'\n'"$(tail -n 80 "$sunbeam_log")")
   fi
 done
 
 echo "================================================================"
-if [ "$MODE" != "tsbeam" ]; then
+if [ "$MODE" != "sunbeam" ]; then
   NODE_PCT=$((NODE_PASS * 100 / TOTAL))
   echo "Node.js Baseline Passed: $NODE_PASS / $TOTAL (${NODE_PCT}%)"
 fi
 if [ "$MODE" != "node" ]; then
-  TSBEAM_PCT=$((TSBEAM_PASS * 100 / TOTAL))
-  echo "tsbeam Passed:           $TSBEAM_PASS / $TOTAL (${TSBEAM_PCT}%)"
+  SUNBEAM_PCT=$((SUNBEAM_PASS * 100 / TOTAL))
+  echo "sunbeam Passed:           $SUNBEAM_PASS / $TOTAL (${SUNBEAM_PCT}%)"
 fi
 if [ "$MODE" = "both" ]; then
   PARITY_PCT=$((PARITY_PASS * 100 / TOTAL))
@@ -184,8 +184,8 @@ fi
 
 if [ "$MODE" = "node" ]; then
   [ "$NODE_FAIL" -eq 0 ]
-elif [ "$MODE" = "tsbeam" ]; then
-  [ "$TSBEAM_FAIL" -eq 0 ]
+elif [ "$MODE" = "sunbeam" ]; then
+  [ "$SUNBEAM_FAIL" -eq 0 ]
 else
-  [ "$NODE_FAIL" -eq 0 ] && [ "$TSBEAM_FAIL" -eq 0 ]
+  [ "$NODE_FAIL" -eq 0 ] && [ "$SUNBEAM_FAIL" -eq 0 ]
 fi

@@ -186,7 +186,7 @@
   (<code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.mjs</code>, <code>.cjs</code>,
   <code>.erl</code>, <code>.hrl</code>, <code>.json</code>). On save, <code>sb watch</code> recompiles,
   diffs <code>.beam</code> hashes, and pushes only the changed modules live via
-  <code>tsbeam_std_hot_reload:apply_remote_upgrade/1</code> without restarting processes or dropping
+  <code>sunbeam_std_hot_reload:apply_remote_upgrade/1</code> without restarting processes or dropping
   connections. If a save contains a syntax or compile error, the error is printed while the running node
   stays alive.
 </p>
@@ -225,15 +225,15 @@
 
 <h2 id="inspection">Inspection<a class="heading-anchor" href="#inspection" aria-label="Link to Inspection">#</a></h2>
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> check src/index.ts
-<span class="tok-kw">sb</span> disasm <span class="tok-str">'build/ebin/tsbeam$mod$src_index_ts_'</span>*.beam
+<span class="tok-kw">sb</span> disasm <span class="tok-str">'build/ebin/sunbeam$mod$src_index_ts_'</span>*.beam
 <span class="tok-kw">sb</span> gen-otp-types <span class="tok-atom">-o</span> types/otp
 <span class="tok-kw">sb</span> <span class="tok-atom">--version</span></code></pre></div>
 
 <h2 id="environment-variables">Environment variables<a class="heading-anchor" href="#environment-variables" aria-label="Link to Environment variables">#</a></h2>
-<div class="table-wrap"><table><thead><tr><th>Variable</th><th>Description</th></tr></thead><tbody><tr><td><code>SUNBEAM_RUNTIME_DIR</code></td><td>Override path to the <code>runtime/</code> (or <code>runtime/erl</code>) directory. Falls back to <code>TSBEAM_RUNTIME_DIR</code>, then <code>../share/sunbeam/runtime</code> relative to the <code>sb</code> binary.</td></tr>
-<tr><td><code>SUNBEAM_CACHE_DIR</code></td><td>Override directory for compiled runtime <code>.beam</code> files and <code>tsbeam_nif.so</code> (falls back to <code>TSBEAM_CACHE_DIR</code>, then system temp dir). Safe with read-only Homebrew installs.</td></tr>
+<div class="table-wrap"><table><thead><tr><th>Variable</th><th>Description</th></tr></thead><tbody><tr><td><code>SUNBEAM_RUNTIME_DIR</code></td><td>Override path to the <code>runtime/</code> (or <code>runtime/erl</code>) directory. Falls back to <code>SUNBEAM_RUNTIME_DIR</code>, then <code>../share/sunbeam/runtime</code> relative to the <code>sb</code> binary.</td></tr>
+<tr><td><code>SUNBEAM_CACHE_DIR</code></td><td>Override directory for compiled runtime <code>.beam</code> files and <code>sunbeam_nif.so</code> (falls back to <code>SUNBEAM_CACHE_DIR</code>, then system temp dir). Safe with read-only Homebrew installs.</td></tr>
 <tr><td><code>SUNBEAM_ERL</code> / <code>SUNBEAM_ERLC</code></td><td>Explicit path to <code>erl</code> or <code>erlc</code> if not in <code>PATH</code>, <code>~/.local/bin</code>, or <code>/opt/homebrew/bin</code>.</td></tr>
-<tr><td><code>TSBEAM_DEBUG_NIF</code></td><td>When set, prints compiler diagnostics if building <code>tsbeam_nif.so</code> fails.</td></tr></tbody></table></div>
+<tr><td><code>SUNBEAM_DEBUG_NIF</code></td><td>When set, prints compiler diagnostics if building <code>sunbeam_nif.so</code> fails.</td></tr></tbody></table></div>
 
 <h2 id="exit-codes">Exit codes<a class="heading-anchor" href="#exit-codes" aria-label="Link to Exit codes">#</a></h2>
 <ul>

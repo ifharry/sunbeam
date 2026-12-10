@@ -1,4 +1,4 @@
-import { GenServer } from "tsbeam";
+import { GenServer } from "sunbeam";
 
 export type CounterCall =
   | { type: "get" }

@@ -92,7 +92,7 @@ ${h3("sb watch <file.ts> [options] [-- args...]")}
   (<code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.mjs</code>, <code>.cjs</code>,
   <code>.erl</code>, <code>.hrl</code>, <code>.json</code>). On save, <code>sb watch</code> recompiles,
   diffs <code>.beam</code> hashes, and pushes only the changed modules live via
-  <code>tsbeam_std_hot_reload:apply_remote_upgrade/1</code> without restarting processes or dropping
+  <code>sunbeam_std_hot_reload:apply_remote_upgrade/1</code> without restarting processes or dropping
   connections. If a save contains a syntax or compile error, the error is printed while the running node
   stays alive.
 </p>
@@ -150,7 +150,7 @@ ${codeBlock(
 ${h2("Inspection")}
 ${codeBlock(
 `sb check src/index.ts
-sb disasm 'build/ebin/tsbeam\$mod\$src_index_ts_'*.beam
+sb disasm 'build/ebin/sunbeam\$mod\$src_index_ts_'*.beam
 sb gen-otp-types -o types/otp
 sb --version`,
   "bash"
@@ -160,10 +160,10 @@ ${h2("Environment variables")}
 ${table(
   ["Variable", "Description"],
   [
-    ["<code>SUNBEAM_RUNTIME_DIR</code>", "Override path to the <code>runtime/</code> (or <code>runtime/erl</code>) directory. Falls back to <code>TSBEAM_RUNTIME_DIR</code>, then <code>../share/sunbeam/runtime</code> relative to the <code>sb</code> binary."],
-    ["<code>SUNBEAM_CACHE_DIR</code>", "Override directory for compiled runtime <code>.beam</code> files and <code>tsbeam_nif.so</code> (falls back to <code>TSBEAM_CACHE_DIR</code>, then system temp dir). Safe with read-only Homebrew installs."],
+    ["<code>SUNBEAM_RUNTIME_DIR</code>", "Override path to the <code>runtime/</code> (or <code>runtime/erl</code>) directory. Falls back to <code>SUNBEAM_RUNTIME_DIR</code>, then <code>../share/sunbeam/runtime</code> relative to the <code>sb</code> binary."],
+    ["<code>SUNBEAM_CACHE_DIR</code>", "Override directory for compiled runtime <code>.beam</code> files and <code>sunbeam_nif.so</code> (falls back to <code>SUNBEAM_CACHE_DIR</code>, then system temp dir). Safe with read-only Homebrew installs."],
     ["<code>SUNBEAM_ERL</code> / <code>SUNBEAM_ERLC</code>", "Explicit path to <code>erl</code> or <code>erlc</code> if not in <code>PATH</code>, <code>~/.local/bin</code>, or <code>/opt/homebrew/bin</code>."],
-    ["<code>TSBEAM_DEBUG_NIF</code>", "When set, prints compiler diagnostics if building <code>tsbeam_nif.so</code> fails."],
+    ["<code>SUNBEAM_DEBUG_NIF</code>", "When set, prints compiler diagnostics if building <code>sunbeam_nif.so</code> fails."],
   ]
 )}
 

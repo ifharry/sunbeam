@@ -64,8 +64,8 @@ jobs:
             runtime/erl/core/*.erl \
             runtime/erl/node/*.erl \
             runtime/erl/beam/*.erl \
-            runtime/nif/tsbeam_nif_tests.erl
-          for suite in tsbeam_nif_tests tsbeam_core_tests tsbeam_node_tests tsbeam_std_tests; do
+            runtime/nif/sunbeam_nif_tests.erl
+          for suite in sunbeam_nif_tests sunbeam_core_tests sunbeam_node_tests sunbeam_std_tests; do
             echo "=== Running EUnit: $suite ==="
             erl -noshell -pa "$EBIN_DIR" \
               -eval "case eunit:test($suite, [verbose]) of ok -> halt(0); _ -> halt(1) end."

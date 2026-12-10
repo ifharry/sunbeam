@@ -164,7 +164,7 @@
 ├── my_app          # Executable launcher
 ├── manifest.json   # App metadata and compiled module list
 ├── ebin/           # Your compiled .beam files
-└── rt/             # Runtime .beam files and tsbeam_nif.so</code></pre></div>
+└── rt/             # Runtime .beam files and sunbeam_nif.so</code></pre></div>
 
 <p>Start the release as a named node so it can accept reload requests:</p>
 
@@ -258,8 +258,8 @@
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">HotReload</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 <span class="tok-kw">import</span> fs <span class="tok-kw">from</span> <span class="tok-str">&quot;node:fs&quot;</span>;
 
-<span class="tok-kw">const</span> bytes = fs.<span class="tok-fn">readFileSync</span>(<span class="tok-str">&quot;./dist/ebin/tsbeam$mod$src_counter_ts_a1b2c3d4.beam&quot;</span>);
-<span class="tok-kw">const</span> res = <span class="tok-type">HotReload</span>.<span class="tok-fn">upgradeModule</span>(<span class="tok-str">&quot;tsbeam$mod$src_counter_ts_a1b2c3d4&quot;</span>, bytes);
+<span class="tok-kw">const</span> bytes = fs.<span class="tok-fn">readFileSync</span>(<span class="tok-str">&quot;./dist/ebin/sunbeam$mod$src_counter_ts_a1b2c3d4.beam&quot;</span>);
+<span class="tok-kw">const</span> res = <span class="tok-type">HotReload</span>.<span class="tok-fn">upgradeModule</span>(<span class="tok-str">&quot;sunbeam$mod$src_counter_ts_a1b2c3d4&quot;</span>, bytes);
 console.<span class="tok-fn">log</span>(res.upgradedModules, res.upgradedServers);
 
 <span class="tok-comment">// Or upgrade every module in a directory</span>

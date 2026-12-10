@@ -43,8 +43,8 @@ function assertEq(actual: unknown, expected: unknown, msg: string): void {
 
 async function main() {
   // 1. Generics, types, satisfies, type assertions
-  const entity: Entity = { id: 1, name: "tsbeam" };
-  assertEq(identity(entity).name, "tsbeam", "generics identity");
+  const entity: Entity = { id: 1, name: "sunbeam" };
+  assertEq(identity(entity).name, "sunbeam", "generics identity");
   const r1: Result<number> = mapResult(ok(21), (n) => n * 2);
   assert(r1.ok && r1.value === 42, "Result ok map");
   const r2: Result<number> = mapResult(err("bad"), (n: number) => n * 2);
@@ -142,10 +142,10 @@ async function main() {
   assertEq(cjsHelper.cjsTag, "from-cjs", "CJS property");
 
   // 11. JSX/TSX rendering
-  const html = renderCard("TSBeam", ["fast", "otp29"]);
+  const html = renderCard("Sunbeam", ["fast", "otp29"]);
   assertEq(
     html,
-    '<div id="card"><h1>TSBeam</h1><span class="badge">items:2</span><ul><li>fast</li><li>otp29</li></ul></div>',
+    '<div id="card"><h1>Sunbeam</h1><span class="badge">items:2</span><ul><li>fast</li><li>otp29</li></ul></div>',
     "TSX component rendering"
   );
 

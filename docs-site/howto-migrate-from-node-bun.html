@@ -213,7 +213,7 @@
 </p>
 <ol>
   <li><strong>Parallel per-connection processes</strong> — every incoming <code>node:http</code>, Express, or <code>node:net</code> connection runs in its own preemptively scheduled BEAM process across all CPU cores. Synchronous CPU work (such as <code>crypto.pbkdf2Sync</code> or <code>zlib.gzipSync</code>) in one request no longer blocks <code>/health</code> or other clients.</li>
-  <li><strong>Automatic crash isolation</strong> — servers run under OTP's <code>tsbeam_node_sup</code> supervisor. An uncaught throw in one request returns HTTP 500 for that request while the listener and all other active requests continue unaffected.</li>
+  <li><strong>Automatic crash isolation</strong> — servers run under OTP's <code>sunbeam_node_sup</code> supervisor. An uncaught throw in one request returns HTTP 500 for that request while the listener and all other active requests continue unaffected.</li>
   <li><strong>Atomic counters and arrays</strong> — closure counters (<code>++count</code>) and array mutations (<code>items.push(x)</code>) stay consistent across concurrent request processes.</li>
 </ol>
 

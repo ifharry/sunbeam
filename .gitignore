@@ -11,7 +11,7 @@
 erl_crash.dump
 /build/
 /dist/
-/.tsbeam-cache/
+/.sunbeam-cache/
 /runtime/ebin/
 
 # Node / TS artifacts

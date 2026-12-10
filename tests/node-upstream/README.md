@@ -17,7 +17,7 @@ bash tests/node-upstream/run_upstream.sh
 
 Options:
 - `--node-only` — run baseline verification under Node.js only
-- `--tsbeam-only` — run under `tsbeam run` on OTP 29 BEAM only
+- `--sunbeam-only` — run under `sunbeam run` on OTP 29 BEAM only
 - `--filter <substr>` — run only tests whose relative path contains `<substr>`
 - `--jobs <N>` — parallel workers (default: `8`)
 - `--timeout <sec>` — per-test timeout in seconds (default: `20`)

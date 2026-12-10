@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Pure-Rust OTP 29 BEAM Bytecode Emitter — sunbeam v0.2.0</title>
-  <meta name="description" content="Inside crates/tsbeam-beam: IFF FOR1/BEAM container layout, OTP 29 chunks, compact term encoding, ETF + zlib literals, make_fun3 lambdas, exception instructions, and beam_validator invariants.">
+  <meta name="description" content="Inside crates/sunbeam-beam: IFF FOR1/BEAM container layout, OTP 29 chunks, compact term encoding, ETF + zlib literals, make_fun3 lambdas, exception instructions, and beam_validator invariants.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
@@ -124,7 +124,7 @@
 
         
 <p>
-  <code>crates/tsbeam-beam</code> is a standalone Rust assembler that emits binary Erlang/OTP 29
+  <code>crates/sunbeam-beam</code> is a standalone Rust assembler that emits binary Erlang/OTP 29
   <code>.beam</code> files without invoking <code>erlc</code> or generating intermediate Erlang source.
   Because OTP's loader runs <code>beam_validator</code> and the BeamAsm JIT over every loaded module,
   the emitted bytecode must match OTP 29's exact binary format, chunk alignment, checksum, and
@@ -150,11 +150,11 @@
       ├── LitT   Constant pool in ETF v131, zlib-compressed (omitted if 0 literals)
       ├── LocT   Local {FunAtom, Arity, EntryLabel} table (12 bytes/entry)
       ├── Attr   ETF [{vsn, [Md5Int128]}] module version checksum
-      ├── CInf   ETF [{version, &quot;tsbeam-0.1.0&quot;}, {options, []}, {source, &quot;...&quot;}]
+      ├── CInf   ETF [{version, &quot;sunbeam-0.1.0&quot;}, {options, []}, {source, &quot;...&quot;}]
       └── Line   Compressed source-location table mapping line/1 indices -&gt; (file, line)</code></pre></div>
 
 <p>
-  <code>crates/tsbeam-beam/src/writer.rs</code> assembles these chunks in OTP's standard order and
+  <code>crates/sunbeam-beam/src/writer.rs</code> assembles these chunks in OTP's standard order and
   computes the 128-bit MD5 checksum over <code>AtU8</code>, <code>Code</code>, <code>StrT</code>,
   <code>ImpT</code>, <code>ExpT</code>, optional <code>FunT</code> (with <code>old_uniq</code> fields
   temporarily zeroed), and optional <code>LitT</code>:
@@ -172,7 +172,7 @@
 <h2 id="beam-compact-term-encoding">BEAM compact term encoding<a class="heading-anchor" href="#beam-compact-term-encoding" aria-label="Link to BEAM compact term encoding">#</a></h2>
 <p>
   Every instruction operand in the <code>Code</code> chunk is encoded with OTP's variable-length
-  compact term format (<code>crates/tsbeam-beam/src/compact.rs</code>). The low 3 bits of the lead
+  compact term format (<code>crates/sunbeam-beam/src/compact.rs</code>). The low 3 bits of the lead
   byte carry the primary tag, and bits 3 and 4 select the width:
 </p>
 
@@ -203,7 +203,7 @@ Tier 4 (&gt;= 9 payload bytes):  1+u+k B  [ 0b11111:5 | tag:3 ] [ encode_u(k-9) 
 
 <h2 id="litt-external-term-format-etf-encoding">LitT External Term Format (ETF) encoding<a class="heading-anchor" href="#litt-external-term-format-etf-encoding" aria-label="Link to LitT External Term Format (ETF) encoding">#</a></h2>
 <p>
-  <code>crates/tsbeam-beam/src/etf.rs</code> serializes constant terms in ETF version <code>131</code>
+  <code>crates/sunbeam-beam/src/etf.rs</code> serializes constant terms in ETF version <code>131</code>
   for <code>LitT</code>, <code>Attr</code>, and <code>CInf</code>:
 </p>
 <ul>
@@ -216,7 +216,7 @@ Tier 4 (&gt;= 9 payload bytes):  1+u+k B  [ 0b11111:5 | tag:3 ] [ encode_u(k-9) 
 
 <h2 id="closures-make-fun3-and-exception-instructions">Closures (make_fun3) and exception instructions<a class="heading-anchor" href="#closures-make-fun3-and-exception-instructions" aria-label="Link to Closures (make_fun3) and exception instructions">#</a></h2>
 <p>
-  Every closure emitted by <code>tsbeam-codegen</code> uses OTP 29's <code>make_fun3</code> (opcode
+  Every closure emitted by <code>sunbeam-codegen</code> uses OTP 29's <code>make_fun3</code> (opcode
   171) rather than legacy <code>make_fun2</code>. When <code>BeamDict::encode_instruction</code> sees
   <code>Instruction::MakeFun3 { entry_label, dst, env }</code>, it interns a <code>FunT</code> entry
   keyed by <code>entry_label</code>, resolves the local function's atom and total arity from
@@ -233,13 +233,13 @@ Tier 4 (&gt;= 9 payload bytes):  1+u+k B  [ 0b11111:5 | tag:3 ] [ encode_u(k-9) 
   <li><code>try</code> (104) stores a catch tag in a dedicated <code>y(N)</code> register and points its fail target at the handler label.</li>
   <li><code>try_end</code> (105) clears the catch tag on normal completion (followed by clearing <code>y(N)</code> to <code>[]</code>).</li>
   <li><code>try_case</code> (106) at the handler entry clears the catch tag and loads <code>x0 = Class</code>, <code>x1 = Reason</code>, and <code>x2 = RawCatchState</code>.</li>
-  <li><code>build_stacktrace</code> (160) converts the raw catch state into a printable Erlang stacktrace list before calling <code>tsbeam_rt:catch_error/3</code>. <code>try_case_end</code> (107) and <code>raw_raise</code> (161) are also supported directly.</li>
+  <li><code>build_stacktrace</code> (160) converts the raw catch state into a printable Erlang stacktrace list before calling <code>sunbeam_rt:catch_error/3</code>. <code>try_case_end</code> (107) and <code>raw_raise</code> (161) are also supported directly.</li>
 </ul>
 
 <h2 id="otp-29-beam-validator-invariants">OTP 29 beam_validator invariants<a class="heading-anchor" href="#otp-29-beam-validator-invariants" aria-label="Link to OTP 29 beam_validator invariants">#</a></h2>
 <p>
   OTP 29's loader rejects any module that violates static safety checks in <code>beam_validator</code>.
-  <code>tsbeam-beam</code> and <code>tsbeam-codegen</code> enforce six load-bearing invariants by
+  <code>sunbeam-beam</code> and <code>sunbeam-codegen</code> enforce six load-bearing invariants by
   construction:
 </p>
 
@@ -250,7 +250,7 @@ Tier 4 (&gt;= 9 payload bytes):  1+u+k B  [ 0b11111:5 | tag:3 ] [ encode_u(k-9) 
 <tr><td>Nested catch-tag ordering</td><td>The BEAM stack scanner searches catch tags from lowest <code>y</code> index to highest; inner handlers must have strictly lower indices than outer handlers.</td><td><code>compute_fn_max_try_depth</code> reserves <code>max_try_depth</code> slots; <code>push_try_y</code> assigns from highest index down to lowest.</td></tr>
 <tr><td>Live register &amp; heap bounds</td><td><code>test_heap</code>, <code>gc_bif*</code>, and <code>allocate</code> must specify accurate live <code>X</code> register counts and heap word budgets before <code>put_tuple2</code>, <code>put_list</code>, or <code>make_fun3</code>.</td><td>Every tuple/list/closure emission is paired with an exact <code>test_heap</code> (or <code>AllocList</code> for funs), and <code>terminated</code> tracking suppresses unreachable dead instructions after jumps.</td></tr></tbody></table></div>
 
-<div class="admonition tip"><div class="admonition-title">Inspecting emitted BEAM bytecode</div><p>Run <code>sb disasm path/to/module.beam</code> to disassemble any module emitted by <code>tsbeam-beam</code> through OTP's own <code>beam_disasm:file/1</code>.</p></div>
+<div class="admonition tip"><div class="admonition-title">Inspecting emitted BEAM bytecode</div><p>Run <code>sb disasm path/to/module.beam</code> to disassemble any module emitted by <code>sunbeam-beam</code> through OTP's own <code>beam_disasm:file/1</code>.</p></div>
 
 
         <nav class="pager" aria-label="Chapter navigation">

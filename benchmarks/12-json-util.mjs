@@ -8,7 +8,7 @@ const decoder = new TextDecoder();
 
 const templateA = {
   id: 42,
-  name: 'tsbeam-service',
+  name: 'sunbeam-service',
   active: true,
   tags: ['beam', 'otp29', 'node24', 'jit'],
   metrics: { latency: 1.25, errors: 0, region: 'us-west-2' },
@@ -16,7 +16,7 @@ const templateA = {
 
 const templateB = {
   id: 42,
-  name: 'tsbeam-service',
+  name: 'sunbeam-service',
   active: true,
   tags: ['beam', 'otp29', 'node24', 'jit'],
   metrics: { latency: 1.25, errors: 0, region: 'us-west-2' },

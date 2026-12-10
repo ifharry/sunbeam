@@ -20,8 +20,8 @@ elif [[ -x "$REPO_ROOT/target/release/sb" ]]; then
   SB="$REPO_ROOT/target/release/sb"
 elif [[ -x "$REPO_ROOT/target/release/sunbeam" ]]; then
   SB="$REPO_ROOT/target/release/sunbeam"
-elif [[ -x "$REPO_ROOT/target/release/tsbeam" ]]; then
-  SB="$REPO_ROOT/target/release/tsbeam"
+elif [[ -x "$REPO_ROOT/target/release/sunbeam" ]]; then
+  SB="$REPO_ROOT/target/release/sunbeam"
 else
   echo "ERROR: sb/sunbeam release binary not found" >&2
   exit 1
@@ -97,7 +97,7 @@ echo "Build complete."
 echo ""
 
 get_mod_atom() {
-  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["entry_module"])' "$BUILD_ROOT/$1/tsbeam-manifest.json"
+  python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["entry_module"])' "$BUILD_ROOT/$1/sunbeam-manifest.json"
 }
 
 wait_for_http() {
@@ -139,7 +139,7 @@ bench_http_runtime() {
       local erl_extra=( $SUNBEAM_ERL_FLAGS )
       PORT="$port" TLS_CERT="$CERT_FILE" TLS_KEY="$KEY_FILE" \
         "$ERL_BIN" -noshell "${erl_extra[@]}" -pa "$BUILD_ROOT/$name" -pa "$RT_DIR" \
-        -eval "tsbeam_rt:run_entry('${mod}')" >"$log" 2>&1 &
+        -eval "sunbeam_rt:run_entry('${mod}')" >"$log" 2>&1 &
       pid=$!
       ;;
   esac
@@ -227,7 +227,7 @@ bench_ws_runtime() {
       local erl_extra=( $SUNBEAM_ERL_FLAGS )
       PORT="$port" CLIENTS_COUNT=32 "$ERL_BIN" -noshell "${erl_extra[@]}" \
         -pa "$BUILD_ROOT/ws-broadcast" -pa "$RT_DIR" \
-        -eval "tsbeam_rt:run_entry('${mod}')" >"$log" 2>&1 &
+        -eval "sunbeam_rt:run_entry('${mod}')" >"$log" 2>&1 &
       pid=$!
       ;;
   esac

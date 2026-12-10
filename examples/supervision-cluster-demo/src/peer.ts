@@ -1,5 +1,5 @@
 import process from "node:process";
-import { GenServer, Supervisor, Cluster } from "tsbeam";
+import { GenServer, Supervisor, Cluster } from "sunbeam";
 
 const prefix = process.argv[2] || "sup_demo_";
 let supRef: ReturnType<typeof Supervisor.startLink> | null = null;

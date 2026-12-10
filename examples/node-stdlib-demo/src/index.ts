@@ -32,7 +32,7 @@ import nodeTest from "node:test";
 import { DatabaseSync } from "node:sqlite";
 
 async function testFsAndPath() {
-  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "tsbeam-node-"));
+  const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "sunbeam-node-"));
   try {
     const fileA = path.join(tmpBase, "a.txt");
     fs.writeFileSync(fileA, "hello ");
@@ -188,7 +188,7 @@ async function testUtilUrlQsAssertTimers() {
 
 function testCryptoAndZlib() {
   // sha256
-  const hash = crypto.createHash("sha256").update("tsbeam").digest("hex");
+  const hash = crypto.createHash("sha256").update("sunbeam").digest("hex");
   strictAssert.strictEqual(hash.length, 64);
   strictAssert.strictEqual(
     crypto.createHash("sha256").update("hello").digest("hex"),
@@ -329,8 +329,8 @@ async function testHttpNetDgramDns() {
 
 async function testChildProcessWorkersHooksAndExtras() {
   // child_process
-  const out = execSync("echo tsbeam-child").toString().trim();
-  strictAssert.strictEqual(out, "tsbeam-child");
+  const out = execSync("echo sunbeam-child").toString().trim();
+  strictAssert.strictEqual(out, "sunbeam-child");
   const sp = spawnSync("echo", ["spawn-ok"], { encoding: "utf8" });
   strictAssert.strictEqual(sp.status, 0);
   strictAssert.strictEqual(String(sp.stdout).trim(), "spawn-ok");
@@ -390,7 +390,7 @@ async function testChildProcessWorkersHooksAndExtras() {
   strictAssert.deepStrictEqual(v8.deserialize(ser), { k: "v", n: 99 });
 
   // diagnostics_channel
-  const dc = diagnostics_channel.channel("tsbeam:test");
+  const dc = diagnostics_channel.channel("sunbeam:test");
   let dcReceived: any = null;
   const sub = (msg: any) => {
     dcReceived = msg;

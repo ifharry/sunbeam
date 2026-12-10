@@ -17,7 +17,7 @@ async function check(name, fn) {
   }
 }
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsbeam-compat-fs-'));
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sunbeam-compat-fs-'));
 
 try {
   await check('sync writeFile, readFile, appendFile, existsSync, stat, truncate, access', () => {

@@ -10,7 +10,7 @@ export function requestIdMiddleware(req: any, res: any, next: any): void {
 
 export function requireApiKey(req: any, res: any, next: any): void {
   const key = req.headers["x-api-key"];
-  if (key !== "tsbeam-secret") {
+  if (key !== "sunbeam-secret") {
     res.status(401).json({ error: "unauthorized", requestId: req.requestId });
     return;
   }

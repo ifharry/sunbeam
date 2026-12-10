@@ -1,4 +1,4 @@
-import { GenServer, Cluster } from "tsbeam";
+import { GenServer, Cluster } from "sunbeam";
 
 export interface CounterState {
   count: number;

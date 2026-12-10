@@ -40,13 +40,13 @@ await check('node:process argv, env, cwd/chdir, pid, hrtime.bigint, memoryUsage,
   assert.ok(Array.isArray(proc.argv));
   assert.ok(proc.argv.length >= 1);
 
-  proc.env.TSBEAM_COMPAT_VAR = 'hello123';
-  assert.strictEqual(proc.env.TSBEAM_COMPAT_VAR, 'hello123');
-  delete proc.env.TSBEAM_COMPAT_VAR;
-  assert.strictEqual(proc.env.TSBEAM_COMPAT_VAR, undefined);
+  proc.env.SUNBEAM_COMPAT_VAR = 'hello123';
+  assert.strictEqual(proc.env.SUNBEAM_COMPAT_VAR, 'hello123');
+  delete proc.env.SUNBEAM_COMPAT_VAR;
+  assert.strictEqual(proc.env.SUNBEAM_COMPAT_VAR, undefined);
 
   const origCwd = proc.cwd();
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tsbeam-chdir-'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sunbeam-chdir-'));
   try {
     proc.chdir(tmp);
     assert.strictEqual(fs.realpathSync(proc.cwd()), fs.realpathSync(tmp));
@@ -74,9 +74,9 @@ await check('node:process argv, env, cwd/chdir, pid, hrtime.bigint, memoryUsage,
   const handler = () => {
     gotCustom = true;
   };
-  proc.on('tsbeamCompatEvent', handler);
-  proc.emit('tsbeamCompatEvent');
-  proc.off('tsbeamCompatEvent', handler);
+  proc.on('sunbeamCompatEvent', handler);
+  proc.emit('sunbeamCompatEvent');
+  proc.off('sunbeamCompatEvent', handler);
   assert.strictEqual(gotCustom, true);
 });
 

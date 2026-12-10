@@ -4,11 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-TMP_E2E="$(mktemp -d "${TMPDIR:-/tmp}/tsbeam-e2e-XXXXXX")"
+TMP_E2E="$(mktemp -d "${TMPDIR:-/tmp}/sunbeam-e2e-XXXXXX")"
 trap 'rm -rf "$TMP_E2E"' EXIT
 
 echo "========================================"
-echo "tsbeam End-to-End Verification Suite"
+echo "sunbeam End-to-End Verification Suite"
 echo "Root: $ROOT"
 echo "Temp: $TMP_E2E"
 echo "========================================"
@@ -18,12 +18,12 @@ echo "[1/8] Running cargo test --workspace..."
 cargo test --workspace
 
 echo ""
-echo "[2/8] Building sunbeam CLI binaries (sb, sunbeam, tsbeam)..."
+echo "[2/8] Building sunbeam CLI binaries (sb, sunbeam, sunbeam)..."
 cargo build --bins
-TSBEAM="$ROOT/target/debug/sb"
-test -x "$TSBEAM"
+SUNBEAM="$ROOT/target/debug/sb"
+test -x "$SUNBEAM"
 test -x "$ROOT/target/debug/sunbeam"
-test -x "$ROOT/target/debug/tsbeam"
+test -x "$ROOT/target/debug/sunbeam"
 
 echo ""
 echo "[3/8] Running Erlang EUnit tests (runtime/erl/core, runtime/erl/node, runtime/erl/beam)..."
@@ -35,20 +35,20 @@ if ls "$ROOT"/runtime/erl/beam/*.erl >/dev/null 2>&1; then
   erlc -Wall -Werror -I "$ROOT/runtime/erl/core" -I "$ROOT/runtime/erl/beam" -o "$RT_EBIN" "$ROOT"/runtime/erl/beam/*.erl
 fi
 erl -noshell -pa "$RT_EBIN" -eval '
-  case eunit:test(tsbeam_core_tests, [verbose]) of
+  case eunit:test(sunbeam_core_tests, [verbose]) of
     ok -> halt(0);
     _ -> halt(1)
   end.
 '
 erl -noshell -pa "$RT_EBIN" -eval '
-  case eunit:test(tsbeam_node_tests, [verbose]) of
+  case eunit:test(sunbeam_node_tests, [verbose]) of
     ok -> halt(0);
     _ -> halt(1)
   end.
 '
-if [ -f "$RT_EBIN/tsbeam_std_tests.beam" ]; then
+if [ -f "$RT_EBIN/sunbeam_std_tests.beam" ]; then
   erl -noshell -pa "$RT_EBIN" -eval '
-    case eunit:test(tsbeam_std_tests, [verbose]) of
+    case eunit:test(sunbeam_std_tests, [verbose]) of
       ok -> halt(0);
       _ -> halt(1)
     end.
@@ -63,23 +63,23 @@ run_proof() {
 
   echo ""
   echo "--- Proof: ${name} ---"
-  echo "  [check] $TSBEAM check $entry"
-  "$TSBEAM" check "$entry"
+  echo "  [check] $SUNBEAM check $entry"
+  "$SUNBEAM" check "$entry"
 
-  echo "  [build] $TSBEAM build $entry -o $outdir"
-  "$TSBEAM" build "$entry" -o "$outdir"
+  echo "  [build] $SUNBEAM build $entry -o $outdir"
+  "$SUNBEAM" build "$entry" -o "$outdir"
 
   echo "  [verify .beam] verify_beam.escript $outdir"
   escript "$ROOT/tests/e2e/verify_beam.escript" "$outdir"
 
   local first_ts_beam
-  first_ts_beam="$(find "$outdir" -maxdepth 1 -name 'tsbeam$mod$*.beam' | head -n 1)"
-  echo "  [disasm] $TSBEAM disasm $first_ts_beam"
-  "$TSBEAM" disasm "$first_ts_beam" >/dev/null
+  first_ts_beam="$(find "$outdir" -maxdepth 1 -name 'sunbeam$mod$*.beam' | head -n 1)"
+  echo "  [disasm] $SUNBEAM disasm $first_ts_beam"
+  "$SUNBEAM" disasm "$first_ts_beam" >/dev/null
 
-  echo "  [run] $TSBEAM run $entry"
+  echo "  [run] $SUNBEAM run $entry"
   local output
-  output="$("$TSBEAM" run "$entry")"
+  output="$("$SUNBEAM" run "$entry")"
   echo "$output"
   if ! grep -Fq "$expected" <<<"$output"; then
     echo "ERROR: Expected marker '$expected' not found in output of $name" >&2
@@ -90,7 +90,7 @@ run_proof() {
 echo ""
 echo "[4/8] Running all 11 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
 NO_ERLC_OUT="$TMP_E2E/build_no_erlc"
-PATH="/usr/bin:/bin" "$TSBEAM" build "$ROOT/examples/ts-full-project/src/index.ts" --no-runtime -o "$NO_ERLC_OUT"
+PATH="/usr/bin:/bin" "$SUNBEAM" build "$ROOT/examples/ts-full-project/src/index.ts" --no-runtime -o "$NO_ERLC_OUT"
 escript "$ROOT/tests/e2e/verify_beam.escript" "$NO_ERLC_OUT"
 echo "  Verified 12 TS/TSX/JS/CJS .beam files emitted directly from Rust with NO erlc in PATH!"
 
@@ -114,20 +114,20 @@ GS_CLI_ENTRY="$ROOT/examples/gen-server-disterl/src/client.ts"
 GS_SRV_OUT="$TMP_E2E/build_gs_server"
 GS_CLI_OUT="$TMP_E2E/build_gs_client"
 
-"$TSBEAM" check "$GS_SRV_ENTRY"
-"$TSBEAM" check "$GS_CLI_ENTRY"
-"$TSBEAM" build "$GS_SRV_ENTRY" -o "$GS_SRV_OUT"
-"$TSBEAM" build "$GS_CLI_ENTRY" -o "$GS_CLI_OUT"
+"$SUNBEAM" check "$GS_SRV_ENTRY"
+"$SUNBEAM" check "$GS_CLI_ENTRY"
+"$SUNBEAM" build "$GS_SRV_ENTRY" -o "$GS_SRV_OUT"
+"$SUNBEAM" build "$GS_CLI_ENTRY" -o "$GS_CLI_OUT"
 escript "$ROOT/tests/e2e/verify_beam.escript" "$GS_SRV_OUT"
 escript "$ROOT/tests/e2e/verify_beam.escript" "$GS_CLI_OUT"
 
 epmd -daemon 2>/dev/null || true
 SRV_SNAME="ts_server_$$"
 CLI_SNAME="ts_client_$$"
-CLUSTER_COOKIE="tsbeam_cluster_$$"
+CLUSTER_COOKIE="sunbeam_cluster_$$"
 SRV_LOG="$TMP_E2E/disterl_server.log"
 
-"$TSBEAM" run --sname "$SRV_SNAME" --cookie "$CLUSTER_COOKIE" "$GS_SRV_ENTRY" >"$SRV_LOG" 2>&1 &
+"$SUNBEAM" run --sname "$SRV_SNAME" --cookie "$CLUSTER_COOKIE" "$GS_SRV_ENTRY" >"$SRV_LOG" 2>&1 &
 SRV_PID=$!
 cleanup_disterl() {
   if kill -0 "$SRV_PID" 2>/dev/null; then
@@ -157,7 +157,7 @@ if [ -z "$SERVER_NODE" ]; then
 fi
 echo "  Node A ready: $SERVER_NODE"
 
-CLI_OUT="$("$TSBEAM" run --sname "$CLI_SNAME" --cookie "$CLUSTER_COOKIE" "$GS_CLI_ENTRY" -- "$SERVER_NODE")" || {
+CLI_OUT="$("$SUNBEAM" run --sname "$CLI_SNAME" --cookie "$CLUSTER_COOKIE" "$GS_CLI_ENTRY" -- "$SERVER_NODE")" || {
   echo "ERROR: Node B client failed! Server log:" >&2
   cat "$SRV_LOG" >&2
   cleanup_disterl
@@ -192,17 +192,17 @@ SUP_MAIN_ENTRY="$ROOT/examples/supervision-cluster-demo/src/index.ts"
 SUP_PEER_OUT="$TMP_E2E/build_sup_peer"
 SUP_MAIN_OUT="$TMP_E2E/build_sup_main"
 
-"$TSBEAM" check "$SUP_PEER_ENTRY"
-"$TSBEAM" check "$SUP_MAIN_ENTRY"
-"$TSBEAM" build "$SUP_PEER_ENTRY" -o "$SUP_PEER_OUT"
-"$TSBEAM" build "$SUP_MAIN_ENTRY" -o "$SUP_MAIN_OUT"
+"$SUNBEAM" check "$SUP_PEER_ENTRY"
+"$SUNBEAM" check "$SUP_MAIN_ENTRY"
+"$SUNBEAM" build "$SUP_PEER_ENTRY" -o "$SUP_PEER_OUT"
+"$SUNBEAM" build "$SUP_MAIN_ENTRY" -o "$SUP_MAIN_OUT"
 escript "$ROOT/tests/e2e/verify_beam.escript" "$SUP_PEER_OUT"
 escript "$ROOT/tests/e2e/verify_beam.escript" "$SUP_MAIN_OUT"
 
 SUP_PREFIX="sup_demo_${$}_"
-SUP_COOKIE="tsbeam_sup_$$"
+SUP_COOKIE="sunbeam_sup_$$"
 SUP_PEER_LOG="$TMP_E2E/sup_peer.log"
-"$TSBEAM" run --sname "${SUP_PREFIX}peer" --cookie "$SUP_COOKIE" "$SUP_PEER_ENTRY" -- "$SUP_PREFIX" >"$SUP_PEER_LOG" 2>&1 &
+"$SUNBEAM" run --sname "${SUP_PREFIX}peer" --cookie "$SUP_COOKIE" "$SUP_PEER_ENTRY" -- "$SUP_PREFIX" >"$SUP_PEER_LOG" 2>&1 &
 SUP_PEER_PID=$!
 cleanup_sup_peer() {
   if kill -0 "$SUP_PEER_PID" 2>/dev/null; then
@@ -231,7 +231,7 @@ if [ -z "$PEER_NODE" ]; then
 fi
 echo "  Peer node ready: $PEER_NODE"
 
-SUP_OUT="$("$TSBEAM" run --sname "${SUP_PREFIX}main" --cookie "$SUP_COOKIE" "$SUP_MAIN_ENTRY" -- "$SUP_PREFIX")" || {
+SUP_OUT="$("$SUNBEAM" run --sname "${SUP_PREFIX}main" --cookie "$SUP_COOKIE" "$SUP_MAIN_ENTRY" -- "$SUP_PREFIX")" || {
   echo "ERROR: Proof 7 main node failed! Peer log:" >&2
   cat "$SUP_PEER_LOG" >&2
   cleanup_sup_peer
@@ -256,19 +256,19 @@ if kill -0 "$SUP_PEER_PID" 2>/dev/null; then
 fi
 wait "$SUP_PEER_PID"
 
-# Proof 8: Zero-Downtime Hot Code Reloading (tsbeam bundle + tsbeam reload)
+# Proof 8: Zero-Downtime Hot Code Reloading (sunbeam bundle + sunbeam reload)
 echo ""
 echo "--- Proof: hot-reload-demo ---"
 HOT_WORK="$TMP_E2E/hot_work"
 HOT_BUNDLE="$TMP_E2E/hot_bundle"
 cp -R "$ROOT/examples/hot-reload-demo" "$HOT_WORK"
 
-"$TSBEAM" check "$HOT_WORK/src/index.ts"
-"$TSBEAM" bundle "$HOT_WORK/src/index.ts" -o "$HOT_BUNDLE" --name hotapp --version 1.0.0
+"$SUNBEAM" check "$HOT_WORK/src/index.ts"
+"$SUNBEAM" bundle "$HOT_WORK/src/index.ts" -o "$HOT_BUNDLE" --name hotapp --version 1.0.0
 escript "$ROOT/tests/e2e/verify_beam.escript" "$HOT_BUNDLE/ebin"
 
 HOT_SNAME="hot_srv_$$"
-HOT_COOKIE="tsbeam_hot_$$"
+HOT_COOKIE="sunbeam_hot_$$"
 HOT_LOG="$TMP_E2E/hot_server.log"
 "$HOT_BUNDLE/hotapp" --sname "$HOT_SNAME" --cookie "$HOT_COOKIE" >"$HOT_LOG" 2>&1 &
 HOT_PID=$!
@@ -299,7 +299,7 @@ if [ -z "$HOT_NODE" ]; then
 fi
 echo "  Bundled v1 node ready: $HOT_NODE"
 
-V1_OUT="$("$TSBEAM" run --sname "hot_cli1_$$" --cookie "$HOT_COOKIE" "$HOT_WORK/src/client.ts" -- v1 "$HOT_NODE")" || {
+V1_OUT="$("$SUNBEAM" run --sname "hot_cli1_$$" --cookie "$HOT_COOKIE" "$HOT_WORK/src/client.ts" -- v1 "$HOT_NODE")" || {
   echo "ERROR: Proof 8 v1 client failed! Server log:" >&2
   cat "$HOT_LOG" >&2
   cleanup_hot
@@ -315,14 +315,14 @@ fi
 
 # Swap v2 source into place (identical module atom!) and hot-reload LIVE node!
 cp "$HOT_WORK/src/counter_server.v2.ts" "$HOT_WORK/src/counter_server.ts"
-"$TSBEAM" reload --node "$HOT_NODE" --cookie "$HOT_COOKIE" "$HOT_WORK/src/index.ts" || {
-  echo "ERROR: tsbeam reload failed! Server log:" >&2
+"$SUNBEAM" reload --node "$HOT_NODE" --cookie "$HOT_COOKIE" "$HOT_WORK/src/index.ts" || {
+  echo "ERROR: sunbeam reload failed! Server log:" >&2
   cat "$HOT_LOG" >&2
   cleanup_hot
   exit 1
 }
 
-V2_OUT="$("$TSBEAM" run --sname "hot_cli2_$$" --cookie "$HOT_COOKIE" "$HOT_WORK/src/client.ts" -- v2 "$HOT_NODE" "$V1_PID")" || {
+V2_OUT="$("$SUNBEAM" run --sname "hot_cli2_$$" --cookie "$HOT_COOKIE" "$HOT_WORK/src/client.ts" -- v2 "$HOT_NODE" "$V1_PID")" || {
   echo "ERROR: Proof 8 v2 client failed! Server log:" >&2
   cat "$HOT_LOG" >&2
   cleanup_hot
@@ -357,9 +357,9 @@ run_proof "sunbeam-otp-showcase" "$ROOT/examples/sunbeam-otp-showcase/src/index.
 run_proof "sse-streaming-demo" "$ROOT/examples/sse-streaming-demo/src/index.ts" "PROOF 11 PASSED: sse-streaming-demo"
 
 echo ""
-echo "[5/8] Verifying tsbeam gen-otp-types covers ALL installed OTP 29 libraries..."
+echo "[5/8] Verifying sunbeam gen-otp-types covers ALL installed OTP 29 libraries..."
 OTP_TYPES_DIR="$TMP_E2E/otp_types"
-"$TSBEAM" gen-otp-types -o "$OTP_TYPES_DIR"
+"$SUNBEAM" gen-otp-types -o "$OTP_TYPES_DIR"
 
 # Count installed OTP modules directly from OTP 29
 INSTALLED_OTP_COUNT="$(erl -noshell -eval '
@@ -390,16 +390,16 @@ echo "  All key OTP 29 modules verified in generated .d.ts!"
 echo ""
 echo "[6/8] Verifying Bun-like CLI UX (init, shorthand, add/remove, sb watch), docs-site, and hygiene..."
 INIT_DIR="$TMP_E2E/starter_app"
-"$TSBEAM" init "$INIT_DIR"
+"$SUNBEAM" init "$INIT_DIR"
 test -f "$INIT_DIR/package.json"
 test -f "$INIT_DIR/tsconfig.json"
 test -f "$INIT_DIR/sunbeam.d.ts"
 test -f "$INIT_DIR/src/index.ts"
-echo "  [shorthand] $TSBEAM $INIT_DIR/src/index.ts"
-"$TSBEAM" "$INIT_DIR/src/index.ts"
+echo "  [shorthand] $SUNBEAM $INIT_DIR/src/index.ts"
+"$SUNBEAM" "$INIT_DIR/src/index.ts"
 
-echo "  [add/remove] tsbeam add / remove in starter_app"
-(cd "$INIT_DIR" && "$TSBEAM" add is-number && grep -q '"is-number"' package.json && "$TSBEAM" remove is-number && ! grep -q '"is-number"' package.json)
+echo "  [add/remove] sunbeam add / remove in starter_app"
+(cd "$INIT_DIR" && "$SUNBEAM" add is-number && grep -q '"is-number"' package.json && "$SUNBEAM" remove is-number && ! grep -q '"is-number"' package.json)
 
 echo "  [sb watch] automatic zero-downtime live hot-reload + compile-error resilience + --restart"
 WATCH_WORK="$TMP_E2E/watch_work"
@@ -407,7 +407,7 @@ cp -R "$ROOT/examples/hot-reload-demo" "$WATCH_WORK"
 WATCH_SNAME="sb_watch_e2e_$$"
 WATCH_COOKIE="sb_watch_cookie_$$"
 WATCH_LOG="$TMP_E2E/sb_watch.log"
-"$TSBEAM" watch --sname "$WATCH_SNAME" --cookie "$WATCH_COOKIE" "$WATCH_WORK/src/index.ts" >"$WATCH_LOG" 2>&1 &
+"$SUNBEAM" watch --sname "$WATCH_SNAME" --cookie "$WATCH_COOKIE" "$WATCH_WORK/src/index.ts" >"$WATCH_LOG" 2>&1 &
 WATCH_PID=$!
 WATCH_NODE=""
 for _ in $(seq 1 150); do
@@ -428,7 +428,7 @@ if [ -z "$WATCH_NODE" ]; then
   kill "$WATCH_PID" 2>/dev/null || true
   exit 1
 fi
-W_V1="$("$TSBEAM" run --sname "sb_watch_c1_$$" --cookie "$WATCH_COOKIE" "$WATCH_WORK/src/client.ts" -- v1 "$WATCH_NODE")"
+W_V1="$("$SUNBEAM" run --sname "sb_watch_c1_$$" --cookie "$WATCH_COOKIE" "$WATCH_WORK/src/client.ts" -- v1 "$WATCH_NODE")"
 W_V1_PID="$(grep '^V1_PID ' <<<"$W_V1" | head -n 1 | awk '{print $2}')"
 test -n "$W_V1_PID"
 # Introduce compile error and verify live node stays running
@@ -455,7 +455,7 @@ if [ -z "$WATCH_RELOADED" ]; then
   kill "$WATCH_PID" 2>/dev/null || true
   exit 1
 fi
-W_V2="$("$TSBEAM" run --sname "sb_watch_c2_$$" --cookie "$WATCH_COOKIE" "$WATCH_WORK/src/client.ts" -- v2 "$WATCH_NODE" "$W_V1_PID")"
+W_V2="$("$SUNBEAM" run --sname "sb_watch_c2_$$" --cookie "$WATCH_COOKIE" "$WATCH_WORK/src/client.ts" -- v2 "$WATCH_NODE" "$W_V1_PID")"
 grep -Fq "PROOF 8 PASSED: hot-reload-demo" <<<"$W_V2"
 kill "$WATCH_PID" 2>/dev/null || true
 wait "$WATCH_PID" 2>/dev/null || true
@@ -465,7 +465,7 @@ WATCH_RESTART_DIR="$TMP_E2E/watch_restart"
 mkdir -p "$WATCH_RESTART_DIR"
 printf 'console.log("SB_WATCH_RESTART_V1"); setTimeout(() => {}, 60000);\n' > "$WATCH_RESTART_DIR/app.ts"
 WATCH_RESTART_LOG="$TMP_E2E/sb_watch_restart.log"
-"$TSBEAM" watch --restart "$WATCH_RESTART_DIR/app.ts" >"$WATCH_RESTART_LOG" 2>&1 &
+"$SUNBEAM" watch --restart "$WATCH_RESTART_DIR/app.ts" >"$WATCH_RESTART_LOG" 2>&1 &
 WATCH_RESTART_PID=$!
 for _ in $(seq 1 120); do
   grep -q 'SB_WATCH_RESTART_V1' "$WATCH_RESTART_LOG" 2>/dev/null && break
@@ -483,7 +483,7 @@ wait "$WATCH_RESTART_PID" 2>/dev/null || true
 echo "  sb watch verified (live hot-reload + syntax-error resilience + --restart)!"
 
 # Hygiene: verify ZERO legacy GenServer wrapper references remain anywhere in git
-LEGACY_MOD="tsbeam_gen""_server"
+LEGACY_MOD="sunbeam_gen""_server"
 if git grep -n "$LEGACY_MOD" >/dev/null 2>&1; then
   echo "ERROR: Legacy $LEGACY_MOD references still exist:" >&2
   git grep -n "$LEGACY_MOD" >&2
@@ -502,7 +502,7 @@ NEG_THROW="$TMP_E2E/neg_throw.ts"
 cat > "$NEG_THROW" <<'EOF'
 throw new Error("expected uncaught failure");
 EOF
-if "$TSBEAM" run "$NEG_THROW" >/dev/null 2>&1; then
+if "$SUNBEAM" run "$NEG_THROW" >/dev/null 2>&1; then
   echo "ERROR: Expected uncaught exception script to exit non-zero!" >&2
   exit 1
 fi
@@ -511,8 +511,8 @@ NEG_SYNTAX="$TMP_E2E/neg_syntax.ts"
 cat > "$NEG_SYNTAX" <<'EOF'
 const broken = (1 + ;
 EOF
-if "$TSBEAM" check "$NEG_SYNTAX" >/dev/null 2>&1; then
-  echo "ERROR: Expected syntax error file to fail tsbeam check!" >&2
+if "$SUNBEAM" check "$NEG_SYNTAX" >/dev/null 2>&1; then
+  echo "ERROR: Expected syntax error file to fail sunbeam check!" >&2
   exit 1
 fi
 echo "  Negative tests passed!"
@@ -523,5 +523,5 @@ git status --short
 
 echo ""
 echo "========================================"
-echo "ALL TSBEAM E2E VERIFICATION CHECKS PASSED!"
+echo "ALL SUNBEAM E2E VERIFICATION CHECKS PASSED!"
 echo "========================================"
