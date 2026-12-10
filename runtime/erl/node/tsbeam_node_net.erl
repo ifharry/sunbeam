@@ -12,8 +12,9 @@
     dns_exports/0,
     dns_promises_exports/0,
     tls_exports/0,
-    wrap_upgraded_socket/3,
-    run_upgraded_socket_loop/3
+    wrap_upgraded_socket/4,
+    run_upgraded_socket_loop/4,
+    start_upgrade_dispatcher/0
 ]).
 
 -define(H, tsbeam_node_helpers).
@@ -649,10 +650,42 @@ attach_socket_methods(Ctor) ->
     end),
     ok.
 
-wrap_upgraded_socket(CSock, Transport, ReaderPid) ->
-    wrap_accepted_socket(CSock, Transport, ReaderPid, undefined).
+start_upgrade_dispatcher() ->
+    spawn(fun() -> upgrade_dispatcher_loop() end).
 
-run_upgraded_socket_loop(CSock, Transport, SockObj) ->
+upgrade_dispatcher_loop() ->
+    receive
+        {run_sync, From, Ref, Fun} ->
+            tsbeam_event_loop:enter_active_proc(),
+            Res = try
+                {ok, Fun()}
+            catch
+                Class:Reason:Stack ->
+                    {err, Class, Reason, Stack}
+            after
+                tsbeam_event_loop:leave_active_proc()
+            end,
+            From ! {run_sync_res, Ref, Res},
+            upgrade_dispatcher_loop();
+        {dispatch_data, SockObj, Transport, Sock, Data, ReaderPid} ->
+            Res = deliver_socket_data_direct(SockObj, Transport, Sock, Data, true),
+            ReaderPid ! {data_done, Res},
+            upgrade_dispatcher_loop();
+        {dispatch_end, SockObj, Transport, Sock, HadErr, Reason, ReaderPid} ->
+            Res = deliver_socket_end_direct(SockObj, Transport, Sock, HadErr, Reason, true),
+            ReaderPid ! {end_done, Res},
+            upgrade_dispatcher_loop();
+        stop ->
+            ok
+    end.
+
+wrap_upgraded_socket(CSock, Transport, ReaderPid, DispPid) ->
+    SockObj = wrap_accepted_socket(CSock, Transport, ReaderPid, undefined),
+    St = ?H:obj_state_get(net_socket, SockObj),
+    ?H:obj_state_put(net_socket, SockObj, St#{upgraded => true, disp_pid => DispPid}),
+    SockObj.
+
+run_upgraded_socket_loop(CSock, Transport, SockObj, DispPid) ->
     St = ?H:obj_state_get(net_socket, SockObj, #{}),
     case maps:get(destroyed, St, false) of
         true ->
@@ -663,8 +696,154 @@ run_upgraded_socket_loop(CSock, Transport, SockObj) ->
                 false -> set_sock_active_n(Transport, CSock);
                 true -> ok
             end,
-            tcp_reader_loop(CSock, Transport, SockObj, Paused, infinity, true)
+            upgraded_reader_loop(CSock, Transport, SockObj, DispPid, Paused, infinity)
     end.
+
+upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout) ->
+    receive
+        {sock_send, IoData} ->
+            Batched = drain_mailbox_sock_sends([IoData], 64),
+            _ = send_direct_raw(Transport, Sock, Batched),
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+        {sock_send_cb, IoData, Cb} ->
+            Res = send_direct_raw(Transport, Sock, IoData),
+            notify_write_cb(SockObj, Res, Cb),
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+        {unshift_data, Bin} ->
+            DispPid ! {dispatch_data, SockObj, Transport, Sock, Bin, self()},
+            receive
+                {data_done, ok} -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+                {data_done, crashed} -> ok
+            end;
+        {tcp, Sock, Data} ->
+            case Transport of
+                {nif_tls, SslRes} ->
+                    case tsbeam_nif:tls_feed_and_read(SslRes, Data) of
+                        {ok, Plain, CipherOut, _Done} ->
+                            case CipherOut of <<>> -> ok; _ -> _ = gen_tcp:send(Sock, CipherOut) end,
+                            case Plain of
+                                <<>> -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+                                _ ->
+                                    DispPid ! {dispatch_data, SockObj, Transport, Sock, Plain, self()},
+                                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout)
+                            end;
+                        {closed, Plain, CipherOut} ->
+                            case CipherOut of <<>> -> ok; _ -> _ = gen_tcp:send(Sock, CipherOut) end,
+                            case Plain of
+                                <<>> -> ok;
+                                _ ->
+                                    DispPid ! {dispatch_data, SockObj, Transport, Sock, Plain, self()},
+                                    receive {data_done, _} -> ok after 10000 -> ok end
+                            end,
+                            DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
+                            receive {end_done, _} -> ok after 10000 -> ok end;
+                        {error, Reason} ->
+                            DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
+                            receive {end_done, _} -> ok after 10000 -> ok end
+                    end;
+                _ ->
+                    DispPid ! {dispatch_data, SockObj, Transport, Sock, Data, self()},
+                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout)
+            end;
+        {tcp_passive, Sock} ->
+            case Paused of
+                false -> set_sock_active_n(Transport, Sock);
+                true -> ok
+            end,
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+        {ssl, Sock, Data} ->
+            DispPid ! {dispatch_data, SockObj, Transport, Sock, Data, self()},
+            receive
+                {data_done, ok} ->
+                    case Paused of false -> set_sock_active_once(Transport, Sock); true -> ok end,
+                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+                {data_done, crashed} ->
+                    ok
+            end;
+        {tcp_closed, Sock} ->
+            DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
+            receive {end_done, _} -> ok after 10000 -> ok end;
+        {ssl_closed, Sock} ->
+            DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
+            receive {end_done, _} -> ok after 10000 -> ok end;
+        {tcp_error, Sock, Reason} ->
+            DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
+            receive {end_done, _} -> ok after 10000 -> ok end;
+        {ssl_error, Sock, Reason} ->
+            DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
+            receive {end_done, _} -> ok after 10000 -> ok end;
+        pause ->
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, true, Timeout);
+        resume ->
+            set_sock_active_n(Transport, Sock),
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, false, Timeout);
+        {set_timeout, Ms} ->
+            NewT = case Ms > 0 of true -> Ms; false -> infinity end,
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, NewT);
+        stop ->
+            ok
+    after Timeout ->
+        ?H:post_callback(fun() -> ?EV:emit(SockObj, <<"timeout">>, []) end),
+        upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout)
+    end.
+
+%% While waiting for DispPid to finish processing our incoming frame,
+%% STILL flush any outgoing {sock_send, _} messages immediately so broadcast
+%% writes never deadlock or stall!
+wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout) ->
+    receive
+        {sock_send, IoData} ->
+            Batched = drain_mailbox_sock_sends([IoData], 64),
+            _ = send_direct_raw(Transport, Sock, Batched),
+            wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+        {sock_send_cb, IoData, Cb} ->
+            Res = send_direct_raw(Transport, Sock, IoData),
+            notify_write_cb(SockObj, Res, Cb),
+            wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+        {data_done, ok} ->
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+        {data_done, crashed} ->
+            ok;
+        stop ->
+            ok
+    end.
+
+drain_mailbox_sock_sends(RevAcc, 0) ->
+    lists:reverse(RevAcc);
+drain_mailbox_sock_sends(RevAcc, Left) ->
+    receive
+        {sock_send, More} ->
+            drain_mailbox_sock_sends([More | RevAcc], Left - 1)
+    after 0 ->
+        lists:reverse(RevAcc)
+    end.
+
+send_direct_raw(gen_tcp, Sock, IoData) ->
+    gen_tcp:send(Sock, IoData);
+send_direct_raw(ssl, Sock, IoData) ->
+    ssl:send(Sock, IoData);
+send_direct_raw({nif_tls, SslRes}, Sock, IoData) ->
+    case tsbeam_nif:tls_write(SslRes, IoData) of
+        {ok, <<>>} -> ok;
+        {ok, CipherOut} -> gen_tcp:send(Sock, CipherOut);
+        {error, Reason} -> {error, Reason}
+    end.
+
+notify_write_cb(_This, ok, undefined) -> ok;
+notify_write_cb(This, ok, Cb) ->
+    case ?H:is_callable(Cb) of
+        true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+        false -> ok
+    end;
+notify_write_cb(This, {error, Reason}, Cb) ->
+    Err = ?H:make_sys_error(?H:posix_code(Reason), <<"write">>, undefined, ?H:posix_message(Reason)),
+    ?H:post_callback(fun() ->
+        case ?H:is_callable(Cb) of
+            true -> ?H:call(Cb, This, [Err]);
+            false -> ok
+        end,
+        ?EV:emit(This, <<"error">>, [Err])
+    end).
 
 wrap_accepted_socket(CSock, Transport, ReaderPid, ServerObj) ->
     Ctor = case Transport of
@@ -834,25 +1013,48 @@ flush_corked_writes(This, Chunks, Cbs) ->
                     true;
                 Sock ->
                     Transport = maps:get(transport, St, gen_tcp),
-                    SendRes = send_over_transport(Transport, Sock, St, Chunks),
-                    case SendRes of
-                        ok ->
+                    case {maps:get(upgraded, St, false), maps:get(reader, St, undefined)} of
+                        {true, RPid} when is_pid(RPid) ->
                             case maps:get(counters, St, undefined) of
                                 undefined -> ok;
                                 C -> atomics:add(C, 2, iolist_size(Chunks))
                             end,
                             case Cbs of
-                                [] -> ok;
-                                _ -> ?H:next_tick(fun() -> lists:foreach(fun(F) -> ?H:call(F, This, []) end, Cbs) end)
-                            end,
-                            true;
-                        {error, Reason} ->
-                            Err = ?H:make_sys_error(?H:posix_code(Reason), <<"write">>, undefined, ?H:posix_message(Reason)),
-                            ?H:post_callback(fun() ->
-                                lists:foreach(fun(F) -> ?H:call(F, This, [Err]) end, Cbs),
-                                ?EV:emit(This, <<"error">>, [Err])
-                            end),
-                            false
+                                [] ->
+                                    RPid ! {sock_send, Chunks},
+                                    true;
+                                [OneCb] ->
+                                    RPid ! {sock_send_cb, Chunks, OneCb},
+                                    true;
+                                Many ->
+                                    CombinedCb = ?H:fn(fun(Self, A) ->
+                                        lists:foreach(fun(F) -> ?H:call(F, Self, A) end, Many),
+                                        undefined
+                                    end, <<"corkCbs">>),
+                                    RPid ! {sock_send_cb, Chunks, CombinedCb},
+                                    true
+                            end;
+                        _ ->
+                            SendRes = send_over_transport(Transport, Sock, St, Chunks),
+                            case SendRes of
+                                ok ->
+                                    case maps:get(counters, St, undefined) of
+                                        undefined -> ok;
+                                        C -> atomics:add(C, 2, iolist_size(Chunks))
+                                    end,
+                                    case Cbs of
+                                        [] -> ok;
+                                        _ -> ?H:next_tick(fun() -> lists:foreach(fun(F) -> ?H:call(F, This, []) end, Cbs) end)
+                                    end,
+                                    true;
+                                {error, Reason} ->
+                                    Err = ?H:make_sys_error(?H:posix_code(Reason), <<"write">>, undefined, ?H:posix_message(Reason)),
+                                    ?H:post_callback(fun() ->
+                                        lists:foreach(fun(F) -> ?H:call(F, This, [Err]) end, Cbs),
+                                        ?EV:emit(This, <<"error">>, [Err])
+                                    end),
+                                    false
+                            end
                     end
             end
     end.
@@ -989,27 +1191,40 @@ close_over_transport({nif_tls, SslRes}, Sock) ->
     try gen_tcp:close(Sock) catch _:_ -> ok end.
 
 do_sock_send(This, St, Transport, Sock, Bin, Cb) ->
-    case send_over_transport(Transport, Sock, St, Bin) of
-        ok ->
+    case {maps:get(upgraded, St, false), maps:get(reader, St, undefined)} of
+        {true, RPid} when is_pid(RPid) ->
             case maps:get(counters, St, undefined) of
                 undefined -> ok;
                 C -> atomics:add(C, 2, byte_size(Bin))
             end,
             case ?H:is_callable(Cb) of
-                true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
-                false -> ok
+                true -> RPid ! {sock_send_cb, Bin, Cb};
+                false -> RPid ! {sock_send, Bin}
             end,
             true;
-        {error, Reason} ->
-            Err = ?H:make_sys_error(?H:posix_code(Reason), <<"write">>, undefined, ?H:posix_message(Reason)),
-            ?H:post_callback(fun() ->
-                case ?H:is_callable(Cb) of
-                    true -> ?H:call(Cb, This, [Err]);
-                    false -> ok
-                end,
-                ?EV:emit(This, <<"error">>, [Err])
-            end),
-            false
+        _ ->
+            case send_over_transport(Transport, Sock, St, Bin) of
+                ok ->
+                    case maps:get(counters, St, undefined) of
+                        undefined -> ok;
+                        C -> atomics:add(C, 2, byte_size(Bin))
+                    end,
+                    case ?H:is_callable(Cb) of
+                        true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                        false -> ok
+                    end,
+                    true;
+                {error, Reason} ->
+                    Err = ?H:make_sys_error(?H:posix_code(Reason), <<"write">>, undefined, ?H:posix_message(Reason)),
+                    ?H:post_callback(fun() ->
+                        case ?H:is_callable(Cb) of
+                            true -> ?H:call(Cb, This, [Err]);
+                            false -> ok
+                        end,
+                        ?EV:emit(This, <<"error">>, [Err])
+                    end),
+                    false
+            end
     end.
 
 tcp_reader_wait_start(Sock, Transport, IsServerConn) ->

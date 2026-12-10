@@ -373,12 +373,17 @@ http_server_listen(This, Args) ->
                     end;
                 _ -> ok
             end,
+            case maps:get(upgrade_disp_pid, St, undefined) of
+                DPid when is_pid(DPid) -> DPid ! stop;
+                _ -> ok
+            end,
             ?H:obj_state_put(http_server, This, St#{
                 lsock => LSock,
                 tls_mode => TlsMode,
                 holder_child => HolderChildId,
                 holder_pid => HolderPid,
                 acceptor_children => AcceptorChildren,
+                upgrade_disp_pid => tsbeam_node_net:start_upgrade_dispatcher(),
                 listening => true,
                 refed => ShouldRef,
                 address => AddrObj
@@ -435,11 +440,16 @@ http_server_close(This, Args) ->
             end;
         _ -> ok
     end,
+    case maps:get(upgrade_disp_pid, St, undefined) of
+        DPid when is_pid(DPid) -> DPid ! stop;
+        _ -> ok
+    end,
     ?H:obj_state_put(http_server, This, St#{
         lsock => undefined,
         holder_child => undefined,
         holder_pid => undefined,
         acceptor_children => undefined,
+        upgrade_disp_pid => undefined,
         listening => false,
         refed => false,
         address => null
@@ -520,28 +530,34 @@ handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
                     ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, <<>>),
                     dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, HdrPairs, ReqObj, HeadBin);
                 [_ | _] ->
-                    UpgradeSockObj = tsbeam_node_net:wrap_upgraded_socket(Sock, Transport, self()),
+                    DispPid = case ?H:obj_state_get(http_server, ServerObj, #{}) of
+                        #{upgrade_disp_pid := P} when is_pid(P) -> P;
+                        _ -> tsbeam_node_net:start_upgrade_dispatcher()
+                    end,
+                    UpgradeSockObj = tsbeam_node_net:wrap_upgraded_socket(Sock, Transport, self(), DispPid),
                     ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, UpgradeSockObj, <<>>),
                     HeadBuf = tsbeam_node_buffer:from_binary(HeadBin),
                     tsbeam_node_sup:inc_connections_served(),
-                    tsbeam_event_loop:enter_active_proc(),
-                    UpgradeOk = try
-                        ?EV:emit(ServerObj, <<"upgrade">>, [ReqObj, UpgradeSockObj, HeadBuf]),
-                        true
-                    catch
-                        Class:Reason:Stack ->
+                    SyncRef = make_ref(),
+                    DispPid ! {run_sync, self(), SyncRef, fun() ->
+                        ?EV:emit(ServerObj, <<"upgrade">>, [ReqObj, UpgradeSockObj, HeadBuf])
+                    end},
+                    UpgradeOk = receive
+                        {run_sync_res, SyncRef, {ok, _}} ->
+                            true;
+                        {run_sync_res, SyncRef, {err, Class, Reason, _Stack}} ->
                             tsbeam_node_sup:inc_crashes_isolated(),
                             Msg = format_http_crash_msg(Class, Reason),
                             io:format(standard_error, "[tsbeam:sup] isolated HTTP upgrade crash: ~ts~n", [Msg]),
                             transport_close(Transport, Sock),
-                            _ = Stack,
                             false
-                    after
-                        tsbeam_event_loop:leave_active_proc()
+                    after 30000 ->
+                        transport_close(Transport, Sock),
+                        false
                     end,
                     case UpgradeOk of
                         true ->
-                            tsbeam_node_net:run_upgraded_socket_loop(Sock, Transport, UpgradeSockObj);
+                            tsbeam_node_net:run_upgraded_socket_loop(Sock, Transport, UpgradeSockObj, DispPid);
                         false ->
                             ok
                     end
