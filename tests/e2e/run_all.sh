@@ -88,7 +88,7 @@ run_proof() {
 }
 
 echo ""
-echo "[4/8] Running all 10 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
+echo "[4/8] Running all 11 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
 NO_ERLC_OUT="$TMP_E2E/build_no_erlc"
 PATH="/usr/bin:/bin" "$TSBEAM" build "$ROOT/examples/ts-full-project/src/index.ts" --no-runtime -o "$NO_ERLC_OUT"
 escript "$ROOT/tests/e2e/verify_beam.escript" "$NO_ERLC_OUT"
@@ -352,6 +352,9 @@ run_proof "auto-beam-supervision" "$ROOT/examples/auto-beam-supervision/src/inde
 
 # Proof 10: First-class `sunbeam` BEAM/OTP ergonomics (defineServer, handleContinue, timeout, Cache, PubSub, Application, Task.parallel/race)
 run_proof "sunbeam-otp-showcase" "$ROOT/examples/sunbeam-otp-showcase/src/index.ts" "PROOF 10 PASSED: sunbeam-otp-showcase"
+
+# Proof 11: Real-time Streaming Server-Sent Events (SSE) over http.get + fetch ReadableStream + disconnect cleanup
+run_proof "sse-streaming-demo" "$ROOT/examples/sse-streaming-demo/src/index.ts" "PROOF 11 PASSED: sse-streaming-demo"
 
 echo ""
 echo "[5/8] Verifying tsbeam gen-otp-types covers ALL installed OTP 29 libraries..."
