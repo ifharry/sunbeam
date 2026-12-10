@@ -89,17 +89,37 @@ ensure_hash_ctx(#{ctx := undefined, alg := Alg, buf := Buf} = State) ->
 ensure_hash_ctx(#{ctx := Ctx} = State) ->
     {Ctx, State}.
 
+crypto_state_get(Kind, {_, {lref, _, _}} = Self) ->
+    case ?H:obj_state_get(Kind, Self) of
+        undefined -> #{finalized => true};
+        St -> St
+    end;
 crypto_state_get(Kind, Self) ->
     case erlang:get({crypto_local, Kind, Self}) of
-        undefined -> ?H:obj_state_get(Kind, Self);
+        undefined ->
+            case ?H:obj_state_get(Kind, Self) of
+                undefined -> #{finalized => true};
+                St -> St
+            end;
         St -> St
     end.
 
+crypto_state_put(Kind, {_, {lref, _, _}} = Self, St) ->
+    ?H:obj_state_put(Kind, Self, St);
 crypto_state_put(Kind, Self, #{stream_init := true} = St) ->
     erlang:put({crypto_local, Kind, Self}, St),
     ?H:obj_state_put(Kind, Self, St);
 crypto_state_put(Kind, Self, St) ->
     erlang:put({crypto_local, Kind, Self}, St),
+    ok.
+
+crypto_state_finalize(Kind, {_, {lref, _, _}} = Self, St) ->
+    ?H:obj_state_put(Kind, Self, St#{finalized => true, buf => undefined, ctx => undefined});
+crypto_state_finalize(Kind, Self, #{stream_init := true} = St) ->
+    erlang:erase({crypto_local, Kind, Self}),
+    ?H:obj_state_put(Kind, Self, St#{finalized => true, buf => undefined, ctx => undefined});
+crypto_state_finalize(Kind, Self, _St) ->
+    erlang:erase({crypto_local, Kind, Self}),
     ok.
 
 ensure_crypto_stream(Kind, Self) ->
@@ -110,8 +130,7 @@ ensure_crypto_stream(Kind, Self) ->
             tsbeam_node_stream:init_readable_state(Self, undefined),
             tsbeam_node_stream:init_writable_state(Self, undefined),
             NewSt = State#{stream_init => true},
-            erlang:put({crypto_local, Kind, Self}, NewSt),
-            ?H:obj_state_put(Kind, Self, NewSt),
+            crypto_state_put(Kind, Self, NewSt),
             ok
     end.
 
@@ -218,15 +237,15 @@ hash_proto() ->
                     false ->
                         case {maps:get(flushed_digest, State), Enc, State} of
                             {undefined, <<"hex">>, #{ctx := undefined, alg := Alg, buf := Buf}} ->
-                                crypto_state_put(crypto_hash, Self, State#{finalized => true}),
+                                crypto_state_finalize(crypto_hash, Self, State),
                                 Bin = case Buf of undefined -> <<>>; B -> B end,
                                 fast_hash_hex(Alg, Bin);
                             {B, _, _} when is_binary(B) ->
-                                crypto_state_put(crypto_hash, Self, State#{finalized => true}),
+                                crypto_state_finalize(crypto_hash, Self, State),
                                 format_output(B, Enc);
                             {undefined, _, _} ->
                                 DigestBin = hash_compute_final(State),
-                                crypto_state_put(crypto_hash, Self, State#{finalized => true}),
+                                crypto_state_finalize(crypto_hash, Self, State),
                                 format_output(DigestBin, Enc)
                         end
                 end
@@ -467,15 +486,15 @@ hmac_proto() ->
                     false ->
                         case {maps:get(flushed_digest, State), Enc, State} of
                             {undefined, <<"hex">>, #{ctx := undefined, alg := Alg, key := Key, buf := Buf}} ->
-                                crypto_state_put(crypto_hmac, Self, State#{finalized => true}),
+                                crypto_state_finalize(crypto_hmac, Self, State),
                                 Data = case Buf of undefined -> <<>>; B -> B end,
                                 fast_hmac_hex(Alg, Key, Data);
                             {B, _, _} when is_binary(B) ->
-                                crypto_state_put(crypto_hmac, Self, State#{finalized => true}),
+                                crypto_state_finalize(crypto_hmac, Self, State),
                                 format_output(B, Enc);
                             {undefined, _, _} ->
                                 MacBin = hmac_compute_final(State),
-                                crypto_state_put(crypto_hmac, Self, State#{finalized => true}),
+                                crypto_state_finalize(crypto_hmac, Self, State),
                                 format_output(MacBin, Enc)
                         end
                 end

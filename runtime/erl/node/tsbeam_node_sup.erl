@@ -42,7 +42,7 @@
 %%====================================================================
 
 ensure_started() ->
-    _ = stats_atomics(),
+    _ = stats_counters(),
     case whereis(?SUP_NAME) of
         Pid when is_pid(Pid) ->
             {ok, Pid};
@@ -182,13 +182,13 @@ start_proc_link(Fun) ->
     {ok, Pid}.
 
 %%====================================================================
-%% Lock-Free Atomic Observability Counters
+%% Lock-Free Per-Scheduler Counters (Zero Cross-Core Cache Bouncing)
 %%====================================================================
 
-stats_atomics() ->
+stats_counters() ->
     case persistent_term:get(?STATS_PT_KEY, undefined) of
         undefined ->
-            Ref = atomics:new(4, [{signed, false}]),
+            Ref = counters:new(4, [write_concurrency]),
             persistent_term:put(?STATS_PT_KEY, Ref),
             Ref;
         Ref ->
@@ -196,44 +196,37 @@ stats_atomics() ->
     end.
 
 inc_requests_served() ->
-    atomics:add(stats_atomics(), 1, 1).
+    counters:add(stats_counters(), 1, 1).
 
 inc_crashes_isolated() ->
-    atomics:add(stats_atomics(), 2, 1).
+    counters:add(stats_counters(), 2, 1).
 
 inc_supervised_servers() ->
-    atomics:add(stats_atomics(), 3, 1).
+    counters:add(stats_counters(), 3, 1).
 
 dec_supervised_servers() ->
-    dec_supervised_servers_loop(stats_atomics()).
-
-dec_supervised_servers_loop(Ref) ->
-    case atomics:get(Ref, 3) of
-        0 ->
-            ok;
-        N ->
-            case atomics:compare_exchange(Ref, 3, N, N - 1) of
-                ok -> ok;
-                _ -> dec_supervised_servers_loop(Ref)
-            end
+    Ref = stats_counters(),
+    case counters:get(Ref, 3) > 0 of
+        true -> counters:sub(Ref, 3, 1);
+        false -> ok
     end.
 
 inc_connections_served() ->
-    atomics:add(stats_atomics(), 4, 1).
+    counters:add(stats_counters(), 4, 1).
 
 stats() ->
-    Ref = stats_atomics(),
+    Ref = stats_counters(),
     #{
-        requests_served => atomics:get(Ref, 1),
-        crashes_isolated => atomics:get(Ref, 2),
-        supervised_servers => atomics:get(Ref, 3),
-        connections_served => atomics:get(Ref, 4)
+        requests_served => max(0, counters:get(Ref, 1)),
+        crashes_isolated => max(0, counters:get(Ref, 2)),
+        supervised_servers => max(0, counters:get(Ref, 3)),
+        connections_served => max(0, counters:get(Ref, 4))
     }.
 
 reset_stats() ->
-    Ref = stats_atomics(),
-    atomics:put(Ref, 1, 0),
-    atomics:put(Ref, 2, 0),
-    atomics:put(Ref, 3, 0),
-    atomics:put(Ref, 4, 0),
+    Ref = stats_counters(),
+    counters:put(Ref, 1, 0),
+    counters:put(Ref, 2, 0),
+    counters:put(Ref, 3, 0),
+    counters:put(Ref, 4, 0),
     ok.

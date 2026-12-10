@@ -527,6 +527,7 @@ handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
             case ?EV:get_listeners(ServerObj, <<"upgrade">>) of
                 [] ->
                     %% No 'upgrade' listener registered: handle as normal HTTP request
+                    tsbeam_rt:begin_req_arena(),
                     ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, <<>>),
                     dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, HdrPairs, ReqObj, HeadBin);
                 [_ | _] ->
@@ -536,6 +537,7 @@ handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
                     end,
                     UpgradeSockObj = tsbeam_node_net:wrap_upgraded_socket(Sock, Transport, self(), DispPid),
                     ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, UpgradeSockObj, <<>>),
+                    erlang:erase({ee_volatile, ReqObj}),
                     HeadBuf = tsbeam_node_buffer:from_binary(HeadBin),
                     tsbeam_node_sup:inc_connections_served(),
                     SyncRef = make_ref(),
@@ -563,6 +565,7 @@ handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
                     end
             end;
         {ok, #{method := Method, url := Url, version := Ver, headers := HdrPairs, body := BodyBin, trailing := Trailing}} ->
+            tsbeam_rt:begin_req_arena(),
             ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
             dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, HdrPairs, ReqObj, Trailing);
         {error, _} ->
@@ -596,6 +599,8 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, Hd
     end,
     case erlang:erase(tsbeam_http_inline_resp) of
         {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
+            cleanup_http_req_res(ReqObj, ResObj),
+            tsbeam_rt:end_req_arena(false),
             tsbeam_event_loop:leave_active_proc(),
             case (try transport_send(Transport, Sock, RawResp) catch _:_ -> {error, closed} end) of
                 ok ->
@@ -604,10 +609,14 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, Hd
                     transport_close(Transport, Sock)
             end;
         {send_resp, RawResp, _} ->
+            cleanup_http_req_res(ReqObj, ResObj),
+            tsbeam_rt:end_req_arena(false),
             tsbeam_event_loop:leave_active_proc(),
             _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
             transport_close(Transport, Sock);
         {stream_end, FinalBytes, true} when ReqKeepAlive =:= true ->
+            cleanup_http_req_res(ReqObj, ResObj),
+            tsbeam_rt:end_req_arena(false),
             tsbeam_event_loop:leave_active_proc(),
             SendOk = case iolist_size(FinalBytes) of
                 0 -> ok;
@@ -620,6 +629,8 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, Hd
                     transport_close(Transport, Sock)
             end;
         {stream_end, FinalBytes, _} ->
+            cleanup_http_req_res(ReqObj, ResObj),
+            tsbeam_rt:end_req_arena(false),
             tsbeam_event_loop:leave_active_proc(),
             case iolist_size(FinalBytes) of
                 0 -> ok;
@@ -627,13 +638,17 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, Hd
             end,
             transport_close(Transport, Sock);
         {send_and_close, RawResp} ->
+            cleanup_http_req_res(ReqObj, ResObj),
+            tsbeam_rt:end_req_arena(false),
             tsbeam_event_loop:leave_active_proc(),
             _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
             transport_close(Transport, Sock);
         undefined ->
-            %% Async or streaming SSE handler: leave active_proc so event loop
-            %% isn't held artificially by idle SSE connections, and monitor Sock
-            %% via {active, once} for immediate client disconnect detection!
+            %% Async or streaming SSE handler: hand arena to tsbeam_ets_owner
+            %% so async/SSE req/res/closures remain alive safely!
+            erlang:erase({ee_volatile, ReqObj}),
+            erlang:erase({ee_volatile, ResObj}),
+            tsbeam_rt:end_req_arena(true),
             tsbeam_event_loop:leave_active_proc(),
             set_http_sock_active(Transport, Sock, once),
             http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing)
@@ -650,6 +665,7 @@ http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqK
             end;
         {stream_end, FinalBytes, true} when ReqKeepAlive =:= true ->
             set_http_sock_active(Transport, Sock, false),
+            cleanup_http_req_res_ets(ReqObj, ResObj),
             SendOk = case iolist_size(FinalBytes) of
                 0 -> ok;
                 _ -> try transport_send(Transport, Sock, FinalBytes) catch _:_ -> {error, closed} end
@@ -662,6 +678,7 @@ http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqK
             end;
         {stream_end, FinalBytes, _} ->
             set_http_sock_active(Transport, Sock, false),
+            cleanup_http_req_res_ets(ReqObj, ResObj),
             case iolist_size(FinalBytes) of
                 0 -> ok;
                 _ -> _ = (try transport_send(Transport, Sock, FinalBytes) catch _:_ -> ok end)
@@ -669,6 +686,7 @@ http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqK
             transport_close(Transport, Sock);
         {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
             set_http_sock_active(Transport, Sock, false),
+            cleanup_http_req_res_ets(ReqObj, ResObj),
             case (try transport_send(Transport, Sock, RawResp) catch _:_ -> {error, closed} end) of
                 ok ->
                     handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
@@ -677,14 +695,17 @@ http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqK
             end;
         {send_resp, RawResp, _} ->
             set_http_sock_active(Transport, Sock, false),
+            cleanup_http_req_res_ets(ReqObj, ResObj),
             _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
             transport_close(Transport, Sock);
         {send_and_close, RawResp} ->
             set_http_sock_active(Transport, Sock, false),
+            cleanup_http_req_res_ets(ReqObj, ResObj),
             _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
             transport_close(Transport, Sock);
         close_conn ->
             set_http_sock_active(Transport, Sock, false),
+            cleanup_http_req_res_ets(ReqObj, ResObj),
             transport_close(Transport, Sock);
         {tcp_closed, Sock} ->
             fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj);
@@ -733,7 +754,7 @@ fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj) ->
         true ->
             ok;
         false ->
-            ?H:obj_state_put(server_res, ResObj, St0#{ended => true, chunks => []}),
+            put_server_res_state(ResObj, St0#{ended => true, chunks => []}),
             ?H:set_props(ResObj, [
                 {<<"writable">>, false},
                 {<<"destroyed">>, true}
@@ -795,7 +816,7 @@ handle_isolated_http_crash(ResObj, Class, Reason, _Stack) ->
         true ->
             ok;
         false ->
-            ?H:obj_state_put(server_res, ResObj, St0#{ended => true, chunks => []}),
+            put_server_res_state(ResObj, St0#{ended => true, chunks => []}),
             ?H:set_props(ResObj, [
                 {<<"statusCode">>, 500},
                 {<<"statusMessage">>, <<"Internal Server Error">>},
@@ -890,7 +911,7 @@ incoming_message_ctor() ->
                 This
             end, Readable),
             ?H:class_getter(Ctor, <<"headers">>, fun(Self, _) ->
-                Pairs = case ?H:obj_state_get(im_meta, Self) of
+                Pairs = case get_im_meta(Self) of
                     {P, _, _} -> P;
                     _ -> ?H:obj_state_get(im_raw_headers, Self, [])
                 end,
@@ -922,7 +943,7 @@ incoming_message_ctor() ->
                 Arr
             end),
             ?H:class_getter(Ctor, <<"rawHeaders">>, fun(Self, _) ->
-                Pairs = case ?H:obj_state_get(im_meta, Self) of
+                Pairs = case get_im_meta(Self) of
                     {P, _, _} -> P;
                     _ -> ?H:obj_state_get(im_raw_headers, Self, [])
                 end,
@@ -1111,19 +1132,43 @@ make_http_socket_info(Sock, Transport, ConnPid) ->
     ?H:obj_state_put(http_sock_conn_pid, SockObj, ConnPid),
     SockObj.
 
+get_im_meta(Obj) ->
+    ?H:obj_state_get(im_meta, Obj).
+
+put_im_meta(Obj, Val) ->
+    ?H:obj_state_put(im_meta, Obj, Val).
+
+cleanup_http_req_res({_, {lref, _, _}} = ReqObj, {_, {lref, _, _}} = ResObj) ->
+    %% Arena-allocated req/res store all im_meta/server_res/ee_state directly
+    %% inside the request arena Tab, wiped atomically by end_req_arena(false)!
+    erlang:erase({ee_volatile, ReqObj}),
+    erlang:erase({ee_volatile, ResObj}),
+    ok;
+cleanup_http_req_res(ReqObj, ResObj) ->
+    ?H:obj_state_del(im_meta, ReqObj),
+    ?H:obj_state_del(server_res, ResObj),
+    ?EV:cleanup_volatile(ReqObj),
+    ?EV:cleanup_volatile(ResObj),
+    ok.
+
+cleanup_http_req_res_ets(ReqObj, ResObj) ->
+    ?H:obj_state_del(im_meta, ReqObj),
+    ?H:obj_state_del(server_res, ResObj),
+    ok.
+
 im_maybe_schedule_drain(Self, <<"data">>) ->
-    case ?H:obj_state_get(im_meta, Self) of
+    case get_im_meta(Self) of
         {Pairs, Body, false} ->
-            ?H:obj_state_put(im_meta, Self, {Pairs, Body, scheduled}),
+            put_im_meta(Self, {Pairs, Body, scheduled}),
             schedule_http_tick(fun() -> im_drain_fast(Self) end);
         {_, _, stream_init} ->
             schedule_http_tick(fun() -> ?H:call_method(Self, <<"resume">>, []) end);
         _ -> ok
     end;
 im_maybe_schedule_drain(Self, <<"end">>) ->
-    case ?H:obj_state_get(im_meta, Self) of
+    case get_im_meta(Self) of
         {Pairs, <<>>, false} ->
-            ?H:obj_state_put(im_meta, Self, {Pairs, <<>>, scheduled}),
+            put_im_meta(Self, {Pairs, <<>>, scheduled}),
             schedule_http_tick(fun() -> im_drain_fast(Self) end);
         {_, _, stream_init} ->
             St = ?H:obj_state_get(readable_state, Self, #{}),
@@ -1137,9 +1182,9 @@ im_maybe_schedule_drain(_, _) ->
     ok.
 
 im_drain_fast(Self) ->
-    case ?H:obj_state_get(im_meta, Self) of
+    case get_im_meta(Self) of
         {Pairs, Body, scheduled} ->
-            ?H:obj_state_put(im_meta, Self, {Pairs, <<>>, drained}),
+            put_im_meta(Self, {Pairs, <<>>, drained}),
             case Body of
                 {ts_buf, _} = PreBuf ->
                     ?EV:emit(Self, <<"data">>, [PreBuf]);
@@ -1163,9 +1208,9 @@ im_drain_fast(Self) ->
     end.
 
 ensure_im_readable_state(Self) ->
-    case ?H:obj_state_get(im_meta, Self) of
+    case get_im_meta(Self) of
         {Pairs, Body, State} when State =:= false; State =:= scheduled ->
-            ?H:obj_state_put(im_meta, Self, {Pairs, <<>>, stream_init}),
+            put_im_meta(Self, {Pairs, <<>>, stream_init}),
             BufList = case Body of
                 {ts_buf, _} = PreBuf -> [PreBuf];
                 BodyBin when is_binary(BodyBin), byte_size(BodyBin) > 0 -> [tsbeam_node_buffer:from_binary(BodyBin)];
@@ -1185,7 +1230,7 @@ ensure_im_readable_state(Self) ->
             ?EV:add_listener(Self, <<"end">>, im_on_end_fn()),
             ok;
         {Pairs, _, drained} ->
-            ?H:obj_state_put(im_meta, Self, {Pairs, <<>>, stream_init}),
+            put_im_meta(Self, {Pairs, <<>>, stream_init}),
             ?H:obj_state_put(readable_state, Self, #{
                 buffer => [],
                 ended => true,
@@ -1209,6 +1254,7 @@ make_incoming_message_req(Method, Url, <<"1.1">>, HdrPairs, SockInfo, BodyBin) -
         {<<"connection">>, SockInfo}
     ]),
     ?H:obj_state_put(im_meta, Req, {HdrPairs, BodyBin, false}),
+    ?EV:mark_volatile(Req),
     Req;
 make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin) ->
     {Maj, Min} = parse_http_version(Ver),
@@ -1222,6 +1268,7 @@ make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin) ->
         {<<"connection">>, SockInfo}
     ]),
     ?H:obj_state_put(im_meta, Req, {HdrPairs, BodyBin, false}),
+    ?EV:mark_volatile(Req),
     Req.
 
 close_im_client_sock(Self) ->
@@ -1269,6 +1316,9 @@ get_server_res_state(This) ->
             St
     end.
 
+put_server_res_state(This, St) ->
+    ?H:obj_state_put(server_res, This, St).
+
 server_response_proto() ->
     case ?H:pt_get(proto_server_response) of
         undefined ->
@@ -1315,7 +1365,7 @@ server_response_ctor() ->
                 Lower = fast_lower(Name),
                 St = get_server_res_state(This),
                 Hdrs = maps:get(headers, St),
-                ?H:obj_state_put(server_res, This, St#{headers => Hdrs#{Lower => {Name, Val}}}),
+                put_server_res_state(This, St#{headers => Hdrs#{Lower => {Name, Val}}}),
                 This
             end),
             ?H:method(Ctor, <<"appendHeader">>, fun(This, Args) ->
@@ -1339,7 +1389,7 @@ server_response_ctor() ->
                         end,
                         ?H:list_to_arr([Existing | Extra])
                 end,
-                ?H:obj_state_put(server_res, This, St#{headers => Hdrs#{Lower => {Name, NewVal}}}),
+                put_server_res_state(This, St#{headers => Hdrs#{Lower => {Name, NewVal}}}),
                 This
             end),
             ?H:method(Ctor, <<"getHeader">>, fun(This, Args) ->
@@ -1368,7 +1418,7 @@ server_response_ctor() ->
                 Lower = fast_lower(?H:to_bin(?H:arg(Args, 0, <<>>))),
                 St = get_server_res_state(This),
                 Hdrs = maps:remove(Lower, maps:get(headers, St)),
-                ?H:obj_state_put(server_res, This, St#{headers => Hdrs}),
+                put_server_res_state(This, St#{headers => Hdrs}),
                 undefined
             end),
             ?H:method(Ctor, <<"writeHead">>, fun(This, Args) ->
@@ -1390,7 +1440,7 @@ server_response_ctor() ->
                         St = get_server_res_state(This),
                         Hdrs0 = maps:get(headers, St),
                         Hdrs1 = merge_headers_arg(HdrsArg, Hdrs0),
-                        ?H:obj_state_put(server_res, This, St#{headers => Hdrs1})
+                        put_server_res_state(This, St#{headers => Hdrs1})
                 end,
                 This
             end),
@@ -1403,7 +1453,7 @@ server_response_ctor() ->
                         case maps:get(conn_pid, St0, undefined) of
                             undefined ->
                                 %% Detached/mock response: buffer chunks until end()
-                                ?H:obj_state_put(server_res, This, St0#{chunks => [ChunkBin | maps:get(chunks, St0)]}),
+                                put_server_res_state(This, St0#{chunks => [ChunkBin | maps:get(chunks, St0)]}),
                                 ?H:set(This, <<"headersSent">>, true);
                             ConnPid ->
                                 St1 = case maps:get(headers_sent, St0, false) of
@@ -1427,7 +1477,7 @@ server_response_ctor() ->
                                 end
                         end,
                         case ?H:is_callable(Cb) of
-                            true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                            true -> schedule_http_tick(fun() -> ?H:call(Cb, This, []) end);
                             false -> ok
                         end,
                         true
@@ -1439,7 +1489,7 @@ server_response_ctor() ->
                 case maps:get(ended, St0, false) of
                     true ->
                         case ?H:is_callable(Cb) of
-                            true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                            true -> schedule_http_tick(fun() -> ?H:call(Cb, This, []) end);
                             false -> ok
                         end,
                         This;
@@ -1525,7 +1575,7 @@ server_response_ctor() ->
                                         end
                                 end
                         end,
-                        ?H:obj_state_put(server_res, This, St0#{ended => true, chunks => []}),
+                        put_server_res_state(This, St0#{ended => true, chunks => []}),
                         ?H:set_props(This, [
                             {<<"headersSent">>, true},
                             {<<"writable">>, false},
@@ -1534,19 +1584,18 @@ server_response_ctor() ->
                             {<<"finished">>, true}
                         ]),
                         HasCb = ?H:is_callable(Cb),
-                        HasListeners = case ?H:obj_state_get(ee_state, This) of
-                            #{listeners := LMap} when map_size(LMap) > 0 -> true;
-                            _ -> false
-                        end,
+                        HasListeners = ?EV:has_any_listeners(This),
                         case HasCb orelse HasListeners of
                             true ->
-                                ?H:next_tick(fun() ->
+                                schedule_http_tick(fun() ->
                                     case HasCb of
                                         true -> ?H:call(Cb, This, []);
                                         false -> ok
                                     end,
                                     ?EV:emit(This, <<"finish">>, []),
-                                    ?EV:emit(This, <<"close">>, [])
+                                    ?EV:emit(This, <<"close">>, []),
+                                    erlang:erase({ee_fast, This, <<"finish">>}),
+                                    erlang:erase({ee_fast, This, <<"close">>})
                                 end);
                             false ->
                                 ok
@@ -1577,7 +1626,7 @@ server_response_ctor() ->
             ?H:method(Ctor, <<"destroy">>, fun(This, Args) ->
                 Err = ?H:arg(Args, 0),
                 St0 = get_server_res_state(This),
-                ?H:obj_state_put(server_res, This, St0#{ended => true}),
+                put_server_res_state(This, St0#{ended => true}),
                 ?H:set(This, <<"destroyed">>, true),
                 ?H:set(This, <<"writable">>, false),
                 case maps:get(conn_pid, St0, undefined) of
@@ -1687,6 +1736,10 @@ make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive, I
         no_body_status => false,
         ended => false
     }),
+    case ConnPid =:= self() of
+        true -> ?EV:mark_volatile(Res);
+        false -> ok
+    end,
     Res.
 
 flush_response_headers(This, St0) ->
@@ -1736,7 +1789,7 @@ flush_response_headers(This, St0) ->
         stream_keep_alive => UseKeepAlive,
         no_body_status => NoBodyStatus
     },
-    ?H:obj_state_put(server_res, This, St1),
+    put_server_res_state(This, St1),
     ?H:set(This, <<"headersSent">>, true),
     send_stream_bytes(ConnPid, St1, HeadData),
     St1.
@@ -1926,7 +1979,7 @@ client_request_ctor() ->
                         ?H:obj_state_put(client_req, This, St0#{sent => true, chunks => []}),
                         ?H:set(This, <<"writableEnded">>, true),
                         case ?H:is_callable(Cb) of
-                            true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
+                            true -> schedule_http_tick(fun() -> ?H:call(Cb, This, []) end);
                             false -> ok
                         end,
                         execute_client_request(This, St0, BodyBin),

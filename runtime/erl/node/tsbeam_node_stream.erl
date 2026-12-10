@@ -864,52 +864,70 @@ writable_write(Obj, Args) ->
             true
     end.
 
+get_cached_write_done({_, {lref, _, _}} = Obj) ->
+    make_write_done_fn(Obj);
 get_cached_write_done(Obj) ->
     case erlang:get({stream_write_done, Obj}) of
         undefined ->
-            Fn = ?H:fn(fun(_, CbArgs) ->
-                case CbArgs of
-                    [] -> ok;
-                    [null | _] -> ok;
-                    [undefined | _] -> ok;
-                    [Err | _] -> ?EV:emit1(Obj, <<"error">>, Err)
-                end,
-                undefined
-            end, <<"writeDone">>),
-            erlang:put({stream_write_done, Obj}, Fn),
-            Fn;
+            Fn = make_write_done_fn(Obj),
+            case Fn of
+                {ts_fn, {lref, _, _}} -> Fn;
+                _ ->
+                    erlang:put({stream_write_done, Obj}, Fn),
+                    Fn
+            end;
         Cached ->
             Cached
     end.
 
+make_write_done_fn(Obj) ->
+    ?H:fn(fun(_, CbArgs) ->
+        case CbArgs of
+            [] -> ok;
+            [null | _] -> ok;
+            [undefined | _] -> ok;
+            [Err | _] -> ?EV:emit1(Obj, <<"error">>, Err)
+        end,
+        undefined
+    end, <<"writeDone">>).
+
+get_cached_transform_done({_, {lref, _, _}} = Obj) ->
+    make_transform_done_fn(Obj);
 get_cached_transform_done(Obj) ->
     case erlang:get({stream_xform_done, Obj}) of
         undefined ->
-            Fn = ?H:fn(fun(_, DArgs) ->
-                case DArgs of
-                    [] -> ok;
-                    [Err] ->
-                        case ?H:is_nullish(Err) of
-                            false -> ?EV:emit1(Obj, <<"error">>, Err);
-                            true -> ok
-                        end;
-                    [Err, Data | _] ->
-                        case Data of
-                            undefined -> ok;
-                            _ -> readable_push(Obj, Data, undefined)
-                        end,
-                        case ?H:is_nullish(Err) of
-                            false -> ?EV:emit1(Obj, <<"error">>, Err);
-                            true -> ok
-                        end
-                end,
-                undefined
-            end, <<"transformDone">>),
-            erlang:put({stream_xform_done, Obj}, Fn),
-            Fn;
+            Fn = make_transform_done_fn(Obj),
+            case Fn of
+                {ts_fn, {lref, _, _}} -> Fn;
+                _ ->
+                    erlang:put({stream_xform_done, Obj}, Fn),
+                    Fn
+            end;
         Cached ->
             Cached
     end.
+
+make_transform_done_fn(Obj) ->
+    ?H:fn(fun(_, DArgs) ->
+        case DArgs of
+            [] -> ok;
+            [Err] ->
+                case ?H:is_nullish(Err) of
+                    false -> ?EV:emit1(Obj, <<"error">>, Err);
+                    true -> ok
+                end;
+            [Err, Data | _] ->
+                case Data of
+                    undefined -> ok;
+                    _ -> readable_push(Obj, Data, undefined)
+                end,
+                case ?H:is_nullish(Err) of
+                    false -> ?EV:emit1(Obj, <<"error">>, Err);
+                    true -> ok
+                end
+        end,
+        undefined
+    end, <<"transformDone">>).
 
 writable_end(Obj, Args) ->
     {Chunk, Enc, Cb} = case Args of

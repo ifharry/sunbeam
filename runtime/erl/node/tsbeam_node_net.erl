@@ -668,7 +668,9 @@ upgrade_dispatcher_loop() ->
             From ! {run_sync_res, Ref, Res},
             upgrade_dispatcher_loop();
         {dispatch_data, SockObj, Transport, Sock, Data, ReaderPid} ->
+            tsbeam_rt:begin_req_arena(),
             Res = deliver_socket_data_direct(SockObj, Transport, Sock, Data, true),
+            tsbeam_rt:end_req_arena(false),
             ReaderPid ! {data_done, Res},
             upgrade_dispatcher_loop();
         {dispatch_end, SockObj, Transport, Sock, HadErr, Reason, ReaderPid} ->
@@ -696,23 +698,42 @@ run_upgraded_socket_loop(CSock, Transport, SockObj, DispPid) ->
                 false -> set_sock_active_n(Transport, CSock);
                 true -> ok
             end,
-            upgraded_reader_loop(CSock, Transport, SockObj, DispPid, Paused, infinity)
+            upgraded_reader_loop(CSock, Transport, SockObj, DispPid, Paused, infinity, [], 0)
     end.
 
-upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout) ->
+-define(WS_COALESCE_BYTES, 8192).
+
+flush_pending_sends(_Transport, _Sock, []) ->
+    ok;
+flush_pending_sends(Transport, Sock, PendingRev) ->
+    _ = send_direct_raw(Transport, Sock, lists:reverse(PendingRev)),
+    ok.
+
+upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes) ->
+    EffTimeout = case PendingBytes > 0 of
+        true -> 1;
+        false -> Timeout
+    end,
     receive
         {sock_send, IoData} ->
-            Batched = drain_mailbox_sock_sends([IoData], 64),
-            _ = send_direct_raw(Transport, Sock, Batched),
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+            {Rev1, Bytes1} = drain_mailbox_sock_sends([IoData | PendingRev], PendingBytes + iolist_size(IoData), 128),
+            case Bytes1 >= ?WS_COALESCE_BYTES of
+                true ->
+                    _ = send_direct_raw(Transport, Sock, lists:reverse(Rev1)),
+                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
+                false ->
+                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, Rev1, Bytes1)
+            end;
         {sock_send_cb, IoData, Cb} ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             Res = send_direct_raw(Transport, Sock, IoData),
             notify_write_cb(SockObj, Res, Cb),
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
         {unshift_data, Bin} ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             DispPid ! {dispatch_data, SockObj, Transport, Sock, Bin, self()},
             receive
-                {data_done, ok} -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+                {data_done, ok} -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
                 {data_done, crashed} -> ok
             end;
         {tcp, Sock, Data} ->
@@ -722,12 +743,13 @@ upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout) ->
                         {ok, Plain, CipherOut, _Done} ->
                             case CipherOut of <<>> -> ok; _ -> _ = gen_tcp:send(Sock, CipherOut) end,
                             case Plain of
-                                <<>> -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+                                <<>> -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes);
                                 _ ->
                                     DispPid ! {dispatch_data, SockObj, Transport, Sock, Plain, self()},
-                                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout)
+                                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes)
                             end;
                         {closed, Plain, CipherOut} ->
+                            flush_pending_sends(Transport, Sock, PendingRev),
                             case CipherOut of <<>> -> ok; _ -> _ = gen_tcp:send(Sock, CipherOut) end,
                             case Plain of
                                 <<>> -> ok;
@@ -738,84 +760,114 @@ upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout) ->
                             DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
                             receive {end_done, _} -> ok after 10000 -> ok end;
                         {error, Reason} ->
+                            flush_pending_sends(Transport, Sock, PendingRev),
                             DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
                             receive {end_done, _} -> ok after 10000 -> ok end
                     end;
                 _ ->
                     DispPid ! {dispatch_data, SockObj, Transport, Sock, Data, self()},
-                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout)
+                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes)
             end;
         {tcp_passive, Sock} ->
             case Paused of
                 false -> set_sock_active_n(Transport, Sock);
                 true -> ok
             end,
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes);
         {ssl, Sock, Data} ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             DispPid ! {dispatch_data, SockObj, Transport, Sock, Data, self()},
             receive
                 {data_done, ok} ->
                     case Paused of false -> set_sock_active_once(Transport, Sock); true -> ok end,
-                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
                 {data_done, crashed} ->
                     ok
             end;
         {tcp_closed, Sock} ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         {ssl_closed, Sock} ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         {tcp_error, Sock, Reason} ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         {ssl_error, Sock, Reason} ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         pause ->
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, true, Timeout);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, true, Timeout, PendingRev, PendingBytes);
         resume ->
             set_sock_active_n(Transport, Sock),
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, false, Timeout);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, false, Timeout, PendingRev, PendingBytes);
         {set_timeout, Ms} ->
             NewT = case Ms > 0 of true -> Ms; false -> infinity end,
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, NewT);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, NewT, PendingRev, PendingBytes);
         stop ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             ok
-    after Timeout ->
-        ?H:post_callback(fun() -> ?EV:emit(SockObj, <<"timeout">>, []) end),
-        upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout)
+    after EffTimeout ->
+        case PendingBytes > 0 of
+            true ->
+                flush_pending_sends(Transport, Sock, PendingRev),
+                upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
+            false ->
+                ?H:post_callback(fun() -> ?EV:emit(SockObj, <<"timeout">>, []) end),
+                upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0)
+        end
     end.
 
 %% While waiting for DispPid to finish processing our incoming frame,
-%% STILL flush any outgoing {sock_send, _} messages immediately so broadcast
-%% writes never deadlock or stall!
-wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout) ->
+%% STILL coalesce & flush outgoing {sock_send, _} messages immediately so
+%% broadcast writes never deadlock or stall!
+wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes) ->
+    EffTimeout = case PendingBytes > 0 of
+        true -> 1;
+        false -> infinity
+    end,
     receive
         {sock_send, IoData} ->
-            Batched = drain_mailbox_sock_sends([IoData], 64),
-            _ = send_direct_raw(Transport, Sock, Batched),
-            wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+            {Rev1, Bytes1} = drain_mailbox_sock_sends([IoData | PendingRev], PendingBytes + iolist_size(IoData), 128),
+            case Bytes1 >= ?WS_COALESCE_BYTES of
+                true ->
+                    _ = send_direct_raw(Transport, Sock, lists:reverse(Rev1)),
+                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
+                false ->
+                    wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, Rev1, Bytes1)
+            end;
         {sock_send_cb, IoData, Cb} ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             Res = send_direct_raw(Transport, Sock, IoData),
             notify_write_cb(SockObj, Res, Cb),
-            wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+            wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0);
         {data_done, ok} ->
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, Paused, Timeout, PendingRev, PendingBytes);
         {data_done, crashed} ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             ok;
         stop ->
+            flush_pending_sends(Transport, Sock, PendingRev),
             ok
+    after EffTimeout ->
+        flush_pending_sends(Transport, Sock, PendingRev),
+        wait_upgraded_data_done(Sock, Transport, SockObj, DispPid, Paused, Timeout, [], 0)
     end.
 
-drain_mailbox_sock_sends(RevAcc, 0) ->
-    lists:reverse(RevAcc);
-drain_mailbox_sock_sends(RevAcc, Left) ->
+drain_mailbox_sock_sends(RevAcc, BytesAcc, 0) ->
+    {RevAcc, BytesAcc};
+drain_mailbox_sock_sends(RevAcc, BytesAcc, _Left) when BytesAcc >= ?WS_COALESCE_BYTES ->
+    {RevAcc, BytesAcc};
+drain_mailbox_sock_sends(RevAcc, BytesAcc, Left) ->
     receive
         {sock_send, More} ->
-            drain_mailbox_sock_sends([More | RevAcc], Left - 1)
+            drain_mailbox_sock_sends([More | RevAcc], BytesAcc + iolist_size(More), Left - 1)
     after 0 ->
-        lists:reverse(RevAcc)
+        {RevAcc, BytesAcc}
     end.
 
 send_direct_raw(gen_tcp, Sock, IoData) ->
@@ -973,6 +1025,45 @@ net_socket_write(This, Args) ->
             erlang:put({net_cork, This}, {Depth, [Bin | Chunks], NewCbs}),
             true;
         undefined ->
+            case erlang:get({net_sock_fast, This}) of
+                {RPid, Counters} ->
+                    case Counters of
+                        undefined -> ok;
+                        C -> atomics:add(C, 2, byte_size(Bin))
+                    end,
+                    case ?H:is_callable(Cb) of
+                        false -> RPid ! {sock_send, Bin};
+                        true -> RPid ! {sock_send_cb, Bin, Cb}
+                    end,
+                    true;
+                undefined ->
+                    St = ?H:obj_state_get(net_socket, This),
+                    case maps:get(destroyed, St, false) of
+                        true ->
+                            false;
+                        false ->
+                            case maps:get(sock, St, undefined) of
+                                undefined ->
+                                    %% Still connecting: buffer writes
+                                    PW = maps:get(pending_writes, St, []),
+                                    ?H:obj_state_put(net_socket, This, St#{pending_writes => PW ++ [{Bin, Cb}]}),
+                                    true;
+                                Sock ->
+                                    do_sock_send(This, St, maps:get(transport, St, gen_tcp), Sock, Bin, Cb)
+                            end
+                    end
+            end
+    end.
+
+flush_corked_writes(This, Chunks, Cbs) ->
+    case erlang:get({net_sock_fast, This}) of
+        {RPid, Counters} ->
+            case Counters of
+                undefined -> ok;
+                C -> atomics:add(C, 2, iolist_size(Chunks))
+            end,
+            dispatch_upgraded_send(RPid, Chunks, Cbs);
+        undefined ->
             St = ?H:obj_state_get(net_socket, This),
             case maps:get(destroyed, St, false) of
                 true ->
@@ -980,86 +1071,72 @@ net_socket_write(This, Args) ->
                 false ->
                     case maps:get(sock, St, undefined) of
                         undefined ->
-                            %% Still connecting: buffer writes
+                            Bin = iolist_to_binary(Chunks),
                             PW = maps:get(pending_writes, St, []),
-                            ?H:obj_state_put(net_socket, This, St#{pending_writes => PW ++ [{Bin, Cb}]}),
-                            true;
-                        Sock ->
-                            do_sock_send(This, St, maps:get(transport, St, gen_tcp), Sock, Bin, Cb)
-                    end
-            end
-    end.
-
-flush_corked_writes(This, Chunks, Cbs) ->
-    St = ?H:obj_state_get(net_socket, This),
-    case maps:get(destroyed, St, false) of
-        true ->
-            false;
-        false ->
-            case maps:get(sock, St, undefined) of
-                undefined ->
-                    Bin = iolist_to_binary(Chunks),
-                    PW = maps:get(pending_writes, St, []),
-                    Entries = case Cbs of
-                        [] -> [{Bin, undefined}];
-                        [OneCb] -> [{Bin, OneCb}];
-                        Many ->
-                            [{Bin, ?H:fn(fun(Self, A) ->
-                                lists:foreach(fun(F) -> ?H:call(F, Self, A) end, Many),
-                                undefined
-                            end, <<"corkCbs">>)}]
-                    end,
-                    ?H:obj_state_put(net_socket, This, St#{pending_writes => PW ++ Entries}),
-                    true;
-                Sock ->
-                    Transport = maps:get(transport, St, gen_tcp),
-                    case {maps:get(upgraded, St, false), maps:get(reader, St, undefined)} of
-                        {true, RPid} when is_pid(RPid) ->
-                            case maps:get(counters, St, undefined) of
-                                undefined -> ok;
-                                C -> atomics:add(C, 2, iolist_size(Chunks))
-                            end,
-                            case Cbs of
-                                [] ->
-                                    RPid ! {sock_send, Chunks},
-                                    true;
-                                [OneCb] ->
-                                    RPid ! {sock_send_cb, Chunks, OneCb},
-                                    true;
+                            Entries = case Cbs of
+                                [] -> [{Bin, undefined}];
+                                [OneCb] -> [{Bin, OneCb}];
                                 Many ->
-                                    CombinedCb = ?H:fn(fun(Self, A) ->
+                                    [{Bin, ?H:fn(fun(Self, A) ->
                                         lists:foreach(fun(F) -> ?H:call(F, Self, A) end, Many),
                                         undefined
-                                    end, <<"corkCbs">>),
-                                    RPid ! {sock_send_cb, Chunks, CombinedCb},
-                                    true
-                            end;
-                        _ ->
-                            SendRes = send_over_transport(Transport, Sock, St, Chunks),
-                            case SendRes of
-                                ok ->
-                                    case maps:get(counters, St, undefined) of
+                                    end, <<"corkCbs">>)}]
+                            end,
+                            ?H:obj_state_put(net_socket, This, St#{pending_writes => PW ++ Entries}),
+                            true;
+                        Sock ->
+                            Transport = maps:get(transport, St, gen_tcp),
+                            case {maps:get(upgraded, St, false), maps:get(reader, St, undefined)} of
+                                {true, RPid} when is_pid(RPid) ->
+                                    Counters = maps:get(counters, St, undefined),
+                                    erlang:put({net_sock_fast, This}, {RPid, Counters}),
+                                    case Counters of
                                         undefined -> ok;
                                         C -> atomics:add(C, 2, iolist_size(Chunks))
                                     end,
-                                    case Cbs of
-                                        [] -> ok;
-                                        _ -> ?H:next_tick(fun() -> lists:foreach(fun(F) -> ?H:call(F, This, []) end, Cbs) end)
-                                    end,
-                                    true;
-                                {error, Reason} ->
-                                    Err = ?H:make_sys_error(?H:posix_code(Reason), <<"write">>, undefined, ?H:posix_message(Reason)),
-                                    ?H:post_callback(fun() ->
-                                        lists:foreach(fun(F) -> ?H:call(F, This, [Err]) end, Cbs),
-                                        ?EV:emit(This, <<"error">>, [Err])
-                                    end),
-                                    false
+                                    dispatch_upgraded_send(RPid, Chunks, Cbs);
+                                _ ->
+                                    SendRes = send_over_transport(Transport, Sock, St, Chunks),
+                                    case SendRes of
+                                        ok ->
+                                            case maps:get(counters, St, undefined) of
+                                                undefined -> ok;
+                                                C -> atomics:add(C, 2, iolist_size(Chunks))
+                                            end,
+                                            case Cbs of
+                                                [] -> ok;
+                                                _ -> ?H:next_tick(fun() -> lists:foreach(fun(F) -> ?H:call(F, This, []) end, Cbs) end)
+                                            end,
+                                            true;
+                                        {error, Reason} ->
+                                            Err = ?H:make_sys_error(?H:posix_code(Reason), <<"write">>, undefined, ?H:posix_message(Reason)),
+                                            ?H:post_callback(fun() ->
+                                                lists:foreach(fun(F) -> ?H:call(F, This, [Err]) end, Cbs),
+                                                ?EV:emit(This, <<"error">>, [Err])
+                                            end),
+                                            false
+                                    end
                             end
                     end
             end
     end.
 
+dispatch_upgraded_send(RPid, Chunks, []) ->
+    RPid ! {sock_send, Chunks},
+    true;
+dispatch_upgraded_send(RPid, Chunks, [OneCb]) ->
+    RPid ! {sock_send_cb, Chunks, OneCb},
+    true;
+dispatch_upgraded_send(RPid, Chunks, Many) ->
+    CombinedCb = ?H:fn(fun(Self, A) ->
+        lists:foreach(fun(F) -> ?H:call(F, Self, A) end, Many),
+        undefined
+    end, <<"corkCbs">>),
+    RPid ! {sock_send_cb, Chunks, CombinedCb},
+    true.
+
 net_socket_end(This, Args) ->
+    erlang:erase({net_sock_fast, This}),
     {DataOpt, Enc, Cb} = parse_end_args(Args),
     case DataOpt of
         undefined -> ok;
@@ -1105,6 +1182,7 @@ net_socket_end(This, Args) ->
     This.
 
 net_socket_destroy(This, Args) ->
+    erlang:erase({net_sock_fast, This}),
     Err = ?H:arg(Args, 0),
     St = ?H:obj_state_get(net_socket, This, #{}),
     case maps:get(destroyed, St, false) of

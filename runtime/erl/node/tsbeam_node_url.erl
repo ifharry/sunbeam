@@ -244,7 +244,10 @@ build_url_ctor(SearchParamsCtor) ->
             undefined ->
                 Map = get_url_state(This),
                 SP = ?H:construct(SearchParamsCtor, [maps:get(search, Map)]),
-                erlang:put({usp_owner_local, SP}, This),
+                case tsbeam_rt:is_local_ref(SP) of
+                    true -> ok;
+                    false -> erlang:put({usp_owner_local, SP}, This)
+                end,
                 ?H:obj_state_put(usp_owner_url, SP, This),
                 ?H:obj_state_put(url_sp, This, SP),
                 SP;
@@ -304,6 +307,8 @@ build_url_ctor(SearchParamsCtor) ->
 
     Cls.
 
+get_url_state({_, {lref, _, _}} = UrlObj) ->
+    ?H:obj_state_get(url_state, UrlObj, empty_url_map());
 get_url_state(UrlObj) ->
     case erlang:get({url_local, UrlObj}) of
         undefined ->
@@ -312,6 +317,9 @@ get_url_state(UrlObj) ->
             Map
     end.
 
+put_url_state({_, {lref, _, _}} = UrlObj, Map) ->
+    ?H:obj_state_put(url_state, UrlObj, Map),
+    ok;
 put_url_state(UrlObj, Map) ->
     erlang:put({url_local, UrlObj}, Map),
     ?H:obj_state_put(url_state, UrlObj, Map),
@@ -330,6 +338,11 @@ sync_sp_from_url(UrlObj, SearchBin) ->
             put_usp_entries(SP, Entries)
     end.
 
+sync_url_from_sp({_, {lref, _, _}} = SP, Entries) ->
+    case ?H:obj_state_get(usp_owner_url, SP) of
+        undefined -> ok;
+        UrlObj -> do_sync_url_from_sp(UrlObj, Entries)
+    end;
 sync_url_from_sp(SP, Entries) ->
     case erlang:get({usp_owner_local, SP}) of
         none -> ok;
@@ -355,6 +368,9 @@ do_sync_url_from_sp(UrlObj, Entries) ->
     St = get_url_state(UrlObj),
     update_url_state(UrlObj, St#{search => Search}).
 
+put_usp_entries({_, {lref, _, _}} = SP, Entries) ->
+    ?H:obj_state_put(usp_entries, SP, Entries),
+    ok;
 put_usp_entries(SP, Entries) ->
     erlang:put({usp_local, SP}, Entries),
     ?H:obj_state_put(usp_entries, SP, Entries),
@@ -385,7 +401,10 @@ build_url_search_params_ctor() ->
         Init = case Args of [] -> undefined; [A0 | _] -> A0 end,
         Entries = init_usp_entries(Init),
         put_usp_entries(This, Entries),
-        erlang:put({usp_owner_local, This}, none),
+        case tsbeam_rt:is_local_ref(This) of
+            true -> ok;
+            false -> erlang:put({usp_owner_local, This}, none)
+        end,
         This
     end, undefined),
 
@@ -524,6 +543,11 @@ build_url_search_params_ctor() ->
 
     Cls.
 
+assert_usp_this({_, {lref, _, _}} = This) ->
+    case ?H:obj_state_get(usp_entries, This) of
+        Entries when is_list(Entries) -> Entries;
+        _ -> ?H:throw_type_error(<<"The \"this\" argument must be an instance of URLSearchParams">>)
+    end;
 assert_usp_this(This) ->
     case erlang:get({usp_local, This}) of
         Entries when is_list(Entries) ->

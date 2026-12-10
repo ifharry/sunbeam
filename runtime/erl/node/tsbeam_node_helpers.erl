@@ -144,6 +144,7 @@ pt_get(Key, Default) ->
     persistent_term:get({tsbeam_node_pt, Key}, Default).
 
 pt_put(Key, Val) ->
+    tsbeam_rt:maybe_escape_for_target(global, Val),
     persistent_term:put({tsbeam_node_pt, Key}, Val),
     ok.
 
@@ -172,6 +173,7 @@ nif_loaded() ->
     end.
 
 state_new(Val) ->
+    tsbeam_rt:maybe_escape_for_target(global, Val),
     Ref = erlang:unique_integer([positive]),
     try
         ets:insert(?NODE_STATE_TAB, {Ref, Val})
@@ -196,6 +198,10 @@ state_get(Key, Default) ->
     end.
 
 state_put(Key, Val) ->
+    tsbeam_rt:maybe_escape_for_target(global, Val),
+    state_put_raw(Key, Val).
+
+state_put_raw(Key, Val) ->
     try
         ets:insert(?NODE_STATE_TAB, {Key, Val})
     catch
@@ -217,12 +223,34 @@ state_del(Key) ->
 obj_state_get(Tag, Obj) ->
     obj_state_get(Tag, Obj, undefined).
 
+obj_state_get(Tag, {_, {lref, Tab, Id}}, Default) ->
+    try ets:lookup(Tab, {node_st, Tag, Id}) of
+        [{_, Val}] -> Val;
+        [] -> Default
+    catch
+        error:badarg -> Default
+    end;
 obj_state_get(Tag, Obj, Default) ->
     state_get({Tag, Obj}, Default).
 
+obj_state_put(Tag, {_, {lref, Tab, Id}}, Val) ->
+    try
+        ets:insert(Tab, {{node_st, Tag, Id}, Val})
+    catch
+        error:badarg -> ok
+    end,
+    ok;
 obj_state_put(Tag, Obj, Val) ->
-    state_put({Tag, Obj}, Val).
+    tsbeam_rt:maybe_escape_for_target(Obj, Val),
+    state_put_raw({Tag, Obj}, Val).
 
+obj_state_del(Tag, {_, {lref, Tab, Id}}) ->
+    try
+        ets:delete(Tab, {node_st, Tag, Id})
+    catch
+        error:badarg -> ok
+    end,
+    ok;
 obj_state_del(Tag, Obj) ->
     state_del({Tag, Obj}).
 

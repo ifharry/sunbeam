@@ -24,7 +24,11 @@
     invoke_fast/3,
     add_listener/3,
     add_once_listener/3,
-    get_listeners/2
+    get_listeners/2,
+    mark_volatile/1,
+    cleanup_volatile/1,
+    delete_emitter/1,
+    has_any_listeners/1
 ]).
 
 -define(H, tsbeam_node_helpers).
@@ -82,6 +86,29 @@ init_emitter(Obj) ->
     %% listener or maxListeners setting is attached!
     Obj.
 
+%% Mark a short-lived per-request emitter (e.g. HTTP req/res) as volatile:
+%% its listeners live in ETS (so async/spawned handlers always see them
+%% without races), NEVER cache in ee_fast, and NEVER bump global ee_mut_version
+%% (avoiding cross-core cache invalidation across all 16-64 schedulers!).
+mark_volatile(Obj) ->
+    erlang:put({ee_volatile, Obj}, untouched),
+    ok.
+
+cleanup_volatile(Obj) ->
+    case erlang:erase({ee_volatile, Obj}) of
+        touched -> ?H:obj_state_del(ee_state, Obj);
+        _ -> ok
+    end,
+    ok.
+
+delete_emitter(Obj) ->
+    erlang:erase({ee_volatile, Obj}),
+    ?H:obj_state_del(ee_state, Obj),
+    ok.
+
+get_ee_state_raw(Obj) ->
+    ?H:obj_state_get(ee_state, Obj).
+
 get_ee_state(Obj) ->
     case ?H:obj_state_get(ee_state, Obj) of
         undefined ->
@@ -107,9 +134,29 @@ bump_ee_version() ->
     atomics:add(ee_ver_atomics(), 1, 1),
     ok.
 
+put_ee_state({_, {lref, _, _}} = Obj, St) ->
+    case erlang:get({ee_volatile, Obj}) of
+        undefined -> ok;
+        _ -> erlang:put({ee_volatile, Obj}, touched)
+    end,
+    ?H:obj_state_put(ee_state, Obj, St#{volatile => true}),
+    ok;
 put_ee_state(Obj, St) ->
-    ?H:obj_state_put(ee_state, Obj, St),
-    bump_ee_version().
+    case erlang:get({ee_volatile, Obj}) of
+        undefined ->
+            case maps:get(volatile, St, false) of
+                true ->
+                    ?H:obj_state_put(ee_state, Obj, St),
+                    ok;
+                false ->
+                    ?H:obj_state_put(ee_state, Obj, St),
+                    bump_ee_version()
+            end;
+        _ ->
+            erlang:put({ee_volatile, Obj}, touched),
+            ?H:obj_state_put(ee_state, Obj, St#{volatile => true}),
+            ok
+    end.
 
 norm_event_key(Key) when is_binary(Key) -> Key;
 norm_event_key({ts_sym, _, _} = Sym) -> Sym;
@@ -126,13 +173,14 @@ do_add_listener(Obj, EventKey0, ListenerFn, Once, Mode) ->
         false -> ?H:throw_type_error(<<"The \"listener\" argument must be of type function">>);
         true -> ok
     end,
+    tsbeam_rt:maybe_escape_for_target(Obj, ListenerFn),
     Key = norm_event_key(EventKey0),
     OnceTag = case Once of
         false -> false;
         true -> atomics:new(1, [{signed, false}])
     end,
     Entry = {ListenerFn, OnceTag},
-    case ?H:obj_state_get(ee_state, Obj) of
+    case get_ee_state_raw(Obj) of
         undefined ->
             put_ee_state(Obj, #{
                 listeners => #{Key => [Entry]},
@@ -288,22 +336,37 @@ invoke_fast_list([Inv | Rest], Obj, ArgsList) ->
     invoke_fast(Inv, Obj, ArgsList),
     invoke_fast_list(Rest, Obj, ArgsList).
 
+emit({_, {lref, _, _}} = Obj, EventKey0, ArgsList) ->
+    Key = norm_event_key(EventKey0),
+    case erlang:get({ee_volatile, Obj}) of
+        untouched ->
+            emit_no_listeners(Key, ArgsList);
+        _ ->
+            emit_uncached(Obj, Key, ArgsList, 0)
+    end;
 emit(Obj, EventKey0, ArgsList) ->
     Key = norm_event_key(EventKey0),
-    Ver = mut_version(),
-    case erlang:get({ee_fast, Obj, Key}) of
-        {Ver, Inv1} ->
-            invoke_fast(Inv1, Obj, ArgsList),
-            true;
-        {Ver, Inv1, Inv2} ->
-            invoke_fast(Inv1, Obj, ArgsList),
-            invoke_fast(Inv2, Obj, ArgsList),
-            true;
-        {Ver, list, InvList} ->
-            invoke_fast_list(InvList, Obj, ArgsList),
-            true;
-        _ ->
-            emit_uncached(Obj, Key, ArgsList, Ver)
+    case erlang:get({ee_volatile, Obj}) of
+        untouched ->
+            emit_no_listeners(Key, ArgsList);
+        touched ->
+            emit_uncached(Obj, Key, ArgsList, 0);
+        undefined ->
+            Ver = mut_version(),
+            case erlang:get({ee_fast, Obj, Key}) of
+                {Ver, Inv1} ->
+                    invoke_fast(Inv1, Obj, ArgsList),
+                    true;
+                {Ver, Inv1, Inv2} ->
+                    invoke_fast(Inv1, Obj, ArgsList),
+                    invoke_fast(Inv2, Obj, ArgsList),
+                    true;
+                {Ver, list, InvList} ->
+                    invoke_fast_list(InvList, Obj, ArgsList),
+                    true;
+                _ ->
+                    emit_uncached(Obj, Key, ArgsList, Ver)
+            end
     end.
 
 emit0(Obj, EventKey0) ->
@@ -320,6 +383,7 @@ emit_uncached(Obj, Key, ArgsList, Ver) ->
         undefined ->
             emit_no_listeners(Key, ArgsList);
         St ->
+            IsVolatile = maps:get(volatile, St, false) orelse tsbeam_rt:is_local_ref(Obj),
             ListenersMap = maps:get(listeners, St),
             case maps:find(Key, ListenersMap) of
                 error ->
@@ -327,16 +391,27 @@ emit_uncached(Obj, Key, ArgsList, Ver) ->
                 {ok, []} ->
                     emit_no_listeners(Key, ArgsList);
                 {ok, [{Fn, false}]} ->
-                    Inv1 = resolve_invoker(Fn),
-                    erlang:put({ee_fast, Obj, Key}, {Ver, Inv1}),
-                    invoke_fast(Inv1, Obj, ArgsList),
+                    case IsVolatile of
+                        true ->
+                            ?H:call(Fn, Obj, ArgsList);
+                        false ->
+                            Inv1 = resolve_invoker(Fn),
+                            erlang:put({ee_fast, Obj, Key}, {Ver, Inv1}),
+                            invoke_fast(Inv1, Obj, ArgsList)
+                    end,
                     true;
                 {ok, [{Fn1, false}, {Fn2, false}]} ->
-                    Inv1 = resolve_invoker(Fn1),
-                    Inv2 = resolve_invoker(Fn2),
-                    erlang:put({ee_fast, Obj, Key}, {Ver, Inv1, Inv2}),
-                    invoke_fast(Inv1, Obj, ArgsList),
-                    invoke_fast(Inv2, Obj, ArgsList),
+                    case IsVolatile of
+                        true ->
+                            ?H:call(Fn1, Obj, ArgsList),
+                            ?H:call(Fn2, Obj, ArgsList);
+                        false ->
+                            Inv1 = resolve_invoker(Fn1),
+                            Inv2 = resolve_invoker(Fn2),
+                            erlang:put({ee_fast, Obj, Key}, {Ver, Inv1, Inv2}),
+                            invoke_fast(Inv1, Obj, ArgsList),
+                            invoke_fast(Inv2, Obj, ArgsList)
+                    end,
                     true;
                 {ok, [{Fn, OnceRef}]} ->
                     NewMap = maps:remove(Key, ListenersMap),
@@ -347,9 +422,14 @@ emit_uncached(Obj, Key, ArgsList, Ver) ->
                 {ok, Entries} ->
                     case has_once_listener(Entries) of
                         false ->
-                            InvList = [resolve_invoker(F) || {F, false} <- Entries],
-                            erlang:put({ee_fast, Obj, Key}, {Ver, list, InvList}),
-                            invoke_fast_list(InvList, Obj, ArgsList),
+                            case IsVolatile of
+                                true ->
+                                    call_entries(Entries, Obj, ArgsList);
+                                false ->
+                                    InvList = [resolve_invoker(F) || {F, false} <- Entries],
+                                    erlang:put({ee_fast, Obj, Key}, {Ver, list, InvList}),
+                                    invoke_fast_list(InvList, Obj, ArgsList)
+                            end,
                             true;
                         true ->
                             Remaining = [E || {_Fn, OnceTag} = E <- Entries, OnceTag =:= false],
@@ -368,9 +448,15 @@ emit_uncached(Obj, Key, ArgsList, Ver) ->
 
 get_listeners(Obj, EventKey0) ->
     Key = norm_event_key(EventKey0),
-    case ?H:obj_state_get(ee_state, Obj) of
+    case get_ee_state_raw(Obj) of
         undefined -> [];
         St -> maps:get(Key, maps:get(listeners, St), [])
+    end.
+
+has_any_listeners(Obj) ->
+    case get_ee_state_raw(Obj) of
+        #{listeners := LMap} when map_size(LMap) > 0 -> true;
+        _ -> false
     end.
 
 emit_no_listeners(<<"error">>, ArgsList) ->
