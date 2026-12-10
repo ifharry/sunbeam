@@ -583,38 +583,107 @@ impl<'a> FuncCompiler<'a> {
             }
         }
 
-        // 4. Bind formal parameters from `ArgsList` (`y_args`)
-        for (idx, param) in self.func.params.iter().enumerate() {
-            let y_slot = self.local_y(param.local)?;
+        // 4. Bind formal parameters from `ArgsList` (`y_args`) using inline BEAM `is_nonempty_list`
+        //    + `get_list` (zero `tsbeam_rt:arg_at/2` external calls on every JS function invocation!).
+        let all_simple_params = !self.func.params.is_empty()
+            && self
+                .func
+                .params
+                .iter()
+                .all(|p| !p.is_rest && !p.is_cell && p.default.is_none());
 
-            self.emit_move(Operand::Y(self.y_args), Reg::X(0));
-            self.emit_move(Operand::Int(idx as i64), Reg::X(1));
-            if param.is_rest {
-                self.emit_call_ext("tsbeam_rt", "rest_args", 2);
-            } else {
-                self.emit_call_ext("tsbeam_rt", "arg_at", 2);
-            }
+        if all_simple_params {
+            self.emit_move(Operand::Y(self.y_args), Reg::X(1));
+            let last_idx = self.func.params.len() - 1;
+            for (idx, param) in self.func.params.iter().enumerate() {
+                let y_slot = self.local_y(param.local)?;
+                let empty_lbl = self.new_label();
+                let next_lbl = self.new_label();
 
-            if let Some(default_expr) = &param.default {
-                let y_tmp = self.alloc_temp();
-                self.emit_move(Operand::X(0), Reg::Y(y_tmp));
-                let skip_lbl = self.new_label();
-                self.emit(Instruction::IsEqExact {
-                    fail: skip_lbl,
-                    a: Operand::Y(y_tmp),
-                    b: Operand::atom("undefined"),
+                self.emit(Instruction::IsNonemptyList {
+                    fail: empty_lbl,
+                    src: Operand::X(1),
                 });
-                self.emit_expr(default_expr)?;
-                self.emit_move(Operand::X(0), Reg::Y(y_tmp));
-                self.emit_label(skip_lbl);
-                self.emit_move(Operand::Y(y_tmp), Reg::X(0));
-                self.free_temp(y_tmp);
-            }
+                self.emit(Instruction::GetList {
+                    src: Operand::X(1),
+                    head: Reg::Y(y_slot),
+                    tail: Reg::X(1),
+                });
+                self.emit_jump(next_lbl);
 
-            if param.is_cell {
-                self.emit_call_ext("tsbeam_rt", "cell_new", 1);
+                self.emit_label(empty_lbl);
+                self.emit_move(Operand::atom("undefined"), Reg::Y(y_slot));
+                if idx < last_idx {
+                    self.emit_move(Operand::Nil, Reg::X(1));
+                }
+                self.emit_label(next_lbl);
             }
-            self.emit_move(Operand::X(0), Reg::Y(y_slot));
+        } else if !self.func.params.is_empty() {
+            let y_tail = self.alloc_temp();
+            self.emit_move(Operand::Y(self.y_args), Reg::Y(y_tail));
+            let last_idx = self.func.params.len() - 1;
+
+            for (idx, param) in self.func.params.iter().enumerate() {
+                let y_slot = self.local_y(param.local)?;
+
+                if param.is_rest {
+                    self.emit_move(Operand::Y(self.y_args), Reg::X(0));
+                    self.emit_move(Operand::Int(idx as i64), Reg::X(1));
+                    self.emit_call_ext("tsbeam_rt", "rest_args", 2);
+                } else {
+                    let empty_lbl = self.new_label();
+                    let have_lbl = self.new_label();
+
+                    self.emit_move(Operand::Y(y_tail), Reg::X(1));
+                    self.emit(Instruction::IsNonemptyList {
+                        fail: empty_lbl,
+                        src: Operand::X(1),
+                    });
+                    if idx < last_idx {
+                        self.emit(Instruction::GetList {
+                            src: Operand::X(1),
+                            head: Reg::X(0),
+                            tail: Reg::Y(y_tail),
+                        });
+                    } else {
+                        self.emit(Instruction::GetList {
+                            src: Operand::X(1),
+                            head: Reg::X(0),
+                            tail: Reg::X(1),
+                        });
+                    }
+                    self.emit_jump(have_lbl);
+
+                    self.emit_label(empty_lbl);
+                    self.emit_move(Operand::atom("undefined"), Reg::X(0));
+                    if idx < last_idx {
+                        self.emit_move(Operand::Nil, Reg::Y(y_tail));
+                    }
+                    self.emit_label(have_lbl);
+                }
+
+                if let Some(default_expr) = &param.default {
+                    let y_tmp = self.alloc_temp();
+                    self.emit_move(Operand::X(0), Reg::Y(y_tmp));
+                    let skip_lbl = self.new_label();
+                    self.emit(Instruction::IsEqExact {
+                        fail: skip_lbl,
+                        a: Operand::Y(y_tmp),
+                        b: Operand::atom("undefined"),
+                    });
+                    self.emit_expr(default_expr)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y_tmp));
+                    self.emit_label(skip_lbl);
+                    self.emit_move(Operand::Y(y_tmp), Reg::X(0));
+                    self.free_temp(y_tmp);
+                }
+
+                if param.is_cell {
+                    self.emit_call_ext("tsbeam_rt", "cell_new", 1);
+                }
+                self.emit_move(Operand::X(0), Reg::Y(y_slot));
+            }
+            self.free_temp(y_tail);
         }
 
         // 5. Compile function body statements
