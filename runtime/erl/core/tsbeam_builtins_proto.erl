@@ -9,7 +9,21 @@
     install_core_protos/1,
     install_math/1,
     install_generators/0,
-    num_to_radix/2
+    num_to_radix/2,
+    %% Zero-list-alloc fast helpers called by tsbeam_rt:call_method0..3
+    fast_arr_join/2,
+    fast_arr_includes/2,
+    fast_arr_index_of/2,
+    fast_arr_slice/3,
+    fast_lowercase/1,
+    fast_trim/2,
+    fast_char_code_at/2,
+    fast_char_at/2,
+    fast_str_slice/3,
+    fast_str_index_of/3,
+    fast_str_starts_with/2,
+    fast_str_ends_with/2,
+    fast_str_split/3
 ]).
 
 %% Helper to define non-enumerable method on an object
@@ -1110,6 +1124,87 @@ sort_list(List, CmpFn) ->
 drop_n(0, L) -> L;
 drop_n(_, []) -> [];
 drop_n(N, [_ | T]) -> drop_n(N - 1, T).
+
+%% Zero-list-alloc Array fast helpers for tsbeam_rt:call_method0..3
+fast_arr_join(Arr, undefined) ->
+    fast_arr_join(Arr, <<",">>);
+fast_arr_join(Arr, SepArg) ->
+    Sep = if is_binary(SepArg) -> SepArg; true -> tsbeam_js:to_string(SepArg) end,
+    Parts = [
+        case E of
+            undefined -> <<>>;
+            null -> <<>>;
+            B when is_binary(B) -> B;
+            I when is_integer(I) -> integer_to_binary(I);
+            _ -> tsbeam_js:to_string(E)
+        end || E <- tsbeam_js:array_to_list(Arr)
+    ],
+    iolist_to_binary(lists:join(Sep, Parts)).
+
+fast_arr_includes(Arr, Target) ->
+    lists:any(fun(E) -> tsbeam_js:same_value_zero(E, Target) end, tsbeam_js:array_to_list(Arr)).
+
+fast_arr_index_of(Arr, Target) ->
+    find_eq_index(tsbeam_js:array_to_list(Arr), Target, 0).
+
+fast_arr_slice(Arr, StartArg, EndArg) ->
+    List = tsbeam_js:array_to_list(Arr),
+    Len = length(List),
+    Start = resolve_index(StartArg, Len),
+    End = resolve_index(EndArg, Len),
+    Sub = if Start >= End -> []; true -> lists:sublist(List, Start + 1, End - Start) end,
+    tsbeam_js:new_array(Sub).
+
+%% Zero-list-alloc String fast helpers for tsbeam_rt:call_method0..3
+fast_char_code_at(Bin, IdxArg) ->
+    Idx = if is_integer(IdxArg) -> IdxArg; true -> trunc(tsbeam_js:to_number_raw(IdxArg)) end,
+    if Idx < 0 -> {ts_num, nan};
+       true -> utf16_char_code_at(Bin, Idx)
+    end.
+
+fast_char_at(Bin, IdxArg) ->
+    Idx = if is_integer(IdxArg) -> IdxArg; true -> trunc(tsbeam_js:to_number_raw(IdxArg)) end,
+    if Idx < 0 -> <<>>;
+       true -> utf16_slice(Bin, Idx, Idx + 1)
+    end.
+
+fast_str_slice(Bin, StartArg, EndArg) ->
+    Len = utf16_len(Bin),
+    Start = resolve_index(StartArg, Len),
+    End = resolve_index(EndArg, Len),
+    if Start >= End -> <<>>;
+       true -> utf16_slice(Bin, Start, End)
+    end.
+
+fast_str_index_of(Bin, NeedleArg, FromArg) ->
+    Needle = if is_binary(NeedleArg) -> NeedleArg; true -> tsbeam_js:to_string(NeedleArg) end,
+    From = if is_integer(FromArg), FromArg >= 0 -> FromArg;
+              true -> max(0, trunc(tsbeam_js:to_number_raw(FromArg)))
+           end,
+    str_index_of(Bin, Needle, From).
+
+fast_str_starts_with(Bin, NeedleArg) ->
+    Needle = if is_binary(NeedleArg) -> NeedleArg; true -> tsbeam_js:to_string(NeedleArg) end,
+    NLen = byte_size(Needle),
+    case Bin of
+        <<Needle:NLen/binary, _/binary>> -> true;
+        _ -> false
+    end.
+
+fast_str_ends_with(Bin, NeedleArg) ->
+    Needle = if is_binary(NeedleArg) -> NeedleArg; true -> tsbeam_js:to_string(NeedleArg) end,
+    NLen = byte_size(Needle),
+    SLen = byte_size(Bin),
+    if NLen > SLen -> false;
+       true -> binary:part(Bin, SLen - NLen, NLen) =:= Needle
+    end.
+
+fast_str_split(Bin, SepArg, unlimited) ->
+    str_split(Bin, SepArg, unlimited);
+fast_str_split(Bin, SepArg, undefined) ->
+    str_split(Bin, SepArg, unlimited);
+fast_str_split(Bin, SepArg, LimitArg) ->
+    str_split(Bin, SepArg, tsbeam_js:to_uint32(LimitArg)).
 
 %%====================================================================
 %% String

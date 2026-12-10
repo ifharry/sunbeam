@@ -141,7 +141,8 @@
     mark_watched/1,
     invalidate_proto_cache/1,
     is_array_index/1,
-    string_utf16_len/1
+    string_utf16_len/1,
+    str_len/1
 ]).
 
 %%====================================================================
@@ -235,10 +236,12 @@ mark_arr_slow(Ref) ->
     ok.
 
 arr_get_len(Ref) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, Len, _Flags}] -> Len;
-        [] -> 0
+    try ets:lookup_element(tsbeam_arr_len, Ref, 2)
+    catch error:badarg -> 0
     end.
+
+str_len(Bin) when is_binary(Bin) ->
+    string_utf16_len(Bin).
 
 arr_set_len(Ref, NewLen) ->
     ets:update_element(tsbeam_arr_len, Ref, {2, NewLen}),
@@ -762,6 +765,8 @@ collect_iterator(Iter, Acc) ->
 %% Property Access (get_prop, set_prop, del_prop, has_prop)
 %%====================================================================
 
+get_prop(Bin, <<"length">>) when is_binary(Bin) ->
+    string_utf16_len(Bin);
 get_prop({ts_obj, Ref} = Obj, Key) when is_binary(Key) ->
     case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
         undefined ->

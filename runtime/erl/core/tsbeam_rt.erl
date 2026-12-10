@@ -69,7 +69,15 @@
     make_native_fn/3,
     make_native_ctor/3,
     call/3,
+    call0/2,
+    call1/3,
+    call2/4,
+    call3/5,
     call_method/3,
+    call_method0/2,
+    call_method1/3,
+    call_method2/4,
+    call_method3/5,
     construct/2,
     construct/3,
     is_constructor/1,
@@ -377,6 +385,11 @@ snapshot_init_caches({ts_obj, GlobalRef}) ->
             end;
         _ -> ok
     end,
+    BufFast = erlang:function_exported(tsbeam_node_buffer, buf_call0, 2)
+        andalso erlang:function_exported(tsbeam_node_buffer, buf_call1, 3)
+        andalso erlang:function_exported(tsbeam_node_buffer, buf_call2, 4)
+        andalso erlang:function_exported(tsbeam_node_buffer, buf_call3, 5),
+    persistent_term:put({tsbeam_pt, buf_fast_dispatch}, BufFast),
     ok.
 
 extract_plain_val({v, Val}) -> {ok, Val};
@@ -420,6 +433,7 @@ invalidate_promoted_protos() ->
                     ),
                     persistent_term:erase({tsbeam_pt, arr_proto_pc}),
                     persistent_term:erase({tsbeam_pt, str_proto_pc}),
+                    persistent_term:erase({tsbeam_pt, buf_fast_dispatch}),
                     ok;
                 _ ->
                     ok
@@ -874,6 +888,8 @@ cjs_require_with_fallback_dir(SpecBin, ImporterMod, BaseDir) ->
             import_node(BareSpec);
         {ok, {tsbeam, TsbeamSpec}} ->
             import_tsbeam(TsbeamSpec);
+        {ok, {sunbeam, SunbeamSpec}} ->
+            import_tsbeam(SunbeamSpec);
         {ok, {otp, OtpAtom}} ->
             import_otp(OtpAtom);
         {ok, {extern, ExtAtom, _ResolvedPath}} ->
@@ -897,6 +913,10 @@ cjs_require_dynamic(<<"node:", Rest/binary>>, _BaseDir) ->
 cjs_require_dynamic(<<"tsbeam">>, _BaseDir) ->
     import_tsbeam(<<"tsbeam">>);
 cjs_require_dynamic(<<"tsbeam/", _/binary>> = SpecBin, _BaseDir) ->
+    import_tsbeam(SpecBin);
+cjs_require_dynamic(<<"sunbeam">>, _BaseDir) ->
+    import_tsbeam(<<"sunbeam">>);
+cjs_require_dynamic(<<"sunbeam/", _/binary>> = SpecBin, _BaseDir) ->
     import_tsbeam(SpecBin);
 cjs_require_dynamic(SpecBin, BaseDir) ->
     case is_node_builtin(SpecBin) of
@@ -1024,6 +1044,7 @@ cjs_resolve_with_dir(SpecBin, ImporterMod, BaseDir) ->
         {ok, {mod, TargetAtom}} -> cjs_filename(TargetAtom);
         {ok, {node, BareSpec}} -> BareSpec;
         {ok, {tsbeam, TsbeamSpec}} -> TsbeamSpec;
+        {ok, {sunbeam, SunbeamSpec}} -> SunbeamSpec;
         {ok, {otp, OtpAtom}} -> <<"otp:", (atom_to_binary(OtpAtom, utf8))/binary>>;
         {ok, {extern, _ExtAtom, ResolvedPath}} -> ResolvedPath;
         {ok, {extern, ExtAtom}} -> atom_to_binary(ExtAtom, utf8);
@@ -1090,22 +1111,27 @@ import_node(Spec) ->
     import_node(tsbeam_js:to_string(Spec)).
 
 import_tsbeam(SpecBin) when is_binary(SpecBin) ->
-    case get_state({tsbeam_mod, SpecBin}) of
+    Norm = normalize_sunbeam_spec(SpecBin),
+    case get_state({tsbeam_mod, Norm}) of
         {ok, Cached} ->
             Cached;
         undefined ->
             case code:ensure_loaded(tsbeam_std_registry) of
                 {module, tsbeam_std_registry} ->
-                    ModExports = tsbeam_std_registry:import_tsbeam(SpecBin),
-                    put_state({tsbeam_mod, SpecBin}, ModExports),
-                    promote_node_module({tsbeam, SpecBin}, ModExports),
+                    ModExports = tsbeam_std_registry:import_tsbeam(Norm),
+                    put_state({tsbeam_mod, Norm}, ModExports),
+                    promote_node_module({tsbeam, Norm}, ModExports),
                     ModExports;
                 _ ->
-                    throw_js(make_error(<<"Error">>, <<"tsbeam OTP stdlib module not loaded: ", SpecBin/binary>>))
+                    throw_js(make_error(<<"Error">>, <<"sunbeam OTP stdlib module not loaded: ", SpecBin/binary>>))
             end
     end;
 import_tsbeam(Spec) ->
     import_tsbeam(tsbeam_js:to_string(Spec)).
+
+normalize_sunbeam_spec(<<"sunbeam">>) -> <<"tsbeam">>;
+normalize_sunbeam_spec(<<"sunbeam/", Rest/binary>>) -> <<"tsbeam/", Rest/binary>>;
+normalize_sunbeam_spec(Other) -> Other.
 
 %% Re-evaluate a freshly hot-loaded BEAM module so its updated exports &
 %% classes are immediately visible to live GenServer code_change / callers.
@@ -1558,6 +1584,39 @@ call(Other, _ThisVal, _ArgsList) ->
     TypeStr = tsbeam_js:typeof(Other),
     throw_js(make_error(<<"TypeError">>, <<TypeStr/binary, " is not a function">>)).
 
+%% Zero-caller-list arity-specialized call helpers (ABI.md §7)
+call0({ts_fn, Ref}, ThisVal) ->
+    case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
+        {Kind, CallSpec} -> dispatch_fn_call(Kind, CallSpec, ThisVal, []);
+        undefined -> call_from_ets(Ref, ThisVal, [])
+    end;
+call0(Fn, ThisVal) ->
+    call(Fn, ThisVal, []).
+
+call1({ts_fn, Ref}, ThisVal, A1) ->
+    case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
+        {Kind, CallSpec} -> dispatch_fn_call(Kind, CallSpec, ThisVal, [A1]);
+        undefined -> call_from_ets(Ref, ThisVal, [A1])
+    end;
+call1(Fn, ThisVal, A1) ->
+    call(Fn, ThisVal, [A1]).
+
+call2({ts_fn, Ref}, ThisVal, A1, A2) ->
+    case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
+        {Kind, CallSpec} -> dispatch_fn_call(Kind, CallSpec, ThisVal, [A1, A2]);
+        undefined -> call_from_ets(Ref, ThisVal, [A1, A2])
+    end;
+call2(Fn, ThisVal, A1, A2) ->
+    call(Fn, ThisVal, [A1, A2]).
+
+call3({ts_fn, Ref}, ThisVal, A1, A2, A3) ->
+    case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
+        {Kind, CallSpec} -> dispatch_fn_call(Kind, CallSpec, ThisVal, [A1, A2, A3]);
+        undefined -> call_from_ets(Ref, ThisVal, [A1, A2, A3])
+    end;
+call3(Fn, ThisVal, A1, A2, A3) ->
+    call(Fn, ThisVal, [A1, A2, A3]).
+
 call_from_ets(Ref, ThisVal, ArgsList) ->
     case ets:lookup(tsbeam_fn_call, Ref) of
         [{Ref, Kind, CallSpec}] ->
@@ -1765,6 +1824,232 @@ call_method({ts_promise, Ref} = P, Key, Args) when is_binary(Key), is_list(Args)
 call_method(ObjVal, KeyVal, ArgsList) ->
     FnVal = tsbeam_js:get_prop(ObjVal, KeyVal),
     call(FnVal, ObjVal, ArgsList).
+
+%%====================================================================
+%% Zero-List-Allocation Arity-Specialized Method Dispatch (call_method0..3)
+%%====================================================================
+
+call_method0({ts_arr, Ref} = Arr, <<"pop">>) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined -> call_method(Arr, <<"pop">>, []);
+                _ -> tsbeam_js:array_pop(Arr)
+            end;
+        _ -> call_method(Arr, <<"pop">>, [])
+    end;
+call_method0({ts_arr, Ref} = Arr, <<"join">>) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined -> call_method(Arr, <<"join">>, []);
+                _ -> tsbeam_builtins_proto:fast_arr_join(Arr, <<",">>)
+            end;
+        _ -> call_method(Arr, <<"join">>, [])
+    end;
+call_method0(Bin, <<"toLowerCase">>) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"toLowerCase">>, []);
+        _ -> tsbeam_builtins_proto:fast_lowercase(Bin)
+    end;
+call_method0(Bin, <<"toUpperCase">>) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"toUpperCase">>, []);
+        _ -> string:uppercase(Bin)
+    end;
+call_method0(Bin, <<"trim">>) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"trim">>, []);
+        _ -> tsbeam_builtins_proto:fast_trim(Bin, both)
+    end;
+call_method0(Bin, <<"trimStart">>) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"trimStart">>, []);
+        _ -> tsbeam_builtins_proto:fast_trim(Bin, leading)
+    end;
+call_method0(Bin, <<"trimEnd">>) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"trimEnd">>, []);
+        _ -> tsbeam_builtins_proto:fast_trim(Bin, trailing)
+    end;
+call_method0({ts_buf, _} = Buf, Key) when is_binary(Key) ->
+    case persistent_term:get({tsbeam_pt, buf_fast_dispatch}, false) of
+        true ->
+            case tsbeam_node_buffer:buf_call0(Buf, Key) of
+                {ok, Res} -> Res;
+                fallback -> call_method(Buf, Key, [])
+            end;
+        false ->
+            call_method(Buf, Key, [])
+    end;
+call_method0(Obj, Key) ->
+    call_method(Obj, Key, []).
+
+call_method1({ts_arr, Ref} = Arr, <<"push">>, V) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined -> call_method(Arr, <<"push">>, [V]);
+                _ -> tsbeam_js:array_push_len(Arr, V)
+            end;
+        _ -> call_method(Arr, <<"push">>, [V])
+    end;
+call_method1({ts_arr, Ref} = Arr, <<"join">>, Sep) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined -> call_method(Arr, <<"join">>, [Sep]);
+                _ -> tsbeam_builtins_proto:fast_arr_join(Arr, Sep)
+            end;
+        _ -> call_method(Arr, <<"join">>, [Sep])
+    end;
+call_method1({ts_arr, Ref} = Arr, <<"includes">>, Target) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined -> call_method(Arr, <<"includes">>, [Target]);
+                _ -> tsbeam_builtins_proto:fast_arr_includes(Arr, Target)
+            end;
+        _ -> call_method(Arr, <<"includes">>, [Target])
+    end;
+call_method1({ts_arr, Ref} = Arr, <<"indexOf">>, Target) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined -> call_method(Arr, <<"indexOf">>, [Target]);
+                _ -> tsbeam_builtins_proto:fast_arr_index_of(Arr, Target)
+            end;
+        _ -> call_method(Arr, <<"indexOf">>, [Target])
+    end;
+call_method1({ts_arr, Ref} = Arr, <<"slice">>, Start) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined -> call_method(Arr, <<"slice">>, [Start]);
+                _ -> tsbeam_builtins_proto:fast_arr_slice(Arr, Start, undefined)
+            end;
+        _ -> call_method(Arr, <<"slice">>, [Start])
+    end;
+call_method1(Bin, <<"charCodeAt">>, Idx) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"charCodeAt">>, [Idx]);
+        _ -> tsbeam_builtins_proto:fast_char_code_at(Bin, Idx)
+    end;
+call_method1(Bin, <<"charAt">>, Idx) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"charAt">>, [Idx]);
+        _ -> tsbeam_builtins_proto:fast_char_at(Bin, Idx)
+    end;
+call_method1(Bin, <<"slice">>, Start) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"slice">>, [Start]);
+        _ -> tsbeam_builtins_proto:fast_str_slice(Bin, Start, undefined)
+    end;
+call_method1(Bin, <<"indexOf">>, Needle) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"indexOf">>, [Needle]);
+        _ -> tsbeam_builtins_proto:fast_str_index_of(Bin, Needle, 0)
+    end;
+call_method1(Bin, <<"includes">>, Needle) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"includes">>, [Needle]);
+        _ -> tsbeam_builtins_proto:fast_str_index_of(Bin, Needle, 0) =/= -1
+    end;
+call_method1(Bin, <<"startsWith">>, Needle) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"startsWith">>, [Needle]);
+        _ -> tsbeam_builtins_proto:fast_str_starts_with(Bin, Needle)
+    end;
+call_method1(Bin, <<"endsWith">>, Needle) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"endsWith">>, [Needle]);
+        _ -> tsbeam_builtins_proto:fast_str_ends_with(Bin, Needle)
+    end;
+call_method1(Bin, <<"split">>, Sep) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"split">>, [Sep]);
+        _ -> tsbeam_builtins_proto:fast_str_split(Bin, Sep, unlimited)
+    end;
+call_method1({ts_buf, _} = Buf, Key, A1) when is_binary(Key) ->
+    case persistent_term:get({tsbeam_pt, buf_fast_dispatch}, false) of
+        true ->
+            case tsbeam_node_buffer:buf_call1(Buf, Key, A1) of
+                {ok, Res} -> Res;
+                fallback -> call_method(Buf, Key, [A1])
+            end;
+        false ->
+            call_method(Buf, Key, [A1])
+    end;
+call_method1(Obj, Key, A1) ->
+    call_method(Obj, Key, [A1]).
+
+call_method2({ts_arr, Ref} = Arr, <<"push">>, V1, V2) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined -> call_method(Arr, <<"push">>, [V1, V2]);
+                _ -> tsbeam_js:array_push_many(Arr, [V1, V2])
+            end;
+        _ -> call_method(Arr, <<"push">>, [V1, V2])
+    end;
+call_method2({ts_arr, Ref} = Arr, <<"slice">>, Start, End) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined -> call_method(Arr, <<"slice">>, [Start, End]);
+                _ -> tsbeam_builtins_proto:fast_arr_slice(Arr, Start, End)
+            end;
+        _ -> call_method(Arr, <<"slice">>, [Start, End])
+    end;
+call_method2(Bin, <<"slice">>, Start, End) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"slice">>, [Start, End]);
+        _ -> tsbeam_builtins_proto:fast_str_slice(Bin, Start, End)
+    end;
+call_method2(Bin, <<"indexOf">>, Needle, From) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"indexOf">>, [Needle, From]);
+        _ -> tsbeam_builtins_proto:fast_str_index_of(Bin, Needle, From)
+    end;
+call_method2(Bin, <<"split">>, Sep, Limit) when is_binary(Bin) ->
+    case persistent_term:get({tsbeam_pt, str_proto_pc}, undefined) of
+        undefined -> call_method(Bin, <<"split">>, [Sep, Limit]);
+        _ -> tsbeam_builtins_proto:fast_str_split(Bin, Sep, Limit)
+    end;
+call_method2({ts_buf, _} = Buf, Key, A1, A2) when is_binary(Key) ->
+    case persistent_term:get({tsbeam_pt, buf_fast_dispatch}, false) of
+        true ->
+            case tsbeam_node_buffer:buf_call2(Buf, Key, A1, A2) of
+                {ok, Res} -> Res;
+                fallback -> call_method(Buf, Key, [A1, A2])
+            end;
+        false ->
+            call_method(Buf, Key, [A1, A2])
+    end;
+call_method2(Obj, Key, A1, A2) ->
+    call_method(Obj, Key, [A1, A2]).
+
+call_method3({ts_arr, Ref} = Arr, <<"push">>, V1, V2, V3) ->
+    case ets:lookup(tsbeam_arr_len, Ref) of
+        [{Ref, _Len, 0}] ->
+            case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
+                undefined -> call_method(Arr, <<"push">>, [V1, V2, V3]);
+                _ -> tsbeam_js:array_push_many(Arr, [V1, V2, V3])
+            end;
+        _ -> call_method(Arr, <<"push">>, [V1, V2, V3])
+    end;
+call_method3({ts_buf, _} = Buf, Key, A1, A2, A3) when is_binary(Key) ->
+    case persistent_term:get({tsbeam_pt, buf_fast_dispatch}, false) of
+        true ->
+            case tsbeam_node_buffer:buf_call3(Buf, Key, A1, A2, A3) of
+                {ok, Res} -> Res;
+                fallback -> call_method(Buf, Key, [A1, A2, A3])
+            end;
+        false ->
+            call_method(Buf, Key, [A1, A2, A3])
+    end;
+call_method3(Obj, Key, A1, A2, A3) ->
+    call_method(Obj, Key, [A1, A2, A3]).
 
 call_proto_method({PTag, PRef}, Key, Recv, Args) when PTag =:= ts_obj; PTag =:= ts_fn ->
     case persistent_term:get({tsbeam_pt, {pc, PRef}}, undefined) of

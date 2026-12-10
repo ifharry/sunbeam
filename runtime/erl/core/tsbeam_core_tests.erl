@@ -1064,3 +1064,58 @@ concurrency_16core_test() ->
     tsbeam_event_loop:drain(),
     ?assertEqual(true, tsbeam_rt:cell_get(DoneCell)),
     ?assertEqual(2080, tsbeam_rt:cell_get(SumCell)).
+
+%%====================================================================
+%% 17. Zero-List-Alloc call0..3 / call_method0..3 & str_len Fast Paths
+%%====================================================================
+
+arity_fast_dispatch_test() ->
+    setup(),
+    %% 1. call0..3
+    F0 = tsbeam_rt:make_fn(fun(_, []) -> 7 end, <<"f0">>, 0, arrow),
+    F1 = tsbeam_rt:make_fn(fun(_, [A]) -> A * 2 end, <<"f1">>, 1, arrow),
+    F2 = tsbeam_rt:make_fn(fun(_, [A, B]) -> A + B end, <<"f2">>, 2, arrow),
+    F3 = tsbeam_rt:make_fn(fun(_, [A, B, C]) -> A + B + C end, <<"f3">>, 3, arrow),
+    ?assertEqual(7, tsbeam_rt:call0(F0, undefined)),
+    ?assertEqual(10, tsbeam_rt:call1(F1, undefined, 5)),
+    ?assertEqual(9, tsbeam_rt:call2(F2, undefined, 4, 5)),
+    ?assertEqual(15, tsbeam_rt:call3(F3, undefined, 4, 5, 6)),
+
+    %% 2. Array call_method0..3 fast paths
+    Arr = tsbeam_js:new_array([10]),
+    ?assertEqual(2, tsbeam_rt:call_method1(Arr, <<"push">>, 20)),
+    ?assertEqual(4, tsbeam_rt:call_method2(Arr, <<"push">>, 30, 40)),
+    ?assertEqual(7, tsbeam_rt:call_method3(Arr, <<"push">>, 50, 60, 70)),
+    ?assertEqual(70, tsbeam_rt:call_method0(Arr, <<"pop">>)),
+    ?assertEqual(<<"10,20,30,40,50,60">>, tsbeam_rt:call_method0(Arr, <<"join">>)),
+    ?assertEqual(<<"10-20-30-40-50-60">>, tsbeam_rt:call_method1(Arr, <<"join">>, <<"-">>)),
+    ?assertEqual(true, tsbeam_rt:call_method1(Arr, <<"includes">>, 30)),
+    ?assertEqual(false, tsbeam_rt:call_method1(Arr, <<"includes">>, 999)),
+    ?assertEqual(2, tsbeam_rt:call_method1(Arr, <<"indexOf">>, 30)),
+    ?assertEqual([20, 30], tsbeam_js:array_to_list(tsbeam_rt:call_method2(Arr, <<"slice">>, 1, 3))),
+    ?assertEqual([50, 60], tsbeam_js:array_to_list(tsbeam_rt:call_method1(Arr, <<"slice">>, 4))),
+
+    %% 3. String call_method0..2 & str_len / get_prop(Bin, <<"length">>)
+    ?assertEqual(5, tsbeam_js:str_len(<<"hello">>)),
+    ?assertEqual(5, tsbeam_js:get_prop(<<"hello">>, <<"length">>)),
+    ?assertEqual(<<"hello">>, tsbeam_rt:call_method0(<<"HELLO">>, <<"toLowerCase">>)),
+    ?assertEqual(<<"HELLO">>, tsbeam_rt:call_method0(<<"hello">>, <<"toUpperCase">>)),
+    ?assertEqual(<<"hi">>, tsbeam_rt:call_method0(<<"  hi \t\n">>, <<"trim">>)),
+    ?assertEqual(<<"hi  ">>, tsbeam_rt:call_method0(<<"  hi  ">>, <<"trimStart">>)),
+    ?assertEqual(<<"  hi">>, tsbeam_rt:call_method0(<<"  hi  ">>, <<"trimEnd">>)),
+    ?assertEqual(101, tsbeam_rt:call_method1(<<"hello">>, <<"charCodeAt">>, 1)),
+    ?assertEqual(<<"e">>, tsbeam_rt:call_method1(<<"hello">>, <<"charAt">>, 1)),
+    ?assertEqual(<<"ell">>, tsbeam_rt:call_method2(<<"hello">>, <<"slice">>, 1, 4)),
+    ?assertEqual(<<"llo">>, tsbeam_rt:call_method1(<<"hello">>, <<"slice">>, 2)),
+    ?assertEqual(2, tsbeam_rt:call_method1(<<"hello">>, <<"indexOf">>, <<"ll">>)),
+    ?assertEqual(3, tsbeam_rt:call_method2(<<"banana">>, <<"indexOf">>, <<"an">>, 2)),
+    ?assertEqual(true, tsbeam_rt:call_method1(<<"hello">>, <<"includes">>, <<"ell">>)),
+    ?assertEqual(true, tsbeam_rt:call_method1(<<"hello">>, <<"startsWith">>, <<"he">>)),
+    ?assertEqual(true, tsbeam_rt:call_method1(<<"hello">>, <<"endsWith">>, <<"lo">>)),
+    ?assertEqual([<<"a">>, <<"b">>, <<"c">>], tsbeam_js:array_to_list(tsbeam_rt:call_method1(<<"a/b/c">>, <<"split">>, <<"/">>))),
+    ?assertEqual([<<"a">>, <<"b">>], tsbeam_js:array_to_list(tsbeam_rt:call_method2(<<"a/b/c">>, <<"split">>, <<"/">>, 2))),
+
+    %% 4. Monkey-patching Array.prototype / String.prototype invalidates fast paths cleanly
+    StrProto = tsbeam_rt:get_state({proto, string}, undefined),
+    tsbeam_js:set_prop(StrProto, <<"trim">>, tsbeam_rt:make_fn(fun(_, _) -> <<"patched">> end, <<"trim">>, 0, method)),
+    ?assertEqual(<<"patched">>, tsbeam_rt:call_method0(<<"  hi  ">>, <<"trim">>)).
