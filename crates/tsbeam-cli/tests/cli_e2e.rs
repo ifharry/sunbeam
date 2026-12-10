@@ -782,3 +782,171 @@ fn test_cli_readonly_homebrew_prefix_installation() {
     set_readonly_recursive(&share_sunbeam, false);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn test_cli_sb_watch_automatic_live_hot_reload() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = temp_dir("sb_watch_live");
+    let src_dir = dir.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let worker_path = src_dir.join("worker.ts");
+    let entry_path = src_dir.join("index.ts");
+
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"watch-demo","type":"module"}"#,
+    )
+    .unwrap();
+
+    // v1 stateful defineServer actor
+    std::fs::write(
+        &worker_path,
+        r#"
+import { defineServer } from "sunbeam";
+
+export const Worker = defineServer({
+  init: (start: number) => ({ count: start }),
+  calls: {
+    inc: (state, by: number) => {
+      const next = { count: state.count + by };
+      return [next.count, next];
+    },
+    status: (state) => [{ version: "v1", count: state.count }, state],
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        &entry_path,
+        r#"
+import { Application, GenServer, Process } from "sunbeam";
+import { Worker } from "./worker";
+
+const app = Application.start({
+  strategy: "one_for_one",
+  children: [Worker.childSpec(10, { name: "watch_worker" })],
+});
+
+const w = Worker.connect("watch_worker");
+const beforeRef = GenServer.whereis("watch_worker");
+const beforePid = beforeRef ? String(beforeRef.pid) : "null";
+const c = w.inc(32);
+console.log(`WATCH_READY pid=${beforePid} count=${c}`);
+
+let upgraded = false;
+for (let i = 0; i < 150; i++) {
+  Process.sleep(100);
+  const st = w.status();
+  if (st.version === "v2") {
+    const afterVal = w.inc(5);
+    const afterRef = GenServer.whereis("watch_worker");
+    const afterPid = afterRef ? String(afterRef.pid) : "null";
+    console.log(
+      `WATCH_UPGRADED same_pid=${beforePid === afterPid} version=${st.version} count=${afterVal}`
+    );
+    upgraded = true;
+    break;
+  }
+}
+
+app.stop();
+if (!upgraded) {
+  console.error("TIMEOUT waiting for sb watch live hot reload");
+  process.exit(2);
+}
+"#,
+    )
+    .unwrap();
+
+    // Start `sb watch` with zero manual node/cookie flags!
+    let mut watch_child = Command::new(sb_bin())
+        .arg("watch")
+        .arg(&entry_path)
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn sb watch");
+
+    let stdout = watch_child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut saw_ready = false;
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if line.contains("WATCH_READY ") && line.contains("count=42") {
+            saw_ready = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_ready, "sb watch node did not print WATCH_READY: {line}");
+
+    // 1. Save a temporary syntax error — sb watch must NOT kill the running BEAM node!
+    std::fs::write(&worker_path, "export const Worker = (((;\n").unwrap();
+    std::thread::sleep(Duration::from_millis(400));
+
+    // 2. Save valid v2 worker.ts (inc doubles `by`, version = "v2")
+    std::fs::write(
+        &worker_path,
+        r#"
+import { defineServer } from "sunbeam";
+
+export const Worker = defineServer({
+  init: (start: number) => ({ count: start }),
+  calls: {
+    inc: (state, by: number) => {
+      const next = { count: state.count + by * 2 };
+      return [next.count, next];
+    },
+    status: (state) => [{ version: "v2", count: state.count }, state],
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    // Wait for `sb watch` to auto-detect, hot-reload, and for the live actor to print WATCH_UPGRADED
+    let mut saw_hot_reloaded = false;
+    let mut saw_upgraded = false;
+    let mut collected = String::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+
+    while Instant::now() < deadline {
+        line.clear();
+        let n = reader.read_line(&mut line).unwrap_or(0);
+        if n == 0 {
+            break;
+        }
+        collected.push_str(&line);
+        if line.contains("hot-reloaded") {
+            saw_hot_reloaded = true;
+        }
+        if line.contains("WATCH_UPGRADED same_pid=true version=v2 count=52") {
+            saw_upgraded = true;
+        }
+        if saw_hot_reloaded && saw_upgraded {
+            break;
+        }
+    }
+
+    // Wait briefly so the child BEAM node finishes `app.stop()` cleanly, then stop `sb watch`.
+    std::thread::sleep(Duration::from_millis(150));
+    let _ = watch_child.kill();
+    let _ = watch_child.wait();
+
+    assert!(
+        saw_hot_reloaded,
+        "expected `hot-reloaded` output from sb watch!\noutput:\n{collected}"
+    );
+    assert!(
+        saw_upgraded,
+        "expected live zero-downtime upgrade with preserved PID & state (42 -> 52)!\noutput:\n{collected}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

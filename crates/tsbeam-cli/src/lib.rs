@@ -19,6 +19,7 @@ use clap::{Parser, Subcommand};
 
 const KNOWN_SUBCOMMANDS: &[&str] = &[
     "run",
+    "watch",
     "dev",
     "test",
     "init",
@@ -45,6 +46,7 @@ Quick Start:
 
 Run & Develop:
   run <file-or-script> [-- args...]      Run a file (with --sname/--name/--cookie) or package.json script
+  watch <file.ts> [--restart]            Watch files and live hot-reload BEAM modules on save (zero downtime)
   dev <file.ts> [-- args...]             Watch project files and restart automatically on save
   test [paths...]                        Discover and run tests (node --test compatible)
 
@@ -112,6 +114,36 @@ enum Commands {
         #[arg(long = "erl-arg")]
         erl_arg: Vec<String>,
         /// Arguments passed to the TypeScript program (`process.argv`) or package script.
+        #[arg(last = true)]
+        script_args: Vec<String>,
+    },
+
+    /// Watch project files and live hot-reload changed BEAM modules on save (zero downtime).
+    Watch {
+        /// Entry file (`.ts`, `.tsx`, `.js`, ...) or project directory.
+        entry: PathBuf,
+        /// Explicit path to `tsconfig.json`.
+        #[arg(long = "tsconfig")]
+        tsconfig: Option<PathBuf>,
+        /// Additional directory containing `.erl` extern modules to compile with `erlc`.
+        #[arg(long = "extern-dir")]
+        extern_dir: Vec<PathBuf>,
+        /// Distributed Erlang short node name (`erl -sname <SNAME>`).
+        #[arg(long = "sname", conflicts_with = "name")]
+        sname: Option<String>,
+        /// Distributed Erlang long node name (`erl -name <NAME>`).
+        #[arg(long = "name", conflicts_with = "sname")]
+        name: Option<String>,
+        /// Distributed Erlang magic cookie (`erl -setcookie <COOKIE>`).
+        #[arg(long = "cookie")]
+        cookie: Option<String>,
+        /// Repeatable extra argument passed directly to `erl`.
+        #[arg(long = "erl-arg")]
+        erl_arg: Vec<String>,
+        /// Restart the BEAM process on file changes instead of live hot reloading.
+        #[arg(long = "restart")]
+        restart: bool,
+        /// Arguments passed to the TypeScript program (`process.argv`).
         #[arg(last = true)]
         script_args: Vec<String>,
     },
@@ -345,6 +377,33 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 &script_args,
             )
         }
+        Commands::Watch {
+            entry,
+            tsconfig,
+            extern_dir,
+            sname,
+            name,
+            cookie,
+            erl_arg,
+            restart,
+            script_args,
+        } => {
+            let erl_opts = erl::ErlRunOptions {
+                sname,
+                name,
+                cookie,
+                erl_args: erl_arg,
+            };
+            dev::run_watch(
+                &entry,
+                tsconfig,
+                &extern_dir,
+                &erl_opts,
+                &script_args,
+                restart,
+                "sb watch",
+            )
+        }
         Commands::Dev {
             entry,
             tsconfig,
@@ -361,7 +420,7 @@ fn run_cli(cli: Cli) -> Result<i32> {
                 cookie,
                 erl_args: erl_arg,
             };
-            dev::run_dev(&entry, tsconfig, &extern_dir, &erl_opts, &script_args)
+            dev::run_dev(&entry, tsconfig, &extern_dir, &erl_opts, &script_args, true)
         }
         Commands::Test {
             paths,

@@ -133,16 +133,36 @@ pub fn reload_node(
     let (beam_files, cleanup_dir) =
         collect_beams_for_reload(entry_or_bundle, tsconfig, extern_dirs)?;
 
-    let res = perform_remote_reload(target_node, cookie, &beam_files, start);
+    let res = push_beam_files_to_node(target_node, cookie, &beam_files, start);
 
     if let Some(dir) = cleanup_dir {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    res
+    let summary = res?;
+    println!(
+        "{} {} {}",
+        c_bold("sunbeam reload"),
+        c_cyan(&summary.target_node),
+        c_dim(&format!("[{}ms]", summary.elapsed_ms))
+    );
+    for m in &summary.upgraded_modules {
+        println!("  {} upgraded module {}", c_green("✓"), m);
+    }
+    println!(
+        "  {} {} module(s) reloaded, {} live GenServer(s) upgraded (zero downtime)",
+        c_green("✓"),
+        summary.upgraded_modules.len(),
+        summary.upgraded_servers
+    );
+
+    Ok(summary)
 }
 
-fn perform_remote_reload(
+/// Push an explicit slice of `.beam` files to a live distributed BEAM node via
+/// `rpc:call(TargetNode, tsbeam_std_hot_reload, apply_remote_upgrade, [Modules])`
+/// without printing CLI banners (reused by both `sb reload` and `sb watch`).
+pub fn push_beam_files_to_node(
     target_node: &str,
     cookie: Option<&str>,
     beam_files: &[PathBuf],
@@ -244,22 +264,6 @@ fn perform_remote_reload(
     let upgraded_servers: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let upgraded_modules: Vec<String> = parts.map(String::from).collect();
     let elapsed_ms = start.elapsed().as_millis();
-
-    println!(
-        "{} {} {}",
-        c_bold("sunbeam reload"),
-        c_cyan(&resolved_node),
-        c_dim(&format!("[{elapsed_ms}ms]"))
-    );
-    for m in &upgraded_modules {
-        println!("  {} upgraded module {}", c_green("✓"), m);
-    }
-    println!(
-        "  {} {} module(s) reloaded, {} live GenServer(s) upgraded (zero downtime)",
-        c_green("✓"),
-        upgraded_modules.len(),
-        upgraded_servers
-    );
 
     Ok(ReloadSummary {
         target_node: resolved_node,
