@@ -11,7 +11,8 @@
     exports/0,
     module_exports/0,
     start_link_cluster_child/1,
-    ensure_pg_started/0
+    ensure_pg_started/0,
+    local_epmd_names/1
 ]).
 
 %% gen_server callbacks (Cluster topology manager)
@@ -545,6 +546,12 @@ code_change(_OldVsn, State, _Extra) ->
 %% Strategy Poll Implementations
 %%====================================================================
 
+local_epmd_names(HostPart) when is_binary(HostPart) ->
+    case net_adm:names(binary_to_list(HostPart)) of
+        {ok, _} = Ok -> Ok;
+        _ -> net_adm:names()
+    end.
+
 run_topology_poll(#{strategy := epmd, hosts := Hosts}, _Socks) ->
     Self = node(),
     lists:foreach(
@@ -568,11 +575,7 @@ run_topology_poll(#{strategy := local_epmd, prefix := Prefix}, _Socks) ->
                 [_Name, H] -> H;
                 _ -> <<"localhost">>
             end,
-            NamesRes = case net_adm:names(binary_to_list(HostPart)) of
-                {ok, _} = Ok -> Ok;
-                _ -> net_adm:names()
-            end,
-            case NamesRes of
+            case local_epmd_names(HostPart) of
                 {ok, Names} ->
                     lists:foreach(
                         fun({NameStr, _Port}) ->
