@@ -11,6 +11,7 @@
 ]).
 
 -define(H, tsbeam_node_helpers).
+-define(CUSTOM_PROMISIFY_SYM, {ts_sym, {global, <<"nodejs.util.promisify.custom">>}, <<"nodejs.util.promisify.custom">>}).
 
 %%====================================================================
 %% Module Exports
@@ -19,6 +20,10 @@
 exports() ->
     WebCrypto = webcrypto_object(),
     Constants = crypto_constants(),
+    Pbkdf2Fn = ?H:fn(fun pbkdf2_async/2, <<"pbkdf2">>, 6),
+    ?H:set(Pbkdf2Fn, ?CUSTOM_PROMISIFY_SYM, ?H:fn(fun pbkdf2_promise/2, <<"pbkdf2">>, 5)),
+    ScryptFn = ?H:fn(fun scrypt_async/2, <<"scrypt">>, 5),
+    ?H:set(ScryptFn, ?CUSTOM_PROMISIFY_SYM, ?H:fn(fun scrypt_promise/2, <<"scrypt">>, 4)),
     ?H:make_module([
         {<<"createHash">>, ?H:fn(fun create_hash/2, <<"createHash">>, 1)},
         {<<"hash">>, ?H:fn(fun oneshot_hash/2, <<"hash">>, 3)},
@@ -32,9 +37,9 @@ exports() ->
         {<<"createCipheriv">>, ?H:fn(fun create_cipheriv/2, <<"createCipheriv">>, 4)},
         {<<"createDecipheriv">>, ?H:fn(fun create_decipheriv/2, <<"createDecipheriv">>, 4)},
         {<<"pbkdf2Sync">>, ?H:fn(fun pbkdf2_sync/2, <<"pbkdf2Sync">>, 5)},
-        {<<"pbkdf2">>, ?H:fn(fun pbkdf2_async/2, <<"pbkdf2">>, 6)},
+        {<<"pbkdf2">>, Pbkdf2Fn},
         {<<"scryptSync">>, ?H:fn(fun scrypt_sync/2, <<"scryptSync">>, 4)},
-        {<<"scrypt">>, ?H:fn(fun scrypt_async/2, <<"scrypt">>, 5)},
+        {<<"scrypt">>, ScryptFn},
         {<<"generateKeyPairSync">>, ?H:fn(fun generate_key_pair_sync/2, <<"generateKeyPairSync">>, 2)},
         {<<"generateKeyPair">>, ?H:fn(fun generate_key_pair_async/2, <<"generateKeyPair">>, 3)},
         {<<"createPublicKey">>, ?H:fn(fun create_public_key/2, <<"createPublicKey">>, 1)},
@@ -1004,6 +1009,36 @@ fast_pbkdf2(Digest, Pass, Salt, Iters, KeyLen) ->
             crypto:pbkdf2_hmac(Digest, Pass, Salt, Iters, KeyLen)
     end.
 
+pbkdf2_promise(_This, Args) ->
+    Pass = ?H:to_bytes(?H:arg(Args, 0)),
+    Salt = ?H:to_bytes(?H:arg(Args, 1)),
+    Iters = ?H:to_int(?H:arg(Args, 2), 0),
+    KeyLen = ?H:to_int(?H:arg(Args, 3), 0),
+    DigestVal = ?H:arg(Args, 4, <<"sha1">>),
+    Prom = tsbeam_builtins:promise_new(),
+    tsbeam_event_loop:enter_active_proc(),
+    spawn(fun() ->
+        try
+            Digest = parse_hash_alg(DigestVal),
+            if
+                Iters < 1 -> ?H:throw_range_error(<<"iterations must be >= 1">>);
+                KeyLen < 0 -> ?H:throw_range_error(<<"keylen must be >= 0">>);
+                true ->
+                    DK = fast_pbkdf2(Digest, Pass, Salt, Iters, KeyLen),
+                    Buf = tsbeam_node_buffer:from_binary(DK),
+                    tsbeam_builtins:promise_resolve(Prom, Buf)
+            end
+        catch
+            throw:{ts_throw, JsErr} ->
+                tsbeam_builtins:promise_reject(Prom, JsErr);
+            _:Reason ->
+                tsbeam_builtins:promise_reject(Prom, ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason]))))
+        after
+            tsbeam_event_loop:leave_active_proc()
+        end
+    end),
+    Prom.
+
 pbkdf2_async(_This, Args) ->
     Pass = ?H:to_bytes(?H:arg(Args, 0)),
     Salt = ?H:to_bytes(?H:arg(Args, 1)),
@@ -1011,24 +1046,31 @@ pbkdf2_async(_This, Args) ->
     KeyLen = ?H:to_int(?H:arg(Args, 3), 0),
     DigestVal = ?H:arg(Args, 4, <<"sha1">>),
     Cb = ?H:arg(Args, 5),
-    HandleId = {pbkdf2, erlang:unique_integer([positive])},
-    ?H:event_loop_ref(HandleId),
+    tsbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
         Res = try
             Digest = parse_hash_alg(DigestVal),
-            {ok, fast_pbkdf2(Digest, Pass, Salt, Iters, KeyLen)}
+            DK = fast_pbkdf2(Digest, Pass, Salt, Iters, KeyLen),
+            {ok, tsbeam_node_buffer:from_binary(DK)}
         catch
             throw:{ts_throw, JsErr} -> {err, JsErr};
             _:Reason -> {err, ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))}
         end,
-        ?H:post_callback(fun() ->
-            ?H:event_loop_unref(HandleId),
+        try
             case {Res, ?H:is_callable(Cb)} of
-                {{ok, DK}, true} -> ?H:call(Cb, undefined, [null, ?H:from_bytes(DK)]);
+                {{ok, Buf}, true} -> ?H:call(Cb, undefined, [null, Buf]);
                 {{err, E}, true} -> ?H:call(Cb, undefined, [E]);
                 _ -> ok
             end
-        end)
+        catch
+            throw:{ts_throw, CbErr} ->
+                ?H:post_callback(fun() -> tsbeam_rt:throw_js(CbErr) end);
+            Class:ErrReason:Stack ->
+                JsE = tsbeam_rt:catch_error(Class, ErrReason, Stack),
+                ?H:post_callback(fun() -> tsbeam_rt:throw_js(JsE) end)
+        after
+            tsbeam_event_loop:leave_active_proc()
+        end
     end),
     undefined.
 
@@ -1045,6 +1087,34 @@ scrypt_sync(_This, Args) ->
             ?H:from_bytes(DK)
     end.
 
+scrypt_promise(_This, Args) ->
+    Pass = ?H:to_bytes(?H:arg(Args, 0)),
+    Salt = ?H:to_bytes(?H:arg(Args, 1)),
+    KeyLen = ?H:to_int(?H:arg(Args, 2), 0),
+    Opts = ?H:arg(Args, 3),
+    {N, R, P} = parse_scrypt_opts(Opts),
+    Prom = tsbeam_builtins:promise_new(),
+    tsbeam_event_loop:enter_active_proc(),
+    spawn(fun() ->
+        try
+            if
+                KeyLen < 0 -> ?H:throw_range_error(<<"keylen must be >= 0">>);
+                true ->
+                    DK = scrypt_derive(Pass, Salt, N, R, P, KeyLen),
+                    Buf = tsbeam_node_buffer:from_binary(DK),
+                    tsbeam_builtins:promise_resolve(Prom, Buf)
+            end
+        catch
+            throw:{ts_throw, JsErr} ->
+                tsbeam_builtins:promise_reject(Prom, JsErr);
+            _:Reason ->
+                tsbeam_builtins:promise_reject(Prom, ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason]))))
+        after
+            tsbeam_event_loop:leave_active_proc()
+        end
+    end),
+    Prom.
+
 scrypt_async(_This, Args) ->
     Pass = ?H:to_bytes(?H:arg(Args, 0)),
     Salt = ?H:to_bytes(?H:arg(Args, 1)),
@@ -1056,23 +1126,30 @@ scrypt_async(_This, Args) ->
         false -> {A3, A4}
     end,
     {N, R, P} = parse_scrypt_opts(Opts),
-    HandleId = {scrypt, erlang:unique_integer([positive])},
-    ?H:event_loop_ref(HandleId),
+    tsbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
         Res = try
-            {ok, scrypt_derive(Pass, Salt, N, R, P, KeyLen)}
+            DK = scrypt_derive(Pass, Salt, N, R, P, KeyLen),
+            {ok, tsbeam_node_buffer:from_binary(DK)}
         catch
             throw:{ts_throw, JsErr} -> {err, JsErr};
             _:Reason -> {err, ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))}
         end,
-        ?H:post_callback(fun() ->
-            ?H:event_loop_unref(HandleId),
+        try
             case {Res, ?H:is_callable(Cb)} of
-                {{ok, DK}, true} -> ?H:call(Cb, undefined, [null, ?H:from_bytes(DK)]);
+                {{ok, Buf}, true} -> ?H:call(Cb, undefined, [null, Buf]);
                 {{err, E}, true} -> ?H:call(Cb, undefined, [E]);
                 _ -> ok
             end
-        end)
+        catch
+            throw:{ts_throw, CbErr} ->
+                ?H:post_callback(fun() -> tsbeam_rt:throw_js(CbErr) end);
+            Class:ErrReason:Stack ->
+                JsE = tsbeam_rt:catch_error(Class, ErrReason, Stack),
+                ?H:post_callback(fun() -> tsbeam_rt:throw_js(JsE) end)
+        after
+            tsbeam_event_loop:leave_active_proc()
+        end
     end),
     undefined.
 

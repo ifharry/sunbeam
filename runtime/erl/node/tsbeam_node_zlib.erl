@@ -14,6 +14,7 @@
 
 -define(H, tsbeam_node_helpers).
 -define(EV, tsbeam_node_events).
+-define(CUSTOM_PROMISIFY_SYM, {ts_sym, {global, <<"nodejs.util.promisify.custom">>}, <<"nodejs.util.promisify.custom">>}).
 
 %% Standard zlib numeric constants
 -define(Z_NO_FLUSH, 0).
@@ -89,18 +90,18 @@ exports() ->
         {<<"zstdCompressSync">>, ?H:fn(fun(_, A) -> sync_op(zstd_compress, A) end, <<"zstdCompressSync">>, 2)},
         {<<"zstdDecompressSync">>, ?H:fn(fun(_, A) -> sync_op(zstd_decompress, A) end, <<"zstdDecompressSync">>, 2)},
 
-        %% Async callback methods
-        {<<"gzip">>, ?H:fn(fun(_, A) -> async_op(gzip, A) end, <<"gzip">>, 3)},
-        {<<"gunzip">>, ?H:fn(fun(_, A) -> async_op(gunzip, A) end, <<"gunzip">>, 3)},
-        {<<"deflate">>, ?H:fn(fun(_, A) -> async_op(deflate, A) end, <<"deflate">>, 3)},
-        {<<"inflate">>, ?H:fn(fun(_, A) -> async_op(inflate, A) end, <<"inflate">>, 3)},
-        {<<"deflateRaw">>, ?H:fn(fun(_, A) -> async_op(deflate_raw, A) end, <<"deflateRaw">>, 3)},
-        {<<"inflateRaw">>, ?H:fn(fun(_, A) -> async_op(inflate_raw, A) end, <<"inflateRaw">>, 3)},
-        {<<"unzip">>, ?H:fn(fun(_, A) -> async_op(unzip, A) end, <<"unzip">>, 3)},
-        {<<"brotliCompress">>, ?H:fn(fun(_, A) -> async_op(brotli_compress, A) end, <<"brotliCompress">>, 3)},
-        {<<"brotliDecompress">>, ?H:fn(fun(_, A) -> async_op(brotli_decompress, A) end, <<"brotliDecompress">>, 3)},
-        {<<"zstdCompress">>, ?H:fn(fun(_, A) -> async_op(zstd_compress, A) end, <<"zstdCompress">>, 3)},
-        {<<"zstdDecompress">>, ?H:fn(fun(_, A) -> async_op(zstd_decompress, A) end, <<"zstdDecompress">>, 3)},
+        %% Async callback methods (with direct 16-core [util.promisify.custom]!)
+        {<<"gzip">>, make_async_zlib_fn(gzip, <<"gzip">>)},
+        {<<"gunzip">>, make_async_zlib_fn(gunzip, <<"gunzip">>)},
+        {<<"deflate">>, make_async_zlib_fn(deflate, <<"deflate">>)},
+        {<<"inflate">>, make_async_zlib_fn(inflate, <<"inflate">>)},
+        {<<"deflateRaw">>, make_async_zlib_fn(deflate_raw, <<"deflateRaw">>)},
+        {<<"inflateRaw">>, make_async_zlib_fn(inflate_raw, <<"inflateRaw">>)},
+        {<<"unzip">>, make_async_zlib_fn(unzip, <<"unzip">>)},
+        {<<"brotliCompress">>, make_async_zlib_fn(brotli_compress, <<"brotliCompress">>)},
+        {<<"brotliDecompress">>, make_async_zlib_fn(brotli_decompress, <<"brotliDecompress">>)},
+        {<<"zstdCompress">>, make_async_zlib_fn(zstd_compress, <<"zstdCompress">>)},
+        {<<"zstdDecompress">>, make_async_zlib_fn(zstd_decompress, <<"zstdDecompress">>)},
 
         %% Constructors
         {<<"Gzip">>, GzipCtor},
@@ -206,6 +207,32 @@ sync_op(Op, Args) ->
     OutBin = run_zlib_op(Op, InputBin, parse_opts(Opts)),
     ?H:from_bytes(OutBin).
 
+make_async_zlib_fn(Op, Name) ->
+    Fn = ?H:fn(fun(_, A) -> async_op(Op, A) end, Name, 3),
+    ?H:set(Fn, ?CUSTOM_PROMISIFY_SYM, ?H:fn(fun(_, A) -> promise_op(Op, A) end, Name, 2)),
+    Fn.
+
+promise_op(Op, Args) ->
+    InputBin = ?H:to_bytes(?H:arg(Args, 0, <<>>)),
+    ParsedOpts = parse_opts(?H:arg(Args, 1)),
+    Prom = tsbeam_builtins:promise_new(),
+    tsbeam_event_loop:enter_active_proc(),
+    spawn(fun() ->
+        try
+            OutBin = run_zlib_op(Op, InputBin, ParsedOpts),
+            Buf = tsbeam_node_buffer:from_binary(OutBin),
+            tsbeam_builtins:promise_resolve(Prom, Buf)
+        catch
+            throw:{ts_throw, JsErr} ->
+                tsbeam_builtins:promise_reject(Prom, JsErr);
+            _:Reason ->
+                tsbeam_builtins:promise_reject(Prom, make_zlib_error(Reason))
+        after
+            tsbeam_event_loop:leave_active_proc()
+        end
+    end),
+    Prom.
+
 async_op(Op, Args) ->
     InputBin = ?H:to_bytes(?H:arg(Args, 0, <<>>)),
     A1 = ?H:arg(Args, 1),
@@ -215,26 +242,33 @@ async_op(Op, Args) ->
         false -> {A1, A2}
     end,
     ParsedOpts = parse_opts(Opts),
-    HandleId = {zlib_async, erlang:unique_integer([positive])},
-    ?H:event_loop_ref(HandleId),
+    tsbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
         Res = try
-            {ok, run_zlib_op(Op, InputBin, ParsedOpts)}
+            OutBin = run_zlib_op(Op, InputBin, ParsedOpts),
+            {ok, tsbeam_node_buffer:from_binary(OutBin)}
         catch
             throw:{ts_throw, JsErr} -> {err, JsErr};
             _:Reason -> {err, make_zlib_error(Reason)}
         end,
-        ?H:post_callback(fun() ->
-            ?H:event_loop_unref(HandleId),
+        try
             case {Res, ?H:is_callable(Cb)} of
-                {{ok, OutBin}, true} ->
-                    ?H:call(Cb, undefined, [null, ?H:from_bytes(OutBin)]);
+                {{ok, Buf}, true} ->
+                    ?H:call(Cb, undefined, [null, Buf]);
                 {{err, Err}, true} ->
                     ?H:call(Cb, undefined, [Err]);
                 _ ->
                     ok
             end
-        end)
+        catch
+            throw:{ts_throw, CbErr} ->
+                ?H:post_callback(fun() -> tsbeam_rt:throw_js(CbErr) end);
+            Class:ErrReason:Stack ->
+                JsE = tsbeam_rt:catch_error(Class, ErrReason, Stack),
+                ?H:post_callback(fun() -> tsbeam_rt:throw_js(JsE) end)
+        after
+            tsbeam_event_loop:leave_active_proc()
+        end
     end),
     undefined.
 

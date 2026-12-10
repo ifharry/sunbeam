@@ -336,39 +336,43 @@ http_server_listen(This, Args) ->
                 true -> ssl:sockname(LSock)
             end,
             AddrObj = make_address_obj(BoundIp, BoundPort),
-            Acceptor = spawn(fun() ->
-                receive go -> http_accept_loop(LSock, This, IsTls) end
-            end),
-            case IsTls of
-                false -> _ = gen_tcp:controlling_process(LSock, Acceptor);
-                true -> _ = ssl:controlling_process(LSock, Acceptor)
+            CloseFun = case IsTls of
+                false -> fun() -> gen_tcp:close(LSock) end;
+                true -> fun() -> ssl:close(LSock) end
             end,
-            Acceptor ! go,
-            %% Spawn additional concurrent acceptors for 16-core HTTP parallelism
+            {ok, HolderChildId, HolderPid} = tsbeam_node_sup:start_lsock_holder(CloseFun),
             case IsTls of
-                false ->
-                    lists:foreach(fun(_) ->
-                        spawn(fun() -> http_accept_loop(LSock, This, false) end)
-                    end, lists:seq(1, 7));
-                true ->
-                    ok
+                false -> _ = gen_tcp:controlling_process(LSock, HolderPid);
+                true -> _ = ssl:controlling_process(LSock, HolderPid)
             end,
+            AcceptorCnt = case IsTls of
+                false -> tsbeam_node_sup:acceptor_count();
+                true -> min(tsbeam_node_sup:acceptor_count(), 4)
+            end,
+            AcceptorChildren = tsbeam_node_sup:start_acceptor_pool(
+                http,
+                AcceptorCnt,
+                fun() -> http_accept_loop(LSock, This, IsTls) end
+            ),
             ShouldRef = maps:get(wants_ref, St, true),
             case ShouldRef of
                 true -> ?H:event_loop_ref(HandleId);
                 false -> ok
             end,
             case maps:get(address, St, null) of
-        {ts_obj, _} = AddrObj ->
-            case ?H:get(AddrObj, <<"port">>) of
-                BoundPort when is_integer(BoundPort) ->
-                    http_pool_close_port(BoundPort);
+                {ts_obj, _} = OldAddrObj ->
+                    case ?H:get(OldAddrObj, <<"port">>) of
+                        OldPort when is_integer(OldPort) ->
+                            http_pool_close_port(OldPort);
+                        _ -> ok
+                    end;
                 _ -> ok
-            end;
-        _ -> ok
-    end,
-    ?H:obj_state_put(http_server, This, St#{
+            end,
+            ?H:obj_state_put(http_server, This, St#{
                 lsock => LSock,
+                holder_child => HolderChildId,
+                holder_pid => HolderPid,
+                acceptor_children => AcceptorChildren,
                 listening => true,
                 refed => ShouldRef,
                 address => AddrObj
@@ -401,6 +405,15 @@ http_server_close(This, Args) ->
             catch _:_ -> ok
             end
     end,
+    case maps:get(holder_pid, St, undefined) of
+        HPid when is_pid(HPid) -> HPid ! stop;
+        _ -> ok
+    end,
+    tsbeam_node_sup:stop_child(maps:get(holder_child, St, undefined)),
+    case maps:get(acceptor_children, St, undefined) of
+        Children when is_list(Children) -> tsbeam_node_sup:stop_pool(Children);
+        _ -> ok
+    end,
     case maps:get(refed, St, false) of
         true -> ?H:event_loop_unref(maps:get(handle_id, St));
         false -> ok
@@ -416,6 +429,9 @@ http_server_close(This, Args) ->
     end,
     ?H:obj_state_put(http_server, This, St#{
         lsock => undefined,
+        holder_child => undefined,
+        holder_pid => undefined,
+        acceptor_children => undefined,
         listening => false,
         refed => false,
         address => null
@@ -476,15 +492,25 @@ handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
                     ReqConn =/= undefined andalso fast_lower(ReqConn) =:= <<"keep-alive">>
             end,
             ConnPid = self(),
-            %% Build ReqObj & ResObj in parallel on this connection's BEAM scheduler
-            %% instead of on the single main event-loop thread!
+            tsbeam_node_sup:inc_requests_served(),
+            tsbeam_event_loop:enter_active_proc(),
+            %% Execute request handler DIRECTLY inside this connection's BEAM process
+            %% across all 16 schedulers with automatic "Let It Crash" fault isolation!
             ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
             ResObj = make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive, Method =:= <<"HEAD">>),
-            ?H:post_callback(fun() ->
-                ?EV:emit(ServerObj, <<"request">>, [ReqObj, ResObj])
-            end),
+            erlang:put(tsbeam_http_local_ticks, []),
+            try
+                emit_http_request(ServerObj, ReqObj, ResObj),
+                drain_http_local_ticks()
+            catch
+                Class:Reason:Stack ->
+                    handle_isolated_http_crash(ResObj, Class, Reason, Stack)
+            after
+                erlang:erase(tsbeam_http_local_ticks)
+            end,
             receive
                 {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
+                    tsbeam_event_loop:leave_active_proc(),
                     case (try Transport:send(Sock, RawResp) catch _:_ -> {error, closed} end) of
                         ok ->
                             handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
@@ -492,24 +518,113 @@ handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
                             try Transport:close(Sock) catch _:_ -> ok end
                     end;
                 {send_resp, RawResp, _} ->
+                    tsbeam_event_loop:leave_active_proc(),
                     try
                         _ = Transport:send(Sock, RawResp),
                         Transport:close(Sock)
                     catch _:_ -> ok
                     end;
                 {send_and_close, RawResp} ->
+                    tsbeam_event_loop:leave_active_proc(),
                     try
                         _ = Transport:send(Sock, RawResp),
                         Transport:close(Sock)
                     catch _:_ -> ok
                     end;
                 close_conn ->
+                    tsbeam_event_loop:leave_active_proc(),
                     try Transport:close(Sock) catch _:_ -> ok end
             after 120000 ->
+                tsbeam_event_loop:leave_active_proc(),
                 try Transport:close(Sock) catch _:_ -> ok end
             end;
         {error, _} ->
             try Transport:close(Sock) catch _:_ -> ok end
+    end.
+
+emit_http_request(ServerObj, ReqObj, ResObj) ->
+    case ?EV:get_listeners(ServerObj, <<"request">>) of
+        [{Fn, false}] ->
+            Res = ?H:call(Fn, ServerObj, [ReqObj, ResObj]),
+            maybe_attach_async_crash_guard(Res, ResObj);
+        _ ->
+            ?EV:emit(ServerObj, <<"request">>, [ReqObj, ResObj])
+    end.
+
+maybe_attach_async_crash_guard({ts_promise, PRef} = Prom, ResObj) ->
+    case tsbeam_js:get_heap(PRef) of
+        #{state := rejected, value := Err} ->
+            handle_isolated_http_crash(ResObj, throw, {ts_throw, Err}, []);
+        #{state := fulfilled} ->
+            ok;
+        _ ->
+            tsbeam_builtins:promise_attach_erl(Prom, fun
+                (rejected, Err) ->
+                    handle_isolated_http_crash(ResObj, throw, {ts_throw, Err}, []);
+                (fulfilled, _) ->
+                    ok
+            end)
+    end,
+    ok;
+maybe_attach_async_crash_guard(_, _ResObj) ->
+    ok.
+
+handle_isolated_http_crash(ResObj, Class, Reason, _Stack) ->
+    tsbeam_node_sup:inc_crashes_isolated(),
+    Msg = format_http_crash_msg(Class, Reason),
+    io:format(standard_error, "[tsbeam:sup] isolated HTTP request crash: ~ts~n", [Msg]),
+    St0 = get_server_res_state(ResObj),
+    case maps:get(ended, St0, false) of
+        true ->
+            ok;
+        false ->
+            ?H:obj_state_put(server_res, ResObj, St0#{ended => true, chunks => []}),
+            ?H:set_props(ResObj, [
+                {<<"statusCode">>, 500},
+                {<<"statusMessage">>, <<"Internal Server Error">>},
+                {<<"headersSent">>, true},
+                {<<"writable">>, false},
+                {<<"writableEnded">>, true},
+                {<<"writableFinished">>, true},
+                {<<"finished">>, true}
+            ]),
+            Raw500 = <<"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error">>,
+            case maps:get(conn_pid, St0, undefined) of
+                Pid when is_pid(Pid) -> Pid ! {send_and_close, Raw500};
+                _ -> ok
+            end
+    end.
+
+format_http_crash_msg(throw, {ts_throw, Err}) ->
+    case Err of
+        {ts_obj, _} ->
+            case ?H:get(Err, <<"message">>) of
+                M when is_binary(M) -> M;
+                _ -> ?H:to_bin(Err)
+            end;
+        _ ->
+            ?H:to_bin(Err)
+    end;
+format_http_crash_msg(Class, Reason) ->
+    iolist_to_binary(io_lib:format("~p:~p", [Class, Reason])).
+
+schedule_http_tick(Fun) ->
+    case erlang:get(tsbeam_http_local_ticks) of
+        List when is_list(List) ->
+            erlang:put(tsbeam_http_local_ticks, [Fun | List]),
+            ok;
+        undefined ->
+            ?H:next_tick(Fun)
+    end.
+
+drain_http_local_ticks() ->
+    case erlang:get(tsbeam_http_local_ticks) of
+        [] -> ok;
+        undefined -> ok;
+        RevList ->
+            erlang:put(tsbeam_http_local_ticks, []),
+            lists:foreach(fun(F) -> F() end, lists:reverse(RevList)),
+            drain_http_local_ticks()
     end.
 
 %%====================================================================
@@ -769,20 +884,20 @@ im_maybe_schedule_drain(Self, <<"data">>) ->
     case ?H:obj_state_get(im_meta, Self) of
         {Pairs, Body, false} ->
             ?H:obj_state_put(im_meta, Self, {Pairs, Body, scheduled}),
-            ?H:next_tick(fun() -> im_drain_fast(Self) end);
+            schedule_http_tick(fun() -> im_drain_fast(Self) end);
         {_, _, stream_init} ->
-            ?H:next_tick(fun() -> ?H:call_method(Self, <<"resume">>, []) end);
+            schedule_http_tick(fun() -> ?H:call_method(Self, <<"resume">>, []) end);
         _ -> ok
     end;
 im_maybe_schedule_drain(Self, <<"end">>) ->
     case ?H:obj_state_get(im_meta, Self) of
         {Pairs, <<>>, false} ->
             ?H:obj_state_put(im_meta, Self, {Pairs, <<>>, scheduled}),
-            ?H:next_tick(fun() -> im_drain_fast(Self) end);
+            schedule_http_tick(fun() -> im_drain_fast(Self) end);
         {_, _, stream_init} ->
             St = ?H:obj_state_get(readable_state, Self, #{}),
             case maps:get(ended, St, false) andalso maps:get(buffer, St, []) =:= [] andalso not maps:get(end_emitted, St, false) of
-                true -> ?H:next_tick(fun() -> ?H:call_method(Self, <<"resume">>, []) end);
+                true -> schedule_http_tick(fun() -> ?H:call_method(Self, <<"resume">>, []) end);
                 false -> ok
             end;
         _ -> ok
@@ -1494,12 +1609,10 @@ do_http_get(DefaultTls, Args) ->
     ReqObj.
 
 execute_client_request(ReqObj, ReqSpec, BodyBin) ->
-    HandleId = {http_client_req, erlang:unique_integer([positive])},
-    ?H:event_loop_ref(HandleId),
+    tsbeam_event_loop:enter_active_proc(),
+    HasRespAtStart = ?EV:get_listeners(ReqObj, <<"response">>) =/= [],
     spawn(fun() ->
         Res = perform_raw_http_request(ReqSpec#{body => BodyBin}),
-        %% Pre-build IncomingMessage & body Buffer on this worker scheduler
-        %% instead of blocking the single main event-loop thread!
         Prepared = case Res of
             {ok, #{status := Status, status_text := StatusText, version := Ver, headers := HdrPairs, body := RespBody}} ->
                 PreBody = case byte_size(RespBody) > 0 of
@@ -1510,21 +1623,45 @@ execute_client_request(ReqObj, ReqSpec, BodyBin) ->
             {error, Reason} ->
                 {error, Reason}
         end,
-        ?H:post_callback(fun() ->
-            ?H:event_loop_unref(HandleId),
-            case ?H:get(ReqObj, <<"destroyed">>, false) of
-                true -> ok;
-                false ->
-                    case Prepared of
-                        {ok, ResMsg} ->
-                            ?EV:emit(ReqObj, <<"response">>, [ResMsg]);
-                        {error, Reason2} ->
-                            Err = ?H:make_sys_error(?H:posix_code(Reason2), <<"connect">>, undefined, ?H:posix_message(Reason2)),
-                            ?EV:emit(ReqObj, <<"error">>, [Err]),
-                            ?EV:emit(ReqObj, <<"close">>, [])
+        case {Prepared, HasRespAtStart} of
+            {{ok, ResMsg}, true} ->
+                %% Execute client response + body drain directly on this BEAM core
+                %% (16-core parallel client delivery, zero single-thread funnel!)
+                erlang:put(tsbeam_http_local_ticks, []),
+                try
+                    case ?H:get(ReqObj, <<"destroyed">>, false) of
+                        true -> ok;
+                        false ->
+                            ?EV:emit(ReqObj, <<"response">>, [ResMsg]),
+                            drain_http_local_ticks()
                     end
-            end
-        end)
+                catch
+                    throw:{ts_throw, CbErr} ->
+                        ?H:post_callback(fun() -> tsbeam_rt:throw_js(CbErr) end);
+                    Class:ErrReason:Stack ->
+                        JsE = tsbeam_rt:catch_error(Class, ErrReason, Stack),
+                        ?H:post_callback(fun() -> tsbeam_rt:throw_js(JsE) end)
+                after
+                    erlang:erase(tsbeam_http_local_ticks),
+                    tsbeam_event_loop:leave_active_proc()
+                end;
+            _ ->
+                ?H:post_callback(fun() ->
+                    tsbeam_event_loop:leave_active_proc(),
+                    case ?H:get(ReqObj, <<"destroyed">>, false) of
+                        true -> ok;
+                        false ->
+                            case Prepared of
+                                {ok, ResMsg2} ->
+                                    ?EV:emit(ReqObj, <<"response">>, [ResMsg2]);
+                                {error, Reason2} ->
+                                    Err = ?H:make_sys_error(?H:posix_code(Reason2), <<"connect">>, undefined, ?H:posix_message(Reason2)),
+                                    ?EV:emit(ReqObj, <<"error">>, [Err]),
+                                    ?EV:emit(ReqObj, <<"close">>, [])
+                            end
+                    end
+                end)
+        end
     end).
 
 -define(HTTP_POOL_TAB, tsbeam_http_pool).
@@ -2591,13 +2728,13 @@ fetch_fn() ->
     ?H:fn(fun(_This, Args) ->
         Input = ?H:arg(Args, 0),
         Init = ?H:arg(Args, 1),
-        {Prom, Resolve, Reject} = ?H:make_deferred(),
+        Prom = tsbeam_builtins:promise_new(),
         try
             ReqObj = ?H:construct(request_ctor(), [Input, Init]),
             Signal = ?H:get(ReqObj, <<"signal">>),
             case is_signal_aborted(Signal) of
                 true ->
-                    Reject(make_abort_error(Signal));
+                    tsbeam_builtins:promise_reject(Prom, make_abort_error(Signal));
                 false ->
                     Url = ?H:to_bin(?H:get(ReqObj, <<"url">>)),
                     Method = ?H:to_bin(?H:get(ReqObj, <<"method">>)),
@@ -2605,19 +2742,17 @@ fetch_fn() ->
                     HdrsMap = headers_obj_to_req_map(HdrsObj),
                     BodyBin = ?H:obj_state_get(web_body, ReqObj, <<>>),
                     RedirectMode = ?H:to_bin(?H:get(ReqObj, <<"redirect">>, <<"follow">>)),
-                    HandleId = {web_fetch, erlang:unique_integer([positive])},
-                    ?H:event_loop_ref(HandleId),
+                    tsbeam_event_loop:enter_active_proc(),
                     spawn(fun() ->
-                        Res = try do_fetch_with_redirects(Url, Method, HdrsMap, BodyBin, RedirectMode, 0, false)
-                              catch
-                                  throw:{ts_throw, E} -> {error, E};
-                                  _:R -> {error, R}
-                              end,
-                        ?H:post_callback(fun() ->
-                            ?H:event_loop_unref(HandleId),
+                        try
+                            Res = try do_fetch_with_redirects(Url, Method, HdrsMap, BodyBin, RedirectMode, 0, false)
+                                  catch
+                                      throw:{ts_throw, E} -> {error, E};
+                                      _:R -> {error, R}
+                                  end,
                             case is_signal_aborted(Signal) of
                                 true ->
-                                    Reject(make_abort_error(Signal));
+                                    tsbeam_builtins:promise_reject(Prom, make_abort_error(Signal));
                                 false ->
                                     case Res of
                                         {ok, #{status := Status, status_text := StatusText, headers := HdrPairs, body := RespBody, url := FinalUrl, redirected := Redirected}} ->
@@ -2629,24 +2764,31 @@ fetch_fn() ->
                                                 {<<"statusText">>, StatusText},
                                                 {<<"headers">>, RespHdrs}
                                             ]),
-                                            RespObj = ?H:construct(response_ctor(), [?H:from_bytes(DecodedBody), RespInit]),
+                                            RespObj = ?H:construct(response_ctor(), [tsbeam_node_buffer:from_binary(DecodedBody), RespInit]),
                                             ?H:set(RespObj, <<"url">>, FinalUrl),
                                             ?H:set(RespObj, <<"redirected">>, Redirected),
                                             ?H:set(RespObj, <<"type">>, <<"basic">>),
-                                            Resolve(RespObj);
+                                            tsbeam_builtins:promise_resolve(Prom, RespObj);
                                         {error, JsErr = {ts_err, _}} ->
-                                            Reject(JsErr);
+                                            tsbeam_builtins:promise_reject(Prom, JsErr);
                                         {error, Reason} ->
                                             Msg = iolist_to_binary(io_lib:format("fetch failed: ~p", [Reason])),
-                                            Reject(?H:make_error(<<"TypeError">>, Msg))
+                                            tsbeam_builtins:promise_reject(Prom, ?H:make_error(<<"TypeError">>, Msg))
                                     end
                             end
-                        end)
+                        catch
+                            throw:{ts_throw, FE} ->
+                                tsbeam_builtins:promise_reject(Prom, FE);
+                            _:FR ->
+                                tsbeam_builtins:promise_reject(Prom, ?H:make_error(<<"TypeError">>, iolist_to_binary(io_lib:format("fetch failed: ~p", [FR]))))
+                        after
+                            tsbeam_event_loop:leave_active_proc()
+                        end
                     end)
             end
         catch
-            throw:{ts_throw, Err} -> Reject(Err);
-            _:R -> Reject(?H:make_error(<<"TypeError">>, iolist_to_binary(io_lib:format("fetch failed: ~p", [R]))))
+            throw:{ts_throw, Err} -> tsbeam_builtins:promise_reject(Prom, Err);
+            _:R -> tsbeam_builtins:promise_reject(Prom, ?H:make_error(<<"TypeError">>, iolist_to_binary(io_lib:format("fetch failed: ~p", [R]))))
         end,
         Prom
     end, <<"fetch">>, 2).

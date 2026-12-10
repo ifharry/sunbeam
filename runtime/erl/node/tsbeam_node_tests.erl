@@ -734,3 +734,123 @@ express_patterns_test() ->
     after
         ?H:call_method(Fs, <<"rmSync">>, [TmpFile, ?H:new_obj([{<<"force">>, true}])])
     end.
+
+beam_supervision_and_isolation_test() ->
+    setup_rt(),
+    tsbeam_node_sup:reset_stats(),
+    Http = tsbeam_node_registry:import_node(<<"node:http">>),
+    Net = tsbeam_node_registry:import_node(<<"node:net">>),
+    Util = tsbeam_node_registry:import_node(<<"node:util">>),
+    Crypto = tsbeam_node_registry:import_node(<<"node:crypto">>),
+    Zlib = tsbeam_node_registry:import_node(<<"node:zlib">>),
+
+    %% 1. HTTP server auto-supervision + sync/async "Let It Crash" fault isolation + 16-core parallel counter
+    ReqCounter = tsbeam_rt:cell_new(0),
+    HttpHandler = ?H:fn(fun(_, A) ->
+        Req = ?H:arg(A, 0),
+        Res = ?H:arg(A, 1),
+        _ = tsbeam_rt:cell_post_incr(ReqCounter, 1),
+        case ?H:get(Req, <<"url">>) of
+            <<"/crash-sync">> ->
+                tsbeam_rt:throw_js(?H:make_error(<<"Error">>, <<"sync boom">>));
+            <<"/crash-async">> ->
+                ?H:rejected_promise(?H:make_error(<<"Error">>, <<"async boom">>));
+            <<"/ok">> ->
+                ?H:call_method(Res, <<"writeHead">>, [200, ?H:new_obj([{<<"Content-Type">>, <<"text/plain">>}])]),
+                ?H:call_method(Res, <<"end">>, [<<"alive">>]),
+                undefined;
+            _ ->
+                ?H:call_method(Res, <<"writeHead">>, [404]),
+                ?H:call_method(Res, <<"end">>, [<<"nope">>]),
+                undefined
+        end
+    end, <<"httpIsolationHandler">>, 2),
+    Server = ?H:call_method(Http, <<"createServer">>, [HttpHandler]),
+    ?H:call_method(Server, <<"listen">>, [0, <<"127.0.0.1">>]),
+    ?assert(is_pid(whereis(tsbeam_node_sup))),
+    ?assert(length(supervisor:which_children(tsbeam_node_sup)) >= 2),
+    #{supervised_servers := SupCnt} = tsbeam_node_sup:stats(),
+    ?assert(SupCnt >= 1),
+
+    Port = ?H:get(?H:call_method(Server, <<"address">>, []), <<"port">>),
+    FetchCode = fun(Path) ->
+        {ok, S} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}], 3000),
+        ok = gen_tcp:send(S, <<"GET ", Path/binary, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n">>),
+        {ok, Raw} = recv_all_http(S, <<>>),
+        gen_tcp:close(S),
+        Raw
+    end,
+
+    SyncCrashResp = FetchCode(<<"/crash-sync">>),
+    ?assertNotEqual(nomatch, binary:match(SyncCrashResp, <<"HTTP/1.1 500 Internal Server Error">>)),
+
+    AsyncCrashResp = FetchCode(<<"/crash-async">>),
+    ?assertNotEqual(nomatch, binary:match(AsyncCrashResp, <<"HTTP/1.1 500 Internal Server Error">>)),
+
+    %% Server must still be 100% alive after both crashes — fire 16 concurrent /ok requests!
+    Self = self(),
+    lists:foreach(fun(I) ->
+        spawn(fun() ->
+            R = FetchCode(<<"/ok">>),
+            Self ! {ok_req, I, binary:match(R, <<"alive">>) =/= nomatch}
+        end)
+    end, lists:seq(1, 16)),
+    OkResults = [receive {ok_req, I, Ok} -> Ok after 5000 -> false end || I <- lists:seq(1, 16)],
+    ?assertEqual(lists:duplicate(16, true), OkResults),
+    ?assertEqual(18, tsbeam_rt:cell_get(ReqCounter)),
+    #{requests_served := ReqsServed, crashes_isolated := CrashesIso} = tsbeam_node_sup:stats(),
+    ?assert(ReqsServed >= 18),
+    ?assert(CrashesIso >= 2),
+    ?H:call_method(Server, <<"close">>, []),
+
+    %% 2. TCP server auto-supervision + per-connection crash isolation
+    TcpHandler = ?H:fn(fun(_, A) ->
+        Sock = ?H:arg(A, 0),
+        ?H:call_method(Sock, <<"on">>, [<<"data">>, ?H:fn(fun(_, DA) ->
+            Chunk = tsbeam_node_buffer:get_bytes(?H:arg(DA, 0)),
+            case Chunk of
+                <<"CRASH">> ->
+                    tsbeam_rt:throw_js(?H:make_error(<<"Error">>, <<"tcp boom">>));
+                _ ->
+                    ?H:call_method(Sock, <<"write">>, [<<"ECHO:", Chunk/binary>>]),
+                    undefined
+            end
+        end, <<"onData">>, 1)]),
+        undefined
+    end, <<"tcpIsolationHandler">>, 1),
+    TcpServer = ?H:call_method(Net, <<"createServer">>, [TcpHandler]),
+    ?H:call_method(TcpServer, <<"listen">>, [0, <<"127.0.0.1">>]),
+    TcpPort = ?H:get(?H:call_method(TcpServer, <<"address">>, []), <<"port">>),
+
+    %% Client 1 crashes its handler -> its socket closes cleanly
+    {ok, C1} = gen_tcp:connect("127.0.0.1", TcpPort, [binary, {active, false}], 3000),
+    ok = gen_tcp:send(C1, <<"CRASH">>),
+    ?assertEqual({error, closed}, gen_tcp:recv(C1, 0, 3000)),
+    gen_tcp:close(C1),
+
+    %% Client 2 connects to the SAME server and echoes cleanly!
+    {ok, C2} = gen_tcp:connect("127.0.0.1", TcpPort, [binary, {active, false}], 3000),
+    ok = gen_tcp:send(C2, <<"hello">>),
+    ?assertEqual({ok, <<"ECHO:hello">>}, gen_tcp:recv(C2, 0, 3000)),
+    gen_tcp:close(C2),
+    #{crashes_isolated := CrashesIso2} = tsbeam_node_sup:stats(),
+    ?assert(CrashesIso2 >= 3),
+    ?H:call_method(TcpServer, <<"close">>, []),
+
+    %% 3. Direct 16-core [util.promisify.custom] for crypto.pbkdf2 & zlib.gzip
+    Pbkdf2Async = ?H:call_method(Util, <<"promisify">>, [?H:get(Crypto, <<"pbkdf2">>)]),
+    GzipAsync = ?H:call_method(Util, <<"promisify">>, [?H:get(Zlib, <<"gzip">>)]),
+    P1 = ?H:call(Pbkdf2Async, undefined, [<<"pass">>, <<"salt">>, 100, 16, <<"sha256">>]),
+    DkBuf = tsbeam_rt:await(P1),
+    ?assertEqual(16, byte_size(tsbeam_node_buffer:get_bytes(DkBuf))),
+    P2 = ?H:call(GzipAsync, undefined, [<<"beam-parallel-gzip">>]),
+    GzBuf = tsbeam_rt:await(P2),
+    ?assertEqual(<<"beam-parallel-gzip">>, tsbeam_node_buffer:get_bytes(?H:call_method(Zlib, <<"gunzipSync">>, [GzBuf]))),
+    ok.
+
+recv_all_http(Sock, Acc) ->
+    case gen_tcp:recv(Sock, 0, 3000) of
+        {ok, Chunk} -> recv_all_http(Sock, <<Acc/binary, Chunk/binary>>);
+        {error, closed} -> {ok, Acc};
+        Err -> Err
+    end.

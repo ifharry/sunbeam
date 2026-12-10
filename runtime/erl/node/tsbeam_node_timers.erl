@@ -205,49 +205,56 @@ promises_set_timeout(Args) ->
     Ms = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
     Val = ?H:arg(Args, 1, undefined),
     Opts = ?H:arg(Args, 2),
-    {Prom, Resolve, Reject} = ?H:make_deferred(),
-    Signal = case ?H:is_nullish(Opts) of true -> undefined; false -> ?H:get(Opts, <<"signal">>) end,
-    case not ?H:is_nullish(Signal) andalso ?H:get(Signal, <<"aborted">>) =:= true of
+    case ?H:is_nullish(Opts) of
         true ->
-            Reject(?H:get(Signal, <<"reason">>, ?H:make_error(<<"AbortError">>, <<"The operation was aborted">>))),
+            %% Zero-closure fast path when no AbortSignal / ref option is passed
+            Prom = tsbeam_builtins:promise_new(),
+            tsbeam_event_loop:ensure_started(),
+            _TimerId = tsbeam_event_loop:set_timeout(fun() ->
+                tsbeam_builtins:promise_resolve(Prom, Val)
+            end, Ms),
             Prom;
         false ->
-            tsbeam_event_loop:ensure_started(),
-            SettledRef = ?H:state_new(false),
-            TimerId = tsbeam_event_loop:set_timeout(fun() ->
-                case ?H:state_get(SettledRef, false) of
-                    true -> ok;
-                    false ->
-                        ?H:state_put(SettledRef, true),
-                        Resolve(Val)
-                end
-            end, Ms),
-            case ?H:is_nullish(Opts) of
+            {Prom, Resolve, Reject} = ?H:make_deferred(),
+            Signal = ?H:get(Opts, <<"signal">>),
+            case not ?H:is_nullish(Signal) andalso ?H:get(Signal, <<"aborted">>) =:= true of
+                true ->
+                    Reject(?H:get(Signal, <<"reason">>, ?H:make_error(<<"AbortError">>, <<"The operation was aborted">>))),
+                    Prom;
                 false ->
+                    tsbeam_event_loop:ensure_started(),
+                    SettledRef = ?H:state_new(false),
+                    TimerId = tsbeam_event_loop:set_timeout(fun() ->
+                        case ?H:state_get(SettledRef, false) of
+                            true -> ok;
+                            false ->
+                                ?H:state_put(SettledRef, true),
+                                Resolve(Val)
+                        end
+                    end, Ms),
                     case ?H:get(Opts, <<"ref">>) of
                         false -> tsbeam_event_loop:unref_timer(TimerId);
                         _ -> ok
-                    end;
-                true -> ok
-            end,
-            case ?H:is_nullish(Signal) of
-                false ->
-                    ?H:call_method(Signal, <<"addEventListener">>, [
-                        <<"abort">>,
-                        ?H:fn(fun(_, _) ->
-                            case ?H:state_get(SettledRef, false) of
-                                true -> undefined;
-                                false ->
-                                    ?H:state_put(SettledRef, true),
-                                    tsbeam_event_loop:clear_timer(TimerId),
-                                    Reject(?H:get(Signal, <<"reason">>, ?H:make_error(<<"AbortError">>, <<"The operation was aborted">>))),
-                                    undefined
-                            end
-                        end, <<"onAbort">>)
-                    ]);
-                true -> ok
-            end,
-            Prom
+                    end,
+                    case ?H:is_nullish(Signal) of
+                        false ->
+                            ?H:call_method(Signal, <<"addEventListener">>, [
+                                <<"abort">>,
+                                ?H:fn(fun(_, _) ->
+                                    case ?H:state_get(SettledRef, false) of
+                                        true -> undefined;
+                                        false ->
+                                            ?H:state_put(SettledRef, true),
+                                            tsbeam_event_loop:clear_timer(TimerId),
+                                            Reject(?H:get(Signal, <<"reason">>, ?H:make_error(<<"AbortError">>, <<"The operation was aborted">>))),
+                                            undefined
+                                    end
+                                end, <<"onAbort">>)
+                            ]);
+                        true -> ok
+                    end,
+                    Prom
+            end
     end.
 
 promises_set_immediate(Args) ->

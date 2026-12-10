@@ -175,12 +175,15 @@ net_server_ctor() ->
                             handle_id => HandleId,
                             lsock => undefined,
                             acceptor => undefined,
+                            holder_child => undefined,
+                            holder_pid => undefined,
+                            acceptor_children => undefined,
                             listening => false,
                             refed => false,
                             wants_ref => true,
                             allow_half_open => AllowHalfOpen,
                             address => null,
-                            connections => 0
+                            conn_counter => atomics:new(1, [{signed, true}])
                         }),
                         ?H:set(This, <<"listening">>, false),
                         case ConnListener of
@@ -198,7 +201,10 @@ net_server_ctor() ->
             ?H:method(Ctor, <<"getConnections">>, fun(This, Args) ->
                 Cb = ?H:arg(Args, 0),
                 St = ?H:obj_state_get(net_server, This, #{}),
-                Cnt = maps:get(connections, St, 0),
+                Cnt = case maps:get(conn_counter, St, undefined) of
+                    undefined -> maps:get(connections, St, 0);
+                    Counter -> max(0, atomics:get(Counter, 1))
+                end,
                 case ?H:is_callable(Cb) of
                     true -> ?H:next_tick(fun() -> ?H:call(Cb, undefined, [null, Cnt]) end);
                     false -> ok
@@ -229,11 +235,13 @@ net_server_listen(This, Args) ->
         {ok, LSock} ->
             {ok, {BoundIp, BoundPort}} = inet:sockname(LSock),
             AddrObj = make_address_obj(BoundIp, BoundPort),
-            Acceptor = spawn(fun() ->
-                receive go -> tcp_accept_loop(LSock, This, false) end
-            end),
-            _ = gen_tcp:controlling_process(LSock, Acceptor),
-            Acceptor ! go,
+            {ok, HolderChildId, HolderPid} = tsbeam_node_sup:start_lsock_holder(fun() -> gen_tcp:close(LSock) end),
+            _ = gen_tcp:controlling_process(LSock, HolderPid),
+            AcceptorChildren = tsbeam_node_sup:start_acceptor_pool(
+                net,
+                tsbeam_node_sup:acceptor_count(),
+                fun() -> tcp_accept_loop(LSock, This, false) end
+            ),
             ShouldRef = maps:get(wants_ref, St, true),
             case ShouldRef of
                 true -> ?H:event_loop_ref(HandleId);
@@ -241,7 +249,10 @@ net_server_listen(This, Args) ->
             end,
             ?H:obj_state_put(net_server, This, St#{
                 lsock => LSock,
-                acceptor => Acceptor,
+                acceptor => HolderPid,
+                holder_child => HolderChildId,
+                holder_pid => HolderPid,
+                acceptor_children => AcceptorChildren,
                 listening => true,
                 refed => ShouldRef,
                 address => AddrObj
@@ -278,12 +289,24 @@ net_server_close(This, Args) ->
             catch _:_ -> ok
             end
     end,
+    case maps:get(holder_pid, St, undefined) of
+        HPid when is_pid(HPid) -> HPid ! stop;
+        _ -> ok
+    end,
+    tsbeam_node_sup:stop_child(maps:get(holder_child, St, undefined)),
+    case maps:get(acceptor_children, St, undefined) of
+        Children when is_list(Children) -> tsbeam_node_sup:stop_pool(Children);
+        _ -> ok
+    end,
     case maps:get(refed, St, false) of
         true -> ?H:event_loop_unref(maps:get(handle_id, St));
         false -> ok
     end,
     ?H:obj_state_put(net_server, This, St#{
         lsock => undefined,
+        holder_child => undefined,
+        holder_pid => undefined,
+        acceptor_children => undefined,
         listening => false,
         refed => false,
         address => null
@@ -324,15 +347,14 @@ tcp_accept_loop(LSock, ServerObj, IsTls) ->
     case gen_tcp:accept(LSock) of
         {ok, CSock} ->
             ReaderPid = spawn(fun() ->
-                tcp_reader_wait_start(CSock, gen_tcp)
+                receive
+                    go -> run_accepted_tcp_conn(CSock, gen_tcp, ServerObj);
+                    stop -> ok
+                end
             end),
             case gen_tcp:controlling_process(CSock, ReaderPid) of
                 ok ->
-                    ?H:post_callback(fun() ->
-                        SockObj = wrap_accepted_socket(CSock, gen_tcp, ReaderPid, ServerObj),
-                        ?EV:emit(ServerObj, <<"connection">>, [SockObj]),
-                        ReaderPid ! {start_reading, SockObj}
-                    end);
+                    ReaderPid ! go;
                 {error, _} ->
                     ReaderPid ! stop,
                     try gen_tcp:close(CSock) catch _:_ -> ok end
@@ -342,6 +364,64 @@ tcp_accept_loop(LSock, ServerObj, IsTls) ->
             ok;
         {error, _Reason} ->
             ok
+    end.
+
+run_accepted_tcp_conn(CSock, Transport, ServerObj) ->
+    tsbeam_node_sup:inc_connections_served(),
+    tsbeam_event_loop:enter_active_proc(),
+    SockObj = wrap_accepted_socket(CSock, Transport, self(), ServerObj),
+    ConnOk = try
+        ?EV:emit(ServerObj, <<"connection">>, [SockObj]),
+        true
+    catch
+        Class:Reason:Stack ->
+            isolate_tcp_crash(SockObj, Transport, CSock, Class, Reason, Stack),
+            false
+    after
+        tsbeam_event_loop:leave_active_proc()
+    end,
+    case ConnOk of
+        false ->
+            ok;
+        true ->
+            St = ?H:obj_state_get(net_socket, SockObj, #{}),
+            case maps:get(destroyed, St, false) of
+                true ->
+                    ok;
+                false ->
+                    Paused = maps:get(paused, St, false),
+                    case Paused of
+                        false -> set_sock_active_once(Transport, CSock);
+                        true -> ok
+                    end,
+                    tcp_reader_loop(CSock, Transport, SockObj, Paused, infinity, true)
+            end
+    end.
+
+isolate_tcp_crash(SockObj, Transport, Sock, Class, Reason, _Stack) ->
+    tsbeam_node_sup:inc_crashes_isolated(),
+    Msg = case {Class, Reason} of
+        {throw, {ts_throw, Err}} ->
+            case Err of
+                {ts_obj, _} ->
+                    case ?H:get(Err, <<"message">>) of
+                        M when is_binary(M) -> M;
+                        _ -> ?H:to_bin(Err)
+                    end;
+                _ -> ?H:to_bin(Err)
+            end;
+        _ ->
+            iolist_to_binary(io_lib:format("~p:~p", [Class, Reason]))
+    end,
+    io:format(standard_error, "[tsbeam:sup] isolated TCP connection crash: ~ts~n", [Msg]),
+    try Transport:close(Sock) catch _:_ -> ok end,
+    St = ?H:obj_state_get(net_socket, SockObj, #{}),
+    case maps:get(destroyed, St, false) of
+        true -> ok;
+        false ->
+            maybe_unref_socket(SockObj, St#{destroyed => true, sock => undefined}),
+            ?H:set(SockObj, <<"readyState">>, <<"closed">>),
+            ?H:set(SockObj, <<"destroyed">>, true)
     end.
 
 %%--------------------------------------------------------------------
@@ -521,9 +601,14 @@ wrap_accepted_socket(CSock, Transport, ReaderPid, ServerObj) ->
         undefined -> ok;
         _ ->
             SrvSt = ?H:obj_state_get(net_server, ServerObj, #{}),
-            ?H:obj_state_put(net_server, ServerObj, SrvSt#{
-                connections => maps:get(connections, SrvSt, 0) + 1
-            })
+            case maps:get(conn_counter, SrvSt, undefined) of
+                undefined ->
+                    ?H:obj_state_put(net_server, ServerObj, SrvSt#{
+                        connections => maps:get(connections, SrvSt, 0) + 1
+                    });
+                Counter ->
+                    atomics:add(Counter, 1, 1)
+            end
     end,
     SockObj.
 
@@ -564,7 +649,7 @@ net_socket_connect(This, Args) ->
                             ReaderPid ! {start_reading, This}
                     end
                 end),
-                tcp_reader_wait_start(Sock, gen_tcp);
+                tcp_reader_wait_start(Sock, gen_tcp, false);
             {error, Reason} ->
                 Err = ?H:make_sys_error(?H:posix_code(Reason), <<"connect">>, undefined, ?H:posix_message(Reason)),
                 ?H:post_callback(fun() ->
@@ -732,71 +817,82 @@ do_sock_send(This, Transport, Sock, Bin, Cb) ->
             false
     end.
 
-tcp_reader_wait_start(Sock, Transport) ->
+tcp_reader_wait_start(Sock, Transport, IsServerConn) ->
     receive
         {start_reading, SockObj} ->
             set_sock_active_once(Transport, Sock),
-            tcp_reader_loop(Sock, Transport, SockObj, false, infinity);
+            tcp_reader_loop(Sock, Transport, SockObj, false, infinity, IsServerConn);
         stop ->
             ok
     end.
 
-tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout) ->
+tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn) ->
     receive
         {tcp, Sock, Data} ->
-            deliver_socket_data(SockObj, Data),
-            case Paused of
-                false -> set_sock_active_once(Transport, Sock);
-                true -> ok
-            end,
-            tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout);
+            case deliver_socket_data_direct(SockObj, Transport, Sock, Data, IsServerConn) of
+                ok ->
+                    case Paused of
+                        false -> set_sock_active_once(Transport, Sock);
+                        true -> ok
+                    end,
+                    tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn);
+                crashed ->
+                    ok
+            end;
         {ssl, Sock, Data} ->
-            deliver_socket_data(SockObj, Data),
-            case Paused of
-                false -> set_sock_active_once(Transport, Sock);
-                true -> ok
-            end,
-            tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout);
+            case deliver_socket_data_direct(SockObj, Transport, Sock, Data, IsServerConn) of
+                ok ->
+                    case Paused of
+                        false -> set_sock_active_once(Transport, Sock);
+                        true -> ok
+                    end,
+                    tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn);
+                crashed ->
+                    ok
+            end;
         {tcp_closed, Sock} ->
-            deliver_socket_end(SockObj, false, undefined),
-            wait_half_open_stop(SockObj);
+            case deliver_socket_end_direct(SockObj, Transport, Sock, false, undefined, IsServerConn) of
+                half_open -> wait_half_open_stop(SockObj);
+                closed -> ok
+            end;
         {ssl_closed, Sock} ->
-            deliver_socket_end(SockObj, false, undefined),
-            wait_half_open_stop(SockObj);
+            case deliver_socket_end_direct(SockObj, Transport, Sock, false, undefined, IsServerConn) of
+                half_open -> wait_half_open_stop(SockObj);
+                closed -> ok
+            end;
         {tcp_error, Sock, Reason} ->
-            deliver_socket_end(SockObj, true, Reason);
+            _ = deliver_socket_end_direct(SockObj, Transport, Sock, true, Reason, IsServerConn),
+            ok;
         {ssl_error, Sock, Reason} ->
-            deliver_socket_end(SockObj, true, Reason);
+            _ = deliver_socket_end_direct(SockObj, Transport, Sock, true, Reason, IsServerConn),
+            ok;
         pause ->
-            tcp_reader_loop(Sock, Transport, SockObj, true, Timeout);
+            tcp_reader_loop(Sock, Transport, SockObj, true, Timeout, IsServerConn);
         resume ->
             set_sock_active_once(Transport, Sock),
-            tcp_reader_loop(Sock, Transport, SockObj, false, Timeout);
+            tcp_reader_loop(Sock, Transport, SockObj, false, Timeout, IsServerConn);
         {set_timeout, Ms} ->
             NewT = case Ms > 0 of true -> Ms; false -> infinity end,
-            tcp_reader_loop(Sock, Transport, SockObj, Paused, NewT);
+            tcp_reader_loop(Sock, Transport, SockObj, Paused, NewT, IsServerConn);
         stop ->
             ok
     after Timeout ->
         ?H:post_callback(fun() ->
             ?EV:emit(SockObj, <<"timeout">>, [])
         end),
-        tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout)
+        tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn)
     end.
 
 wait_half_open_stop(_SockObj) ->
-    %% Always keep controlling process alive until the event loop finishes
-    %% running all queued 'data' and 'end' callbacks and explicitly sends 'stop'.
-    %% Otherwise exiting early closes the underlying gen_tcp port while queued
-    %% 'data' callbacks are still echoing socket.write()!
     receive
         stop -> ok
     after 60000 ->
         ok
     end.
 
-deliver_socket_data(SockObj, Data) ->
-    ?H:post_callback(fun() ->
+deliver_socket_data_direct(SockObj, Transport, Sock, Data, IsServerConn) ->
+    tsbeam_event_loop:enter_active_proc(),
+    try
         St = ?H:obj_state_get(net_socket, SockObj, #{}),
         case maps:get(destroyed, St, false) of
             true -> ok;
@@ -805,18 +901,36 @@ deliver_socket_data(SockObj, Data) ->
                 ?H:obj_state_put(net_socket, SockObj, St#{bytes_read => BR}),
                 ?H:set(SockObj, <<"bytesRead">>, BR),
                 Payload = case maps:get(encoding, St, undefined) of
-                    undefined -> ?H:from_bytes(Data);
+                    undefined -> tsbeam_node_buffer:from_binary(Data);
                     Enc -> ?H:decode_bytes(Data, Enc)
                 end,
-                ?EV:emit(SockObj, <<"data">>, [Payload])
+                ?EV:emit(SockObj, <<"data">>, [Payload]),
+                ok
         end
-    end).
+    catch
+        Class:Reason:Stack ->
+            case IsServerConn of
+                true ->
+                    isolate_tcp_crash(SockObj, Transport, Sock, Class, Reason, Stack),
+                    crashed;
+                false ->
+                    JsErr = case {Class, Reason} of
+                        {throw, {ts_throw, E}} -> E;
+                        _ -> tsbeam_rt:catch_error(Class, Reason, Stack)
+                    end,
+                    ?H:post_callback(fun() -> tsbeam_rt:throw_js(JsErr) end),
+                    crashed
+            end
+    after
+        tsbeam_event_loop:leave_active_proc()
+    end.
 
-deliver_socket_end(SockObj, HadErr, Reason) ->
-    ?H:post_callback(fun() ->
+deliver_socket_end_direct(SockObj, Transport, Sock, HadErr, Reason, IsServerConn) ->
+    tsbeam_event_loop:enter_active_proc(),
+    try
         St = ?H:obj_state_get(net_socket, SockObj, #{}),
         case maps:get(destroyed, St, false) of
-            true -> ok;
+            true -> closed;
             false ->
                 AllowHalf = maps:get(allow_half_open, St, false),
                 WritableEnded = ?H:get(SockObj, <<"writableEnded">>) =:= true,
@@ -825,7 +939,8 @@ deliver_socket_end(SockObj, HadErr, Reason) ->
                         ?H:obj_state_put(net_socket, SockObj, St#{peer_closed => true}),
                         ?H:set(SockObj, <<"readableEnded">>, true),
                         ?H:set(SockObj, <<"readyState">>, <<"writeOnly">>),
-                        ?EV:emit(SockObj, <<"end">>, []);
+                        ?EV:emit(SockObj, <<"end">>, []),
+                        half_open;
                     false ->
                         ?H:obj_state_put(net_socket, SockObj, St#{peer_closed => true}),
                         ?H:set(SockObj, <<"readableEnded">>, true),
@@ -836,29 +951,41 @@ deliver_socket_end(SockObj, HadErr, Reason) ->
                             false ->
                                 ?EV:emit(SockObj, <<"end">>, [])
                         end,
-                        %% Re-read state in case 'end'/'error' listener already called end()/destroy()
                         St2 = ?H:obj_state_get(net_socket, SockObj, #{}),
                         case maps:get(destroyed, St2, false) of
                             true ->
-                                ok;
+                                closed;
                             false ->
-                                Transport = maps:get(transport, St2, gen_tcp),
+                                T2 = maps:get(transport, St2, Transport),
                                 case maps:get(sock, St2, undefined) of
                                     undefined -> ok;
-                                    S -> try Transport:close(S) catch _:_ -> ok end
-                                end,
-                                case maps:get(reader, St2, undefined) of
-                                    RPid when is_pid(RPid) -> RPid ! stop;
-                                    _ -> ok
+                                    S -> try T2:close(S) catch _:_ -> ok end
                                 end,
                                 maybe_unref_socket(SockObj, St2#{destroyed => true, sock => undefined}),
                                 ?H:set(SockObj, <<"readyState">>, <<"closed">>),
                                 ?H:set(SockObj, <<"destroyed">>, true),
-                                ?EV:emit(SockObj, <<"close">>, [HadErr])
+                                ?EV:emit(SockObj, <<"close">>, [HadErr]),
+                                closed
                         end
                 end
         end
-    end).
+    catch
+        Class:ErrReason:Stack ->
+            case IsServerConn of
+                true ->
+                    isolate_tcp_crash(SockObj, Transport, Sock, Class, ErrReason, Stack),
+                    closed;
+                false ->
+                    JsErr = case {Class, ErrReason} of
+                        {throw, {ts_throw, E}} -> E;
+                        _ -> tsbeam_rt:catch_error(Class, ErrReason, Stack)
+                    end,
+                    ?H:post_callback(fun() -> tsbeam_rt:throw_js(JsErr) end),
+                    closed
+            end
+    after
+        tsbeam_event_loop:leave_active_proc()
+    end.
 
 maybe_unref_socket(SockObj, St) ->
     case maps:get(refed, St, false) of
@@ -869,8 +996,13 @@ maybe_unref_socket(SockObj, St) ->
         undefined -> ok;
         ServerObj ->
             SrvSt = ?H:obj_state_get(net_server, ServerObj, #{}),
-            C = max(0, maps:get(connections, SrvSt, 1) - 1),
-            ?H:obj_state_put(net_server, ServerObj, SrvSt#{connections => C})
+            case maps:get(conn_counter, SrvSt, undefined) of
+                undefined ->
+                    C = max(0, maps:get(connections, SrvSt, 1) - 1),
+                    ?H:obj_state_put(net_server, ServerObj, SrvSt#{connections => C});
+                Counter ->
+                    atomics:sub(Counter, 1, 1)
+            end
     end,
     ?H:obj_state_put(net_socket, SockObj, St#{refed => false, server => undefined}).
 
@@ -1054,7 +1186,7 @@ open_udp_socket(This, Port, Host, EmitListening) ->
     end,
     Parent = self(),
     Ref = make_ref(),
-    ReceiverPid = spawn(fun() ->
+    {ok, SupChildId, ReceiverPid} = tsbeam_node_sup:start_worker(dgram, fun() ->
         case gen_udp:open(Port, Opts) of
             {ok, Sock} ->
                 Parent ! {Ref, {ok, Sock}},
@@ -1070,6 +1202,7 @@ open_udp_socket(This, Port, Host, EmitListening) ->
             ?H:obj_state_put(dgram_socket, This, St#{
                 sock => Sock,
                 receiver => ReceiverPid,
+                sup_child => SupChildId,
                 bound => true,
                 refed => true
             }),
@@ -1173,6 +1306,7 @@ dgram_close(This, Args) ->
                         S -> try gen_udp:close(S) catch _:_ -> ok end
                     end
             end,
+            tsbeam_node_sup:stop_child(maps:get(sup_child, St, undefined)),
             case maps:get(refed, St, false) of
                 true -> ?H:event_loop_unref(maps:get(handle_id, St));
                 false -> ok
@@ -1971,7 +2105,7 @@ tls_connect(_This, Args) ->
                             ReaderPid ! {start_reading, SockObj}
                     end
                 end),
-                tcp_reader_wait_start(SslSock, ssl);
+                tcp_reader_wait_start(SslSock, ssl, false);
             {error, Reason} ->
                 Err = ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("TLS connect error: ~p", [Reason]))),
                 ?H:post_callback(fun() ->
@@ -2048,11 +2182,13 @@ tls_server_listen(This, Args) ->
         {ok, LSock} ->
             {ok, {BoundIp, BoundPort}} = ssl:sockname(LSock),
             AddrObj = make_address_obj(BoundIp, BoundPort),
-            Acceptor = spawn(fun() ->
-                receive go -> tls_accept_loop(LSock, This) end
-            end),
-            _ = ssl:controlling_process(LSock, Acceptor),
-            Acceptor ! go,
+            {ok, HolderChildId, HolderPid} = tsbeam_node_sup:start_lsock_holder(fun() -> ssl:close(LSock) end),
+            _ = ssl:controlling_process(LSock, HolderPid),
+            AcceptorChildren = tsbeam_node_sup:start_acceptor_pool(
+                tls,
+                min(tsbeam_node_sup:acceptor_count(), 4),
+                fun() -> tls_accept_loop(LSock, This) end
+            ),
             ShouldRef = maps:get(wants_ref, St, true),
             case ShouldRef of
                 true -> ?H:event_loop_ref(HandleId);
@@ -2060,6 +2196,9 @@ tls_server_listen(This, Args) ->
             end,
             ?H:obj_state_put(net_server, This, St#{
                 lsock => LSock,
+                holder_child => HolderChildId,
+                holder_pid => HolderPid,
+                acceptor_children => AcceptorChildren,
                 listening => true,
                 refed => ShouldRef,
                 address => AddrObj
@@ -2086,7 +2225,7 @@ tls_accept_loop(LSock, ServerObj) ->
                             ?EV:emit(ServerObj, <<"connection">>, [SockObj]),
                             ReaderPid ! {start_reading, SockObj}
                         end),
-                        tcp_reader_wait_start(ReadySock, ssl);
+                        tcp_reader_wait_start(ReadySock, ssl, true);
                     {error, Reason} ->
                         try ssl:close(TLSSock) catch _:_ -> ok end,
                         Err = ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("TLS handshake error: ~p", [Reason]))),

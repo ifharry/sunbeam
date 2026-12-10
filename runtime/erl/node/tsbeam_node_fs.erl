@@ -390,8 +390,7 @@ promises_exports() ->
 
 run_promise(Thunk) ->
     Promise = tsbeam_builtins:promise_new(),
-    Ref = {fs_promise, erlang:unique_integer([positive])},
-    ?H:event_loop_ref(Ref),
+    tsbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
         try
             Val = Thunk(),
@@ -402,7 +401,7 @@ run_promise(Thunk) ->
             Class:Reason:Stack ->
                 tsbeam_builtins:promise_reject(Promise, tsbeam_rt:catch_error(Class, Reason, Stack))
         after
-            ?H:event_loop_unref(Ref)
+            tsbeam_event_loop:leave_active_proc()
         end
     end),
     Promise.

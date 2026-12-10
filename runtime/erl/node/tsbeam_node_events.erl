@@ -17,7 +17,8 @@
     attach_emitter_methods/1,
     emit/3,
     add_listener/3,
-    add_once_listener/3
+    add_once_listener/3,
+    get_listeners/2
 ]).
 
 -define(H, tsbeam_node_helpers).
@@ -101,7 +102,11 @@ do_add_listener(Obj, EventKey0, ListenerFn, Once, Mode) ->
         true -> ok
     end,
     Key = norm_event_key(EventKey0),
-    Entry = {ListenerFn, Once},
+    OnceTag = case Once of
+        false -> false;
+        true -> atomics:new(1, [{signed, false}])
+    end,
+    Entry = {ListenerFn, OnceTag},
     case ?H:obj_state_get(ee_state, Obj) of
         undefined ->
             put_ee_state(Obj, #{
@@ -233,12 +238,12 @@ emit(Obj, EventKey0, ArgsList) ->
                     ?H:call(Fn1, Obj, ArgsList),
                     ?H:call(Fn2, Obj, ArgsList),
                     true;
-                {ok, [{Fn, true}]} ->
-                    %% Fast path: single once listener
+                {ok, [{Fn, OnceRef}]} ->
+                    %% Fast path: single once listener (atomic 1-shot guard across 16 cores!)
                     NewMap = maps:remove(Key, ListenersMap),
                     NewOrder = lists:delete(Key, maps:get(order, St)),
                     put_ee_state(Obj, St#{listeners => NewMap, order => NewOrder}),
-                    ?H:call(Fn, Obj, ArgsList),
+                    call_entry_safe(Fn, OnceRef, Obj, ArgsList),
                     true;
                 {ok, Entries} ->
                     case has_once_listener(Entries) of
@@ -248,7 +253,7 @@ emit(Obj, EventKey0, ArgsList) ->
                             true;
                         true ->
                             %% Remove once listeners BEFORE invoking callbacks (Node.js semantics)
-                            Remaining = [E || {_Fn, Once} = E <- Entries, Once =:= false],
+                            Remaining = [E || {_Fn, OnceTag} = E <- Entries, OnceTag =:= false],
                             {NewMap, NewOrder} = case Remaining of
                                 [] ->
                                     {maps:remove(Key, ListenersMap), lists:delete(Key, maps:get(order, St))};
@@ -262,6 +267,13 @@ emit(Obj, EventKey0, ArgsList) ->
             end
     end.
 
+get_listeners(Obj, EventKey0) ->
+    Key = norm_event_key(EventKey0),
+    case ?H:obj_state_get(ee_state, Obj) of
+        undefined -> [];
+        St -> maps:get(Key, maps:get(listeners, St), [])
+    end.
+
 emit_no_listeners(<<"error">>, ArgsList) ->
     Err = case ArgsList of
         [E | _] -> E;
@@ -272,12 +284,22 @@ emit_no_listeners(_, _) ->
     false.
 
 has_once_listener([]) -> false;
-has_once_listener([{_, true} | _]) -> true;
-has_once_listener([_ | T]) -> has_once_listener(T).
+has_once_listener([{_, false} | T]) -> has_once_listener(T);
+has_once_listener([_ | _]) -> true.
+
+call_entry_safe(Fn, false, Obj, Args) ->
+    ?H:call(Fn, Obj, Args);
+call_entry_safe(Fn, true, Obj, Args) ->
+    ?H:call(Fn, Obj, Args);
+call_entry_safe(Fn, OnceRef, Obj, Args) ->
+    case atomics:compare_exchange(OnceRef, 1, 0, 1) of
+        ok -> ?H:call(Fn, Obj, Args);
+        _ -> undefined
+    end.
 
 call_entries([], _Obj, _Args) -> ok;
-call_entries([{Fn, _} | T], Obj, Args) ->
-    ?H:call(Fn, Obj, Args),
+call_entries([{Fn, OnceTag} | T], Obj, Args) ->
+    call_entry_safe(Fn, OnceTag, Obj, Args),
     call_entries(T, Obj, Args).
 
 %%====================================================================
