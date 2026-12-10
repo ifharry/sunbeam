@@ -593,7 +593,7 @@ fn test_execute_compiled_closure_and_try_finally_on_otp29() {
     // Minimal mock tsbeam_rt + tsbeam_js to execute our compiled `.beam` end-to-end on OTP 29!
     let mock_rt = r#"-module(tsbeam_rt).
 -export([module_exports/1, module_object/1, finish_module/1, cjs_init/3, cjs_finish/1,
-         cell_new/1, cell_get/1, cell_set/2,
+         cell_new/1, cell_get/1, cell_set/2, cell_pre_incr/2, cell_post_incr/2,
          make_fn/4, call/3, arg_at/2, rest_args/2, throw_js/1, catch_error/3, rethrow/3]).
 
 ensure_ets() ->
@@ -623,6 +623,12 @@ cell_get({ts_cell, Id}) ->
 cell_set({ts_cell, Id}, V) ->
     ets:insert(mock_heap, {{cell, Id}, V}),
     V.
+
+cell_pre_incr({ts_cell, Id}, Delta) ->
+    ets:update_counter(mock_heap, {cell, Id}, {2, Delta}).
+
+cell_post_incr({ts_cell, Id}, Delta) ->
+    ets:update_counter(mock_heap, {cell, Id}, {2, Delta}) - Delta.
 
 make_fn(Fun2, _Name, _Arity, _Kind) -> {ts_fn, Fun2}.
 call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args).
@@ -948,4 +954,298 @@ fn test_cjs_require_map_large_json_and_formal_arity_validate_otp29() {
     // Compressed LitT keeps a >60KB JSON module compact (~5-15KB .beam)
     assert!(bytes.len() < 30_000, "expected compressed beam < 30KB, got {}", bytes.len());
     assert_valid_otp29_beam(&mod_atom, &bytes);
+}
+
+#[test]
+fn test_atomic_cell_incr_emission_and_otp29_exec() {
+    let dir = temp_dir("atomic_cell");
+    let mod_atom = module_atom_name("exec/atomic_cell.ts");
+
+    // fn 0: init -> exports `makeOps` and `localCellOps`
+    let mut init = empty_fn(0, "__fn_0_init", FunctionKind::ModuleInit);
+    init.body = vec![
+        s(IrStmtKind::ExportNamed {
+            name: "makeOps".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(1),
+                captures: vec![],
+            }),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "localCellOps".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(6),
+                captures: vec![],
+            }),
+        }),
+    ];
+
+    // fn 1: makeOps(start) -> returns [preInc, postInc, postDec, sub3, add5]
+    let mut make_ops = empty_fn(1, "__fn_1_makeOps", FunctionKind::Regular);
+    make_ops.arity = 1;
+    make_ops.locals = vec![IrLocal {
+        id: LocalId(0),
+        name: "n".into(),
+        is_cell: true,
+    }];
+    make_ops.params = vec![IrParam {
+        local: LocalId(0),
+        name: "n".into(),
+        is_cell: true,
+        is_rest: false,
+        default: None,
+    }];
+    make_ops.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Array(vec![
+        IrArrayElem::Expr(e(IrExprKind::MakeClosure {
+            func_id: FuncId(2),
+            captures: vec![CaptureSource::ParentLocal(LocalId(0))],
+        })),
+        IrArrayElem::Expr(e(IrExprKind::MakeClosure {
+            func_id: FuncId(3),
+            captures: vec![CaptureSource::ParentLocal(LocalId(0))],
+        })),
+        IrArrayElem::Expr(e(IrExprKind::MakeClosure {
+            func_id: FuncId(4),
+            captures: vec![CaptureSource::ParentLocal(LocalId(0))],
+        })),
+        IrArrayElem::Expr(e(IrExprKind::MakeClosure {
+            func_id: FuncId(5),
+            captures: vec![CaptureSource::ParentLocal(LocalId(0))],
+        })),
+        IrArrayElem::Expr(e(IrExprKind::MakeClosure {
+            func_id: FuncId(7),
+            captures: vec![CaptureSource::ParentLocal(LocalId(0))],
+        })),
+    ])))))];
+
+    let cap_n = vec![IrCapture {
+        id: CaptureId(0),
+        name: "n".into(),
+        source: CaptureSource::ParentLocal(LocalId(0)),
+        is_cell: true,
+    }];
+
+    // fn 2: () => ++n
+    let mut pre_inc = empty_fn(2, "__fn_2_preInc", FunctionKind::Arrow);
+    pre_inc.captures = cap_n.clone();
+    pre_inc.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Update {
+        op: UpdateOp::Increment,
+        prefix: true,
+        target: IrAssignTarget::CellCapture(CaptureId(0)),
+    }))))];
+
+    // fn 3: () => n++
+    let mut post_inc = empty_fn(3, "__fn_3_postInc", FunctionKind::Arrow);
+    post_inc.captures = cap_n.clone();
+    post_inc.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Update {
+        op: UpdateOp::Increment,
+        prefix: false,
+        target: IrAssignTarget::CellCapture(CaptureId(0)),
+    }))))];
+
+    // fn 4: () => n--
+    let mut post_dec = empty_fn(4, "__fn_4_postDec", FunctionKind::Arrow);
+    post_dec.captures = cap_n.clone();
+    post_dec.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Update {
+        op: UpdateOp::Decrement,
+        prefix: false,
+        target: IrAssignTarget::CellCapture(CaptureId(0)),
+    }))))];
+
+    // fn 5: () => (n -= 3)
+    let mut sub3 = empty_fn(5, "__fn_5_sub3", FunctionKind::Arrow);
+    sub3.captures = cap_n.clone();
+    sub3.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::CompoundAssign {
+        op: BinaryOp::Sub,
+        target: IrAssignTarget::CellCapture(CaptureId(0)),
+        value: Box::new(e(IrExprKind::Int(3))),
+    }))))];
+
+    // fn 7: () => (n += 5)
+    let mut add5 = empty_fn(7, "__fn_7_add5", FunctionKind::Arrow);
+    add5.captures = cap_n;
+    add5.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::CompoundAssign {
+        op: BinaryOp::Add,
+        target: IrAssignTarget::CellCapture(CaptureId(0)),
+        value: Box::new(e(IrExprKind::Int(5))),
+    }))))];
+
+    // fn 6: localCellOps(start) -> tests CellLocal ++x, x++, --x, x -= 2
+    let mut local_ops = empty_fn(6, "__fn_6_localCellOps", FunctionKind::Regular);
+    local_ops.arity = 1;
+    local_ops.locals = vec![IrLocal {
+        id: LocalId(0),
+        name: "x".into(),
+        is_cell: true,
+    }];
+    local_ops.params = vec![IrParam {
+        local: LocalId(0),
+        name: "x".into(),
+        is_cell: true,
+        is_rest: false,
+        default: None,
+    }];
+    local_ops.body = vec![
+        s(IrStmtKind::Expr(e(IrExprKind::Update {
+            op: UpdateOp::Increment,
+            prefix: true,
+            target: IrAssignTarget::CellLocal(LocalId(0)),
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::Update {
+            op: UpdateOp::Increment,
+            prefix: false,
+            target: IrAssignTarget::CellLocal(LocalId(0)),
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::Update {
+            op: UpdateOp::Decrement,
+            prefix: true,
+            target: IrAssignTarget::CellLocal(LocalId(0)),
+        }))),
+        s(IrStmtKind::Return(Some(e(IrExprKind::CompoundAssign {
+            op: BinaryOp::Sub,
+            target: IrAssignTarget::CellLocal(LocalId(0)),
+            value: Box::new(e(IrExprKind::Int(2))),
+        })))),
+    ];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "exec/atomic_cell.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        require_map: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init, make_ops, pre_inc, post_inc, post_dec, sub3, local_ops, add5],
+    };
+
+    let beam_bytes = compile_module(&module).expect("compile atomic cell module");
+    assert_valid_otp29_beam(&mod_atom, &beam_bytes);
+
+    let beam_path = dir.join(format!("{mod_atom}.beam"));
+    std::fs::write(&beam_path, &beam_bytes).unwrap();
+
+    // Verify disassembly emits `tsbeam_rt:cell_pre_incr/2` and `tsbeam_rt:cell_post_incr/2`
+    let dis_out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(format!(
+            "{{beam_file, _, _, _, _, Code}} = beam_disasm:file(\"{}\"), io:format(\"~p~n\", [Code]), halt(0).",
+            beam_path.display()
+        ))
+        .output()
+        .expect("beam_disasm atomic cell");
+    assert!(dis_out.status.success());
+    let dis_str = String::from_utf8_lossy(&dis_out.stdout);
+    assert!(
+        dis_str.contains("{extfunc,tsbeam_rt,cell_pre_incr,2}"),
+        "expected cell_pre_incr/2 in beam_disasm:\n{dis_str}"
+    );
+    assert!(
+        dis_str.contains("{extfunc,tsbeam_rt,cell_post_incr,2}"),
+        "expected cell_post_incr/2 in beam_disasm:\n{dis_str}"
+    );
+    assert!(
+        dis_str.contains("{extfunc,tsbeam_rt,cell_add_assign,2}"),
+        "expected cell_add_assign/2 in beam_disasm:\n{dis_str}"
+    );
+
+    // Execute with a concurrent 16-process atomic ETS mock runtime on OTP 29!
+    let mock_rt = r#"-module(tsbeam_rt).
+-export([module_exports/1, module_object/1, finish_module/1, cjs_init/3, cjs_finish/1,
+         cell_new/1, cell_get/1, cell_set/2, cell_pre_incr/2, cell_post_incr/2, cell_add_assign/2,
+         make_fn/4, call/3, arg_at/2]).
+
+ensure_ets() ->
+    case ets:info(mock_atomic) of
+        undefined -> ets:new(mock_atomic, [named_table, public, {write_concurrency, true}]);
+        _ -> ok
+    end.
+
+cjs_init(_Mod, _Path, _ReqMap) -> ensure_ets(), ok.
+cjs_finish(Mod) -> finish_module(Mod).
+module_exports(Mod) -> ensure_ets(), {exports, Mod}.
+module_object(Mod) -> ensure_ets(), {module_obj, Mod}.
+finish_module(Mod) ->
+    ensure_ets(),
+    maps:from_list([{K, V} || {{exp, M, K}, V} <- ets:tab2list(mock_atomic), M =:= Mod]).
+
+cell_new(V) ->
+    ensure_ets(),
+    Id = erlang:unique_integer([positive]),
+    ets:insert(mock_atomic, {{cell, Id}, V}),
+    {ts_cell, Id}.
+cell_get({ts_cell, Id}) -> [{_, V}] = ets:lookup(mock_atomic, {cell, Id}), V.
+cell_set({ts_cell, Id}, V) -> ets:insert(mock_atomic, {{cell, Id}, V}), V.
+cell_pre_incr({ts_cell, Id}, Delta) -> ets:update_counter(mock_atomic, {cell, Id}, {2, Delta}).
+cell_post_incr({ts_cell, Id}, Delta) -> ets:update_counter(mock_atomic, {cell, Id}, {2, Delta}) - Delta.
+cell_add_assign({ts_cell, Id}, Val) -> ets:update_counter(mock_atomic, {cell, Id}, {2, Val}).
+
+make_fn(Fun2, _Name, _Arity, _Kind) -> {ts_fn, Fun2}.
+call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args).
+arg_at(Args, Idx) when Idx < length(Args) -> lists:nth(Idx + 1, Args);
+arg_at(_, _) -> undefined.
+"#;
+    let mock_js = r#"-module(tsbeam_js).
+-export([set_prop/3, new_array/1]).
+set_prop({exports, Mod}, Key, Val) -> ets:insert(mock_atomic, {{exp, Mod, Key}, Val}), Val.
+new_array(List) -> List.
+"#;
+    let rt_erl = dir.join("tsbeam_rt.erl");
+    let js_erl = dir.join("tsbeam_js.erl");
+    std::fs::write(&rt_erl, mock_rt).unwrap();
+    std::fs::write(&js_erl, mock_js).unwrap();
+    assert!(
+        Command::new(find_erlc())
+            .arg("-o")
+            .arg(&dir)
+            .arg(&rt_erl)
+            .arg(&js_erl)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let eval_code = format!(
+        r#"
+Exps = '{mod_atom}':'__tsbeam_init'(),
+Mk = maps:get(<<"makeOps">>, Exps),
+[PreInc, PostInc, PostDec, Sub3, Add5] = tsbeam_rt:call(Mk, undefined, [10]),
+11 = tsbeam_rt:call(PreInc, undefined, []),
+11 = tsbeam_rt:call(PostInc, undefined, []),
+12 = tsbeam_rt:call(PostDec, undefined, []),
+8 = tsbeam_rt:call(Sub3, undefined, []),
+13 = tsbeam_rt:call(Add5, undefined, []),
+LocalOps = maps:get(<<"localCellOps">>, Exps),
+9 = tsbeam_rt:call(LocalOps, undefined, [10]),
+[_, ConcPostInc, _, _, ConcAdd5] = tsbeam_rt:call(Mk, undefined, [0]),
+Parent = self(),
+Pids = [spawn(fun() ->
+    lists:foreach(fun(_) -> tsbeam_rt:call(ConcPostInc, undefined, []) end, lists:seq(1, 100)),
+    lists:foreach(fun(_) -> tsbeam_rt:call(ConcAdd5, undefined, []) end, lists:seq(1, 20)),
+    Parent ! {{done, self()}}
+end) || _ <- lists:seq(1, 16)],
+lists:foreach(fun(P) -> receive {{done, P}} -> ok end end, Pids),
+3200 = tsbeam_rt:call(ConcPostInc, undefined, []),
+io:format("ATOMIC_CELL_OK~n"),
+halt(0).
+"#
+    );
+
+    let out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-pa")
+        .arg(&dir)
+        .arg("-eval")
+        .arg(&eval_code)
+        .output()
+        .expect("run atomic cell exec on OTP 29");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("ATOMIC_CELL_OK"),
+        "atomic cell OTP 29 execution failed!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

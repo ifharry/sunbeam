@@ -3054,6 +3054,41 @@ impl<'a> FuncCompiler<'a> {
             }
         }
 
+        // Atomic zero-race path for `cell += simple_rhs` (safe ints use `ets:update_counter`,
+        // strings/floats fall back to `tsbeam_js:add/2`; simple RHS cannot mutate the cell before read).
+        if matches!(op, BinaryOp::Add) {
+            if let Some(cell_y) = match target {
+                IrAssignTarget::CellLocal(id) => Some(self.local_y(*id)?),
+                IrAssignTarget::CellCapture(id) => Some(self.capture_y(*id)?),
+                _ => None,
+            } {
+                if let Some(rhs_op) = self.try_simple_operand(value) {
+                    self.emit_move(Operand::Y(cell_y), Reg::X(0));
+                    self.emit_move(rhs_op, Reg::X(1));
+                    self.emit_call_ext("tsbeam_rt", "cell_add_assign", 2);
+                    return Ok(());
+                }
+            }
+        }
+
+        // Atomic zero-race path for `cell -= k` with safe integer literal (JS `-=` is always numeric).
+        if matches!(op, BinaryOp::Sub) {
+            if let IrExprKind::Int(k) = value.kind {
+                if (-4_503_599_627_370_495..=4_503_599_627_370_495).contains(&k) {
+                    if let Some(cell_y) = match target {
+                        IrAssignTarget::CellLocal(id) => Some(self.local_y(*id)?),
+                        IrAssignTarget::CellCapture(id) => Some(self.capture_y(*id)?),
+                        _ => None,
+                    } {
+                        self.emit_move(Operand::Y(cell_y), Reg::X(0));
+                        self.emit_move(Operand::Int(-k), Reg::X(1));
+                        self.emit_call_ext("tsbeam_rt", "cell_pre_incr", 2);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
         let eval_t = self.eval_target(target)?;
         let y_old = self.alloc_temp();
         let y_new = self.alloc_temp();
@@ -3182,6 +3217,29 @@ impl<'a> FuncCompiler<'a> {
             }
             self.free_temp(y_old);
             self.emit_label(done_lbl);
+            return Ok(());
+        }
+
+        // Atomic zero-race path for shared mutable closure cells (`count++`, `++count`, `count--`, `--count`)!
+        // Uses `tsbeam_rt:cell_pre_incr/2` / `cell_post_incr/2` (`ets:update_counter`) so concurrent
+        // 16-core BEAM HTTP/TCP handlers never lose increments.
+        if let Some(cell_y) = match target {
+            IrAssignTarget::CellLocal(id) => Some(self.local_y(*id)?),
+            IrAssignTarget::CellCapture(id) => Some(self.capture_y(*id)?),
+            _ => None,
+        } {
+            let delta: i64 = match op {
+                UpdateOp::Increment => 1,
+                UpdateOp::Decrement => -1,
+            };
+            let rt_fn = if prefix {
+                "cell_pre_incr"
+            } else {
+                "cell_post_incr"
+            };
+            self.emit_move(Operand::Y(cell_y), Reg::X(0));
+            self.emit_move(Operand::Int(delta), Reg::X(1));
+            self.emit_call_ext("tsbeam_rt", rt_fn, 2);
             return Ok(());
         }
 
