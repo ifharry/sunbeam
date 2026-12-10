@@ -208,23 +208,30 @@ get_heap({lref, Tab, Id}) ->
             end
     end;
 get_heap(Ref) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, Entry}] -> Entry;
-        [{Ref, fn_lite, Kind, CallSpec, Name, Arity}] ->
-            materialize_fn_entry(Kind, CallSpec, Name, Arity);
-        [] ->
-            case ets:member(tsbeam_arr_len, Ref) of
-                true ->
-                    #{
-                        type => arr,
-                        props => #{},
-                        order => [],
-                        proto => default_proto(array),
-                        extensible => true
-                    };
-                false ->
-                    undefined
-            end
+    case persistent_term:get({tsbeam_pt, {ro_obj, Ref}}, undefined) of
+        undefined ->
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, Entry}] ->
+                    tsbeam_rt:promote_ro_obj(Ref, Entry),
+                    Entry;
+                [{Ref, fn_lite, Kind, CallSpec, Name, Arity}] ->
+                    materialize_fn_entry(Kind, CallSpec, Name, Arity);
+                [] ->
+                    case ets:member(tsbeam_arr_len, Ref) of
+                        true ->
+                            #{
+                                type => arr,
+                                props => #{},
+                                order => [],
+                                proto => default_proto(array),
+                                extensible => true
+                            };
+                        false ->
+                            undefined
+                    end
+            end;
+        Entry ->
+            Entry
     end.
 
 materialize_fn_entry(Kind, CallSpec, Name, Arity) ->
@@ -341,6 +348,10 @@ invalidate_proto_cache(Ref) ->
         true -> tsbeam_rt:invalidate_promoted_static(Ref);
         false -> ok
     end,
+    case ets:member(tsbeam_promoted_refs, {ro_obj, Ref}) of
+        true -> tsbeam_rt:invalidate_promoted_ro_obj(Ref);
+        false -> ok
+    end,
     case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
         true -> tsbeam_rt:invalidate_global_snap();
         false -> ok
@@ -361,6 +372,10 @@ invalidate_prop_write(Ref, Key) ->
     end,
     case ets:member(tsbeam_promoted_refs, {static, Ref}) of
         true -> tsbeam_rt:invalidate_promoted_static(Ref);
+        false -> ok
+    end,
+    case ets:member(tsbeam_promoted_refs, {ro_obj, Ref}) of
+        true -> tsbeam_rt:invalidate_promoted_ro_obj(Ref);
         false -> ok
     end,
     case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
@@ -1340,15 +1355,25 @@ get_prop(Obj, Key) ->
     get_prop_with_receiver(Obj, Key, Obj).
 
 get_obj_prop_ets(Obj, Ref, Key) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{props := Props} = Entry}] ->
+    case persistent_term:get({tsbeam_pt, {ro_obj, Ref}}, undefined) of
+        undefined ->
+            case ets:lookup(tsbeam_heap, Ref) of
+                [{Ref, #{props := Props} = Entry}] ->
+                    tsbeam_rt:promote_ro_obj(Ref, Entry),
+                    case maps:find(Key, Props) of
+                        {ok, {v, Val}} -> Val;
+                        {ok, Desc} -> eval_desc_get(Desc, Obj);
+                        error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+                    end;
+                [] ->
+                    undefined
+            end;
+        #{props := Props} = Entry ->
             case maps:find(Key, Props) of
                 {ok, {v, Val}} -> Val;
                 {ok, Desc} -> eval_desc_get(Desc, Obj);
                 error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
-            end;
-        [] ->
-            undefined
+            end
     end.
 
 get_fn_prop_ets(Fn, {lref, Tab, Id} = Ref, Key) ->
@@ -1383,7 +1408,21 @@ get_fn_prop_ets(Fn, {lref, Tab, Id} = Ref, Key) ->
             get_fn_prop_tab(Fn, Tab, Id, Ref, Key)
     end;
 get_fn_prop_ets(Fn, Ref, Key) ->
-    get_fn_prop_tab(Fn, tsbeam_heap, Ref, Ref, Key).
+    case persistent_term:get({tsbeam_pt, {ro_obj, Ref}}, undefined) of
+        undefined ->
+            get_fn_prop_tab(Fn, tsbeam_heap, Ref, Ref, Key);
+        #{props := Props} = Entry ->
+            case Key of
+                <<"prototype">> ->
+                    get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
+                _ ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, Val}} -> Val;
+                        {ok, Desc} -> eval_desc_get(Desc, Fn);
+                        error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Fn)
+                    end
+            end
+    end.
 
 get_fn_prop_tab(Fn, Tab, KeyId, Ref, Key) ->
     case ets:lookup(Tab, KeyId) of
@@ -1398,6 +1437,7 @@ get_fn_prop_tab(Fn, Tab, KeyId, Ref, Key) ->
                     lookup_on_proto(default_proto(function), Key, Fn)
             end;
         [{_, #{props := Props} = Entry}] ->
+            if Tab =:= tsbeam_heap -> tsbeam_rt:promote_ro_obj(Ref, Entry); true -> ok end,
             case Key of
                 <<"prototype">> ->
                     get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
@@ -1783,6 +1823,10 @@ set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
             case maps:find(Key, Props) of
                 {ok, {v, _}} ->
                     tsbeam_rt:maybe_escape_val(Val),
+                    case erlang:get(tsbeam_arena_active) of
+                        undefined -> ok;
+                        _ -> ets:insert(tsbeam_promoted_protos, {{ro, Ref}, true})
+                    end,
                     case maps:is_key(watched, Entry) of
                         true -> invalidate_prop_write(Ref, Key);
                         false -> ok
@@ -2020,6 +2064,10 @@ set_heap_prop(Obj, Ref, #{props := Props, order := Order, extensible := Ext} = E
                                             end;
                                         _ ->
                                             tsbeam_rt:maybe_escape_val(Val),
+                                            case erlang:get(tsbeam_arena_active) of
+                                                undefined -> ok;
+                                                _ -> ets:insert(tsbeam_promoted_protos, {{ro, Ref}, true})
+                                            end,
                                             case maps:is_key(watched, Entry) of
                                                 true -> invalidate_prop_write(Ref, PropKey);
                                                 false -> ok

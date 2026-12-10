@@ -1339,4 +1339,30 @@ req_arena_test() ->
     end) || _ <- lists:seq(1, 16)],
     [receive {par_arena_done, P} -> ok end || P <- Pids],
     ?assertEqual(1600, tsbeam_rt:cell_get(ParCounter)),
-    ?assertEqual(HeapBeforePar, ets:info(tsbeam_heap, size)).
+    ?assertEqual(HeapBeforePar, ets:info(tsbeam_heap, size)),
+
+    %% 5. Zero-copy persistent_term promotion of read-only global objects (mime-db pattern)
+    %%    Built outside arena with read+write loop (must NOT blacklist!), promoted inside arena,
+    %%    and immediately invalidated + blacklisted if later mutated.
+    {ts_obj, MimeRef} = MimeDb = tsbeam_js:new_object(),
+    lists:foreach(fun(K) ->
+        KB = <<"k_", (integer_to_binary(K))/binary>>,
+        case tsbeam_js:get_prop(MimeDb, KB) of
+            undefined -> tsbeam_js:set_prop(MimeDb, KB, K * 10);
+            _ -> ok
+        end
+    end, lists:seq(1, 50)),
+    ?assertEqual(undefined, persistent_term:get({tsbeam_pt, {ro_obj, MimeRef}}, undefined)),
+    ok = tsbeam_rt:begin_req_arena(),
+    ?assertEqual(420, tsbeam_js:get_prop(MimeDb, <<"k_42">>)),
+    ?assertEqual(true, tsbeam_js:has_own_prop(MimeDb, <<"k_42">>)),
+    ?assertNotEqual(undefined, persistent_term:get({tsbeam_pt, {ro_obj, MimeRef}}, undefined)),
+    ok = tsbeam_rt:end_req_arena(false),
+    %% Mutating invalidates & permanently blacklists from re-promotion
+    tsbeam_js:set_prop(MimeDb, <<"k_42">>, 999),
+    ?assertEqual(undefined, persistent_term:get({tsbeam_pt, {ro_obj, MimeRef}}, undefined)),
+    ?assertEqual(999, tsbeam_js:get_prop(MimeDb, <<"k_42">>)),
+    ok = tsbeam_rt:begin_req_arena(),
+    ?assertEqual(999, tsbeam_js:get_prop(MimeDb, <<"k_42">>)),
+    ?assertEqual(undefined, persistent_term:get({tsbeam_pt, {ro_obj, MimeRef}}, undefined)),
+    ok = tsbeam_rt:end_req_arena(false).

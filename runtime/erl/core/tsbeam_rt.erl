@@ -132,7 +132,9 @@
     promote_fn/1,
     invalidate_promoted_protos/0,
     invalidate_promoted_static/1,
+    invalidate_promoted_ro_obj/1,
     invalidate_global_snap/0,
+    promote_ro_obj/2,
     capture_als/0,
     install_als/1,
     with_als/2,
@@ -305,11 +307,12 @@ put_state(Key, Val) ->
 %% 4: max_proto_ref
 %% 5: max_static_ref
 %% 6: max_fn_ref
-%% 7: promoted_proto_count (cap 256)
-%% 8: promoted_fn_count    (cap 4096)
+%% 7: promoted_proto_count  (cap 1024)
+%% 8: promoted_fn_count     (cap 16384)
+%% 9: promoted_ro_obj_count (cap 1024)
 
 snapshot_init_caches({ts_obj, GlobalRef}) ->
-    CacheAtomics = atomics:new(8, [{signed, false}]),
+    CacheAtomics = atomics:new(9, [{signed, false}]),
     persistent_term:put({tsbeam_pt, cache_atomics}, CacheAtomics),
 
     %% 1. Snapshot plain globalThis data properties into persistent_term
@@ -492,6 +495,52 @@ invalidate_promoted_static(Ref) ->
             persistent_term:erase({tsbeam_pt, {sc, Ref}}),
             ok
     end.
+
+invalidate_promoted_ro_obj(Ref) ->
+    case ets:take(tsbeam_promoted_refs, {ro_obj, Ref}) of
+        [] -> ok;
+        _ ->
+            persistent_term:erase({tsbeam_pt, {ro_obj, Ref}}),
+            ok
+    end.
+
+promote_ro_obj(Ref, #{type := Type} = _Entry)
+  when is_integer(Ref), (Type =:= obj orelse Type =:= fn) ->
+    case erlang:get(tsbeam_arena_active) of
+        undefined -> ok;
+        _ ->
+            case Ref =:= persistent_term:get({tsbeam_pt, global_ref}, -1) of
+                true -> ok;
+                false ->
+                    case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+                        undefined -> ok;
+                        Atomics ->
+                            case atomics:get(Atomics, 9) < 1024 of
+                                false -> ok;
+                                true ->
+                                    case ets:insert_new(tsbeam_promoted_protos, {{ro, Ref}, true}) of
+                                        false -> ok;
+                                        true ->
+                                            %% Mark watched in ETS BEFORE publishing to persistent_term so any
+                                            %% concurrent writer is guaranteed to invalidate!
+                                            case ets:lookup(tsbeam_heap, Ref) of
+                                                [{Ref, #{type := T} = CurEntry}] when T =:= obj; T =:= fn ->
+                                                    Watched = CurEntry#{watched => true},
+                                                    ets:insert(tsbeam_promoted_refs, {{ro_obj, Ref}, true}),
+                                                    ets:insert(tsbeam_heap, {Ref, Watched}),
+                                                    _ = atomics:add_get(Atomics, 9, 1),
+                                                    persistent_term:put({tsbeam_pt, {ro_obj, Ref}}, Watched),
+                                                    ok;
+                                                _ ->
+                                                    ok
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end;
+promote_ro_obj(_, _) ->
+    ok.
 
 invalidate_global_snap() ->
     case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
@@ -2224,18 +2273,28 @@ call_method({ts_obj, {lref, Tab, Id}} = Obj, Key, Args) when is_binary(Key), is_
 call_method({ts_obj, Ref} = Obj, Key, Args) when is_binary(Key), is_list(Args) ->
     case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
         undefined ->
-            case ets:lookup(tsbeam_heap, Ref) of
-                [{Ref, #{props := Props, proto := Proto}}] ->
+            case persistent_term:get({tsbeam_pt, {ro_obj, Ref}}, undefined) of
+                #{props := Props, proto := Proto} ->
                     case maps:find(Key, Props) of
-                        {ok, {v, FnVal}} ->
-                            call(FnVal, Obj, Args);
-                        {ok, _Desc} ->
-                            call(tsbeam_js:get_prop(Obj, Key), Obj, Args);
-                        error ->
-                            call_proto_method(Proto, Key, Obj, Args)
+                        {ok, {v, FnVal}} -> call(FnVal, Obj, Args);
+                        {ok, _Desc} -> call(tsbeam_js:get_prop(Obj, Key), Obj, Args);
+                        error -> call_proto_method(Proto, Key, Obj, Args)
                     end;
-                _ ->
-                    call(undefined, Obj, Args)
+                undefined ->
+                    case ets:lookup(tsbeam_heap, Ref) of
+                        [{Ref, #{props := Props, proto := Proto} = Entry}] ->
+                            promote_ro_obj(Ref, Entry),
+                            case maps:find(Key, Props) of
+                                {ok, {v, FnVal}} ->
+                                    call(FnVal, Obj, Args);
+                                {ok, _Desc} ->
+                                    call(tsbeam_js:get_prop(Obj, Key), Obj, Args);
+                                error ->
+                                    call_proto_method(Proto, Key, Obj, Args)
+                            end;
+                        _ ->
+                            call(undefined, Obj, Args)
+                    end
             end;
         StaticMap ->
             case maps:find(Key, StaticMap) of
@@ -2267,11 +2326,27 @@ call_method({ts_fn, {lref, Tab, Id}} = FnObj, Key, Args) when is_binary(Key), is
 call_method({ts_fn, Ref} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
     case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
         undefined ->
-            case ets:lookup(tsbeam_heap, Ref) of
-                [{Ref, fn_lite, _, _, _, _}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
-                    call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
-                _ ->
-                    call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args)
+            case persistent_term:get({tsbeam_pt, {ro_obj, Ref}}, undefined) of
+                #{props := Props, proto := Proto} ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, FnVal}} -> call(FnVal, FnObj, Args);
+                        {ok, _Desc} -> call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args);
+                        error -> call_proto_method(Proto, Key, FnObj, Args)
+                    end;
+                undefined ->
+                    case ets:lookup(tsbeam_heap, Ref) of
+                        [{Ref, fn_lite, _, _, _, _}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
+                            call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
+                        [{Ref, #{props := Props, proto := Proto} = Entry}] ->
+                            promote_ro_obj(Ref, Entry),
+                            case maps:find(Key, Props) of
+                                {ok, {v, FnVal}} -> call(FnVal, FnObj, Args);
+                                {ok, _Desc} -> call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args);
+                                error -> call_proto_method(Proto, Key, FnObj, Args)
+                            end;
+                        _ ->
+                            call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args)
+                    end
             end;
         StaticMap ->
             case maps:find(Key, StaticMap) of
