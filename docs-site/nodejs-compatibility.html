@@ -148,7 +148,53 @@
 <tr><td>Express 4.21.2 end-to-end test</td><td>Pass</td><td>147 compiled <code>.beam</code> modules covering routing, middleware, static files, and error handlers.</td></tr>
 <tr><td>OTP 29 <code>beam_validator</code></td><td>Pass</td><td>Emitted <code>.beam</code> files validated with <code>erlc</code> absent from <code>PATH</code>.</td></tr></tbody></table></div>
 
-<h2 id="benchmarks">Benchmarks<a class="heading-anchor" href="#benchmarks" aria-label="Link to Benchmarks">#</a></h2>
+<h2 id="benchmarks-azure-96-vcpu-amd-epyc-9v45-zen-5">Benchmarks: Azure 96-vCPU AMD EPYC 9V45 Zen 5<a class="heading-anchor" href="#benchmarks-azure-96-vcpu-amd-epyc-9v45-zen-5" aria-label="Link to Benchmarks: Azure 96-vCPU AMD EPYC 9V45 Zen 5">#</a></h2>
+<p>
+  Measured on an Azure <code>Standard_D96as_v7</code> VM (<code>eastus</code>, AMD EPYC 9V45 48-core /
+  96-thread Zen 5, 2 NUMA nodes, Ubuntu 24.04, Linux 7.0) comparing Bun <code>1.4.4</code>, Node.js
+  <code>v24.22.3</code>, and <code>sunbeam 0.2.0</code> on Erlang/OTP <code>29.2</code>
+  (<code>schedulers=96</code>, BEAM JIT, native <code>sunbeam_nif</code> loaded). All scripts are
+  unmodified standard Node.js / Express / <code>ws</code> code.
+</p>
+
+<h3 id="official-bun-bench-suite-median-of-3-bombardier-c-50-d-5s-0-errors">Official Bun bench/ suite (median of 3, bombardier -c 50 -d 5s, 0% errors)<a class="heading-anchor" href="#official-bun-bench-suite-median-of-3-bombardier-c-50-d-5s-0-errors" aria-label="Link to Official Bun bench/ suite (median of 3, bombardier -c 50 -d 5s, 0% errors)">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Benchmark</th><th class="num">Bun 1.4.4</th><th class="num">Node 24.22</th><th class="num">sunbeam (sb)</th><th>vs Bun</th><th>vs Node</th><th>p99 (sb / Bun / Node)</th></tr></thead><tbody><tr><td><code>raw-https</code> (TLS 1.3 NIF)</td><td class="num">95,657 req/s</td><td class="num">81,532 req/s</td><td class="num">200,870 req/s</td><td>2.10x faster</td><td>2.46x faster</td><td>1.00 / 1.18 / 0.93 ms</td></tr>
+<tr><td><code>raw-http</code></td><td class="num">105,292 req/s</td><td class="num">104,400 req/s</td><td class="num">199,127 req/s</td><td>1.89x faster</td><td>1.91x faster</td><td>1.04 / 1.08 / 0.76 ms</td></tr>
+<tr><td><code>express@5.2.1</code> TLS 1.3</td><td class="num">74,849 req/s</td><td class="num">46,870 req/s</td><td class="num">134,932 req/s</td><td>1.80x faster</td><td>2.88x faster</td><td>0.60 / 1.42 / 2.79 ms</td></tr>
+<tr><td><code>express@5.2.1</code> HTTP</td><td class="num">79,969 req/s</td><td class="num">56,383 req/s</td><td class="num">140,121 req/s</td><td>1.75x faster</td><td>2.49x faster</td><td>0.58 / 1.52 / 1.69 ms</td></tr>
+<tr><td><code>ws@8.21.3</code> (32c broadcast)</td><td class="num">164,167 msgs/s</td><td class="num">140,105 msgs/s</td><td class="num">80,616 msgs/s</td><td>0.49x</td><td>0.58x</td><td>—</td></tr></tbody></table></div>
+
+<p>
+  On all four HTTP, HTTPS, and Express 5.2.1 workloads at 50 concurrent connections, <code>sunbeam</code>
+  delivers 1.75x to 2.10x the throughput of Bun 1.4.4 and 1.91x to 2.88x the throughput of Node.js
+  v24.22.3, with 2.4x to 4.6x lower <code>p99</code> latency on Express (<code>0.58–0.60 ms</code>).
+</p>
+<p>
+  Two multi-NUMA trade-offs were observed on the 2-NUMA-node 96-vCPU host: at <code>-c 200</code>,
+  <code>express-tls</code> throughput dipped to <code>58,097 req/s</code> (<code>1.26x</code> Node,
+  <code>0.80x</code> Bun; <code>raw-https</code> stayed at <code>143,849 req/s = 1.51x</code> Bun) due to
+  cross-NUMA cache-line contention on the shared atomic <code>i++</code> counter cell; and on
+  <code>ws@8.21.3</code> 32-client broadcast, cross-NUMA socket dispatch ran at <code>80,616 msgs/s</code>
+  compared to <code>141,692 msgs/s</code> on a single-NUMA 16-core host.
+</p>
+
+<h3 id="96-vcpu-beam-concurrency-suite-100-checksum-match-5-40x-geomean-vs-bun">96-vCPU BEAM concurrency suite (100% checksum match, 5.40x geomean vs Bun)<a class="heading-anchor" href="#96-vcpu-beam-concurrency-suite-100-checksum-match-5-40x-geomean-vs-bun" aria-label="Link to 96-vCPU BEAM concurrency suite (100% checksum match, 5.40x geomean vs Bun)">#</a></h3>
+<div class="table-wrap"><table><thead><tr><th>Benchmark</th><th class="num">Bun 1.4.4 (ms)</th><th class="num">Node 24.22 (ms)</th><th class="num">sunbeam (ms)</th><th>vs Bun</th><th>Wall sb / Bun (ms)</th><th>Checksum</th></tr></thead><tbody><tr><td><code>15-worker-fanout-1024</code> (1,024 workers)</td><td class="num">3654.48</td><td class="num">1564.30</td><td class="num">72.99</td><td>50.07x faster</td><td>334 / 3713</td><td><code>47dfbb47</code></td></tr>
+<tr><td><code>14-worker-fanout-512</code> (512 workers)</td><td class="num">1194.10</td><td class="num">989.37</td><td class="num">37.72</td><td>31.66x faster</td><td>292 / 1274</td><td><code>5b0511fb</code></td></tr>
+<tr><td><code>01-worker-spawn</code> (64 workers)</td><td class="num">47.64</td><td class="num">128.54</td><td class="num">5.85</td><td>8.14x faster</td><td>248 / 79</td><td><code>69a8b9af</code></td></tr>
+<tr><td><code>16-http-parallel-cpu</code> (128x pbkdf2+gzip)</td><td class="num">124.58</td><td class="num">153.00</td><td class="num">40.16</td><td>3.10x faster</td><td>294 / 147</td><td><code>a2bcc555</code></td></tr>
+<tr><td><code>17-http-no-blocking</code> (16 heavy + 64 ping)</td><td class="num">98.01</td><td class="num">126.13</td><td class="num">54.17</td><td>1.81x faster</td><td>319 / 122</td><td><code>30d528c2</code></td></tr>
+<tr><td><code>06-http-concurrent</code> (640 JSON req)</td><td class="num">44.21</td><td class="num">82.58</td><td class="num">31.67</td><td>1.40x faster</td><td>282 / 66</td><td><code>472fc040</code></td></tr>
+<tr><td><code>18-parallel-pipeline</code> (64x fs+pbkdf2+gz)</td><td class="num">15.23</td><td class="num">30.72</td><td class="num">11.54</td><td>1.32x faster</td><td>276 / 35</td><td><code>6771aa69</code></td></tr></tbody></table></div>
+
+<p>
+  In <code>17-http-no-blocking</code> on the 96-vCPU VM, <code>/ping</code> tail latency was
+  <code>p95 = 40.44 ms</code> / <code>max = 41.71 ms</code> on <code>sunbeam</code>, versus
+  <code>93.36 ms</code> / <code>93.51 ms</code> on Bun 1.4.4 and <code>121.24 ms</code> /
+  <code>121.44 ms</code> on Node.js v24.22.3.
+</p>
+
+<h2 id="benchmarks-full-18-suite-standard-library-16-core-workstation">Benchmarks: Full 18-Suite Standard Library (16-Core Workstation)<a class="heading-anchor" href="#benchmarks-full-18-suite-standard-library-16-core-workstation" aria-label="Link to Benchmarks: Full 18-Suite Standard Library (16-Core Workstation)">#</a></h2>
 <p>
   The 18 scripts in <code>benchmarks/01-*.mjs</code> through <code>18-*.mjs</code> use standard
   <code>node:*</code> APIs with no <code>otp:*</code> or <code>sunbeam</code> imports. Each benchmark
