@@ -167,22 +167,44 @@ alloc_ref() ->
     end.
 
 get_heap({lref, Tab, Id}) ->
-    case ets:lookup(Tab, Id) of
-        [{Id, Entry}] -> Entry;
-        [{Id, fn_lite, Kind, CallSpec, Name, Arity}] ->
-            materialize_fn_entry(Kind, CallSpec, Name, Arity);
-        [] ->
-            case ets:member(Tab, {al, Id}) of
-                true ->
-                    #{
-                        type => arr,
-                        props => #{},
-                        order => [],
-                        proto => default_proto(array),
-                        extensible => true
-                    };
-                false ->
-                    undefined
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(-Id) of
+                undefined ->
+                    case erlang:get({al, Id}) of
+                        undefined -> undefined;
+                        _ ->
+                            #{
+                                type => arr,
+                                props => #{},
+                                order => [],
+                                proto => default_proto(array),
+                                extensible => true
+                            }
+                    end;
+                {fn_lite, Kind, CallSpec, Name, Arity} ->
+                    materialize_fn_entry(Kind, CallSpec, Name, Arity);
+                Entry ->
+                    Entry
+            end;
+        _ ->
+            case ets:lookup(Tab, Id) of
+                [{Id, Entry}] -> Entry;
+                [{Id, fn_lite, Kind, CallSpec, Name, Arity}] ->
+                    materialize_fn_entry(Kind, CallSpec, Name, Arity);
+                [] ->
+                    case ets:member(Tab, {al, Id}) of
+                        true ->
+                            #{
+                                type => arr,
+                                props => #{},
+                                order => [],
+                                proto => default_proto(array),
+                                extensible => true
+                            };
+                        false ->
+                            undefined
+                    end
             end
     end;
 get_heap(Ref) ->
@@ -236,8 +258,15 @@ set_regexp_last_index(Ref, Val) ->
     Val.
 
 put_heap({lref, Tab, Id}, Entry) ->
-    ets:insert(Tab, {Id, Entry}),
-    ok;
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            erlang:put(-Id, Entry),
+            ok;
+        _ ->
+            tsbeam_rt:maybe_escape_val(Entry),
+            ets:insert(Tab, {Id, Entry}),
+            ok
+    end;
 put_heap(Ref, #{watched := true} = Entry) ->
     tsbeam_rt:maybe_escape_val(Entry),
     invalidate_proto_cache(Ref),
@@ -249,8 +278,15 @@ put_heap(Ref, Entry) ->
     ok.
 
 put_heap_new({lref, Tab, Id}, Entry) ->
-    ets:insert(Tab, {Id, Entry}),
-    ok;
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            erlang:put(-Id, Entry),
+            ok;
+        _ ->
+            tsbeam_rt:maybe_escape_val(Entry),
+            ets:insert(Tab, {Id, Entry}),
+            ok
+    end;
 put_heap_new(Ref, Entry) ->
     tsbeam_rt:maybe_escape_val(Entry),
     ets:insert(tsbeam_heap, {Ref, Entry}),
@@ -349,56 +385,141 @@ invalidate_prop_write(Ref, Key) ->
     end.
 
 mark_arr_slow({lref, Tab, Id}) ->
-    ets:update_element(Tab, {al, Id}, {3, 1}),
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({al, Id}) of
+                {Len, _} -> erlang:put({al, Id}, {Len, 1});
+                undefined -> ok
+            end;
+        _ ->
+            ets:update_element(Tab, {al, Id}, {3, 1})
+    end,
     ok;
 mark_arr_slow(Ref) ->
     ets:update_element(tsbeam_arr_len, Ref, {3, 1}),
     ok.
 
 arr_len_lookup({lref, Tab, Id}) ->
-    ets:lookup(Tab, {al, Id});
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({al, Id}) of
+                undefined -> [];
+                {Len, Flags} -> [{{al, Id}, Len, Flags}]
+            end;
+        _ ->
+            ets:lookup(Tab, {al, Id})
+    end;
 arr_len_lookup(Ref) ->
     ets:lookup(tsbeam_arr_len, Ref).
 
 arr_elems_lookup({lref, Tab, Id}, Idx) ->
-    ets:lookup(Tab, {ae, Id, Idx});
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({ae, Id}) of
+                #{Idx := Val} -> [{{ae, Id, Idx}, Val}];
+                _ -> []
+            end;
+        _ ->
+            ets:lookup(Tab, {ae, Id, Idx})
+    end;
 arr_elems_lookup(Ref, Idx) ->
     ets:lookup(tsbeam_arr_elems, {Ref, Idx}).
 
 arr_elems_member({lref, Tab, Id}, Idx) ->
-    ets:member(Tab, {ae, Id, Idx});
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({ae, Id}) of
+                M when is_map(M) -> maps:is_key(Idx, M);
+                _ -> false
+            end;
+        _ ->
+            ets:member(Tab, {ae, Id, Idx})
+    end;
 arr_elems_member(Ref, Idx) ->
     ets:member(tsbeam_arr_elems, {Ref, Idx}).
 
 arr_elems_put({lref, Tab, Id}, Idx, Val) ->
-    ets:insert(Tab, {{ae, Id, Idx}, Val});
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            M = case erlang:get({ae, Id}) of
+                Map when is_map(Map) -> Map;
+                _ -> #{}
+            end,
+            erlang:put({ae, Id}, M#{Idx => Val}),
+            true;
+        _ ->
+            tsbeam_rt:maybe_escape_val(Val),
+            ets:insert(Tab, {{ae, Id, Idx}, Val})
+    end;
 arr_elems_put(Ref, Idx, Val) ->
     tsbeam_rt:maybe_escape_val(Val),
     ets:insert(tsbeam_arr_elems, {{Ref, Idx}, Val}).
 
 arr_elems_del({lref, Tab, Id}, Idx) ->
-    ets:delete(Tab, {ae, Id, Idx});
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({ae, Id}) of
+                M when is_map(M) -> erlang:put({ae, Id}, maps:remove(Idx, M));
+                _ -> ok
+            end,
+            true;
+        _ ->
+            ets:delete(Tab, {ae, Id, Idx})
+    end;
 arr_elems_del(Ref, Idx) ->
     ets:delete(tsbeam_arr_elems, {Ref, Idx}).
 
 arr_elems_take({lref, Tab, Id}, Idx) ->
-    ets:take(Tab, {ae, Id, Idx});
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({ae, Id}) of
+                #{Idx := Val} = M ->
+                    erlang:put({ae, Id}, maps:remove(Idx, M)),
+                    [{{ae, Id, Idx}, Val}];
+                _ ->
+                    []
+            end;
+        _ ->
+            ets:take(Tab, {ae, Id, Idx})
+    end;
 arr_elems_take(Ref, Idx) ->
     ets:take(tsbeam_arr_elems, {Ref, Idx}).
 
 arr_len_insert({lref, Tab, Id}, Len, Flags) ->
-    ets:insert(Tab, {{al, Id}, Len, Flags});
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            erlang:put({al, Id}, {Len, Flags}),
+            true;
+        _ ->
+            ets:insert(Tab, {{al, Id}, Len, Flags})
+    end;
 arr_len_insert(Ref, Len, Flags) ->
     ets:insert(tsbeam_arr_len, {Ref, Len, Flags}).
 
 arr_len_incr({lref, Tab, Id}, Delta) ->
-    ets:update_counter(Tab, {al, Id}, {2, Delta});
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            {Len, Flags} = erlang:get({al, Id}),
+            NewLen = Len + Delta,
+            erlang:put({al, Id}, {NewLen, Flags}),
+            NewLen;
+        _ ->
+            ets:update_counter(Tab, {al, Id}, {2, Delta})
+    end;
 arr_len_incr(Ref, Delta) ->
     ets:update_counter(tsbeam_arr_len, Ref, {2, Delta}).
 
 arr_get_len({lref, Tab, Id}) ->
-    try ets:lookup_element(Tab, {al, Id}, 2)
-    catch error:badarg -> 0
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({al, Id}) of
+                {Len, _} -> Len;
+                undefined -> 0
+            end;
+        _ ->
+            try ets:lookup_element(Tab, {al, Id}, 2)
+            catch error:badarg -> 0
+            end
     end;
 arr_get_len(Ref) ->
     try ets:lookup_element(tsbeam_arr_len, Ref, 2)
@@ -409,20 +530,44 @@ str_len(Bin) when is_binary(Bin) ->
     string_utf16_len(Bin).
 
 arr_set_len({lref, Tab, Id}, NewLen) ->
-    ets:update_element(Tab, {al, Id}, {2, NewLen}),
-    ok;
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            Flags = case erlang:get({al, Id}) of
+                {_, F} -> F;
+                undefined -> 0
+            end,
+            erlang:put({al, Id}, {NewLen, Flags}),
+            ok;
+        _ ->
+            ets:update_element(Tab, {al, Id}, {2, NewLen}),
+            ok
+    end;
 arr_set_len(Ref, NewLen) ->
     ets:update_element(tsbeam_arr_len, Ref, {2, NewLen}),
     ok.
 
 arr_delete_range(_Ref, From, To) when From >= To ->
     ok;
-arr_delete_range({lref, Tab, Id}, From, To) when (To - From) > 256 ->
-    ets:select_delete(Tab, [{{{ae, Id, '$1'}, '_'}, [{'>=', '$1', From}], [true]}]),
-    ok;
 arr_delete_range({lref, Tab, Id} = Ref, From, To) ->
-    ets:delete(Tab, {ae, Id, From}),
-    arr_delete_range(Ref, From + 1, To);
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({ae, Id}) of
+                M when is_map(M) ->
+                    M1 = maps:filter(fun(K, _) -> K < From end, M),
+                    erlang:put({ae, Id}, M1),
+                    ok;
+                _ -> ok
+            end;
+        _ ->
+            case (To - From) > 256 of
+                true ->
+                    ets:select_delete(Tab, [{{{ae, Id, '$1'}, '_'}, [{'>=', '$1', From}], [true]}]),
+                    ok;
+                false ->
+                    ets:delete(Tab, {ae, Id, From}),
+                    arr_delete_range(Ref, From + 1, To)
+            end
+    end;
 arr_delete_range(Ref, From, To) when (To - From) > 256 ->
     ets:select_delete(tsbeam_arr_elems, [{{{Ref, '$1'}, '_'}, [{'>=', '$1', From}], [true]}]),
     ok;
@@ -506,35 +651,77 @@ new_object_with_proto(Proto) ->
 
 new_array() ->
     Ref = alloc_ref(),
-    arr_len_insert(Ref, 0, 0),
-    {ts_arr, Ref}.
+    case Ref of
+        {lref, Tab, Id} ->
+            case erlang:get(tsbeam_arena_pdict) of
+                Tab ->
+                    erlang:put(tsbeam_arena_arrs, [Id | erlang:get(tsbeam_arena_arrs)]),
+                    erlang:put({al, Id}, {0, 0}),
+                    erlang:put({ae, Id}, #{}),
+                    {ts_arr, Ref};
+                _ ->
+                    arr_len_insert(Ref, 0, 0),
+                    {ts_arr, Ref}
+            end;
+        _ ->
+            arr_len_insert(Ref, 0, 0),
+            {ts_arr, Ref}
+    end.
 
 new_array([]) ->
     new_array();
 new_array(Elems) when is_list(Elems) ->
     Ref = alloc_ref(),
-    {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
-    arr_elems_insert_rows(Ref, Rows),
-    arr_len_insert(Ref, Len, 0),
-    {ts_arr, Ref}.
+    case Ref of
+        {lref, Tab, Id} ->
+            case erlang:get(tsbeam_arena_pdict) of
+                Tab ->
+                    {Map, Len} = list_to_idx_map(Elems, 0, #{}),
+                    erlang:put(tsbeam_arena_arrs, [Id | erlang:get(tsbeam_arena_arrs)]),
+                    erlang:put({al, Id}, {Len, 0}),
+                    erlang:put({ae, Id}, Map),
+                    {ts_arr, Ref};
+                _ ->
+                    {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
+                    arr_elems_insert_rows(Ref, Rows),
+                    arr_len_insert(Ref, Len, 0),
+                    {ts_arr, Ref}
+            end;
+        _ ->
+            {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
+            arr_elems_insert_rows(Ref, Rows),
+            arr_len_insert(Ref, Len, 0),
+            {ts_arr, Ref}
+    end.
 
 new_array_rev(_Rev, 0) ->
     new_array();
 new_array_rev(Rev, Len) ->
     Ref = alloc_ref(),
-    Rows = rev_list_to_arr_rows(Rev, Ref, Len - 1, []),
-    arr_elems_insert_rows(Ref, Rows),
-    arr_len_insert(Ref, Len, 0),
-    {ts_arr, Ref}.
+    case Ref of
+        {lref, Tab, Id} ->
+            case erlang:get(tsbeam_arena_pdict) of
+                Tab ->
+                    Map = rev_list_to_idx_map(Rev, Len - 1, #{}),
+                    erlang:put(tsbeam_arena_arrs, [Id | erlang:get(tsbeam_arena_arrs)]),
+                    erlang:put({al, Id}, {Len, 0}),
+                    erlang:put({ae, Id}, Map),
+                    {ts_arr, Ref};
+                _ ->
+                    Rows = rev_list_to_arr_rows(Rev, Ref, Len - 1, []),
+                    arr_elems_insert_rows(Ref, Rows),
+                    arr_len_insert(Ref, Len, 0),
+                    {ts_arr, Ref}
+            end;
+        _ ->
+            Rows = rev_list_to_arr_rows(Rev, Ref, Len - 1, []),
+            arr_elems_insert_rows(Ref, Rows),
+            arr_len_insert(Ref, Len, 0),
+            {ts_arr, Ref}
+    end.
 
 new_match_array(Elems, Index, Input, Groups) ->
     Ref = alloc_ref(),
-    {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
-    case Rows of
-        [] -> ok;
-        _ -> arr_elems_insert_rows(Ref, Rows)
-    end,
-    arr_len_insert(Ref, Len, 1),
     Entry = #{
         type => arr,
         props => #{
@@ -546,11 +733,53 @@ new_match_array(Elems, Index, Input, Groups) ->
         proto => default_proto(array),
         extensible => true
     },
-    put_heap_new(Ref, Entry),
-    {ts_arr, Ref}.
+    case Ref of
+        {lref, Tab, Id} ->
+            case erlang:get(tsbeam_arena_pdict) of
+                Tab ->
+                    {Map, Len} = list_to_idx_map(Elems, 0, #{}),
+                    erlang:put(tsbeam_arena_arrs, [Id | erlang:get(tsbeam_arena_arrs)]),
+                    erlang:put({al, Id}, {Len, 1}),
+                    erlang:put({ae, Id}, Map),
+                    erlang:put(-Id, Entry),
+                    {ts_arr, Ref};
+                _ ->
+                    {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
+                    case Rows of [] -> ok; _ -> arr_elems_insert_rows(Ref, Rows) end,
+                    arr_len_insert(Ref, Len, 1),
+                    put_heap_new(Ref, Entry),
+                    {ts_arr, Ref}
+            end;
+        _ ->
+            {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
+            case Rows of
+                [] -> ok;
+                _ -> arr_elems_insert_rows(Ref, Rows)
+            end,
+            arr_len_insert(Ref, Len, 1),
+            put_heap_new(Ref, Entry),
+            {ts_arr, Ref}
+    end.
 
-arr_elems_insert_rows({lref, Tab, _Id}, Rows) ->
-    ets:insert(Tab, Rows);
+list_to_idx_map([], Idx, Map) -> {Map, Idx};
+list_to_idx_map([H | T], Idx, Map) -> list_to_idx_map(T, Idx + 1, Map#{Idx => H}).
+
+rev_list_to_idx_map([], _Idx, Map) -> Map;
+rev_list_to_idx_map([H | T], Idx, Map) -> rev_list_to_idx_map(T, Idx - 1, Map#{Idx => H}).
+
+arr_elems_insert_rows({lref, Tab, Id}, Rows) ->
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            M0 = case erlang:get({ae, Id}) of
+                Map when is_map(Map) -> Map;
+                _ -> #{}
+            end,
+            M1 = lists:foldl(fun({{ae, _, Idx}, V}, Acc) -> Acc#{Idx => V} end, M0, Rows),
+            erlang:put({ae, Id}, M1),
+            true;
+        _ ->
+            ets:insert(Tab, Rows)
+    end;
 arr_elems_insert_rows(_Ref, Rows) ->
     ets:insert(tsbeam_arr_elems, Rows).
 
@@ -908,11 +1137,26 @@ array_push_spread({ts_arr, Ref} = Arr, Iterable) ->
     arr_set_len(Ref, Len2),
     Arr.
 
+array_to_list({ts_arr, {lref, Tab, Id}}) ->
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            Len = case erlang:get({al, Id}) of {L, _} -> L; undefined -> 0 end,
+            Map = case erlang:get({ae, Id}) of M when is_map(M) -> M; _ -> #{} end,
+            arr_map_to_list_loop(Map, Len - 1, []);
+        _ ->
+            Len = arr_get_len({lref, Tab, Id}),
+            arr_to_list_loop({lref, Tab, Id}, Len - 1, [])
+    end;
 array_to_list({ts_arr, Ref}) ->
     Len = arr_get_len(Ref),
     arr_to_list_loop(Ref, Len - 1, []);
 array_to_list(L) when is_list(L) ->
     L.
+
+arr_map_to_list_loop(_Map, I, Acc) when I < 0 ->
+    Acc;
+arr_map_to_list_loop(Map, I, Acc) ->
+    arr_map_to_list_loop(Map, I - 1, [maps:get(I, Map, undefined) | Acc]).
 
 arr_to_list_loop(_Ref, I, Acc) when I < 0 ->
     Acc;
@@ -990,15 +1234,29 @@ collect_iterator(Iter, Acc) ->
 get_prop(Bin, <<"length">>) when is_binary(Bin) ->
     string_utf16_len(Bin);
 get_prop({ts_obj, {lref, Tab, Id}} = Obj, Key) when is_binary(Key) ->
-    case ets:lookup(Tab, Id) of
-        [{Id, #{props := Props} = Entry}] ->
-            case maps:find(Key, Props) of
-                {ok, {v, Val}} -> Val;
-                {ok, Desc} -> eval_desc_get(Desc, Obj);
-                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(-Id) of
+                #{props := Props} = Entry ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, Val}} -> Val;
+                        {ok, Desc} -> eval_desc_get(Desc, Obj);
+                        error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+                    end;
+                _ ->
+                    undefined
             end;
-        [] ->
-            undefined
+        _ ->
+            case ets:lookup(Tab, Id) of
+                [{Id, #{props := Props} = Entry}] ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, Val}} -> Val;
+                        {ok, Desc} -> eval_desc_get(Desc, Obj);
+                        error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+                    end;
+                [] ->
+                    undefined
+            end
     end;
 get_prop({ts_obj, Ref} = Obj, Key) when is_binary(Key) ->
     case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
@@ -1082,8 +1340,8 @@ get_prop(Obj, Key) ->
     get_prop_with_receiver(Obj, Key, Obj).
 
 get_obj_prop_ets(Obj, Ref, Key) ->
-    case tsbeam_rt:heap_lookup(Ref) of
-        [{_, #{props := Props} = Entry}] ->
+    case ets:lookup(tsbeam_heap, Ref) of
+        [{Ref, #{props := Props} = Entry}] ->
             case maps:find(Key, Props) of
                 {ok, {v, Val}} -> Val;
                 {ok, Desc} -> eval_desc_get(Desc, Obj);
@@ -1093,8 +1351,42 @@ get_obj_prop_ets(Obj, Ref, Key) ->
             undefined
     end.
 
+get_fn_prop_ets(Fn, {lref, Tab, Id} = Ref, Key) ->
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(-Id) of
+                {fn_lite, Kind, CallSpec, Name, Arity} ->
+                    case Key of
+                        <<"length">> -> Arity;
+                        <<"name">> -> Name;
+                        <<"prototype">> when Kind =:= regular ->
+                            Entry = materialize_fn_entry(Kind, CallSpec, Name, Arity),
+                            get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
+                        _ ->
+                            lookup_on_proto(default_proto(function), Key, Fn)
+                    end;
+                #{props := Props} = Entry ->
+                    case Key of
+                        <<"prototype">> ->
+                            get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
+                        _ ->
+                            case maps:find(Key, Props) of
+                                {ok, {v, Val}} -> Val;
+                                {ok, Desc} -> eval_desc_get(Desc, Fn);
+                                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Fn)
+                            end
+                    end;
+                _ ->
+                    undefined
+            end;
+        _ ->
+            get_fn_prop_tab(Fn, Tab, Id, Ref, Key)
+    end;
 get_fn_prop_ets(Fn, Ref, Key) ->
-    case tsbeam_rt:heap_lookup(Ref) of
+    get_fn_prop_tab(Fn, tsbeam_heap, Ref, Ref, Key).
+
+get_fn_prop_tab(Fn, Tab, KeyId, Ref, Key) ->
+    case ets:lookup(Tab, KeyId) of
         [{_, fn_lite, Kind, CallSpec, Name, Arity}] ->
             case Key of
                 <<"length">> -> Arity;
@@ -1456,17 +1748,34 @@ eval_desc_get(_, _Recv) -> undefined.
 set_prop({ts_regexp, Ref}, <<"lastIndex">>, Val) ->
     set_regexp_last_index(Ref, Val);
 set_prop({ts_obj, {lref, Tab, Id}} = Obj, Key, Val) when is_binary(Key) ->
-    case ets:lookup(Tab, Id) of
-        [{Id, #{props := Props} = Entry}] ->
-            case maps:find(Key, Props) of
-                {ok, {v, _}} ->
-                    ets:insert(Tab, {Id, Entry#{props => Props#{Key => {v, Val}}}}),
-                    Val;
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(-Id) of
+                #{props := Props} = Entry ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, _}} ->
+                            erlang:put(-Id, Entry#{props => Props#{Key => {v, Val}}}),
+                            Val;
+                        _ ->
+                            set_heap_prop(Obj, {lref, Tab, Id}, Entry, Key, Val, Obj)
+                    end;
                 _ ->
-                    set_heap_prop(Obj, {lref, Tab, Id}, Entry, Key, Val, Obj)
+                    Val
             end;
-        [] ->
-            Val
+        _ ->
+            case ets:lookup(Tab, Id) of
+                [{Id, #{props := Props} = Entry}] ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, _}} ->
+                            tsbeam_rt:maybe_escape_val(Val),
+                            ets:insert(Tab, {Id, Entry#{props => Props#{Key => {v, Val}}}}),
+                            Val;
+                        _ ->
+                            set_heap_prop(Obj, {lref, Tab, Id}, Entry, Key, Val, Obj)
+                    end;
+                [] ->
+                    Val
+            end
     end;
 set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
     case ets:lookup(tsbeam_heap, Ref) of
@@ -1698,10 +2007,17 @@ set_heap_prop(Obj, Ref, #{props := Props, order := Order, extensible := Ext} = E
                                     end,
                                     case Ref of
                                         {lref, Tab, Id} ->
-                                            ets:insert(Tab, {Id, Entry#{
+                                            NewEntry = Entry#{
                                                 props => Props#{PropKey => {v, Val}},
                                                 order => NewOrder
-                                            }});
+                                            },
+                                            case erlang:get(tsbeam_arena_pdict) of
+                                                Tab ->
+                                                    erlang:put(-Id, NewEntry);
+                                                _ ->
+                                                    tsbeam_rt:maybe_escape_val(Val),
+                                                    ets:insert(Tab, {Id, NewEntry})
+                                            end;
                                         _ ->
                                             tsbeam_rt:maybe_escape_val(Val),
                                             case maps:is_key(watched, Entry) of
@@ -2108,7 +2424,15 @@ arr_present_idx_keys(_Ref, 0) ->
 arr_present_idx_keys(Ref, Len) when Len =< 512 ->
     arr_present_idx_loop(Ref, Len - 1, []);
 arr_present_idx_keys({lref, Tab, Id}, _Len) ->
-    Idxs = lists:sort(ets:select(Tab, [{{{ae, Id, '$1'}, '_'}, [], ['$1']}])),
+    Idxs = case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({ae, Id}) of
+                M when is_map(M) -> lists:sort(maps:keys(M));
+                _ -> []
+            end;
+        _ ->
+            lists:sort(ets:select(Tab, [{{{ae, Id, '$1'}, '_'}, [], ['$1']}]))
+    end,
     [integer_to_binary(I) || I <- Idxs];
 arr_present_idx_keys(Ref, _Len) ->
     Idxs = lists:sort(ets:select(tsbeam_arr_elems, [{{{Ref, '$1'}, '_'}, [], ['$1']}])),

@@ -428,6 +428,12 @@ snapshot_init_caches({ts_obj, GlobalRef}) ->
         andalso erlang:function_exported(tsbeam_node_buffer, buf_call2, 4)
         andalso erlang:function_exported(tsbeam_node_buffer, buf_call3, 5),
     persistent_term:put({tsbeam_pt, buf_fast_dispatch}, BufFast),
+    ArgsIterSym = tsbeam_builtins:well_known_symbol(iterator),
+    ArgsIterFn = make_native_fn(fun(This, _Args) ->
+        tsbeam_js:make_array_like_iterator(This)
+    end, <<"values">>, 0),
+    promote_fn(ArgsIterFn),
+    persistent_term:put({tsbeam_pt, args_iter}, {ArgsIterSym, ArgsIterFn}),
     ok.
 
 extract_plain_val({v, Val}) -> {ok, Val};
@@ -680,10 +686,19 @@ register_fn_call(Ref, Kind, CallSpec) ->
     ok.
 
 resolve_fn_call({lref, Tab, Id}) ->
-    case ets:lookup(Tab, Id) of
-        [{Id, fn_lite, Kind, CallSpec, _, _}] -> {ok, Kind, CallSpec};
-        [{Id, #{kind := Kind, call := CallSpec}}] -> {ok, Kind, CallSpec};
-        _ -> error
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(-Id) of
+                {fn_lite, Kind, CallSpec, _, _} -> {ok, Kind, CallSpec};
+                #{kind := Kind, call := CallSpec} -> {ok, Kind, CallSpec};
+                _ -> error
+            end;
+        _ ->
+            case ets:lookup(Tab, Id) of
+                [{Id, fn_lite, Kind, CallSpec, _, _}] -> {ok, Kind, CallSpec};
+                [{Id, #{kind := Kind, call := CallSpec}}] -> {ok, Kind, CallSpec};
+                _ -> error
+            end
     end;
 resolve_fn_call(Ref) ->
     case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
@@ -702,10 +717,14 @@ resolve_fn_call(Ref) ->
     end.
 
 %%====================================================================
-%% Per-Process Request Arena (Zero-Contention, Zero-Leak Request Heap)
+%% Per-Process Request Arena (Zero-Copy Pdict + ETS Escape Fallback)
 %%====================================================================
 
 begin_req_arena() ->
+    case erlang:get(tsbeam_arena_pdict) of
+        undefined -> ok;
+        _ -> end_req_arena(true)
+    end,
     Tab = case erlang:get(tsbeam_arena_tab) of
         undefined ->
             T = ets:new(tsbeam_req_arena, [set, public]),
@@ -715,7 +734,9 @@ begin_req_arena() ->
             T
     end,
     erlang:put(tsbeam_arena_active, Tab),
+    erlang:put(tsbeam_arena_pdict, Tab),
     erlang:put(tsbeam_arena_seq, 0),
+    erlang:put(tsbeam_arena_arrs, []),
     erlang:put(tsbeam_arena_escaped, false),
     ok.
 
@@ -724,18 +745,26 @@ end_req_arena() ->
 
 end_req_arena(KeepAlive) ->
     Tab = erlang:erase(tsbeam_arena_active),
+    PdictTab = erlang:erase(tsbeam_arena_pdict),
+    Seq = case erlang:erase(tsbeam_arena_seq) of undefined -> 0; S -> S end,
+    Arrs = case erlang:erase(tsbeam_arena_arrs) of undefined -> []; A -> A end,
     Escaped = erlang:erase(tsbeam_arena_escaped),
-    erlang:erase(tsbeam_arena_seq),
     case Tab of
         undefined ->
             ok;
         _ ->
             case KeepAlive orelse (Escaped =:= true) of
                 true ->
+                    if PdictTab =:= Tab -> flush_arena_pdict_to_ets(Tab, Seq, Arrs); true -> ok end,
                     give_arena_to_owner(Tab),
                     erlang:erase(tsbeam_arena_tab),
                     ok;
                 false ->
+                    if PdictTab =:= Tab ->
+                        erase_arena_ids(Seq),
+                        erase_arena_arrs(Arrs);
+                       true -> ok
+                    end,
                     ets:delete_all_objects(Tab),
                     ok
             end
@@ -746,11 +775,61 @@ escape_req_arena() ->
         undefined ->
             ok;
         Tab ->
+            PdictTab = erlang:erase(tsbeam_arena_pdict),
+            Seq = case erlang:erase(tsbeam_arena_seq) of undefined -> 0; S -> S end,
+            Arrs = case erlang:erase(tsbeam_arena_arrs) of undefined -> []; A -> A end,
             erlang:put(tsbeam_arena_escaped, true),
+            if PdictTab =:= Tab -> flush_arena_pdict_to_ets(Tab, Seq, Arrs); true -> ok end,
             give_arena_to_owner(Tab),
             erlang:erase(tsbeam_arena_tab),
             ok
     end.
+
+erase_arena_ids(0) -> ok;
+erase_arena_ids(Id) ->
+    erlang:erase(-Id),
+    erase_arena_ids(Id - 1).
+
+erase_arena_arrs([]) -> ok;
+erase_arena_arrs([Id | Rest]) ->
+    erlang:erase({al, Id}),
+    erlang:erase({ae, Id}),
+    erase_arena_arrs(Rest).
+
+flush_arena_pdict_to_ets(Tab, Seq, Arrs) ->
+    flush_arena_ids(Tab, Seq),
+    flush_arena_arrs(Tab, Arrs),
+    ok.
+
+flush_arena_ids(_Tab, 0) -> ok;
+flush_arena_ids(Tab, Id) ->
+    case erlang:erase(-Id) of
+        undefined -> ok;
+        {fn_lite, Kind, CallSpec, Name, Arity} ->
+            ets:insert(Tab, {Id, fn_lite, Kind, CallSpec, Name, Arity});
+        {cell, Val} ->
+            ets:insert(Tab, {Id, cell, Val});
+        Entry ->
+            ets:insert(Tab, {Id, Entry})
+    end,
+    flush_arena_ids(Tab, Id - 1).
+
+flush_arena_arrs(_Tab, []) -> ok;
+flush_arena_arrs(Tab, [Id | Rest]) ->
+    case erlang:erase({al, Id}) of
+        undefined -> ok;
+        {Len, Flags} -> ets:insert(Tab, {{al, Id}, Len, Flags})
+    end,
+    case erlang:erase({ae, Id}) of
+        undefined -> ok;
+        ElemMap ->
+            Rows = maps:fold(fun(Idx, V, Acc) -> [{{ae, Id, Idx}, V} | Acc] end, [], ElemMap),
+            case Rows of
+                [] -> ok;
+                _ -> ets:insert(Tab, Rows)
+            end
+    end,
+    flush_arena_arrs(Tab, Rest).
 
 give_arena_to_owner(Tab) ->
     case whereis(tsbeam_ets_owner) of
@@ -765,8 +844,16 @@ is_local_ref({lref, _, _}) -> true;
 is_local_ref({_, {lref, _, _}}) -> true;
 is_local_ref(_) -> false.
 
-maybe_escape_for_target({_, {lref, _, _}}, _Val) -> ok;
-maybe_escape_for_target({lref, _, _}, _Val) -> ok;
+maybe_escape_for_target({_, {lref, Tab, _}}, Val) ->
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab -> ok;
+        _ -> maybe_escape_val(Val)
+    end;
+maybe_escape_for_target({lref, Tab, _}, Val) ->
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab -> ok;
+        _ -> maybe_escape_val(Val)
+    end;
 maybe_escape_for_target(_GlobalTarget, Val) -> maybe_escape_val(Val).
 
 maybe_escape_val(Val) when is_integer(Val); is_float(Val); is_binary(Val); is_atom(Val) ->
@@ -798,11 +885,33 @@ contains_lref_tuple(_T, 0) -> false;
 contains_lref_tuple(T, I) ->
     contains_lref(element(I, T)) orelse contains_lref_tuple(T, I - 1).
 
-heap_lookup({lref, Tab, Id}) -> ets:lookup(Tab, Id);
-heap_lookup(Ref) -> ets:lookup(tsbeam_heap, Ref).
+heap_lookup({lref, Tab, Id}) ->
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(-Id) of
+                undefined -> [];
+                {fn_lite, K, CS, N, A} -> [{Id, fn_lite, K, CS, N, A}];
+                {cell, V} -> [{Id, cell, V}];
+                Entry -> [{Id, Entry}]
+            end;
+        _ ->
+            ets:lookup(Tab, Id)
+    end;
+heap_lookup(Ref) ->
+    ets:lookup(tsbeam_heap, Ref).
 
-heap_insert({lref, Tab, Id}, Entry) -> ets:insert(Tab, {Id, Entry});
-heap_insert(Ref, Entry) -> ets:insert(tsbeam_heap, {Ref, Entry}).
+heap_insert({lref, Tab, Id}, Entry) ->
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            erlang:put(-Id, Entry),
+            true;
+        _ ->
+            maybe_escape_val(Entry),
+            ets:insert(Tab, {Id, Entry})
+    end;
+heap_insert(Ref, Entry) ->
+    maybe_escape_val(Entry),
+    ets:insert(tsbeam_heap, {Ref, Entry}).
 
 als_enable_fast_mode() ->
     ok.
@@ -1581,7 +1690,7 @@ typeof_global(NameBin) when is_binary(NameBin) ->
 %%====================================================================
 
 cell_new(InitVal) ->
-    case erlang:get(tsbeam_arena_active) of
+    case erlang:get(tsbeam_arena_pdict) of
         undefined ->
             Ref = erlang:unique_integer([positive]),
             ets:insert(tsbeam_heap, {Ref, cell, InitVal}),
@@ -1589,18 +1698,31 @@ cell_new(InitVal) ->
         Tab ->
             Id = erlang:get(tsbeam_arena_seq) + 1,
             erlang:put(tsbeam_arena_seq, Id),
-            ets:insert(Tab, {Id, cell, InitVal}),
+            erlang:put(-Id, {cell, InitVal}),
             {ts_cell, {lref, Tab, Id}}
     end.
 
 cell_get({ts_cell, {lref, Tab, Id}}) ->
-    ets:lookup_element(Tab, Id, 3);
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            {cell, V} = erlang:get(-Id),
+            V;
+        _ ->
+            ets:lookup_element(Tab, Id, 3)
+    end;
 cell_get({ts_cell, Ref}) ->
     ets:lookup_element(tsbeam_heap, Ref, 3).
 
 cell_set({ts_cell, {lref, Tab, Id}}, Val) ->
-    ets:update_element(Tab, Id, {3, Val}),
-    Val;
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            erlang:put(-Id, {cell, Val}),
+            Val;
+        _ ->
+            maybe_escape_val(Val),
+            ets:update_element(Tab, Id, {3, Val}),
+            Val
+    end;
 cell_set({ts_cell, Ref}, Val) ->
     maybe_escape_val(Val),
     ets:update_element(tsbeam_heap, Ref, {3, Val}),
@@ -1608,7 +1730,19 @@ cell_set({ts_cell, Ref}, Val) ->
 
 %% Lock-free atomic ++x / --x / x += k / x -= k across 16 parallel BEAM cores!
 cell_pre_incr({ts_cell, {lref, Tab, Id}}, Delta) ->
-    cell_pre_incr_tab(Tab, Id, Delta);
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            {cell, OldVal} = erlang:get(-Id),
+            NewVal = if is_integer(OldVal), is_integer(Delta), OldVal >= -4503599627370495, OldVal =< 4503599627370495 ->
+                            OldVal + Delta;
+                        true ->
+                            cell_incr_js(OldVal, Delta)
+                     end,
+            erlang:put(-Id, {cell, NewVal}),
+            NewVal;
+        _ ->
+            cell_pre_incr_tab(Tab, Id, Delta)
+    end;
 cell_pre_incr({ts_cell, Ref}, Delta) ->
     cell_pre_incr_tab(tsbeam_heap, Ref, Delta).
 
@@ -1634,7 +1768,24 @@ cell_pre_incr_tab(Tab, Key, Delta) ->
     NewVal.
 
 cell_post_incr({ts_cell, {lref, Tab, Id}}, Delta) ->
-    cell_post_incr_tab(Tab, Id, Delta);
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            {cell, OldVal} = erlang:get(-Id),
+            case OldVal of
+                I when is_integer(I), is_integer(Delta), I >= -4503599627370495, I =< 4503599627370495 ->
+                    erlang:put(-Id, {cell, I + Delta}),
+                    I;
+                {ts_bigint, BI} ->
+                    erlang:put(-Id, {cell, {ts_bigint, BI + trunc(Delta)}}),
+                    OldVal;
+                _ ->
+                    OldNum = tsbeam_js:to_number(OldVal),
+                    erlang:put(-Id, {cell, tsbeam_js:add(OldNum, Delta)}),
+                    OldNum
+            end;
+        _ ->
+            cell_post_incr_tab(Tab, Id, Delta)
+    end;
 cell_post_incr({ts_cell, Ref}, Delta) ->
     cell_post_incr_tab(tsbeam_heap, Ref, Delta).
 
@@ -1676,7 +1827,21 @@ cell_post_incr_tab(Tab, Key, Delta) ->
 
 %% Atomic `cell += val` for safe integers with full JS `+` fallback (strings, floats, BigInt).
 cell_add_assign({ts_cell, {lref, Tab, Id}}, Val) ->
-    cell_add_assign_tab(Tab, Id, Val);
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            {cell, OldVal} = erlang:get(-Id),
+            NewVal = if is_integer(OldVal), is_integer(Val), OldVal >= -4503599627370495, OldVal =< 4503599627370495,
+                        Val >= -4503599627370495, Val =< 4503599627370495 ->
+                            OldVal + Val;
+                        true ->
+                            tsbeam_js:add(OldVal, Val)
+                     end,
+            erlang:put(-Id, {cell, NewVal}),
+            NewVal;
+        _ ->
+            maybe_escape_val(Val),
+            cell_add_assign_tab(Tab, Id, Val)
+    end;
 cell_add_assign({ts_cell, Ref}, Val) ->
     maybe_escape_val(Val),
     cell_add_assign_tab(tsbeam_heap, Ref, Val).
@@ -1773,7 +1938,7 @@ make_native_ctor(NativeCtorFun, NameBin, Arity) ->
 
 make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
     Name = if is_binary(NameBin) -> NameBin; true -> tsbeam_js:to_string(NameBin) end,
-    case erlang:get(tsbeam_arena_active) of
+    case erlang:get(tsbeam_arena_pdict) of
         undefined ->
             Ref = erlang:unique_integer([positive]),
             ets:insert(tsbeam_heap, {Ref, fn_lite, Kind, CallSpec, Name, Arity}),
@@ -1781,7 +1946,7 @@ make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
         Tab ->
             Id = erlang:get(tsbeam_arena_seq) + 1,
             erlang:put(tsbeam_arena_seq, Id),
-            ets:insert(Tab, {Id, fn_lite, Kind, CallSpec, Name, Arity}),
+            erlang:put(-Id, {fn_lite, Kind, CallSpec, Name, Arity}),
             {ts_fn, {lref, Tab, Id}}
     end.
 
@@ -1855,31 +2020,67 @@ call3(Fn, ThisVal, A1, A2, A3) ->
     call(Fn, ThisVal, [A1, A2, A3]).
 
 call_from_arena(Tab, Id, ThisVal, ArgsList) ->
-    case ets:lookup(Tab, Id) of
-        [{Id, fn_lite, Kind, CallSpec, _, _}] ->
-            dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
-        [{Id, #{kind := Kind, call := CallSpec}}] ->
-            dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
-        [{Id, Entry}] ->
-            invoke_entry(Entry, ThisVal, ArgsList, false);
-        [] ->
-            throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(-Id) of
+                {fn_lite, Kind, CallSpec, _, _} ->
+                    dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+                #{kind := Kind, call := CallSpec} ->
+                    dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+                Entry when is_map(Entry) ->
+                    invoke_entry(Entry, ThisVal, ArgsList, false);
+                _ ->
+                    throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end;
+        _ ->
+            case ets:lookup(Tab, Id) of
+                [{Id, fn_lite, Kind, CallSpec, _, _}] ->
+                    dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+                [{Id, #{kind := Kind, call := CallSpec}}] ->
+                    dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+                [{Id, Entry}] ->
+                    invoke_entry(Entry, ThisVal, ArgsList, false);
+                [] ->
+                    throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
     end.
 
 call_from_ets(Ref, ThisVal, ArgsList) ->
     case ets:lookup(tsbeam_heap, Ref) of
         [{Ref, fn_lite, Kind, CallSpec, _, _}] ->
+            maybe_promote_hot_fn(Ref, Kind, CallSpec),
             dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
         [{Ref, #{kind := Kind, call := CallSpec}}] ->
+            maybe_promote_hot_fn(Ref, Kind, CallSpec),
             dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
         [{Ref, Entry}] ->
             invoke_entry(Entry, ThisVal, ArgsList, false);
         [] ->
             case ets:lookup(tsbeam_fn_call, Ref) of
-                [{Ref, Kind, CallSpec}] -> dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+                [{Ref, Kind, CallSpec}] ->
+                    maybe_promote_hot_fn(Ref, Kind, CallSpec),
+                    dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
                 [] -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
             end
     end.
+
+%% Auto-promote global module/route functions invoked during live requests into persistent_term
+%% (immutable CallSpec -> never erased, zero global GC, zero ETS lookups on all subsequent reqs!).
+maybe_promote_hot_fn(Ref, Kind, CallSpec) when is_integer(Ref) ->
+    case erlang:get(tsbeam_arena_active) of
+        undefined -> ok;
+        _ ->
+            case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
+                undefined -> ok;
+                Atomics ->
+                    case atomics:get(Atomics, 8) < 16384 of
+                        true -> promote_fn_entry(Ref, Kind, CallSpec, Atomics);
+                        false -> ok
+                    end
+            end
+    end;
+maybe_promote_hot_fn(_, _, _) ->
+    ok.
 
 dispatch_fn_call(arrow, {fun2, BeamFun2}, ThisVal, ArgsList) ->
     BeamFun2(ThisVal, ArgsList);
@@ -1996,15 +2197,29 @@ invoke_sync(#{call := {class, CtorFn, _SuperClass}}, ThisVal, ArgsList) ->
     end.
 
 call_method({ts_obj, {lref, Tab, Id}} = Obj, Key, Args) when is_binary(Key), is_list(Args) ->
-    case ets:lookup(Tab, Id) of
-        [{Id, #{props := Props, proto := Proto}}] ->
-            case maps:find(Key, Props) of
-                {ok, {v, FnVal}} -> call(FnVal, Obj, Args);
-                {ok, _Desc} -> call(tsbeam_js:get_prop(Obj, Key), Obj, Args);
-                error -> call_proto_method(Proto, Key, Obj, Args)
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(-Id) of
+                #{props := Props, proto := Proto} ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, FnVal}} -> call(FnVal, Obj, Args);
+                        {ok, _Desc} -> call(tsbeam_js:get_prop(Obj, Key), Obj, Args);
+                        error -> call_proto_method(Proto, Key, Obj, Args)
+                    end;
+                _ ->
+                    call(undefined, Obj, Args)
             end;
         _ ->
-            call(undefined, Obj, Args)
+            case ets:lookup(Tab, Id) of
+                [{Id, #{props := Props, proto := Proto}}] ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, FnVal}} -> call(FnVal, Obj, Args);
+                        {ok, _Desc} -> call(tsbeam_js:get_prop(Obj, Key), Obj, Args);
+                        error -> call_proto_method(Proto, Key, Obj, Args)
+                    end;
+                _ ->
+                    call(undefined, Obj, Args)
+            end
     end;
 call_method({ts_obj, Ref} = Obj, Key, Args) when is_binary(Key), is_list(Args) ->
     case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
@@ -2033,11 +2248,21 @@ call_method({ts_obj, Ref} = Obj, Key, Args) when is_binary(Key), is_list(Args) -
             end
     end;
 call_method({ts_fn, {lref, Tab, Id}} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
-    case ets:lookup(Tab, Id) of
-        [{Id, fn_lite, _, _, _, _}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
-            call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
+    case erlang:get(tsbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(-Id) of
+                {fn_lite, _, _, _, _} when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
+                    call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
+                _ ->
+                    call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args)
+            end;
         _ ->
-            call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args)
+            case ets:lookup(Tab, Id) of
+                [{Id, fn_lite, _, _, _, _}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
+                    call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
+                _ ->
+                    call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args)
+            end
     end;
 call_method({ts_fn, Ref} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
     case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
@@ -2571,30 +2796,39 @@ apply_fn(FnVal, ThisArg, ArgsArg) ->
     call(FnVal, ThisArg, ArgsList).
 
 make_arguments(ArgsList) when is_list(ArgsList) ->
-    Pairs = lists:zip(
-        [integer_to_binary(I) || I <- lists:seq(0, length(ArgsList) - 1)],
-        ArgsList
-    ),
-    {ts_obj, Ref} = Obj = tsbeam_js:new_object(Pairs),
-    Entry = tsbeam_js:get_heap(Ref),
-    tsbeam_js:put_heap(Ref, Entry#{is_arguments => true}),
-    tsbeam_js:define_property(Obj, <<"length">>, #{
-        value => length(ArgsList),
-        writable => true,
-        enumerable => false,
-        configurable => true
-    }),
-    IterSym = tsbeam_builtins:well_known_symbol(iterator),
-    IterFn = make_native_fn(fun(This, _Args) ->
-        tsbeam_js:make_array_like_iterator(This)
-    end, <<"values">>, 0),
-    tsbeam_js:define_property(Obj, IterSym, #{
-        value => IterFn,
-        writable => true,
-        enumerable => false,
-        configurable => true
-    }),
-    Obj.
+    {IterSym, IterFn} = case persistent_term:get({tsbeam_pt, args_iter}, undefined) of
+        undefined ->
+            IS = tsbeam_builtins:well_known_symbol(iterator),
+            IF = make_native_fn(fun(This, _Args) ->
+                tsbeam_js:make_array_like_iterator(This)
+            end, <<"values">>, 0),
+            {IS, IF};
+        Cached ->
+            Cached
+    end,
+    {Props0, OrderRev, Len} = build_args_props(ArgsList, 0, #{}, []),
+    Props = Props0#{
+        <<"length">> => {desc, #{value => Len, writable => true, enumerable => false, configurable => true}},
+        IterSym => {desc, #{value => IterFn, writable => true, enumerable => false, configurable => true}}
+    },
+    Order = lists:reverse([IterSym, <<"length">> | OrderRev]),
+    Ref = tsbeam_js:alloc_ref(),
+    Entry = #{
+        type => obj,
+        is_arguments => true,
+        props => Props,
+        order => Order,
+        proto => get_state({proto, object}, undefined),
+        extensible => true
+    },
+    tsbeam_js:put_heap_new(Ref, Entry),
+    {ts_obj, Ref}.
+
+build_args_props([], Idx, Props, OrderRev) ->
+    {Props, OrderRev, Idx};
+build_args_props([H | T], Idx, Props, OrderRev) ->
+    K = integer_to_binary(Idx),
+    build_args_props(T, Idx + 1, Props#{K => {v, H}}, [K | OrderRev]).
 
 arg_at([], _Idx) -> undefined;
 arg_at([H | _], 0) -> H;
