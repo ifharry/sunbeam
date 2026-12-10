@@ -139,7 +139,16 @@
     als_get/1,
     als_put/2,
     als_erase/1,
-    als_enable_fast_mode/0
+    als_enable_fast_mode/0,
+    begin_req_arena/0,
+    end_req_arena/0,
+    end_req_arena/1,
+    escape_req_arena/0,
+    is_local_ref/1,
+    maybe_escape_val/1,
+    maybe_escape_for_target/2,
+    heap_lookup/1,
+    heap_insert/2
 ]).
 
 %%====================================================================
@@ -280,10 +289,12 @@ get_state(Key, Default) ->
     end.
 
 put_state({Tag, _} = Key, Val) when Tag =:= proto; Tag =:= ctor ->
+    maybe_escape_val(Val),
     ets:insert(tsbeam_state, {Key, Val}),
     persistent_term:put({tsbeam_pt, Key}, Val),
     ok;
 put_state(Key, Val) ->
+    maybe_escape_val(Val),
     ets:insert(tsbeam_state, {Key, Val}),
     ok.
 
@@ -489,6 +500,7 @@ invalidate_global_snap() ->
             end
     end.
 
+promote_fn({ts_fn, {lref, _, _}}) -> ok;
 promote_fn({ts_fn, Ref}) ->
     case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
         undefined -> ok;
@@ -515,6 +527,7 @@ promote_fn_entry(Ref, Kind, CallSpec, Atomics) ->
             ok
     end.
 
+promote_static({_, {lref, _, _}}) -> ok;
 promote_static({Tag, Ref}) when Tag =:= ts_obj; Tag =:= ts_fn ->
     case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
         undefined -> ok;
@@ -542,6 +555,7 @@ promote_static({Tag, Ref}) when Tag =:= ts_obj; Tag =:= ts_fn ->
     end;
 promote_static(_) -> ok.
 
+promote_proto({_, {lref, _, _}}) -> ok;
 promote_proto({Tag, PRef}) when Tag =:= ts_obj; Tag =:= ts_fn ->
     case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
         undefined -> ok;
@@ -665,6 +679,12 @@ register_fn_call(Ref, Kind, CallSpec) ->
     ets:insert(tsbeam_fn_call, {Ref, Kind, CallSpec}),
     ok.
 
+resolve_fn_call({lref, Tab, Id}) ->
+    case ets:lookup(Tab, Id) of
+        [{Id, fn_lite, Kind, CallSpec, _, _}] -> {ok, Kind, CallSpec};
+        [{Id, #{kind := Kind, call := CallSpec}}] -> {ok, Kind, CallSpec};
+        _ -> error
+    end;
 resolve_fn_call(Ref) ->
     case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
         {Kind, CallSpec} ->
@@ -681,24 +701,116 @@ resolve_fn_call(Ref) ->
             end
     end.
 
-als_enable_fast_mode() ->
-    case persistent_term:get({tsbeam_pt, als_fast_mode}, false) of
-        true -> ok;
-        false -> persistent_term:put({tsbeam_pt, als_fast_mode}, true), ok
+%%====================================================================
+%% Per-Process Request Arena (Zero-Contention, Zero-Leak Request Heap)
+%%====================================================================
+
+begin_req_arena() ->
+    Tab = case erlang:get(tsbeam_arena_tab) of
+        undefined ->
+            T = ets:new(tsbeam_req_arena, [set, public]),
+            erlang:put(tsbeam_arena_tab, T),
+            T;
+        T ->
+            T
+    end,
+    erlang:put(tsbeam_arena_active, Tab),
+    erlang:put(tsbeam_arena_seq, 0),
+    erlang:put(tsbeam_arena_escaped, false),
+    ok.
+
+end_req_arena() ->
+    end_req_arena(false).
+
+end_req_arena(KeepAlive) ->
+    Tab = erlang:erase(tsbeam_arena_active),
+    Escaped = erlang:erase(tsbeam_arena_escaped),
+    erlang:erase(tsbeam_arena_seq),
+    case Tab of
+        undefined ->
+            ok;
+        _ ->
+            case KeepAlive orelse (Escaped =:= true) of
+                true ->
+                    give_arena_to_owner(Tab),
+                    erlang:erase(tsbeam_arena_tab),
+                    ok;
+                false ->
+                    ets:delete_all_objects(Tab),
+                    ok
+            end
     end.
+
+escape_req_arena() ->
+    case erlang:erase(tsbeam_arena_active) of
+        undefined ->
+            ok;
+        Tab ->
+            erlang:put(tsbeam_arena_escaped, true),
+            give_arena_to_owner(Tab),
+            erlang:erase(tsbeam_arena_tab),
+            ok
+    end.
+
+give_arena_to_owner(Tab) ->
+    case whereis(tsbeam_ets_owner) of
+        undefined -> ok;
+        Owner ->
+            try ets:give_away(Tab, Owner, escaped)
+            catch error:badarg -> ok
+            end
+    end.
+
+is_local_ref({lref, _, _}) -> true;
+is_local_ref({_, {lref, _, _}}) -> true;
+is_local_ref(_) -> false.
+
+maybe_escape_for_target({_, {lref, _, _}}, _Val) -> ok;
+maybe_escape_for_target({lref, _, _}, _Val) -> ok;
+maybe_escape_for_target(_GlobalTarget, Val) -> maybe_escape_val(Val).
+
+maybe_escape_val(Val) when is_integer(Val); is_float(Val); is_binary(Val); is_atom(Val) ->
+    ok;
+maybe_escape_val({_, {lref, _, _}}) ->
+    escape_req_arena();
+maybe_escape_val({lref, _, _}) ->
+    escape_req_arena();
+maybe_escape_val(Val) ->
+    case erlang:get(tsbeam_arena_active) of
+        undefined -> ok;
+        _ ->
+            case contains_lref(Val) of
+                true -> escape_req_arena();
+                false -> ok
+            end
+    end.
+
+contains_lref({lref, _, _}) -> true;
+contains_lref({_, {lref, _, _}}) -> true;
+contains_lref({_, R}) when is_integer(R) -> false;
+contains_lref(T) when is_tuple(T) -> contains_lref_tuple(T, tuple_size(T));
+contains_lref([H | T]) -> contains_lref(H) orelse contains_lref(T);
+contains_lref(M) when is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Acc orelse contains_lref(K) orelse contains_lref(V) end, false, M);
+contains_lref(_) -> false.
+
+contains_lref_tuple(_T, 0) -> false;
+contains_lref_tuple(T, I) ->
+    contains_lref(element(I, T)) orelse contains_lref_tuple(T, I - 1).
+
+heap_lookup({lref, Tab, Id}) -> ets:lookup(Tab, Id);
+heap_lookup(Ref) -> ets:lookup(tsbeam_heap, Ref).
+
+heap_insert({lref, Tab, Id}, Entry) -> ets:insert(Tab, {Id, Entry});
+heap_insert(Ref, Entry) -> ets:insert(tsbeam_heap, {Ref, Entry}).
+
+als_enable_fast_mode() ->
+    ok.
 
 als_get(Key) ->
     case erlang:get(tsbeam_als_map) of
-        Map when is_map(Map) ->
-            case maps:find(Key, Map) of
-                {ok, Val} -> Val;
-                error -> erlang:get(Key)
-            end;
-        _ ->
-            case persistent_term:get({tsbeam_pt, als_fast_mode}, false) of
-                true -> undefined;
-                false -> erlang:get(Key)
-            end
+        Map when is_map(Map) -> maps:get(Key, Map, undefined);
+        _ -> undefined
     end.
 
 als_put(Key, Val) ->
@@ -728,10 +840,7 @@ capture_als() ->
         Map when is_map(Map), map_size(Map) > 0 ->
             maps:to_list(Map);
         _ ->
-            case persistent_term:get({tsbeam_pt, als_fast_mode}, false) of
-                true -> [];
-                false -> [{K, V} || {{tsbeam_als, _} = K, V} <- erlang:get()]
-            end
+            []
     end.
 
 install_als([]) ->
@@ -741,44 +850,18 @@ install_als(AlsEntries) ->
         M when is_map(M) -> M;
         _ -> #{}
     end,
-    FastMode = persistent_term:get({tsbeam_pt, als_fast_mode}, false),
-    Map1 = lists:foldl(
-        fun({K, V}, Acc) ->
-            case FastMode of
-                true -> ok;
-                false -> erlang:put(K, V)
-            end,
-            Acc#{K => V}
-        end,
-        Map0,
-        AlsEntries
-    ),
+    Map1 = lists:foldl(fun({K, V}, Acc) -> Acc#{K => V} end, Map0, AlsEntries),
     erlang:put(tsbeam_als_map, Map1),
     ok.
 
 with_als([], Fun) ->
     Fun();
 with_als(AlsEntries, Fun) ->
-    FastMode = persistent_term:get({tsbeam_pt, als_fast_mode}, false),
     PrevMap = erlang:get(tsbeam_als_map),
-    PrevLegacy = case FastMode of
-        true -> [];
-        false ->
-            L = [{K, V} || {{tsbeam_als, _} = K, V} <- erlang:get()],
-            lists:foreach(fun({K, _}) -> erlang:erase(K) end, L),
-            L
-    end,
-    erlang:erase(tsbeam_als_map),
-    install_als(AlsEntries),
+    erlang:put(tsbeam_als_map, maps:from_list(AlsEntries)),
     try
         Fun()
     after
-        case FastMode of
-            true -> ok;
-            false ->
-                lists:foreach(fun({K, _}) -> erlang:erase(K) end, AlsEntries),
-                lists:foreach(fun({K, V}) -> erlang:put(K, V) end, PrevLegacy)
-        end,
         case PrevMap of
             undefined -> erlang:erase(tsbeam_als_map);
             _ -> erlang:put(tsbeam_als_map, PrevMap)
@@ -1498,95 +1581,125 @@ typeof_global(NameBin) when is_binary(NameBin) ->
 %%====================================================================
 
 cell_new(InitVal) ->
-    Ref = erlang:unique_integer([positive]),
-    ets:insert(tsbeam_heap, {Ref, cell, InitVal}),
-    {ts_cell, Ref}.
+    case erlang:get(tsbeam_arena_active) of
+        undefined ->
+            Ref = erlang:unique_integer([positive]),
+            ets:insert(tsbeam_heap, {Ref, cell, InitVal}),
+            {ts_cell, Ref};
+        Tab ->
+            Id = erlang:get(tsbeam_arena_seq) + 1,
+            erlang:put(tsbeam_arena_seq, Id),
+            ets:insert(Tab, {Id, cell, InitVal}),
+            {ts_cell, {lref, Tab, Id}}
+    end.
 
+cell_get({ts_cell, {lref, Tab, Id}}) ->
+    ets:lookup_element(Tab, Id, 3);
 cell_get({ts_cell, Ref}) ->
     ets:lookup_element(tsbeam_heap, Ref, 3).
 
+cell_set({ts_cell, {lref, Tab, Id}}, Val) ->
+    ets:update_element(Tab, Id, {3, Val}),
+    Val;
 cell_set({ts_cell, Ref}, Val) ->
+    maybe_escape_val(Val),
     ets:update_element(tsbeam_heap, Ref, {3, Val}),
     Val.
 
 %% Lock-free atomic ++x / --x / x += k / x -= k across 16 parallel BEAM cores!
-cell_pre_incr({ts_cell, Ref}, Delta) when is_integer(Delta) ->
-    try ets:update_counter(tsbeam_heap, Ref, {3, Delta}) of
+cell_pre_incr({ts_cell, {lref, Tab, Id}}, Delta) ->
+    cell_pre_incr_tab(Tab, Id, Delta);
+cell_pre_incr({ts_cell, Ref}, Delta) ->
+    cell_pre_incr_tab(tsbeam_heap, Ref, Delta).
+
+cell_pre_incr_tab(Tab, Key, Delta) when is_integer(Delta) ->
+    try ets:update_counter(Tab, Key, {3, Delta}) of
         NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
             NewVal;
         BigVal ->
             Safe = tsbeam_js:add(BigVal - Delta, Delta),
-            ets:update_element(tsbeam_heap, Ref, {3, Safe}),
+            ets:update_element(Tab, Key, {3, Safe}),
             Safe
     catch
         error:badarg ->
-            OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+            OldVal = ets:lookup_element(Tab, Key, 3),
             NewVal = cell_incr_js(OldVal, Delta),
-            ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+            ets:update_element(Tab, Key, {3, NewVal}),
             NewVal
     end;
-cell_pre_incr({ts_cell, Ref}, Delta) ->
-    OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+cell_pre_incr_tab(Tab, Key, Delta) ->
+    OldVal = ets:lookup_element(Tab, Key, 3),
     NewVal = cell_incr_js(OldVal, Delta),
-    ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+    ets:update_element(Tab, Key, {3, NewVal}),
     NewVal.
 
-cell_post_incr({ts_cell, Ref}, Delta) when is_integer(Delta) ->
-    try ets:update_counter(tsbeam_heap, Ref, {3, Delta}) of
+cell_post_incr({ts_cell, {lref, Tab, Id}}, Delta) ->
+    cell_post_incr_tab(Tab, Id, Delta);
+cell_post_incr({ts_cell, Ref}, Delta) ->
+    cell_post_incr_tab(tsbeam_heap, Ref, Delta).
+
+cell_post_incr_tab(Tab, Key, Delta) when is_integer(Delta) ->
+    try ets:update_counter(Tab, Key, {3, Delta}) of
         NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
             NewVal - Delta;
         BigVal ->
             OldVal = BigVal - Delta,
             Safe = tsbeam_js:add(OldVal, Delta),
-            ets:update_element(tsbeam_heap, Ref, {3, Safe}),
+            ets:update_element(Tab, Key, {3, Safe}),
             tsbeam_js:to_number(OldVal)
     catch
         error:badarg ->
-            OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+            OldVal = ets:lookup_element(Tab, Key, 3),
             case OldVal of
                 {ts_bigint, I} ->
-                    ets:update_element(tsbeam_heap, Ref, {3, {ts_bigint, I + Delta}}),
+                    ets:update_element(Tab, Key, {3, {ts_bigint, I + Delta}}),
                     OldVal;
                 _ ->
                     OldNum = tsbeam_js:to_number(OldVal),
                     NewVal = tsbeam_js:add(OldNum, Delta),
-                    ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+                    ets:update_element(Tab, Key, {3, NewVal}),
                     OldNum
             end
     end;
-cell_post_incr({ts_cell, Ref}, Delta) ->
-    OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+cell_post_incr_tab(Tab, Key, Delta) ->
+    OldVal = ets:lookup_element(Tab, Key, 3),
     case OldVal of
         {ts_bigint, I} ->
-            ets:update_element(tsbeam_heap, Ref, {3, {ts_bigint, I + trunc(Delta)}}),
+            ets:update_element(Tab, Key, {3, {ts_bigint, I + trunc(Delta)}}),
             OldVal;
         _ ->
             OldNum = tsbeam_js:to_number(OldVal),
             NewVal = tsbeam_js:add(OldNum, Delta),
-            ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+            ets:update_element(Tab, Key, {3, NewVal}),
             OldNum
     end.
 
 %% Atomic `cell += val` for safe integers with full JS `+` fallback (strings, floats, BigInt).
-cell_add_assign({ts_cell, Ref}, Val) when is_integer(Val) ->
-    try ets:update_counter(tsbeam_heap, Ref, {3, Val}) of
+cell_add_assign({ts_cell, {lref, Tab, Id}}, Val) ->
+    cell_add_assign_tab(Tab, Id, Val);
+cell_add_assign({ts_cell, Ref}, Val) ->
+    maybe_escape_val(Val),
+    cell_add_assign_tab(tsbeam_heap, Ref, Val).
+
+cell_add_assign_tab(Tab, Key, Val) when is_integer(Val) ->
+    try ets:update_counter(Tab, Key, {3, Val}) of
         NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
             NewVal;
         BigVal ->
             Safe = tsbeam_js:add(BigVal - Val, Val),
-            ets:update_element(tsbeam_heap, Ref, {3, Safe}),
+            ets:update_element(Tab, Key, {3, Safe}),
             Safe
     catch
         error:badarg ->
-            OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+            OldVal = ets:lookup_element(Tab, Key, 3),
             NewVal = tsbeam_js:add(OldVal, Val),
-            ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+            ets:update_element(Tab, Key, {3, NewVal}),
             NewVal
     end;
-cell_add_assign({ts_cell, Ref}, Val) ->
-    OldVal = ets:lookup_element(tsbeam_heap, Ref, 3),
+cell_add_assign_tab(Tab, Key, Val) ->
+    OldVal = ets:lookup_element(Tab, Key, 3),
     NewVal = tsbeam_js:add(OldVal, Val),
-    ets:update_element(tsbeam_heap, Ref, {3, NewVal}),
+    ets:update_element(Tab, Key, {3, NewVal}),
     NewVal.
 
 cell_incr_js({ts_bigint, I}, Delta) when is_integer(Delta) ->
@@ -1659,11 +1772,21 @@ make_native_ctor(NativeCtorFun, NameBin, Arity) ->
     make_fn_internal({native_ctor, NativeCtorFun}, NameBin, Arity, regular).
 
 make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
-    Ref = erlang:unique_integer([positive]),
     Name = if is_binary(NameBin) -> NameBin; true -> tsbeam_js:to_string(NameBin) end,
-    ets:insert(tsbeam_heap, {Ref, fn_lite, Kind, CallSpec, Name, Arity}),
-    {ts_fn, Ref}.
+    case erlang:get(tsbeam_arena_active) of
+        undefined ->
+            Ref = erlang:unique_integer([positive]),
+            ets:insert(tsbeam_heap, {Ref, fn_lite, Kind, CallSpec, Name, Arity}),
+            {ts_fn, Ref};
+        Tab ->
+            Id = erlang:get(tsbeam_arena_seq) + 1,
+            erlang:put(tsbeam_arena_seq, Id),
+            ets:insert(Tab, {Id, fn_lite, Kind, CallSpec, Name, Arity}),
+            {ts_fn, {lref, Tab, Id}}
+    end.
 
+call({ts_fn, {lref, Tab, Id}}, ThisVal, ArgsList) when is_list(ArgsList) ->
+    call_from_arena(Tab, Id, ThisVal, ArgsList);
 call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
     case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
         {Kind, CallSpec} ->
@@ -1672,10 +1795,10 @@ call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
             call_from_ets(Ref, ThisVal, ArgsList)
     end;
 call({ts_proxy, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{revoked := true}}] ->
+    case heap_lookup(Ref) of
+        [{_, #{revoked := true}}] ->
             throw_js(make_error(<<"TypeError">>, <<"Cannot perform 'apply' on a proxy that has been revoked">>));
-        [{Ref, #{target := Target, handler := Handler}}] ->
+        [{_, #{target := Target, handler := Handler}}] ->
             case tsbeam_js:get_prop(Handler, <<"apply">>) of
                 undefined -> call(Target, ThisVal, ArgsList);
                 null -> call(Target, ThisVal, ArgsList);
@@ -1691,6 +1814,8 @@ call(Other, _ThisVal, _ArgsList) ->
     throw_js(make_error(<<"TypeError">>, <<TypeStr/binary, " is not a function">>)).
 
 %% Zero-caller-list arity-specialized call helpers (ABI.md §7)
+call0({ts_fn, {lref, Tab, Id}}, ThisVal) ->
+    call_from_arena(Tab, Id, ThisVal, []);
 call0({ts_fn, Ref}, ThisVal) ->
     case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
         {Kind, CallSpec} -> dispatch_fn_call(Kind, CallSpec, ThisVal, []);
@@ -1699,6 +1824,8 @@ call0({ts_fn, Ref}, ThisVal) ->
 call0(Fn, ThisVal) ->
     call(Fn, ThisVal, []).
 
+call1({ts_fn, {lref, Tab, Id}}, ThisVal, A1) ->
+    call_from_arena(Tab, Id, ThisVal, [A1]);
 call1({ts_fn, Ref}, ThisVal, A1) ->
     case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
         {Kind, CallSpec} -> dispatch_fn_call(Kind, CallSpec, ThisVal, [A1]);
@@ -1707,6 +1834,8 @@ call1({ts_fn, Ref}, ThisVal, A1) ->
 call1(Fn, ThisVal, A1) ->
     call(Fn, ThisVal, [A1]).
 
+call2({ts_fn, {lref, Tab, Id}}, ThisVal, A1, A2) ->
+    call_from_arena(Tab, Id, ThisVal, [A1, A2]);
 call2({ts_fn, Ref}, ThisVal, A1, A2) ->
     case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
         {Kind, CallSpec} -> dispatch_fn_call(Kind, CallSpec, ThisVal, [A1, A2]);
@@ -1715,6 +1844,8 @@ call2({ts_fn, Ref}, ThisVal, A1, A2) ->
 call2(Fn, ThisVal, A1, A2) ->
     call(Fn, ThisVal, [A1, A2]).
 
+call3({ts_fn, {lref, Tab, Id}}, ThisVal, A1, A2, A3) ->
+    call_from_arena(Tab, Id, ThisVal, [A1, A2, A3]);
 call3({ts_fn, Ref}, ThisVal, A1, A2, A3) ->
     case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
         {Kind, CallSpec} -> dispatch_fn_call(Kind, CallSpec, ThisVal, [A1, A2, A3]);
@@ -1722,6 +1853,18 @@ call3({ts_fn, Ref}, ThisVal, A1, A2, A3) ->
     end;
 call3(Fn, ThisVal, A1, A2, A3) ->
     call(Fn, ThisVal, [A1, A2, A3]).
+
+call_from_arena(Tab, Id, ThisVal, ArgsList) ->
+    case ets:lookup(Tab, Id) of
+        [{Id, fn_lite, Kind, CallSpec, _, _}] ->
+            dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+        [{Id, #{kind := Kind, call := CallSpec}}] ->
+            dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
+        [{Id, Entry}] ->
+            invoke_entry(Entry, ThisVal, ArgsList, false);
+        [] ->
+            throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end.
 
 call_from_ets(Ref, ThisVal, ArgsList) ->
     case ets:lookup(tsbeam_heap, Ref) of
@@ -1842,16 +1985,27 @@ invoke_sync(#{call := {class, CtorFn, _SuperClass}}, ThisVal, ArgsList) ->
     case CtorFn of
         undefined -> ThisVal;
         {ts_fn, CRef} ->
-            case ets:lookup(tsbeam_heap, CRef) of
-                [{CRef, fn_lite, _Kind, CallSpec, _, _}] ->
+            case heap_lookup(CRef) of
+                [{_, fn_lite, _Kind, CallSpec, _, _}] ->
                     invoke_sync(#{call => CallSpec}, ThisVal, ArgsList);
-                [{CRef, CEntry}] ->
+                [{_, CEntry}] ->
                     invoke_sync(CEntry, ThisVal, ArgsList)
             end;
         _ ->
             call(CtorFn, ThisVal, ArgsList)
     end.
 
+call_method({ts_obj, {lref, Tab, Id}} = Obj, Key, Args) when is_binary(Key), is_list(Args) ->
+    case ets:lookup(Tab, Id) of
+        [{Id, #{props := Props, proto := Proto}}] ->
+            case maps:find(Key, Props) of
+                {ok, {v, FnVal}} -> call(FnVal, Obj, Args);
+                {ok, _Desc} -> call(tsbeam_js:get_prop(Obj, Key), Obj, Args);
+                error -> call_proto_method(Proto, Key, Obj, Args)
+            end;
+        _ ->
+            call(undefined, Obj, Args)
+    end;
 call_method({ts_obj, Ref} = Obj, Key, Args) when is_binary(Key), is_list(Args) ->
     case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
         undefined ->
@@ -1878,6 +2032,13 @@ call_method({ts_obj, Ref} = Obj, Key, Args) when is_binary(Key), is_list(Args) -
                     call(tsbeam_js:get_prop(Obj, Key), Obj, Args)
             end
     end;
+call_method({ts_fn, {lref, Tab, Id}} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
+    case ets:lookup(Tab, Id) of
+        [{Id, fn_lite, _, _, _, _}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
+            call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
+        _ ->
+            call(tsbeam_js:get_prop(FnObj, Key), FnObj, Args)
+    end;
 call_method({ts_fn, Ref} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
     case persistent_term:get({tsbeam_pt, {sc, Ref}}, undefined) of
         undefined ->
@@ -1898,15 +2059,15 @@ call_method({ts_fn, Ref} = FnObj, Key, Args) when is_binary(Key), is_list(Args) 
             end
     end;
 call_method({ts_buf, Ref} = Buf, Key, Args) when is_binary(Key), is_list(Args) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{props := Props, proto := Proto}}] when map_size(Props) =:= 0 ->
+    case heap_lookup(Ref) of
+        [{_, #{props := Props, proto := Proto}}] when map_size(Props) =:= 0 ->
             call_proto_method(Proto, Key, Buf, Args);
         _ ->
             call(tsbeam_js:get_prop(Buf, Key), Buf, Args)
     end;
 call_method({ts_arr, Ref} = Arr, <<C, _/binary>> = Key, Args) when (C < $0 orelse C > $9), is_list(Args) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined ->
                     call(tsbeam_js:get_prop(Arr, Key), Arr, Args);
@@ -1949,8 +2110,8 @@ call_method(ObjVal, KeyVal, ArgsList) ->
 %%====================================================================
 
 call_method0({ts_arr, Ref} = Arr, <<"pop">>) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined -> call_method(Arr, <<"pop">>, []);
                 _ -> tsbeam_js:array_pop(Arr)
@@ -1958,8 +2119,8 @@ call_method0({ts_arr, Ref} = Arr, <<"pop">>) ->
         _ -> call_method(Arr, <<"pop">>, [])
     end;
 call_method0({ts_arr, Ref} = Arr, <<"join">>) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined -> call_method(Arr, <<"join">>, []);
                 _ -> tsbeam_builtins_proto:fast_arr_join(Arr, <<",">>)
@@ -2005,8 +2166,8 @@ call_method0(Obj, Key) ->
     call_method(Obj, Key, []).
 
 call_method1({ts_arr, Ref} = Arr, <<"push">>, V) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined -> call_method(Arr, <<"push">>, [V]);
                 _ -> tsbeam_js:array_push_len(Arr, V)
@@ -2014,8 +2175,8 @@ call_method1({ts_arr, Ref} = Arr, <<"push">>, V) ->
         _ -> call_method(Arr, <<"push">>, [V])
     end;
 call_method1({ts_arr, Ref} = Arr, <<"join">>, Sep) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined -> call_method(Arr, <<"join">>, [Sep]);
                 _ -> tsbeam_builtins_proto:fast_arr_join(Arr, Sep)
@@ -2023,8 +2184,8 @@ call_method1({ts_arr, Ref} = Arr, <<"join">>, Sep) ->
         _ -> call_method(Arr, <<"join">>, [Sep])
     end;
 call_method1({ts_arr, Ref} = Arr, <<"includes">>, Target) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined -> call_method(Arr, <<"includes">>, [Target]);
                 _ -> tsbeam_builtins_proto:fast_arr_includes(Arr, Target)
@@ -2032,8 +2193,8 @@ call_method1({ts_arr, Ref} = Arr, <<"includes">>, Target) ->
         _ -> call_method(Arr, <<"includes">>, [Target])
     end;
 call_method1({ts_arr, Ref} = Arr, <<"indexOf">>, Target) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined -> call_method(Arr, <<"indexOf">>, [Target]);
                 _ -> tsbeam_builtins_proto:fast_arr_index_of(Arr, Target)
@@ -2041,8 +2202,8 @@ call_method1({ts_arr, Ref} = Arr, <<"indexOf">>, Target) ->
         _ -> call_method(Arr, <<"indexOf">>, [Target])
     end;
 call_method1({ts_arr, Ref} = Arr, <<"slice">>, Start) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined -> call_method(Arr, <<"slice">>, [Start]);
                 _ -> tsbeam_builtins_proto:fast_arr_slice(Arr, Start, undefined)
@@ -2127,8 +2288,8 @@ call_method1(Obj, Key, A1) ->
     call_method(Obj, Key, [A1]).
 
 call_method2({ts_arr, Ref} = Arr, <<"push">>, V1, V2) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined -> call_method(Arr, <<"push">>, [V1, V2]);
                 _ -> tsbeam_js:array_push_many(Arr, [V1, V2])
@@ -2136,8 +2297,8 @@ call_method2({ts_arr, Ref} = Arr, <<"push">>, V1, V2) ->
         _ -> call_method(Arr, <<"push">>, [V1, V2])
     end;
 call_method2({ts_arr, Ref} = Arr, <<"slice">>, Start, End) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined -> call_method(Arr, <<"slice">>, [Start, End]);
                 _ -> tsbeam_builtins_proto:fast_arr_slice(Arr, Start, End)
@@ -2173,8 +2334,8 @@ call_method2(Obj, Key, A1, A2) ->
     call_method(Obj, Key, [A1, A2]).
 
 call_method3({ts_arr, Ref} = Arr, <<"push">>, V1, V2, V3) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, arr_proto_pc}, undefined) of
                 undefined -> call_method(Arr, <<"push">>, [V1, V2, V3]);
                 _ -> tsbeam_js:array_push_many(Arr, [V1, V2, V3])
@@ -2210,23 +2371,23 @@ call_proto_method(_Proto, Key, Recv, Args) ->
     call(tsbeam_js:get_prop(Recv, Key), Recv, Args).
 
 is_constructor({ts_proxy, Ref}) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{revoked := false, target := Target}}] -> is_constructor(Target);
+    case heap_lookup(Ref) of
+        [{_, #{revoked := false, target := Target}}] -> is_constructor(Target);
         _ -> false
     end;
 is_constructor({ts_fn, Ref}) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, fn_lite, Kind, _, _, _}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+    case heap_lookup(Ref) of
+        [{_, fn_lite, Kind, _, _, _}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
             false;
-        [{Ref, fn_lite, _, {bound, TargetFn, _, _}, _, _}] ->
+        [{_, fn_lite, _, {bound, TargetFn, _, _}, _, _}] ->
             is_constructor(TargetFn);
-        [{Ref, fn_lite, _, _, _, _}] ->
+        [{_, fn_lite, _, _, _, _}] ->
             true;
-        [{Ref, #{kind := Kind}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+        [{_, #{kind := Kind}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
             false;
-        [{Ref, #{call := {bound, TargetFn, _, _}}}] ->
+        [{_, #{call := {bound, TargetFn, _, _}}}] ->
             is_constructor(TargetFn);
-        [{Ref, _}] ->
+        [{_, _}] ->
             true;
         [] ->
             false
@@ -2238,10 +2399,10 @@ construct(CtorVal, ArgsList) ->
     construct(CtorVal, ArgsList, CtorVal).
 
 construct({ts_proxy, Ref}, ArgsList, NewTarget) when is_list(ArgsList) ->
-    case ets:lookup(tsbeam_heap, Ref) of
-        [{Ref, #{revoked := true}}] ->
+    case heap_lookup(Ref) of
+        [{_, #{revoked := true}}] ->
             throw_js(make_error(<<"TypeError">>, <<"Cannot perform 'construct' on a proxy that has been revoked">>));
-        [{Ref, #{target := Target, handler := Handler}}] ->
+        [{_, #{target := Target, handler := Handler}}] ->
             case tsbeam_js:get_prop(Handler, <<"construct">>) of
                 undefined -> construct(Target, ArgsList, NewTarget);
                 null -> construct(Target, ArgsList, NewTarget);
@@ -2253,26 +2414,26 @@ construct({ts_fn, Ref} = CtorVal, ArgsList, NewTarget) when is_list(ArgsList) ->
         false ->
             throw_js(make_error(<<"TypeError">>, <<"newTarget is not a constructor">>));
         true ->
-            case ets:lookup(tsbeam_heap, Ref) of
-                [{Ref, fn_lite, Kind, _CS, Name, _}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+            case heap_lookup(Ref) of
+                [{_, fn_lite, Kind, _CS, Name, _}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
                     Label = case Name of <<>> -> <<"Value">>; _ -> Name end,
                     throw_js(make_error(<<"TypeError">>, <<Label/binary, " is not a constructor">>));
-                [{Ref, fn_lite, _, {bound, TargetFn, _BoundThis, BoundArgs}, _, _}] ->
+                [{_, fn_lite, _, {bound, TargetFn, _BoundThis, BoundArgs}, _, _}] ->
                     EffNT = case NewTarget =:= CtorVal of true -> TargetFn; false -> NewTarget end,
                     construct(TargetFn, BoundArgs ++ ArgsList, EffNT);
-                [{Ref, fn_lite, _, {native_ctor, CtorFun}, _, _}] ->
+                [{_, fn_lite, _, {native_ctor, CtorFun}, _, _}] ->
                     construct_native(CtorFun, CtorVal, ArgsList, NewTarget);
-                [{Ref, fn_lite, _, CallSpec, _, _}] ->
+                [{_, fn_lite, _, CallSpec, _, _}] ->
                     construct_js(#{call => CallSpec}, ArgsList, NewTarget);
-                [{Ref, #{kind := Kind, name := Name}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+                [{_, #{kind := Kind, name := Name}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
                     Label = case Name of <<>> -> <<"Value">>; _ -> Name end,
                     throw_js(make_error(<<"TypeError">>, <<Label/binary, " is not a constructor">>));
-                [{Ref, #{call := {bound, TargetFn, _BoundThis, BoundArgs}}}] ->
+                [{_, #{call := {bound, TargetFn, _BoundThis, BoundArgs}}}] ->
                     EffNT = case NewTarget =:= CtorVal of true -> TargetFn; false -> NewTarget end,
                     construct(TargetFn, BoundArgs ++ ArgsList, EffNT);
-                [{Ref, #{call := {native_ctor, CtorFun}}}] ->
+                [{_, #{call := {native_ctor, CtorFun}}}] ->
                     construct_native(CtorFun, CtorVal, ArgsList, NewTarget);
-                [{Ref, Entry}] ->
+                [{_, Entry}] ->
                     construct_js(Entry, ArgsList, NewTarget);
                 [] ->
                     throw_js(make_error(<<"TypeError">>, <<"Constructor not found">>))
@@ -2318,18 +2479,18 @@ construct_js(Entry, ArgsList, NewTarget) ->
 construct_super(SuperCtor, ThisVal, ArgsList) when is_list(ArgsList) ->
     case SuperCtor of
         {ts_fn, Ref} ->
-            case ets:lookup(tsbeam_heap, Ref) of
-                [{Ref, fn_lite, _, {native_ctor, CtorFun}, _, _}] ->
+            case heap_lookup(Ref) of
+                [{_, fn_lite, _, {native_ctor, CtorFun}, _, _}] ->
                     construct_super_native(CtorFun, ThisVal, ArgsList);
-                [{Ref, fn_lite, _, CallSpec, _, _}] ->
+                [{_, fn_lite, _, CallSpec, _, _}] ->
                     Ret = invoke_sync(#{call => CallSpec}, ThisVal, ArgsList),
                     case tsbeam_js:is_object_like(Ret) of
                         true -> Ret;
                         false -> ThisVal
                     end;
-                [{Ref, #{call := {native_ctor, CtorFun}}}] ->
+                [{_, #{call := {native_ctor, CtorFun}}}] ->
                     construct_super_native(CtorFun, ThisVal, ArgsList);
-                [{Ref, Entry}] ->
+                [{_, Entry}] ->
                     Ret = invoke_sync(Entry, ThisVal, ArgsList),
                     case tsbeam_js:is_object_like(Ret) of
                         true -> Ret;
@@ -2540,6 +2701,7 @@ format_exception(Val) ->
 %% Executes Thunk inside a lightweight BEAM process, running synchronously
 %% until the first await (or completion) so JS sync-prefix ordering holds!
 async_spawn(Thunk) when is_function(Thunk, 0) ->
+    escape_req_arena(),
     Promise = tsbeam_builtins:promise_new(),
     Caller = self(),
     Tag = make_ref(),
@@ -2643,6 +2805,7 @@ async_gen_create(Thunk) when is_function(Thunk, 0) ->
     make_generator(Thunk, true).
 
 make_generator(Thunk, IsAsync) ->
+    escape_req_arena(),
     AlsEntries = capture_als(),
     Pid = spawn(fun() ->
         install_als(AlsEntries),

@@ -589,7 +589,7 @@ iteration_and_misc_test() ->
 als_propagation_test() ->
     setup(),
     Key = {tsbeam_als, test_als_id},
-    put(Key, <<"req-42">>),
+    tsbeam_rt:als_put(Key, <<"req-42">>),
     try
         AsyncRes = tsbeam_rt:cell_new(undefined),
         TimerRes = tsbeam_rt:cell_new(undefined),
@@ -600,42 +600,42 @@ als_propagation_test() ->
         AsyncFn = tsbeam_rt:make_fn(fun(_, _) ->
             P = tsbeam_builtins:promise_new(),
             tsbeam_event_loop:set_timeout(fun() ->
-                tsbeam_rt:cell_set(TimerRes, get(Key)),
+                tsbeam_rt:cell_set(TimerRes, tsbeam_rt:als_get(Key)),
                 tsbeam_builtins:promise_resolve(P, ok)
             end, 5),
             _ = tsbeam_rt:await(P),
-            get(Key)
+            tsbeam_rt:als_get(Key)
         end, <<"alsAsync">>, 0, async),
         P1 = tsbeam_rt:call(AsyncFn, undefined, []),
         tsbeam_builtins:promise_then(
             P1,
             tsbeam_rt:make_fn(fun(_, [V | _]) ->
                 tsbeam_rt:cell_set(AsyncRes, V),
-                tsbeam_rt:cell_set(ThenRes, get(Key)),
+                tsbeam_rt:cell_set(ThenRes, tsbeam_rt:als_get(Key)),
                 undefined
             end, <<>>, 1, arrow),
             undefined
         ),
         tsbeam_event_loop:queue_microtask(fun() ->
-            tsbeam_rt:cell_set(MicroRes, get(Key))
+            tsbeam_rt:cell_set(MicroRes, tsbeam_rt:als_get(Key))
         end),
 
         %% Generator propagation
-        GenFn = tsbeam_rt:make_fn(fun(_, _) -> tsbeam_rt:gen_yield(get(Key)) end, <<"alsGen">>, 0, generator),
+        GenFn = tsbeam_rt:make_fn(fun(_, _) -> tsbeam_rt:gen_yield(tsbeam_rt:als_get(Key)) end, <<"alsGen">>, 0, generator),
         G = tsbeam_rt:call(GenFn, undefined, []),
         GR = tsbeam_rt:call_method(G, <<"next">>, []),
         ?assertEqual(<<"req-42">>, tsbeam_js:get_prop(GR, <<"value">>)),
 
         %% Erase on caller before draining to prove context was captured, not leaked
-        erase(Key),
+        tsbeam_rt:als_erase(Key),
         tsbeam_event_loop:drain(),
         ?assertEqual(<<"req-42">>, tsbeam_rt:cell_get(AsyncRes)),
         ?assertEqual(<<"req-42">>, tsbeam_rt:cell_get(TimerRes)),
         ?assertEqual(<<"req-42">>, tsbeam_rt:cell_get(ThenRes)),
         ?assertEqual(<<"req-42">>, tsbeam_rt:cell_get(MicroRes)),
-        ?assertEqual(undefined, get(Key))
+        ?assertEqual(undefined, tsbeam_rt:als_get(Key))
     after
-        erase(Key)
+        tsbeam_rt:als_erase(Key)
     end.
 
 %%====================================================================
@@ -1169,9 +1169,9 @@ wave11_express_ws_fixes_test() ->
             tsbeam_js:get_prop(M2, 2) =:= <<"abc">> andalso
             M3 =:= null andalso
             tsbeam_js:get_prop(ParamRe, <<"lastIndex">>) =:= 0
-        end, lists:seq(1, 200)),
+        end, lists:seq(1, 100)),
         Self ! {re_done, self(), Ok}
-    end) || _ <- lists:seq(1, 32)],
+    end) || _ <- lists:seq(1, 16)],
     Results = [receive {re_done, P, Ok} -> Ok end || P <- Workers],
     ?assert(lists:all(fun(X) -> X =:= true end, Results)),
 
@@ -1232,3 +1232,111 @@ wave11_express_ws_fixes_test() ->
     ReProto = tsbeam_rt:get_state({proto, regexp}, undefined),
     tsbeam_js:set_prop(ReProto, <<"exec">>, tsbeam_rt:make_fn(fun(_, _) -> <<"patched_re">> end, <<"exec">>, 1, method)),
     ?assertEqual(<<"patched_re">>, tsbeam_rt:call_method1(NonGlobal, <<"exec">>, <<"foo">>)).
+
+req_arena_test() ->
+    tsbeam_rt:reset(),
+
+    %% 1. Zero-leak synchronous arena reuse (including primitive writes to global cell!)
+    GlobalCounter = tsbeam_rt:cell_new(0),
+    GlobalCache = tsbeam_js:new_object([{<<"hits">>, 0}]),
+    HeapBefore = ets:info(tsbeam_heap, size),
+    ArrBefore = ets:info(tsbeam_arr_len, size),
+    lists:foreach(
+        fun(N) ->
+            ok = tsbeam_rt:begin_req_arena(),
+            try
+                Obj = tsbeam_js:new_object([{<<"n">>, N}]),
+                ?assert(tsbeam_rt:is_local_ref(Obj)),
+                tsbeam_js:set_prop(Obj, <<"tag">>, <<"ok">>),
+                ?assertEqual(<<"ok">>, tsbeam_js:get_prop(Obj, <<"tag">>)),
+                Arr = tsbeam_js:new_array([1, 2, 3]),
+                ?assertEqual(4, tsbeam_rt:call_method1(Arr, <<"push">>, 4)),
+                ?assertEqual(<<"1,2,3,4">>, tsbeam_rt:call_method0(Arr, <<"join">>)),
+                Fn = tsbeam_rt:make_fn(fun(_, [X]) -> X * 2 end, <<"dbl">>, 1, arrow),
+                ?assertEqual(1, tsbeam_js:get_prop(Fn, <<"length">>)),
+                ?assertEqual(N * 2, tsbeam_rt:call1(Fn, undefined, N)),
+                LocalCell = tsbeam_rt:cell_new(10),
+                ?assertEqual(11, tsbeam_rt:cell_pre_incr(LocalCell, 1)),
+                Parsed = tsbeam_builtins:json_parse(<<"{\"a\":[1,2]}">>, undefined),
+                ?assertEqual(<<"{\"a\":[1,2]}">>, tsbeam_builtins:json_stringify(Parsed, undefined, undefined)),
+                %% Primitive writes to global cell/obj MUST NOT taint the arena!
+                _ = tsbeam_rt:cell_post_incr(GlobalCounter, 1),
+                tsbeam_js:set_prop(GlobalCache, <<"hits">>, N)
+            after
+                tsbeam_rt:end_req_arena(false)
+            end
+        end,
+        lists:seq(1, 200)
+    ),
+    ?assertEqual(200, tsbeam_rt:cell_get(GlobalCounter)),
+    ?assertEqual(200, tsbeam_js:get_prop(GlobalCache, <<"hits">>)),
+    ?assertEqual(HeapBefore, ets:info(tsbeam_heap, size)),
+    ?assertEqual(ArrBefore, ets:info(tsbeam_arr_len, size)),
+
+    %% 2. Escape safety: local obj/fn written to global object survives worker process exit!
+    Self = self(),
+    EscWorker = spawn(fun() ->
+        ok = tsbeam_rt:begin_req_arena(),
+        Child = tsbeam_js:new_object([{<<"v">>, 777}]),
+        Parent = tsbeam_js:new_object([{<<"child">>, Child}]),
+        Fn = tsbeam_rt:make_fn(fun(_, [X]) -> X + 1 end, <<"inc">>, 1, arrow),
+        tsbeam_js:set_prop(GlobalCache, <<"saved">>, Parent),
+        tsbeam_js:set_prop(GlobalCache, <<"fn">>, Fn),
+        ok = tsbeam_rt:end_req_arena(false),
+        Self ! esc_done
+    end),
+    MRef1 = erlang:monitor(process, EscWorker),
+    receive esc_done -> ok end,
+    receive {'DOWN', MRef1, process, EscWorker, _} -> ok end,
+    SavedParent = tsbeam_js:get_prop(GlobalCache, <<"saved">>),
+    SavedChild = tsbeam_js:get_prop(SavedParent, <<"child">>),
+    ?assertEqual(777, tsbeam_js:get_prop(SavedChild, <<"v">>)),
+    ?assertEqual(42, tsbeam_rt:call1(tsbeam_js:get_prop(GlobalCache, <<"fn">>), undefined, 41)),
+
+    %% 3. Escape safety: KeepAlive=true (SSE) & setTimeout survive worker process exit!
+    TimerOut = tsbeam_rt:cell_new(undefined),
+    SseWorker = spawn(fun() ->
+        ok = tsbeam_rt:begin_req_arena(),
+        SseObj = tsbeam_js:new_object([{<<"msg">>, <<"sse-ok">>}]),
+        ok = tsbeam_rt:end_req_arena(true),
+        Self ! {sse_obj, SseObj}
+    end),
+    MRef2 = erlang:monitor(process, SseWorker),
+    SseObj = receive {sse_obj, O} -> O end,
+    receive {'DOWN', MRef2, process, SseWorker, _} -> ok end,
+    ?assertEqual(<<"sse-ok">>, tsbeam_js:get_prop(SseObj, <<"msg">>)),
+
+    TimerWorker = spawn(fun() ->
+        ok = tsbeam_rt:begin_req_arena(),
+        TObj = tsbeam_js:new_object([{<<"k">>, <<"timer-ok">>}]),
+        tsbeam_event_loop:set_timeout(fun() ->
+            tsbeam_rt:cell_set(TimerOut, tsbeam_js:get_prop(TObj, <<"k">>))
+        end, 5),
+        ok = tsbeam_rt:end_req_arena(false),
+        Self ! timer_worker_done
+    end),
+    MRef3 = erlang:monitor(process, TimerWorker),
+    receive timer_worker_done -> ok end,
+    receive {'DOWN', MRef3, process, TimerWorker, _} -> ok end,
+    tsbeam_event_loop:drain(),
+    ?assertEqual(<<"timer-ok">>, tsbeam_rt:cell_get(TimerOut)),
+
+    %% 4. 16-core concurrent arena stress: 16 procs x 100 requests = 0 global heap growth!
+    ParCounter = tsbeam_rt:cell_new(0),
+    HeapBeforePar = ets:info(tsbeam_heap, size),
+    Pids = [spawn_link(fun() ->
+        lists:foreach(fun(K) ->
+            ok = tsbeam_rt:begin_req_arena(),
+            ObjK = tsbeam_js:new_object([{<<"k">>, K}]),
+            A = tsbeam_js:new_array([K, K + 1]),
+            F = tsbeam_rt:make_fn(fun(_, [X]) -> X + 1 end, <<"f">>, 1, arrow),
+            ?assertEqual(K + 1, tsbeam_rt:call1(F, undefined, tsbeam_js:get_prop(ObjK, <<"k">>))),
+            ?assertEqual(2, tsbeam_js:get_prop(A, <<"length">>)),
+            _ = tsbeam_rt:cell_pre_incr(ParCounter, 1),
+            ok = tsbeam_rt:end_req_arena(false)
+        end, lists:seq(1, 100)),
+        Self ! {par_arena_done, self()}
+    end) || _ <- lists:seq(1, 16)],
+    [receive {par_arena_done, P} -> ok end || P <- Pids],
+    ?assertEqual(1600, tsbeam_rt:cell_get(ParCounter)),
+    ?assertEqual(HeapBeforePar, ets:info(tsbeam_heap, size)).

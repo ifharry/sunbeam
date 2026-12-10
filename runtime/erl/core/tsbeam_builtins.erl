@@ -303,7 +303,7 @@ run_then_reaction(rejected, Reason, _OnFulfilled, OnRejected, ChildPromise) ->
     end.
 
 promise_new() ->
-    Ref = tsbeam_js:alloc_ref(),
+    Ref = erlang:unique_integer([positive]),
     Proto = tsbeam_rt:get_state({proto, promise}, undefined),
     Entry = #{
         type => promise,
@@ -320,6 +320,7 @@ promise_new() ->
     {ts_promise, Ref}.
 
 promise_attach_erl({ts_promise, Ref}, CbFun) ->
+    tsbeam_rt:escape_req_arena(),
     case ets:lookup(tsbeam_heap, Ref) of
         [{Ref, #{state := State, value := Val}}] when State =/= pending ->
             trigger_reaction({erl_cb, CbFun}, State, Val),
@@ -338,11 +339,13 @@ promise_resolve({ts_promise, _} = Self, {ts_promise, _OtherRef} = Other) ->
     end),
     ok;
 promise_resolve({ts_promise, Ref} = Self, Val) ->
+    tsbeam_rt:maybe_escape_val(Val),
     %% Check if Val is a custom thenable
     case tsbeam_js:is_object_like(Val) of
         true ->
             case (try tsbeam_js:get_prop(Val, <<"then">>) catch _:_ -> undefined end) of
                 {ts_fn, _} = ThenFn ->
+                    tsbeam_rt:escape_req_arena(),
                     ResFn = tsbeam_rt:make_native_fn(fun(_, Args) -> promise_resolve(Self, arg(Args, 0)), undefined end, <<>>, 1),
                     RejFn = tsbeam_rt:make_native_fn(fun(_, Args) -> promise_reject(Self, arg(Args, 0)), undefined end, <<>>, 1),
                     try tsbeam_rt:call(ThenFn, Val, [ResFn, RejFn])
@@ -359,10 +362,12 @@ promise_resolve({ts_promise, Ref} = Self, Val) ->
     end.
 
 promise_reject({ts_promise, Ref}, Reason) ->
+    tsbeam_rt:maybe_escape_val(Reason),
     _ = promise_mgr_call(Ref, {settle, Ref, rejected, Reason}),
     ok.
 
 promise_then({ts_promise, Ref}, OnFulfilled, OnRejected) ->
+    tsbeam_rt:escape_req_arena(),
     Child = promise_new(),
     AlsCtx = tsbeam_rt:capture_als(),
     %% Fast lock-free path when promise is already settled!
@@ -539,15 +544,8 @@ promise_resolve_val(Val) ->
     end.
 
 alloc_sized_array(Len) ->
-    Ref = tsbeam_js:alloc_ref(),
+    Ref = erlang:unique_integer([positive]),
     ets:insert(tsbeam_arr_len, {Ref, Len, 0}),
-    tsbeam_js:put_heap_new(Ref, #{
-        type => arr,
-        props => #{},
-        order => [],
-        proto => tsbeam_rt:get_state({proto, array}, null),
-        extensible => true
-    }),
     {ts_arr, Ref}.
 
 promise_all(Iterable) ->
@@ -672,8 +670,8 @@ promise_any(Iterable) ->
     end.
 
 collect_iterable({ts_arr, Ref} = Arr) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, _Len, 0}] ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, _Len, 0}] ->
             case persistent_term:get({tsbeam_pt, cache_atomics}, undefined) of
                 undefined ->
                     Iter = tsbeam_js:get_iterator(Arr),
@@ -1002,7 +1000,6 @@ install_json(GlobalObj) ->
 json_parse(TextVal, Reviver) ->
     Bin = tsbeam_js:to_string(TextVal),
     ObjProto = tsbeam_rt:get_state({proto, object}, null),
-    ArrProto = tsbeam_rt:get_state({proto, array}, null),
     Dec = #{
         object_start => fun(_Acc) -> {#{}, []} end,
         object_push => fun(K, V, {P, O}) ->
@@ -1024,22 +1021,7 @@ json_parse(TextVal, Reviver) ->
         array_start => fun(_Acc) -> {[], 0} end,
         array_push => fun(V, {Rev, I}) -> {[V | Rev], I + 1} end,
         array_finish => fun({Rev, Len}, OldAcc) ->
-            Ref = tsbeam_js:alloc_ref(),
-            case Len of
-                0 -> ok;
-                _ ->
-                    Rows = rev_list_to_arr_rows(Rev, Ref, Len - 1, []),
-                    ets:insert(tsbeam_arr_elems, Rows)
-            end,
-            ets:insert(tsbeam_arr_len, {Ref, Len, 0}),
-            tsbeam_js:put_heap_new(Ref, #{
-                type => arr,
-                props => #{},
-                order => [],
-                proto => ArrProto,
-                extensible => true
-            }),
-            {{ts_arr, Ref}, OldAcc}
+            {tsbeam_js:new_array_rev(Rev, Len), OldAcc}
         end
     },
     JsVal = try
@@ -1150,10 +1132,10 @@ fast_json_val(_Key, F, _Seen, _Ctx) when is_float(F) -> tsbeam_js:format_number(
 fast_json_val(_Key, S, _Seen, _Ctx) when is_binary(S) -> json:encode(S);
 fast_json_val(_Key, {ts_otp_atom, A}, _Seen, _Ctx) -> json:encode(atom_to_binary(A, utf8));
 fast_json_val(Key, {ts_arr, Ref} = Arr, Seen, {_ObjProto, ArrProto, _ObjHas, ArrHas} = Ctx) ->
-    case ets:lookup(tsbeam_arr_len, Ref) of
-        [{Ref, Len, 0}] when not ArrHas ->
+    case tsbeam_js:arr_len_lookup(Ref) of
+        [{_, Len, 0}] when not ArrHas ->
             fast_json_arr(Ref, Arr, Len, Seen, Ctx);
-        [{Ref, Len, _}] ->
+        [{_, Len, _}] ->
             #{props := Props, proto := Proto} = tsbeam_js:get_heap(Ref),
             MaybeToJson = ArrHas orelse maps:is_key(<<"toJSON">>, Props) orelse (Proto =/= ArrProto andalso Proto =/= null),
             case MaybeToJson of
@@ -1204,10 +1186,6 @@ json_str_prop_direct(KeyBin, Obj, Seen) ->
     end,
     json_str_val(Val1, none, <<>>, <<>>, Seen).
 
-rev_list_to_arr_rows([], _Ref, _Idx, Acc) -> Acc;
-rev_list_to_arr_rows([H | T], Ref, Idx, Acc) ->
-    rev_list_to_arr_rows(T, Ref, Idx - 1, [{{Ref, Idx}, H} | Acc]).
-
 fast_json_arr(Ref, _Arr, 0, Seen, _Ctx) ->
     check_cycle(Ref, Seen),
     <<"[]">>;
@@ -1219,8 +1197,8 @@ fast_json_arr(Ref, Arr, Len, Seen, Ctx) ->
 fast_json_arr_loop(I, Len, _Ref, _Arr, _Seen, _Ctx, Acc) when I >= Len ->
     lists:reverse(Acc);
 fast_json_arr_loop(I, Len, Ref, Arr, Seen, Ctx, Acc) ->
-    E = case ets:lookup(tsbeam_arr_elems, {Ref, I}) of
-        [{{Ref, I}, V}] -> V;
+    E = case tsbeam_js:arr_elems_lookup(Ref, I) of
+        [{_, V}] -> V;
         [] -> tsbeam_js:get_prop(Arr, I)
     end,
     Enc = case fast_json_val({idx, I}, E, Seen, Ctx) of
@@ -1447,7 +1425,7 @@ make_regexp(PatternBin, FlagsBin) ->
         {error, {ErrStr, _Pos}} ->
             tsbeam_rt:throw_js(new_error(<<"SyntaxError">>, iolist_to_binary(["Invalid regular expression: ", ErrStr, " in /", Pat, "/"])))
     end,
-    Ref = tsbeam_js:alloc_ref(),
+    Ref = erlang:unique_integer([positive]),
     Proto = tsbeam_rt:get_state({proto, regexp}, undefined),
     IsGlobal = binary:match(FlagsBin, <<"g">>) =/= nomatch,
     IsSticky = binary:match(FlagsBin, <<"y">>) =/= nomatch,
@@ -2459,9 +2437,9 @@ buf_set_bytes({ts_buf, Ref}, NewBin) when is_binary(NewBin) ->
     case maps:is_key(mutbuf, Entry) of
         true ->
             Res = tsbeam_nif:mutbuf_from_bin(NewBin),
-            ets:insert(tsbeam_heap, {Ref, Entry#{mutbuf => Res, byte_offset => 0, byte_length => byte_size(NewBin)}});
+            tsbeam_rt:heap_insert(Ref, Entry#{mutbuf => Res, byte_offset => 0, byte_length => byte_size(NewBin)});
         false ->
-            ets:insert(tsbeam_heap, {Ref, Entry#{bin => NewBin, byte_offset => 0, byte_length => byte_size(NewBin)}})
+            tsbeam_rt:heap_insert(Ref, Entry#{bin => NewBin, byte_offset => 0, byte_length => byte_size(NewBin)})
     end,
     ok.
 
@@ -2530,7 +2508,7 @@ typed_array_set({ts_typed_arr, Ref}, Idx, Val) ->
                    ok;
                #{bin := Bin} = BEntry ->
                    <<Pre:Pos/binary, _:Bpe/binary, Post/binary>> = Bin,
-                   ets:insert(tsbeam_heap, {BRef, BEntry#{bin => <<Pre/binary, Encoded/binary, Post/binary>>}}),
+                   tsbeam_rt:heap_insert(BRef, BEntry#{bin => <<Pre/binary, Encoded/binary, Post/binary>>}),
                    ok
            end
     end.
@@ -2932,8 +2910,8 @@ install_dataview_methods(DVProto) ->
                     #{bin := Bin} = UEntry ->
                         <<Pre:Off/binary, _:Size/binary, Post/binary>> = Bin,
                         NewBin = <<Pre/binary, Bytes/binary, Post/binary>>,
-                        ets:insert(tsbeam_heap, {URef, UEntry#{bin => NewBin}}),
-                        ets:insert(tsbeam_heap, {Ref, Entry#{bin => NewBin}}),
+                        tsbeam_rt:heap_insert(URef, UEntry#{bin => NewBin}),
+                        tsbeam_rt:heap_insert(Ref, Entry#{bin => NewBin}),
                         undefined
                 end
             end)

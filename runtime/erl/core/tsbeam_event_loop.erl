@@ -610,6 +610,7 @@ normalize_delay(Ms) when is_float(Ms), Ms >= 0.0 -> trunc(Ms);
 normalize_delay(_) -> 0.
 
 wrap_als(Fun) ->
+    tsbeam_rt:escape_req_arena(),
     case tsbeam_rt:capture_als() of
         [] -> Fun;
         Als -> fun() -> tsbeam_rt:with_als(Als, Fun) end

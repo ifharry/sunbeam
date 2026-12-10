@@ -253,6 +253,7 @@ interop_module() ->
     Add(<<"send">>, 2, fun(_, Args) ->
         Dest = to_erlang(tsbeam_rt:arg_at(Args, 0)),
         Msg = to_erlang(tsbeam_rt:arg_at(Args, 1)),
+        tsbeam_rt:escape_req_arena(),
         Dest ! Msg,
         tsbeam_rt:arg_at(Args, 1)
     end),
@@ -272,10 +273,12 @@ interop_module() ->
         end
     end),
     Add(<<"spawn">>, 1, fun(_, Args) ->
+        tsbeam_rt:escape_req_arena(),
         Fn = tsbeam_rt:arg_at(Args, 0),
         spawn(fun() -> tsbeam_rt:call(Fn, undefined, []) end)
     end),
     Add(<<"spawnLink">>, 1, fun(_, Args) ->
+        tsbeam_rt:escape_req_arena(),
         Fn = tsbeam_rt:arg_at(Args, 0),
         spawn_link(fun() -> tsbeam_rt:call(Fn, undefined, []) end)
     end),
