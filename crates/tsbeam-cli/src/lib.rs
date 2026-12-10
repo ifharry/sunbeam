@@ -1,4 +1,4 @@
-//! `tsbeam` CLI — TypeScript-on-BEAM runtime, compiler, bundler, hot reloader, and tooling.
+//! `sb` (`sunbeam`) CLI — TypeScript-on-BEAM runtime, compiler, bundler, hot reloader, and tooling.
 
 mod build;
 mod bundle;
@@ -40,8 +40,8 @@ const RUNNABLE_EXTENSIONS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "jsx", "
 
 const GROUPED_HELP: &str = "\
 Quick Start:
-  tsbeam <file.ts> [args...]             Run a TypeScript/JavaScript file directly on BEAM
-  tsbeam init my-app                     Scaffold a new TypeScript-on-BEAM project
+  sb <file.ts> [args...]                 Run a TypeScript/JavaScript file directly on BEAM
+  sb init my-app                         Scaffold a new Sunbeam project
 
 Run & Develop:
   run <file-or-script> [-- args...]      Run a file (with --sname/--name/--cookie) or package.json script
@@ -49,7 +49,7 @@ Run & Develop:
   test [paths...]                        Discover and run tests (node --test compatible)
 
 Project & Packages:
-  init [dir]                             Scaffold package.json, tsconfig.json, tsbeam.d.ts, src/index.ts
+  init [dir]                             Scaffold package.json, tsconfig.json, sunbeam.d.ts, src/index.ts
   add <pkgs...> [-D]                     Install npm packages (npm install)
   remove <pkgs...>                       Remove npm packages (npm uninstall)
   install (alias: i)                     Install dependencies from package.json
@@ -65,17 +65,18 @@ Inspect & Tooling:
   gen-otp-types [-o dir]                 Generate .d.ts declarations for all installed OTP libraries
 
 Examples:
-  tsbeam src/index.ts --port 3000
-  tsbeam run --sname app --cookie secret src/index.ts
-  tsbeam bundle src/index.ts -o dist --name my-app
-  tsbeam reload --node app@localhost --cookie secret src/index.ts";
+  sb src/index.ts --port 3000
+  sb run --sname app --cookie secret src/index.ts
+  sb bundle src/index.ts -o dist --name my-app
+  sb reload --node app@localhost --cookie secret src/index.ts";
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "tsbeam",
+    name = "sunbeam",
+    bin_name = "sb",
     version,
-    about = "TypeScript on the BEAM — compile, run, bundle, and hot-reload TS/JS on Erlang/OTP 29",
-    override_usage = "tsbeam <file.ts> [args...]\n       tsbeam <COMMAND> [OPTIONS]",
+    about = "Sunbeam — TypeScript on the BEAM (Erlang/OTP 29)",
+    override_usage = "sb <file.ts> [args...]\n       sb <COMMAND> [OPTIONS]",
     after_help = GROUPED_HELP
 )]
 struct Cli {
@@ -160,7 +161,7 @@ enum Commands {
         bail: bool,
     },
 
-    /// Scaffold a new TypeScript-on-BEAM project (`package.json`, `tsconfig.json`, `tsbeam.d.ts`, `src/index.ts`).
+    /// Scaffold a new Sunbeam project (`package.json`, `tsconfig.json`, `sunbeam.d.ts`, `src/index.ts`).
     Init {
         /// Target directory (defaults to current directory).
         dir: Option<PathBuf>,
@@ -289,7 +290,7 @@ fn is_direct_run_shorthand(arg: &str) -> bool {
         .is_some_and(|ext| RUNNABLE_EXTENSIONS.contains(&ext))
 }
 
-fn main() -> ExitCode {
+pub fn run_main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().collect();
 
     // Bun-like direct execution shorthand: `tsbeam <file.ts> [args...]`

@@ -369,7 +369,7 @@ pub fn bundle_project(
 
     println!(
         "{} {} {}",
-        c_bold("tsbeam bundle"),
+        c_bold("sunbeam bundle"),
         c_cyan(&format!("{}@{}", summary.name, summary.version)),
         c_dim(&format!("[{}ms]", summary.elapsed_ms))
     );

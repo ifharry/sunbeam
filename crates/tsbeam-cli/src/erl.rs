@@ -8,11 +8,13 @@ use anyhow::{Context, Result, bail};
 
 /// Locate an Erlang/OTP tool (`erl` or `erlc`).
 pub fn find_otp_tool(name: &str) -> Result<PathBuf> {
-    let env_key = format!("TSBEAM_{}", name.to_uppercase());
-    if let Ok(val) = std::env::var(&env_key) {
-        let p = PathBuf::from(val);
-        if p.exists() {
-            return Ok(p);
+    for prefix in ["SUNBEAM", "TSBEAM"] {
+        let env_key = format!("{prefix}_{}", name.to_uppercase());
+        if let Ok(val) = std::env::var(&env_key) {
+            let p = PathBuf::from(val);
+            if p.exists() {
+                return Ok(p);
+            }
         }
     }
 
@@ -41,7 +43,10 @@ pub fn find_otp_tool(name: &str) -> Result<PathBuf> {
         }
     }
 
-    bail!("could not find `{name}` in PATH, ~/.local/bin, or /opt/homebrew/bin; set {env_key} or install Erlang/OTP")
+    bail!(
+        "could not find `{name}` in PATH, ~/.local/bin, or /opt/homebrew/bin; set SUNBEAM_{} or install Erlang/OTP",
+        name.to_uppercase()
+    )
 }
 
 /// Resolve a candidate path to `runtime/erl` if it contains `core/` (either directly or under `erl/`).
@@ -59,9 +64,10 @@ fn resolve_runtime_erl_candidate(candidate: &Path) -> Option<PathBuf> {
 /// Locate the `runtime/erl` directory containing `core/`, `node/`, and `beam/` Erlang runtime sources.
 ///
 /// Search priority (supports Homebrew Cellar, GitHub Release tarballs, and dev checkouts):
-/// 1. `TSBEAM_RUNTIME_DIR` environment variable (accepts either `.../runtime` or `.../runtime/erl`)
+/// 1. `SUNBEAM_RUNTIME_DIR` or `TSBEAM_RUNTIME_DIR` env var (accepts `.../runtime` or `.../runtime/erl`)
 /// 2. Relative to `current_exe()` (checking both canonicalized symlink target and raw path):
-///    - `<exe_dir>/../share/tsbeam/runtime` (Homebrew / release tarball layout)
+///    - `<exe_dir>/../share/sunbeam/runtime` (Homebrew / release tarball layout)
+///    - `<exe_dir>/../share/tsbeam/runtime` (legacy alias layout)
 ///    - `<exe_dir>/../libexec/runtime`
 ///    - `<exe_dir>/runtime`
 ///    - Ancestor `<dir>/runtime/erl` (dev Cargo target dir)
@@ -69,10 +75,12 @@ fn resolve_runtime_erl_candidate(candidate: &Path) -> Option<PathBuf> {
 /// 4. `<cwd>/runtime/erl`
 pub fn find_runtime_dir() -> Result<PathBuf> {
     // 1. Explicit env override
-    if let Ok(dir) = std::env::var("TSBEAM_RUNTIME_DIR") {
-        let p = PathBuf::from(dir);
-        if let Some(found) = resolve_runtime_erl_candidate(&p) {
-            return Ok(found);
+    for env_key in ["SUNBEAM_RUNTIME_DIR", "TSBEAM_RUNTIME_DIR"] {
+        if let Ok(dir) = std::env::var(env_key) {
+            let p = PathBuf::from(dir);
+            if let Some(found) = resolve_runtime_erl_candidate(&p) {
+                return Ok(found);
+            }
         }
     }
 
@@ -92,14 +100,19 @@ pub fn find_runtime_dir() -> Result<PathBuf> {
         }
 
         for exe_dir in &exe_dirs {
-            for rel in ["../share/tsbeam/runtime", "../libexec/runtime", "runtime"] {
+            for rel in [
+                "../share/sunbeam/runtime",
+                "../share/tsbeam/runtime",
+                "../libexec/runtime",
+                "runtime",
+            ] {
                 if let Some(found) = resolve_runtime_erl_candidate(&exe_dir.join(rel)) {
                     return Ok(found);
                 }
             }
         }
 
-        // Ancestor walk for dev checkouts (e.g. target/debug/tsbeam -> ../../runtime/erl)
+        // Ancestor walk for dev checkouts (e.g. target/debug/sb -> ../../runtime/erl)
         for exe_dir in &exe_dirs {
             let mut cur = Some(exe_dir.as_path());
             while let Some(dir) = cur {
@@ -122,16 +135,19 @@ pub fn find_runtime_dir() -> Result<PathBuf> {
         return Ok(found);
     }
 
-    bail!("could not locate `runtime/erl` directory; set TSBEAM_RUNTIME_DIR")
+    bail!("could not locate `runtime/erl` directory; set SUNBEAM_RUNTIME_DIR")
 }
 
 /// Base writable cache directory for compiled runtime & project `.beam` files.
 ///
-/// Honors `TSBEAM_CACHE_DIR` if set, otherwise defaults to `<temp_dir>/tsbeam-run-cache`.
+/// Honors `SUNBEAM_CACHE_DIR` or `TSBEAM_CACHE_DIR` if set, otherwise defaults to
+/// `<temp_dir>/tsbeam-run-cache`.
 pub fn default_cache_base() -> PathBuf {
-    if let Ok(dir) = std::env::var("TSBEAM_CACHE_DIR") {
-        if !dir.trim().is_empty() {
-            return PathBuf::from(dir);
+    for env_key in ["SUNBEAM_CACHE_DIR", "TSBEAM_CACHE_DIR"] {
+        if let Ok(dir) = std::env::var(env_key) {
+            if !dir.trim().is_empty() {
+                return PathBuf::from(dir);
+            }
         }
     }
     std::env::temp_dir().join("tsbeam-run-cache")

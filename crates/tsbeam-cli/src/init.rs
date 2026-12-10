@@ -1,12 +1,12 @@
-//! `tsbeam init [dir]` — scaffold a new TypeScript-on-BEAM project.
+//! `sb init [dir]` (`sunbeam init [dir]`) — scaffold a new TypeScript-on-BEAM project.
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// Embedded `types/tsbeam.d.ts` so `tsbeam init` works standalone from any directory.
-const EMBEDDED_TSBEAM_DTS: &str = include_str!("../../../types/tsbeam.d.ts");
+/// Embedded `types/sunbeam.d.ts` so `sb init` works standalone from any directory.
+const EMBEDDED_SUNBEAM_DTS: &str = include_str!("../../../types/sunbeam.d.ts");
 
 fn use_color() -> bool {
     std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
@@ -57,15 +57,16 @@ fn sanitize_package_name(raw: &str) -> String {
     }
     let trimmed = out.trim_matches(|c| c == '-' || c == '.');
     if trimmed.is_empty() {
-        "tsbeam-app".to_string()
+        "sunbeam-app".to_string()
     } else {
         trimmed.to_string()
     }
 }
 
-/// Locate the freshest `types/tsbeam.d.ts` on disk (checking Homebrew/release `share/tsbeam/types`,
-/// `libexec/types`, and dev checkouts), falling back to the compiled-in `EMBEDDED_TSBEAM_DTS`.
-fn load_tsbeam_dts() -> String {
+/// Locate the freshest `types/sunbeam.d.ts` on disk (checking Homebrew/release
+/// `share/sunbeam/types`, `libexec/types`, and dev checkouts), falling back to the
+/// compiled-in `EMBEDDED_SUNBEAM_DTS`.
+fn load_sunbeam_dts() -> String {
     if let Ok(raw_exe) = std::env::current_exe() {
         let mut exe_dirs = Vec::new();
         if let Ok(canon_exe) = raw_exe.canonicalize() {
@@ -82,9 +83,10 @@ fn load_tsbeam_dts() -> String {
 
         for exe_dir in &exe_dirs {
             for rel in [
-                "../share/tsbeam/types/tsbeam.d.ts",
-                "../libexec/types/tsbeam.d.ts",
-                "types/tsbeam.d.ts",
+                "../share/sunbeam/types/sunbeam.d.ts",
+                "../share/tsbeam/types/sunbeam.d.ts",
+                "../libexec/types/sunbeam.d.ts",
+                "types/sunbeam.d.ts",
             ] {
                 let candidate = exe_dir.join(rel);
                 if candidate.is_file() {
@@ -98,7 +100,7 @@ fn load_tsbeam_dts() -> String {
         for exe_dir in &exe_dirs {
             let mut cur = Some(exe_dir.as_path());
             while let Some(dir) = cur {
-                let candidate = dir.join("types/tsbeam.d.ts");
+                let candidate = dir.join("types/sunbeam.d.ts");
                 if candidate.is_file() {
                     if let Ok(content) = std::fs::read_to_string(&candidate) {
                         return content;
@@ -108,13 +110,13 @@ fn load_tsbeam_dts() -> String {
             }
         }
     }
-    let manifest_dts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../types/tsbeam.d.ts");
+    let manifest_dts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../types/sunbeam.d.ts");
     if manifest_dts.is_file() {
         if let Ok(content) = std::fs::read_to_string(&manifest_dts) {
             return content;
         }
     }
-    EMBEDDED_TSBEAM_DTS.to_string()
+    EMBEDDED_SUNBEAM_DTS.to_string()
 }
 
 fn write_scaffold_file(path: &Path, content: &str, force: bool) -> Result<bool> {
@@ -130,7 +132,7 @@ fn write_scaffold_file(path: &Path, content: &str, force: bool) -> Result<bool> 
     Ok(true)
 }
 
-/// Scaffold a clean `tsbeam` project in `target_dir` (defaults to `.`).
+/// Scaffold a clean `sunbeam` project in `target_dir` (defaults to `.`).
 pub fn init_project(target_dir: Option<&Path>, force: bool) -> Result<PathBuf> {
     let dir = match target_dir {
         Some(p) => p.to_path_buf(),
@@ -144,7 +146,7 @@ pub fn init_project(target_dir: Option<&Path>, force: bool) -> Result<PathBuf> {
     let dir_name = canonical
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("tsbeam-app");
+        .unwrap_or("sunbeam-app");
     let pkg_name = sanitize_package_name(dir_name);
 
     let package_json = format!(
@@ -155,12 +157,12 @@ pub fn init_project(target_dir: Option<&Path>, force: bool) -> Result<PathBuf> {
   "type": "module",
   "main": "src/index.ts",
   "scripts": {{
-    "start": "tsbeam src/index.ts",
-    "dev": "tsbeam dev src/index.ts",
-    "build": "tsbeam build src/index.ts -o dist-beam",
-    "bundle": "tsbeam bundle src/index.ts -o dist --name {pkg_name}",
-    "check": "tsbeam check src/index.ts",
-    "test": "tsbeam test"
+    "start": "sb src/index.ts",
+    "dev": "sb dev src/index.ts",
+    "build": "sb build src/index.ts -o dist-beam",
+    "bundle": "sb bundle src/index.ts -o dist --name {pkg_name}",
+    "check": "sb check src/index.ts",
+    "test": "sb test"
   }}
 }}
 "#
@@ -176,62 +178,50 @@ pub fn init_project(target_dir: Option<&Path>, force: bool) -> Result<PathBuf> {
     "skipLibCheck": true,
     "esModuleInterop": true
   },
-  "include": ["src/**/*", "tsbeam.d.ts"]
+  "include": ["src/**/*", "sunbeam.d.ts"]
 }
 "#;
 
-    let starter_index = r#"import { GenServer, Supervisor } from "tsbeam";
+    let starter_index = r#"import { defineServer, Application } from "sunbeam";
 
-type CounterCall = { type: "inc"; by: number } | { type: "get" };
-type CounterCast = { type: "reset" };
-
-class Counter implements GenServer<number, CounterCall, CounterCast> {
-  init(initial: number) {
-    return { ok: initial };
-  }
-
-  handleCall(msg: CounterCall, _from: unknown, count: number) {
-    if (msg.type === "inc") {
-      const next = count + msg.by;
-      return { reply: next, state: next };
-    }
-    return { reply: count, state: count };
-  }
-
-  handleCast(msg: CounterCast, _count: number) {
-    if (msg.type === "reset") {
-      return { noreply: 0 };
-    }
-    return { noreply: _count };
-  }
-}
-
-const sup = Supervisor.startLink({
-  strategy: "one_for_one",
-  children: [GenServer.childSpec(Counter, 0, { name: "counter" })],
+const Counter = defineServer({
+  init: (start: number) => start,
+  calls: {
+    get: (count) => [count, count],
+    inc: (count, by: number) => [count + by, count + by],
+  },
+  casts: {
+    reset: () => 0,
+  },
 });
 
-const a = GenServer.call<number>("counter", { type: "inc", by: 5 });
-const b = GenServer.call<number>("counter", { type: "inc", by: 7 });
-const current = GenServer.call<number>("counter", { type: "get" });
+const app = Application.start({
+  strategy: "one_for_one",
+  children: [Counter.childSpec(0, { name: "counter" })],
+});
 
-console.log(`tsbeam GenServer counter: ${a} -> ${b} (current: ${current})`);
+const counter = Counter.connect("counter");
+const a = counter.inc(5);
+const b = counter.inc(7);
+const current = counter.get();
 
-sup.stop();
+console.log(`sunbeam counter: ${a} -> ${b} (current: ${current})`);
+
+app.stop();
 "#;
 
-    let tsbeam_dts = load_tsbeam_dts();
+    let sunbeam_dts = load_sunbeam_dts();
 
     let files: &[(&str, &str)] = &[
         ("package.json", &package_json),
         ("tsconfig.json", tsconfig_json),
-        ("tsbeam.d.ts", &tsbeam_dts),
+        ("sunbeam.d.ts", &sunbeam_dts),
         ("src/index.ts", starter_index),
     ];
 
     println!(
         "{} {}",
-        c_bold("tsbeam init"),
+        c_bold("sunbeam init"),
         c_dim(&format!("v{}", env!("CARGO_PKG_VERSION")))
     );
     println!();
@@ -252,8 +242,8 @@ sup.stop();
             println!("  {}", c_cyan(&format!("cd {}", p.display())));
         }
     }
-    println!("  {}", c_cyan("tsbeam src/index.ts"));
-    println!("  {}", c_cyan("tsbeam dev src/index.ts"));
+    println!("  {}", c_cyan("sb src/index.ts"));
+    println!("  {}", c_cyan("sb dev src/index.ts"));
 
     Ok(canonical)
 }

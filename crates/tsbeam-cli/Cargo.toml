@@ -5,8 +5,16 @@ edition.workspace = true
 license.workspace = true
 
 [[bin]]
+name = "sb"
+path = "src/bin/sb.rs"
+
+[[bin]]
+name = "sunbeam"
+path = "src/bin/sunbeam.rs"
+
+[[bin]]
 name = "tsbeam"
-path = "src/main.rs"
+path = "src/bin/tsbeam.rs"
 
 [dependencies]
 tsbeam-ir.workspace = true

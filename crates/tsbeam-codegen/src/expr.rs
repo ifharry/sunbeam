@@ -1067,8 +1067,26 @@ impl<'a> FuncCompiler<'a> {
 
             // --- Property access ---
             IrExprKind::Member { object, property } => {
-                self.emit_pair_into_x0_x1(object, property)?;
-                self.emit_call_ext("tsbeam_js", "get_prop", 2);
+                // Fast path for `expr.length`: inline `is_binary` -> `tsbeam_js:str_len/1` (AVX2 UTF-16 NIF),
+                // falling back to 1-clause `tsbeam_js:get_prop(Obj, <<"length">>)` for arrays/buffers/objects.
+                if matches!(&property.kind, IrExprKind::String(s) if s == "length") {
+                    self.emit_expr(object)?;
+                    let not_bin_lbl = self.new_label();
+                    let done_lbl = self.new_label();
+                    self.emit(Instruction::IsBinary {
+                        fail: not_bin_lbl,
+                        src: Operand::X(0),
+                    });
+                    self.emit_call_ext("tsbeam_js", "str_len", 1);
+                    self.emit_jump(done_lbl);
+                    self.emit_label(not_bin_lbl);
+                    self.emit_move(Operand::string("length"), Reg::X(1));
+                    self.emit_call_ext("tsbeam_js", "get_prop", 2);
+                    self.emit_label(done_lbl);
+                } else {
+                    self.emit_pair_into_x0_x1(object, property)?;
+                    self.emit_call_ext("tsbeam_js", "get_prop", 2);
+                }
             }
             IrExprKind::PrivateMember {
                 object,
@@ -1114,7 +1132,9 @@ impl<'a> FuncCompiler<'a> {
 
             // --- Calls & construction ---
             IrExprKind::Call { callee, args } => {
-                if let (Some(callee_op), Some(const_args)) = (
+                if let Some(fixed_args) = Self::extract_fixed_call_args(args) {
+                    self.emit_call_fixed(callee, &fixed_args)?;
+                } else if let (Some(callee_op), Some(const_args)) = (
                     self.try_simple_operand(callee),
                     Self::try_const_call_args(args),
                 ) {
@@ -1152,7 +1172,9 @@ impl<'a> FuncCompiler<'a> {
                 {
                     return Ok(());
                 }
-                if let (Some(obj_op), Some(prop_op), Some(const_args)) = (
+                if let Some(fixed_args) = Self::extract_fixed_call_args(args) {
+                    self.emit_method_call_fixed(object, property, &fixed_args)?;
+                } else if let (Some(obj_op), Some(prop_op), Some(const_args)) = (
                     self.try_simple_operand(object),
                     self.try_simple_operand(property),
                     Self::try_const_call_args(args),
@@ -1731,8 +1753,7 @@ impl<'a> FuncCompiler<'a> {
         if let Some(sinit) = static_init {
             self.emit_make_closure(sinit, static_init_captures)?;
             self.emit_move(Operand::Y(y_cls), Reg::X(1));
-            self.emit_move(Operand::Nil, Reg::X(2));
-            self.emit_call_ext("tsbeam_rt", "call", 3);
+            self.emit_call_ext("tsbeam_rt", "call0", 2);
         }
 
         self.emit_move(Operand::Y(y_cls), Reg::X(0));
@@ -2130,6 +2151,196 @@ impl<'a> FuncCompiler<'a> {
                 dst,
             });
         }
+    }
+
+    /// Extract 0..=3 non-spread argument expressions for zero-list-alloc `call0..3` / `call_method0..3`.
+    fn extract_fixed_call_args(args: &[IrCallArg]) -> Option<Vec<&IrExpr>> {
+        if args.len() > 3 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            match a {
+                IrCallArg::Expr(e) => out.push(e),
+                IrCallArg::Spread(_) => return None,
+            }
+        }
+        Some(out)
+    }
+
+    /// Emit a zero-list-allocation call (`tsbeam_rt:call0/2` .. `call3/5`) for 0..=3 fixed args.
+    fn emit_call_fixed(&mut self, callee: &IrExpr, args: &[&IrExpr]) -> Result<(), CodegenError> {
+        let n = args.len();
+        let fn_name = match n {
+            0 => "call0",
+            1 => "call1",
+            2 => "call2",
+            3 => "call3",
+            _ => unreachable!(),
+        };
+        let arity = 2 + n as u32;
+
+        // 0-arg call: evaluate callee straight into x0 with zero Y spills!
+        if n == 0 {
+            self.emit_expr(callee)?;
+            self.emit_move(Operand::atom("undefined"), Reg::X(1));
+            self.emit_call_ext("tsbeam_rt", fn_name, arity);
+            return Ok(());
+        }
+
+        // Fast zero-spill path: callee and all args are side-effect-free Y/literal operands.
+        if let Some(callee_op) = self.try_simple_operand(callee) {
+            let mut arg_ops = Vec::with_capacity(n);
+            let mut all_simple = true;
+            for a in args {
+                if let Some(op) = self.try_simple_operand(a) {
+                    arg_ops.push(op);
+                } else {
+                    all_simple = false;
+                    break;
+                }
+            }
+            if all_simple {
+                self.emit_move(callee_op, Reg::X(0));
+                self.emit_move(Operand::atom("undefined"), Reg::X(1));
+                for (i, op) in arg_ops.into_iter().enumerate() {
+                    self.emit_move(op, Reg::X(2 + i as u32));
+                }
+                self.emit_call_ext("tsbeam_rt", fn_name, arity);
+                return Ok(());
+            }
+        }
+
+        // General 1..=3 arg path: preserve exact JS left-to-right eval order with zero list allocation.
+        let y_callee = self.alloc_temp();
+        self.emit_expr(callee)?;
+        self.emit_move(Operand::X(0), Reg::Y(y_callee));
+
+        let mut y_args = Vec::with_capacity(n - 1);
+        for arg in &args[..n - 1] {
+            let y = self.alloc_temp();
+            self.emit_expr(arg)?;
+            self.emit_move(Operand::X(0), Reg::Y(y));
+            y_args.push(y);
+        }
+
+        // Evaluate last arg directly into x(2 + n - 1) without spilling!
+        self.emit_expr(args[n - 1])?;
+        self.emit_move(Operand::X(0), Reg::X(2 + (n - 1) as u32));
+
+        self.emit_move(Operand::Y(y_callee), Reg::X(0));
+        self.emit_move(Operand::atom("undefined"), Reg::X(1));
+        for (i, y) in y_args.iter().enumerate() {
+            self.emit_move(Operand::Y(*y), Reg::X(2 + i as u32));
+        }
+        self.emit_call_ext("tsbeam_rt", fn_name, arity);
+
+        for y in y_args.into_iter().rev() {
+            self.free_temp(y);
+        }
+        self.free_temp(y_callee);
+        Ok(())
+    }
+
+    /// Emit a zero-list-allocation method call (`tsbeam_rt:call_method0/2` .. `call_method3/5`) for 0..=3 fixed args.
+    fn emit_method_call_fixed(
+        &mut self,
+        object: &IrExpr,
+        property: &IrExpr,
+        args: &[&IrExpr],
+    ) -> Result<(), CodegenError> {
+        let n = args.len();
+        let fn_name = match n {
+            0 => "call_method0",
+            1 => "call_method1",
+            2 => "call_method2",
+            3 => "call_method3",
+            _ => unreachable!(),
+        };
+        let arity = 2 + n as u32;
+
+        // Fast zero-spill path: object, property, and all args are side-effect-free Y/literal operands.
+        if let (Some(obj_op), Some(prop_op)) = (
+            self.try_simple_operand(object),
+            self.try_simple_operand(property),
+        ) {
+            let mut arg_ops = Vec::with_capacity(n);
+            let mut all_simple = true;
+            for a in args {
+                if let Some(op) = self.try_simple_operand(a) {
+                    arg_ops.push(op);
+                } else {
+                    all_simple = false;
+                    break;
+                }
+            }
+            if all_simple {
+                self.emit_move(obj_op, Reg::X(0));
+                self.emit_move(prop_op, Reg::X(1));
+                for (i, op) in arg_ops.into_iter().enumerate() {
+                    self.emit_move(op, Reg::X(2 + i as u32));
+                }
+                self.emit_call_ext("tsbeam_rt", fn_name, arity);
+                return Ok(());
+            }
+        }
+
+        // Zero-spill 0-arg method call with constant property name (e.g. `expr.toString()`).
+        if n == 0 {
+            if let Some(prop_const) = Self::try_const_etf(property) {
+                self.emit_expr(object)?;
+                self.emit_move(Operand::Literal(prop_const), Reg::X(1));
+                self.emit_call_ext("tsbeam_rt", fn_name, arity);
+                return Ok(());
+            }
+        }
+
+        // General 0..=3 arg path: preserve exact JS eval order (object -> property -> args) with zero list allocation.
+        let y_obj = self.alloc_temp();
+        self.emit_expr(object)?;
+        self.emit_move(Operand::X(0), Reg::Y(y_obj));
+
+        let (prop_const_opt, y_prop_opt) = if let Some(c) = Self::try_const_etf(property) {
+            (Some(Operand::Literal(c)), None)
+        } else {
+            let yp = self.alloc_temp();
+            self.emit_expr(property)?;
+            self.emit_move(Operand::X(0), Reg::Y(yp));
+            (None, Some(yp))
+        };
+
+        let mut y_args = Vec::with_capacity(n.saturating_sub(1));
+        if n > 0 {
+            for arg in &args[..n - 1] {
+                let y = self.alloc_temp();
+                self.emit_expr(arg)?;
+                self.emit_move(Operand::X(0), Reg::Y(y));
+                y_args.push(y);
+            }
+            // Evaluate last arg directly into x(2 + n - 1) without spilling!
+            self.emit_expr(args[n - 1])?;
+            self.emit_move(Operand::X(0), Reg::X(2 + (n - 1) as u32));
+        }
+
+        self.emit_move(Operand::Y(y_obj), Reg::X(0));
+        if let Some(prop_op) = prop_const_opt {
+            self.emit_move(prop_op, Reg::X(1));
+        } else if let Some(yp) = y_prop_opt {
+            self.emit_move(Operand::Y(yp), Reg::X(1));
+        }
+        for (i, y) in y_args.iter().enumerate() {
+            self.emit_move(Operand::Y(*y), Reg::X(2 + i as u32));
+        }
+        self.emit_call_ext("tsbeam_rt", fn_name, arity);
+
+        for y in y_args.into_iter().rev() {
+            self.free_temp(y);
+        }
+        if let Some(yp) = y_prop_opt {
+            self.free_temp(yp);
+        }
+        self.free_temp(y_obj);
+        Ok(())
     }
 
     /// Evaluate call arguments into an Erlang list in `x0` (handling `Spread` via `tsbeam_js:spread_args/1`).

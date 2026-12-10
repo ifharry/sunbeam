@@ -247,7 +247,7 @@ fn perform_remote_reload(
 
     println!(
         "{} {} {}",
-        c_bold("tsbeam reload"),
+        c_bold("sunbeam reload"),
         c_cyan(&resolved_node),
         c_dim(&format!("[{elapsed_ms}ms]"))
     );

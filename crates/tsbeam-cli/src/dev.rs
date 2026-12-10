@@ -30,9 +30,9 @@ fn use_color() -> bool {
 
 fn tag() -> String {
     if use_color() {
-        "\x1b[36m[tsbeam dev]\x1b[0m".to_string()
+        "\x1b[36m[sb dev]\x1b[0m".to_string()
     } else {
-        "[tsbeam dev]".to_string()
+        "[sb dev]".to_string()
     }
 }
 

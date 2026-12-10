@@ -38,7 +38,7 @@ fn invoke_npm(label: &str, args: &[String]) -> Result<i32> {
     let start = Instant::now();
     println!(
         "{} {}",
-        c_bold(&format!("tsbeam {label}")),
+        c_bold(&format!("sunbeam {label}")),
         c_dim(&format!("v{}", env!("CARGO_PKG_VERSION")))
     );
 
@@ -66,7 +66,7 @@ fn invoke_npm(label: &str, args: &[String]) -> Result<i32> {
 /// `tsbeam add <pkgs...> [-D/--dev]` -> `npm install [--save-dev] <pkgs...>`
 pub fn run_add(packages: &[String], dev: bool) -> Result<i32> {
     if packages.is_empty() {
-        bail!("specify at least one package name: `tsbeam add <pkg...>`");
+        bail!("specify at least one package name: `sb add <pkg...>`");
     }
     let mut args = vec!["install".to_string()];
     if dev {
@@ -79,7 +79,7 @@ pub fn run_add(packages: &[String], dev: bool) -> Result<i32> {
 /// `tsbeam remove <pkgs...>` -> `npm uninstall <pkgs...>`
 pub fn run_remove(packages: &[String]) -> Result<i32> {
     if packages.is_empty() {
-        bail!("specify at least one package name: `tsbeam remove <pkg...>`");
+        bail!("specify at least one package name: `sb remove <pkg...>`");
     }
     let mut args = vec!["uninstall".to_string()];
     args.extend(packages.iter().cloned());

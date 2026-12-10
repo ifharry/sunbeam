@@ -1249,3 +1249,118 @@ halt(0).
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_arity_specialized_calls_and_str_len_validate_otp29() {
+    let dir = temp_dir("arity_calls");
+    let mod_atom = module_atom_name("exec/arity_calls.ts");
+
+    let mut init = empty_fn(0, "__fn_0_init", FunctionKind::ModuleInit);
+    init.locals = vec![
+        IrLocal { id: LocalId(0), name: "f".into(), is_cell: false },
+        IrLocal { id: LocalId(1), name: "o".into(), is_cell: false },
+        IrLocal { id: LocalId(2), name: "s".into(), is_cell: false },
+    ];
+    init.body = vec![
+        // call0..3 (both simple and complex args)
+        s(IrStmtKind::Expr(e(IrExprKind::Call {
+            callee: Box::new(e(IrExprKind::Local(LocalId(0)))),
+            args: vec![],
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::Call {
+            callee: Box::new(e(IrExprKind::Local(LocalId(0)))),
+            args: vec![IrCallArg::Expr(e(IrExprKind::Int(1)))],
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::Call {
+            callee: Box::new(e(IrExprKind::Local(LocalId(0)))),
+            args: vec![
+                IrCallArg::Expr(e(IrExprKind::Int(1))),
+                IrCallArg::Expr(e(IrExprKind::Global("x".into()))),
+            ],
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::Call {
+            callee: Box::new(e(IrExprKind::Global("fn3".into()))),
+            args: vec![
+                IrCallArg::Expr(e(IrExprKind::Int(1))),
+                IrCallArg::Expr(e(IrExprKind::Int(2))),
+                IrCallArg::Expr(e(IrExprKind::Int(3))),
+            ],
+        }))),
+        // call_method0..3
+        s(IrStmtKind::Expr(e(IrExprKind::MethodCall {
+            object: Box::new(e(IrExprKind::Local(LocalId(1)))),
+            property: Box::new(e(IrExprKind::String("m0".into()))),
+            args: vec![],
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::MethodCall {
+            object: Box::new(e(IrExprKind::Local(LocalId(1)))),
+            property: Box::new(e(IrExprKind::String("push".into()))),
+            args: vec![IrCallArg::Expr(e(IrExprKind::Int(42)))],
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::MethodCall {
+            object: Box::new(e(IrExprKind::Global("arr".into()))),
+            property: Box::new(e(IrExprKind::String("slice".into()))),
+            args: vec![
+                IrCallArg::Expr(e(IrExprKind::Int(0))),
+                IrCallArg::Expr(e(IrExprKind::Int(5))),
+            ],
+        }))),
+        s(IrStmtKind::Expr(e(IrExprKind::MethodCall {
+            object: Box::new(e(IrExprKind::Local(LocalId(1)))),
+            property: Box::new(e(IrExprKind::String("fill".into()))),
+            args: vec![
+                IrCallArg::Expr(e(IrExprKind::Int(0))),
+                IrCallArg::Expr(e(IrExprKind::Int(1))),
+                IrCallArg::Expr(e(IrExprKind::Global("end".into()))),
+            ],
+        }))),
+        // .length fast path (`tsbeam_js:str_len/1`)
+        s(IrStmtKind::Expr(e(IrExprKind::Member {
+            object: Box::new(e(IrExprKind::Local(LocalId(2)))),
+            property: Box::new(e(IrExprKind::String("length".into()))),
+        }))),
+    ];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "exec/arity_calls.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        require_map: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init],
+    };
+
+    let bytes = compile_module(&module).expect("compile arity calls");
+    assert_valid_otp29_beam(&mod_atom, &bytes);
+
+    let beam_path = dir.join(format!("{mod_atom}.beam"));
+    std::fs::write(&beam_path, &bytes).unwrap();
+    let dis_out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(format!(
+            "{{beam_file, _, _, _, _, Code}} = beam_disasm:file(\"{}\"), io:format(\"~p~n\", [Code]), halt(0).",
+            beam_path.display()
+        ))
+        .output()
+        .expect("beam_disasm arity calls");
+    assert!(dis_out.status.success());
+    let dis = String::from_utf8_lossy(&dis_out.stdout);
+    for expected in [
+        "{extfunc,tsbeam_rt,call0,2}",
+        "{extfunc,tsbeam_rt,call1,3}",
+        "{extfunc,tsbeam_rt,call2,4}",
+        "{extfunc,tsbeam_rt,call3,5}",
+        "{extfunc,tsbeam_rt,call_method0,2}",
+        "{extfunc,tsbeam_rt,call_method1,3}",
+        "{extfunc,tsbeam_rt,call_method2,4}",
+        "{extfunc,tsbeam_rt,call_method3,5}",
+        "{extfunc,tsbeam_js,str_len,1}",
+    ] {
+        assert!(dis.contains(expected), "missing {expected} in disasm:\n{dis}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -8,6 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn sb_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_sb"))
+}
+
+fn sunbeam_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_sunbeam"))
+}
+
 fn tsbeam_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tsbeam"))
 }
@@ -270,13 +278,13 @@ fn test_cli_shorthand_init_pkg_script_and_bundle() {
         "unexpected shorthand output: {short_out}"
     );
 
-    // 2. `tsbeam init <dir>`
+    // 2. `sb init <dir>`
     let init_dir = dir.join("my-cool-app");
-    let init_out = Command::new(tsbeam_bin())
+    let init_out = Command::new(sb_bin())
         .arg("init")
         .arg(&init_dir)
         .output()
-        .expect("run tsbeam init");
+        .expect("run sb init");
     assert!(
         init_out.status.success(),
         "init failed: {}",
@@ -284,15 +292,16 @@ fn test_cli_shorthand_init_pkg_script_and_bundle() {
     );
     assert!(init_dir.join("package.json").is_file());
     assert!(init_dir.join("tsconfig.json").is_file());
-    assert!(init_dir.join("tsbeam.d.ts").is_file());
+    assert!(init_dir.join("sunbeam.d.ts").is_file());
     assert!(init_dir.join("src/index.ts").is_file());
 
     let starter_src = std::fs::read_to_string(init_dir.join("src/index.ts")).unwrap();
-    assert!(starter_src.contains("from \"tsbeam\""));
+    assert!(starter_src.contains("from \"sunbeam\""));
+    assert!(starter_src.contains("defineServer"));
     assert!(!starter_src.contains("otp:"));
 
-    // Verify `tsbeam check` AND direct execution succeed on the scaffolded project
-    let check_init = Command::new(tsbeam_bin())
+    // Verify `sb check` AND direct execution succeed on the scaffolded project
+    let check_init = Command::new(sb_bin())
         .arg("check")
         .arg(&init_dir)
         .output()
@@ -303,7 +312,7 @@ fn test_cli_shorthand_init_pkg_script_and_bundle() {
         String::from_utf8_lossy(&check_init.stderr)
     );
 
-    let run_init = Command::new(tsbeam_bin())
+    let run_init = Command::new(sb_bin())
         .arg(init_dir.join("src/index.ts"))
         .output()
         .expect("run scaffolded project");
@@ -314,7 +323,7 @@ fn test_cli_shorthand_init_pkg_script_and_bundle() {
         "running scaffolded project failed!\nstdout: {run_init_out}\nstderr: {run_init_err}"
     );
     assert!(
-        run_init_out.contains("tsbeam GenServer counter: 5 -> 12 (current: 12)"),
+        run_init_out.contains("sunbeam counter: 5 -> 12 (current: 12)"),
         "unexpected scaffolded output: {run_init_out}"
     );
 
@@ -661,12 +670,12 @@ fn test_cli_readonly_homebrew_prefix_installation() {
     }
 
     let root = temp_dir("homebrew_ro_prefix");
-    let cellar = root.join("prefix/Cellar/tsbeam/0.1.0");
+    let cellar = root.join("prefix/Cellar/sunbeam/0.2.0");
     let cellar_bin = cellar.join("bin");
     let prefix_bin = root.join("prefix/bin");
-    let share_tsbeam = cellar.join("share/tsbeam");
-    let share_rt = share_tsbeam.join("runtime");
-    let share_types = share_tsbeam.join("types");
+    let share_sunbeam = cellar.join("share/sunbeam");
+    let share_rt = share_sunbeam.join("runtime");
+    let share_types = share_sunbeam.join("types");
     let workdir = root.join("unrelated_workdir");
     let cache_dir = root.join("writable_cache");
 
@@ -675,66 +684,72 @@ fn test_cli_readonly_homebrew_prefix_installation() {
     std::fs::create_dir_all(&share_types).unwrap();
     std::fs::create_dir_all(&workdir).unwrap();
 
-    // Install binary into Cellar/tsbeam/0.1.0/bin/tsbeam and symlink prefix/bin/tsbeam -> Cellar
-    let installed_bin = cellar_bin.join("tsbeam");
-    std::fs::copy(tsbeam_bin(), &installed_bin).unwrap();
-    std::fs::set_permissions(&installed_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let symlinked_bin = prefix_bin.join("tsbeam");
-    symlink("../Cellar/tsbeam/0.1.0/bin/tsbeam", &symlinked_bin).unwrap();
+    // Install `sb` + `sunbeam` into Cellar/sunbeam/0.2.0/bin and symlink prefix/bin/sb -> Cellar
+    let installed_sb = cellar_bin.join("sb");
+    std::fs::copy(sb_bin(), &installed_sb).unwrap();
+    std::fs::set_permissions(&installed_sb, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let installed_sunbeam = cellar_bin.join("sunbeam");
+    std::fs::copy(sunbeam_bin(), &installed_sunbeam).unwrap();
+    std::fs::set_permissions(&installed_sunbeam, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let symlinked_bin = prefix_bin.join("sb");
+    symlink("../Cellar/sunbeam/0.2.0/bin/sb", &symlinked_bin).unwrap();
 
-    // Populate share/tsbeam/runtime/{erl,nif} and share/tsbeam/types/tsbeam.d.ts
+    // Populate share/sunbeam/runtime/{erl,nif} and share/sunbeam/types/sunbeam.d.ts
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     copy_tree_sources(&repo_root.join("runtime/erl"), &share_rt.join("erl"));
     copy_tree_sources(&repo_root.join("runtime/nif"), &share_rt.join("nif"));
     std::fs::copy(
-        repo_root.join("types/tsbeam.d.ts"),
-        share_types.join("tsbeam.d.ts"),
+        repo_root.join("types/sunbeam.d.ts"),
+        share_types.join("sunbeam.d.ts"),
     )
     .unwrap();
 
-    // Lock down the entire share/tsbeam tree as strictly read-only (0555 dirs / 0444 files)
-    set_readonly_recursive(&share_tsbeam, true);
+    // Lock down the entire share/sunbeam tree as strictly read-only (0555 dirs / 0444 files)
+    set_readonly_recursive(&share_sunbeam, true);
 
-    // 1. Verify `--version` matches Cargo.toml version
+    // 1. Verify `--version` matches Cargo.toml version (`sunbeam 0.2.0`)
     let ver = Command::new(&symlinked_bin)
         .arg("--version")
         .current_dir(&workdir)
+        .env_remove("SUNBEAM_RUNTIME_DIR")
         .env_remove("TSBEAM_RUNTIME_DIR")
-        .env("TSBEAM_CACHE_DIR", &cache_dir)
+        .env("SUNBEAM_CACHE_DIR", &cache_dir)
         .output()
-        .expect("run installed tsbeam --version");
+        .expect("run installed sb --version");
     assert!(ver.status.success());
     let ver_str = String::from_utf8_lossy(&ver.stdout);
     assert!(
-        ver_str.contains(&format!("tsbeam {}", env!("CARGO_PKG_VERSION"))),
+        ver_str.contains(&format!("sunbeam {}", env!("CARGO_PKG_VERSION"))),
         "unexpected --version output: {ver_str}"
     );
 
-    // 2. Run `tsbeam init` from unrelated workdir using symlinked Homebrew binary
+    // 2. Run `sb init` from unrelated workdir using symlinked Homebrew binary
     let app_dir = workdir.join("my-brew-app");
     let init = Command::new(&symlinked_bin)
         .arg("init")
         .arg(&app_dir)
         .current_dir(&workdir)
+        .env_remove("SUNBEAM_RUNTIME_DIR")
         .env_remove("TSBEAM_RUNTIME_DIR")
-        .env("TSBEAM_CACHE_DIR", &cache_dir)
+        .env("SUNBEAM_CACHE_DIR", &cache_dir)
         .output()
-        .expect("run installed tsbeam init");
+        .expect("run installed sb init");
     assert!(
         init.status.success(),
-        "installed tsbeam init failed: {}",
+        "installed sb init failed: {}",
         String::from_utf8_lossy(&init.stderr)
     );
-    assert!(app_dir.join("tsbeam.d.ts").is_file());
+    assert!(app_dir.join("sunbeam.d.ts").is_file());
 
-    // 3. Execute the scaffolded GenServer + Supervisor app against the READ-ONLY prefix!
+    // 3. Execute the scaffolded defineServer + Application app against the READ-ONLY prefix!
     let run = Command::new(&symlinked_bin)
         .arg(app_dir.join("src/index.ts"))
         .current_dir(&workdir)
+        .env_remove("SUNBEAM_RUNTIME_DIR")
         .env_remove("TSBEAM_RUNTIME_DIR")
-        .env("TSBEAM_CACHE_DIR", &cache_dir)
+        .env("SUNBEAM_CACHE_DIR", &cache_dir)
         .output()
-        .expect("run installed tsbeam <file.ts>");
+        .expect("run installed sb <file.ts>");
     let run_out = String::from_utf8_lossy(&run.stdout);
     let run_err = String::from_utf8_lossy(&run.stderr);
     assert!(
@@ -742,7 +757,7 @@ fn test_cli_readonly_homebrew_prefix_installation() {
         "installed read-only prefix run failed!\nstdout: {run_out}\nstderr: {run_err}"
     );
     assert!(
-        run_out.contains("tsbeam GenServer counter: 5 -> 12 (current: 12)"),
+        run_out.contains("sunbeam counter: 5 -> 12 (current: 12)"),
         "unexpected output from read-only prefix: {run_out}"
     );
 
@@ -760,10 +775,10 @@ fn test_cli_readonly_homebrew_prefix_installation() {
     );
     assert!(
         !share_rt.join("nif/tsbeam_nif.so").exists(),
-        "must NEVER write tsbeam_nif.so into read-only share/tsbeam/runtime"
+        "must NEVER write tsbeam_nif.so into read-only share/sunbeam/runtime"
     );
 
     // Restore write perms before deleting temp tree
-    set_readonly_recursive(&share_tsbeam, false);
+    set_readonly_recursive(&share_sunbeam, false);
     let _ = std::fs::remove_dir_all(&root);
 }
