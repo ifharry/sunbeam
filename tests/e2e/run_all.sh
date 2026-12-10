@@ -18,10 +18,12 @@ echo "[1/8] Running cargo test --workspace..."
 cargo test --workspace
 
 echo ""
-echo "[2/8] Building tsbeam CLI binary..."
-cargo build --bin tsbeam
-TSBEAM="$ROOT/target/debug/tsbeam"
+echo "[2/8] Building sunbeam CLI binaries (sb, sunbeam, tsbeam)..."
+cargo build --bins
+TSBEAM="$ROOT/target/debug/sb"
 test -x "$TSBEAM"
+test -x "$ROOT/target/debug/sunbeam"
+test -x "$ROOT/target/debug/tsbeam"
 
 echo ""
 echo "[3/8] Running Erlang EUnit tests (runtime/erl/core, runtime/erl/node, runtime/erl/beam)..."
@@ -86,7 +88,7 @@ run_proof() {
 }
 
 echo ""
-echo "[4/8] Running all 9 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
+echo "[4/8] Running all 10 E2E proof projects (plus pure-Rust no-erlc .beam verification)..."
 NO_ERLC_OUT="$TMP_E2E/build_no_erlc"
 PATH="/usr/bin:/bin" "$TSBEAM" build "$ROOT/examples/ts-full-project/src/index.ts" --no-runtime -o "$NO_ERLC_OUT"
 escript "$ROOT/tests/e2e/verify_beam.escript" "$NO_ERLC_OUT"
@@ -348,6 +350,9 @@ wait "$HOT_PID"
 # Proof 9: Automatic BEAM Paradigms (16-core parallel + OTP Supervision "Let It Crash" for pure Node.js/TS)
 run_proof "auto-beam-supervision" "$ROOT/examples/auto-beam-supervision/src/index.ts" "PROOF 9 PASSED: auto-beam-supervision"
 
+# Proof 10: First-class `sunbeam` BEAM/OTP ergonomics (defineServer, handleContinue, timeout, Cache, PubSub, Application, Task.parallel/race)
+run_proof "sunbeam-otp-showcase" "$ROOT/examples/sunbeam-otp-showcase/src/index.ts" "PROOF 10 PASSED: sunbeam-otp-showcase"
+
 echo ""
 echo "[5/8] Verifying tsbeam gen-otp-types covers ALL installed OTP 29 libraries..."
 OTP_TYPES_DIR="$TMP_E2E/otp_types"
@@ -385,7 +390,7 @@ INIT_DIR="$TMP_E2E/starter_app"
 "$TSBEAM" init "$INIT_DIR"
 test -f "$INIT_DIR/package.json"
 test -f "$INIT_DIR/tsconfig.json"
-test -f "$INIT_DIR/tsbeam.d.ts"
+test -f "$INIT_DIR/sunbeam.d.ts"
 test -f "$INIT_DIR/src/index.ts"
 echo "  [shorthand] $TSBEAM $INIT_DIR/src/index.ts"
 "$TSBEAM" "$INIT_DIR/src/index.ts"
