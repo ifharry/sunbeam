@@ -255,7 +255,7 @@ dyn.<span class="tok-fn">stop</span>();</code></pre></div>
 Active: 2
 Active after stop: 1</code></pre></div>
 
-<div class="admonition tip"><div class="admonition-title">Tip</div><p>Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code> servers are already supervised automatically under <code>tsbeam_node_sup</code>. Use explicit <code>Application.start</code> and <code>Supervisor</code> trees for your own stateful workers and caches.</p></div>
+<div class="admonition tip"><div class="admonition-title">Tip</div><p>Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code> servers are already supervised automatically under <code>sunbeam_node_sup</code>. Use explicit <code>Application.start</code> and <code>Supervisor</code> trees for your own stateful workers and caches.</p></div>
 
 <p>
   When a supervised process restarts, its in-memory state resets. For shared in-memory data, TTL caching,

@@ -6,9 +6,9 @@ import strictAssert from "node:assert/strict";
 /**
  * Proof 9: Automatic BEAM Paradigms for 100% standard TypeScript / Node.js code!
  *
- * Notice: ZERO `tsbeam/*` or `otp:*` imports anywhere in this file.
+ * Notice: ZERO `sunbeam/*` or `otp:*` imports anywhere in this file.
  * Standard `node:http` and `node:net` servers automatically run supervised under
- * OTP `tsbeam_node_sup`, execute requests in parallel across all 16 BEAM cores,
+ * OTP `sunbeam_node_sup`, execute requests in parallel across all 16 BEAM cores,
  * isolate uncaught sync & async crashes ("Let It Crash") to the single failing
  * request/connection, and keep shared closure counters atomic.
  */
@@ -33,7 +33,7 @@ async function testHttpCrashIsolationAndParallelism() {
     }
 
     if (url === "/heavy") {
-      const dk = crypto.pbkdf2Sync("tsbeam-input", "tsbeam-salt", 20000, 32, "sha256").toString("hex");
+      const dk = crypto.pbkdf2Sync("sunbeam-input", "sunbeam-salt", 20000, 32, "sha256").toString("hex");
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, kind: "heavy", digest: dk.slice(0, 16) }));
       return;
@@ -79,7 +79,7 @@ async function testHttpCrashIsolationAndParallelism() {
 
     // 2. Automatic 16-core parallel execution: 8 concurrent /heavy pbkdf2Sync + 16 concurrent /ok
     const expectedDigest = crypto
-      .pbkdf2Sync("tsbeam-input", "tsbeam-salt", 20000, 32, "sha256")
+      .pbkdf2Sync("sunbeam-input", "sunbeam-salt", 20000, 32, "sha256")
       .toString("hex")
       .slice(0, 16);
 
@@ -169,7 +169,7 @@ async function testTcpCrashIsolation() {
 async function main() {
   await testHttpCrashIsolationAndParallelism();
   await testTcpCrashIsolation();
-  console.log("PROOF 9 PASSED: auto-beam-supervision (zero tsbeam/otp imports — 16-core parallel + Let It Crash!)");
+  console.log("PROOF 9 PASSED: auto-beam-supervision (zero sunbeam/otp imports — 16-core parallel + Let It Crash!)");
 }
 
 main().catch((err) => {

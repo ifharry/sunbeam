@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 NODE_BIN="${NODE_BIN:-/home/harry/.local/bin/node}"
-TSBEAM_BIN="${TSBEAM_BIN:-$REPO_ROOT/target/debug/tsbeam}"
+SUNBEAM_BIN="${SUNBEAM_BIN:-$REPO_ROOT/target/debug/sunbeam}"
 
 MODE="both"
 FILTER=""
@@ -15,7 +15,7 @@ VERBOSE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --node-only) MODE="node"; shift ;;
-    --tsbeam-only) MODE="tsbeam"; shift ;;
+    --sunbeam-only) MODE="sunbeam"; shift ;;
     --filter) FILTER="$2"; shift 2 ;;
     --jobs|-j) JOBS="$2"; shift 2 ;;
     --timeout|-t) TIMEOUT_SEC="$2"; shift 2 ;;
@@ -24,7 +24,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-exec python3 - "$SCRIPT_DIR" "$NODE_BIN" "$TSBEAM_BIN" "$MODE" "$FILTER" "$JOBS" "$TIMEOUT_SEC" "$VERBOSE" <<'PYEOF'
+exec python3 - "$SCRIPT_DIR" "$NODE_BIN" "$SUNBEAM_BIN" "$MODE" "$FILTER" "$JOBS" "$TIMEOUT_SEC" "$VERBOSE" <<'PYEOF'
 import os
 import sys
 import glob
@@ -35,7 +35,7 @@ import subprocess
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-script_dir, node_bin, tsbeam_bin, mode, flt, jobs_s, timeout_s, verbose_s = sys.argv[1:9]
+script_dir, node_bin, sunbeam_bin, mode, flt, jobs_s, timeout_s, verbose_s = sys.argv[1:9]
 jobs = int(jobs_s)
 timeout = int(timeout_s)
 verbose = int(verbose_s) != 0
@@ -68,11 +68,11 @@ def classify_error(output: str, rc: int) -> str:
     return (lines[-1][:160] if lines else f"exit code {rc}")
 
 def run_suite(label: str, cmd_prefix: list[str], extra_env=None):
-    tmp_root = tempfile.mkdtemp(prefix=f"tsbeam-upstream-{label}-")
+    tmp_root = tempfile.mkdtemp(prefix=f"sunbeam-upstream-{label}-")
     t0 = time.monotonic()
 
-    # Warm up tsbeam runtime cache once before parallel fan-out so erlc never races on rt_dir
-    if label == "tsbeam" and len(rels) > 1:
+    # Warm up sunbeam runtime cache once before parallel fan-out so erlc never races on rt_dir
+    if label == "sunbeam" and len(rels) > 1:
         warm_env = os.environ.copy()
         warm_env["NODE_TEST_DIR"] = tmp_root
         warm_env["TEST_THREAD_ID"] = "0"
@@ -154,9 +154,9 @@ if mode in ("both", "node"):
     if np != nt:
         exit_code = 1
 
-if mode in ("both", "tsbeam"):
-    print(f"\nRunning {len(rels)} official upstream Node.js tests on tsbeam ({tsbeam_bin})...")
-    tp, tt = run_suite("tsbeam", [tsbeam_bin, "run"])
+if mode in ("both", "sunbeam"):
+    print(f"\nRunning {len(rels)} official upstream Node.js tests on sunbeam ({sunbeam_bin})...")
+    tp, tt = run_suite("sunbeam", [sunbeam_bin, "run"])
     if tp != tt:
         exit_code = 1
 

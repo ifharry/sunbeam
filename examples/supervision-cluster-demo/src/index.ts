@@ -10,7 +10,7 @@ import {
   Registry,
   Process,
   Cluster,
-} from "tsbeam";
+} from "sunbeam";
 import { Counter, AuditLog } from "./servers.ts";
 
 function main() {

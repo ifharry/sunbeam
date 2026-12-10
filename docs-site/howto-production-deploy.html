@@ -143,7 +143,7 @@
 ├── orders-api      # Executable POSIX launcher script (chmod +x)
 ├── manifest.json   # Release metadata, entry module atom, module &amp; extern list
 ├── ebin/           # Compiled .beam files for your app, npm deps, and .erl externs
-└── rt/             # sunbeam runtime .beam files and tsbeam_nif.so</code></pre></div>
+└── rt/             # sunbeam runtime .beam files and sunbeam_nif.so</code></pre></div>
 
 <p>
   The generated launcher automatically passes <code>-noshell +P 1048576 +SDio 32</code> to
@@ -196,7 +196,7 @@ EXPOSE 3000 4369 9100-9155
 ENTRYPOINT [&quot;/usr/bin/tini&quot;, &quot;--&quot;]
 CMD [&quot;./orders-api&quot;, &quot;--erl-arg&quot;, &quot;-kernel&quot;, &quot;--erl-arg&quot;, &quot;inet_dist_listen_min&quot;, &quot;--erl-arg&quot;, &quot;9100&quot;, &quot;--erl-arg&quot;, &quot;inet_dist_listen_max&quot;, &quot;--erl-arg&quot;, &quot;9155&quot;]</code></pre></div>
 
-<div class="admonition note"><div class="admonition-title">Match the OTP and libc ABI between builder and runtime</div><p>Because <code>dist/rt/tsbeam_nif.so</code> is a native shared library linked against OpenSSL and zlib, always use the same base Linux distribution and OTP major version in both Docker stages (for example, <code>erlang:29-slim</code> for both).</p></div>
+<div class="admonition note"><div class="admonition-title">Match the OTP and libc ABI between builder and runtime</div><p>Because <code>dist/rt/sunbeam_nif.so</code> is a native shared library linked against OpenSSL and zlib, always use the same base Linux distribution and OTP major version in both Docker stages (for example, <code>erlang:29-slim</code> for both).</p></div>
 
 <h2 id="3-deploy-with-systemd-on-a-linux-vm">3. Deploy with systemd on a Linux VM<a class="heading-anchor" href="#3-deploy-with-systemd-on-a-linux-vm" aria-label="Link to 3. Deploy with systemd on a Linux VM">#</a></h2>
 <p>
@@ -397,7 +397,7 @@ exec ./orders-api \
   (<code>/opt/orders-api</code>) so future restarts boot on the upgraded version too.
 </p>
 
-<div class="admonition warning"><div class="admonition-title">When to do a full restart instead of sb reload</div><p><code>sb reload</code> upgrades compiled TypeScript and <code>.erl</code> modules in memory while preserving GenServer PIDs and state. Perform a normal rolling restart whenever you upgrade Erlang/OTP itself, change native NIF shared libraries (<code>tsbeam_nif.so</code> or custom C/Rust NIFs), or modify startup VM flags.</p></div>
+<div class="admonition warning"><div class="admonition-title">When to do a full restart instead of sb reload</div><p><code>sb reload</code> upgrades compiled TypeScript and <code>.erl</code> modules in memory while preserving GenServer PIDs and state. Perform a normal rolling restart whenever you upgrade Erlang/OTP itself, change native NIF shared libraries (<code>sunbeam_nif.so</code> or custom C/Rust NIFs), or modify startup VM flags.</p></div>
 
 
         <nav class="pager" aria-label="Chapter navigation">

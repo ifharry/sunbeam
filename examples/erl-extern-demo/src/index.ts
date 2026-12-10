@@ -43,14 +43,14 @@ function main() {
   assertEq(String(startOk), "ok", "kv_server.start_link ok");
   assert(pid !== undefined && pid !== null, "kv_server pid returned");
 
-  assertEq(String(kv.put(pid, "compiler", "tsbeam")), "ok", "kv_server.put 1");
+  assertEq(String(kv.put(pid, "compiler", "sunbeam")), "ok", "kv_server.put 1");
   assertEq(String(kv.put(pid, "runtime", "OTP29")), "ok", "kv_server.put 2");
   assertEq(kv.size(pid), 2, "kv_server.size");
   assertEq(kv.keys(pid), ["compiler", "runtime"], "kv_server.keys");
 
   const [foundTag, foundVal] = kv.get(pid, "compiler");
   assertEq(String(foundTag), "ok", "kv_server.get ok");
-  assertEq(foundVal, "tsbeam", "kv_server.get value");
+  assertEq(foundVal, "sunbeam", "kv_server.get value");
 
   const missing = kv.get(pid, "nonexistent");
   assertEq(String(missing), "not_found", "kv_server.get missing");

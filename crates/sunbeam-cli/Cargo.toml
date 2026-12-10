@@ -1,0 +1,22 @@
+[package]
+name = "sunbeam-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sb"
+path = "src/bin/sb.rs"
+
+[[bin]]
+name = "sunbeam"
+path = "src/bin/sunbeam.rs"
+
+[dependencies]
+sunbeam-ir.workspace = true
+sunbeam-frontend.workspace = true
+sunbeam-codegen.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

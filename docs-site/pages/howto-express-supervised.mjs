@@ -213,6 +213,12 @@ ${admonition(
   `<p>Calling <code>Inventory.connect("inventory")</code> resolves the actor by its registered OTP name on every request rather than pinning a single PID. If the supervisor restarts <code>inventory</code> after a fault, your Express routes immediately talk to the new process.</p>`
 )}
 
+<p>
+  During local development, run <code>sb watch src/index.ts</code> to automatically hot-reload changed
+  modules on save while keeping the Express server and live actor state running. For production releases,
+  bundle and reload explicitly as shown below.
+</p>
+
 ${h2("4. Bundle and run as a named BEAM node")}
 <p>
   Package the application into a release directory with <code>sb bundle</code>, then start the
@@ -334,8 +340,8 @@ ${codeBlock(
 
 ${codeBlock(
 `sunbeam reload catalog@myhost [142ms]
-  ✓ upgraded module tsbeam$mod$src_inventory_ts_...
-  ✓ upgraded module tsbeam$mod$src_index_ts_...
+  ✓ upgraded module sunbeam$mod$src_inventory_ts_...
+  ✓ upgraded module sunbeam$mod$src_index_ts_...
   ✓ 2 module(s) reloaded, 1 live GenServer(s) upgraded (zero downtime)`,
   "text"
 )}

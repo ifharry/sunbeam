@@ -1,0 +1,10 @@
+[package]
+name = "sunbeam-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sunbeam-beam.workspace = true
+sunbeam-ir.workspace = true
+thiserror.workspace = true

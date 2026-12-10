@@ -47,14 +47,14 @@ function main() {
   assertEq(folded, 110, "lists.foldl with JS closure");
 
   // 2. otp:maps
-  const m1 = maps.put("lang", "tsbeam", maps.put("otp", 29, {}));
-  assertEq(maps.get("lang", m1), "tsbeam", "maps.get");
+  const m1 = maps.put("lang", "sunbeam", maps.put("otp", 29, {}));
+  assertEq(maps.get("lang", m1), "sunbeam", "maps.get");
   assertEq(maps.get("otp", m1), 29, "maps.get number");
   const m2 = maps.merge(m1, { fast: true });
   assertEq(maps.get("fast", m2), true, "maps.merge");
 
   // 3. otp:ets — real OTP ETS table created & queried from TypeScript!
-  const tid = ets.new(interop.atom("tsbeam_demo_tab"), [
+  const tid = ets.new(interop.atom("sunbeam_demo_tab"), [
     interop.atom("set"),
     interop.atom("private"),
   ]);
@@ -86,7 +86,7 @@ function main() {
   assert(String(otpRel).length > 0, "erlang.system_info(otp_release)");
 
   // 5. otp:crypto
-  const sha = otpCrypto.hash(interop.atom("sha256"), "tsbeam");
+  const sha = otpCrypto.hash(interop.atom("sha256"), "sunbeam");
   assert(sha !== undefined && sha !== null, "otp:crypto.hash");
   const randBytes = otpCrypto.strong_rand_bytes(16);
   assert(randBytes !== undefined && randBytes !== null, "otp:crypto.strong_rand_bytes");
@@ -97,7 +97,7 @@ function main() {
   assertEq(otpMath.pow(2, 10), 1024, "otp:math.pow");
 
   // 7. otp:string
-  assertEq(otpString.uppercase("tsbeam"), "TSBEAM", "otp:string.uppercase");
+  assertEq(otpString.uppercase("sunbeam"), "SUNBEAM", "otp:string.uppercase");
   assertEq(otpString.lowercase("OTP29"), "otp29", "otp:string.lowercase");
   assertEq(otpString.trim("  hello  "), "hello", "otp:string.trim");
   assertEq(otpString.length("hello"), 5, "otp:string.length");

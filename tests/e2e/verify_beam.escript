@@ -6,7 +6,7 @@
 %% 2. beam_lib:chunks/2 succeeds
 %% 3. beam_disasm:file/1 succeeds
 %% 4. code:load_binary/3 passes OTP 29's beam_validator
-%% 5. tsbeam$mod$* modules export required tsbeam ABI entrypoints
+%% 5. sunbeam$mod$* modules export required sunbeam ABI entrypoints
 
 main([Dir]) ->
     Files = filelib:wildcard(filename:join(Dir, "*.beam")),
@@ -18,7 +18,7 @@ main([Dir]) ->
             TsCount = lists:foldl(fun(F, Acc) ->
                 verify_file(F),
                 Base = filename:basename(F),
-                case lists:prefix("tsbeam$mod$", Base) of
+                case lists:prefix("sunbeam$mod$", Base) of
                     true -> Acc + 1;
                     false -> Acc
                 end
@@ -27,7 +27,7 @@ main([Dir]) ->
                       [length(Files), TsCount, Dir]),
             case TsCount of
                 0 ->
-                    io:format(standard_error, "ERROR: expected at least 1 tsbeam$mod$*.beam file in ~s~n", [Dir]),
+                    io:format(standard_error, "ERROR: expected at least 1 sunbeam$mod$*.beam file in ~s~n", [Dir]),
                     halt(1);
                 _ ->
                     halt(0)
@@ -72,13 +72,13 @@ verify_file(File) ->
 
 verify_ts_exports(File, Mod, Exports) ->
     ModStr = atom_to_list(Mod),
-    case lists:prefix("tsbeam$mod$", ModStr) of
+    case lists:prefix("sunbeam$mod$", ModStr) of
         true ->
             ExportSet = [{F, A} || {F, A, _Label} <- Exports],
             Required = [
-                {'__tsbeam_init', 0},
-                {'__tsbeam_exports', 0},
-                {'__tsbeam_main', 0},
+                {'__sunbeam_init', 0},
+                {'__sunbeam_exports', 0},
+                {'__sunbeam_main', 0},
                 {module_info, 0},
                 {module_info, 1}
             ],

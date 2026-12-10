@@ -37,7 +37,65 @@ ${table(
   ]
 )}
 
-${h2("Benchmarks")}
+${h2("Benchmarks: Azure 96-vCPU AMD EPYC 9V45 Zen 5")}
+<p>
+  Measured on an Azure <code>Standard_D96as_v7</code> VM (<code>eastus</code>, AMD EPYC 9V45 48-core /
+  96-thread Zen 5, 2 NUMA nodes, Ubuntu 24.04, Linux 7.0) comparing Bun <code>1.4.4</code>, Node.js
+  <code>v24.22.3</code>, and <code>sunbeam 0.2.0</code> on Erlang/OTP <code>29.2</code>
+  (<code>schedulers=96</code>, BEAM JIT, native <code>sunbeam_nif</code> loaded). All scripts are
+  unmodified standard Node.js / Express / <code>ws</code> code.
+</p>
+
+${h3("Official Bun bench/ suite (median of 3, bombardier -c 50 -d 5s, 0% errors)")}
+${table(
+  ["Benchmark", "Bun 1.4.4", "Node 24.22", "sunbeam (sb)", "vs Bun", "vs Node", "p99 (sb / Bun / Node)"],
+  [
+    ["<code>raw-https</code> (TLS 1.3 NIF)", "95,657 req/s", "81,532 req/s", "200,870 req/s", "2.10x faster", "2.46x faster", "1.00 / 1.18 / 0.93 ms"],
+    ["<code>raw-http</code>", "105,292 req/s", "104,400 req/s", "199,127 req/s", "1.89x faster", "1.91x faster", "1.04 / 1.08 / 0.76 ms"],
+    ["<code>express@5.2.1</code> TLS 1.3", "74,849 req/s", "46,870 req/s", "134,932 req/s", "1.80x faster", "2.88x faster", "0.60 / 1.42 / 2.79 ms"],
+    ["<code>express@5.2.1</code> HTTP", "79,969 req/s", "56,383 req/s", "140,121 req/s", "1.75x faster", "2.49x faster", "0.58 / 1.52 / 1.69 ms"],
+    ["<code>ws@8.21.3</code> (32c broadcast)", "164,167 msgs/s", "140,105 msgs/s", "80,616 msgs/s", "0.49x", "0.58x", "—"],
+  ],
+  [1, 2, 3]
+)}
+
+<p>
+  On all four HTTP, HTTPS, and Express 5.2.1 workloads at 50 concurrent connections, <code>sunbeam</code>
+  delivers 1.75x to 2.10x the throughput of Bun 1.4.4 and 1.91x to 2.88x the throughput of Node.js
+  v24.22.3, with 2.4x to 4.6x lower <code>p99</code> latency on Express (<code>0.58–0.60 ms</code>).
+</p>
+<p>
+  Two multi-NUMA trade-offs were observed on the 2-NUMA-node 96-vCPU host: at <code>-c 200</code>,
+  <code>express-tls</code> throughput dipped to <code>58,097 req/s</code> (<code>1.26x</code> Node,
+  <code>0.80x</code> Bun; <code>raw-https</code> stayed at <code>143,849 req/s = 1.51x</code> Bun) due to
+  cross-NUMA cache-line contention on the shared atomic <code>i++</code> counter cell; and on
+  <code>ws@8.21.3</code> 32-client broadcast, cross-NUMA socket dispatch ran at <code>80,616 msgs/s</code>
+  compared to <code>141,692 msgs/s</code> on a single-NUMA 16-core host.
+</p>
+
+${h3("96-vCPU BEAM concurrency suite (100% checksum match, 5.40x geomean vs Bun)")}
+${table(
+  ["Benchmark", "Bun 1.4.4 (ms)", "Node 24.22 (ms)", "sunbeam (ms)", "vs Bun", "Wall sb / Bun (ms)", "Checksum"],
+  [
+    ["<code>15-worker-fanout-1024</code> (1,024 workers)", "3654.48", "1564.30", "72.99", "50.07x faster", "334 / 3713", "<code>47dfbb47</code>"],
+    ["<code>14-worker-fanout-512</code> (512 workers)", "1194.10", "989.37", "37.72", "31.66x faster", "292 / 1274", "<code>5b0511fb</code>"],
+    ["<code>01-worker-spawn</code> (64 workers)", "47.64", "128.54", "5.85", "8.14x faster", "248 / 79", "<code>69a8b9af</code>"],
+    ["<code>16-http-parallel-cpu</code> (128x pbkdf2+gzip)", "124.58", "153.00", "40.16", "3.10x faster", "294 / 147", "<code>a2bcc555</code>"],
+    ["<code>17-http-no-blocking</code> (16 heavy + 64 ping)", "98.01", "126.13", "54.17", "1.81x faster", "319 / 122", "<code>30d528c2</code>"],
+    ["<code>06-http-concurrent</code> (640 JSON req)", "44.21", "82.58", "31.67", "1.40x faster", "282 / 66", "<code>472fc040</code>"],
+    ["<code>18-parallel-pipeline</code> (64x fs+pbkdf2+gz)", "15.23", "30.72", "11.54", "1.32x faster", "276 / 35", "<code>6771aa69</code>"],
+  ],
+  [1, 2, 3]
+)}
+
+<p>
+  In <code>17-http-no-blocking</code> on the 96-vCPU VM, <code>/ping</code> tail latency was
+  <code>p95 = 40.44 ms</code> / <code>max = 41.71 ms</code> on <code>sunbeam</code>, versus
+  <code>93.36 ms</code> / <code>93.51 ms</code> on Bun 1.4.4 and <code>121.24 ms</code> /
+  <code>121.44 ms</code> on Node.js v24.22.3.
+</p>
+
+${h2("Benchmarks: Full 18-Suite Standard Library (16-Core Workstation)")}
 <p>
   The 18 scripts in <code>benchmarks/01-*.mjs</code> through <code>18-*.mjs</code> use standard
   <code>node:*</code> APIs with no <code>otp:*</code> or <code>sunbeam</code> imports. Each benchmark

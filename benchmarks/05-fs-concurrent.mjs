@@ -8,13 +8,13 @@ import { performance } from 'node:perf_hooks';
 const FILE_COUNT = 256;
 const ROUNDS = 4;
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsbeam-bench-fs-'));
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sunbeam-bench-fs-'));
 const filePaths = [];
 
 try {
   // Setup: create 256 deterministic 4KB files (outside timed read/stat workload, or include write?
   // Brief: create 256 temp files, read & stat all 256 concurrently across 4 rounds (1,024 readFile + 1,024 stat ops))
-  const template = 'abcdefghijklmnopqrstuvwxyz0123456789-TSBEAM-FS-BENCH-\n'.repeat(75); // ~4050 bytes
+  const template = 'abcdefghijklmnopqrstuvwxyz0123456789-SUNBEAM-FS-BENCH-\n'.repeat(75); // ~4050 bytes
   const t0 = performance.now();
 
   const writePromises = [];

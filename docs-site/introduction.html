@@ -159,7 +159,7 @@
 <span class="tok-kw">export</span> PATH=<span class="tok-str">&quot;$PWD/target/release:$PATH&quot;</span>
 <span class="tok-kw">sb</span> <span class="tok-atom">--help</span></code></pre></div>
 
-<div class="admonition note"><div class="admonition-title">Note</div><p>The native NIF library (<code>tsbeam_nif.so</code>) accelerates filesystem, buffer, crypto, zlib, and SQLite operations. If you skip building it, those modules still work through their Erlang implementations.</p></div>
+<div class="admonition note"><div class="admonition-title">Note</div><p>The native NIF library (<code>sunbeam_nif.so</code>) accelerates filesystem, buffer, crypto, zlib, and SQLite operations. If you skip building it, those modules still work through their Erlang implementations.</p></div>
 
 <h2 id="running-your-first-script">Running your first script<a class="heading-anchor" href="#running-your-first-script" aria-label="Link to Running your first script">#</a></h2>
 <p>
@@ -219,7 +219,7 @@ console.<span class="tok-fn">log</span>(<span class="tok-num">40</span> + <span 
 </p>
 
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> build hello.ts <span class="tok-atom">-o</span> build
-<span class="tok-kw">sb</span> disasm <span class="tok-str">'build/tsbeam$mod$hello_ts_'</span>*.beam</code></pre></div>
+<span class="tok-kw">sb</span> disasm <span class="tok-str">'build/sunbeam$mod$hello_ts_'</span>*.beam</code></pre></div>
 
 <p>
   Now that <code>sb</code> is working on your machine, let's look at how TypeScript types, values,

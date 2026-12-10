@@ -52,7 +52,7 @@ sb --help`,
 ${admonition(
   "note",
   "Note",
-  `<p>The native NIF library (<code>tsbeam_nif.so</code>) accelerates filesystem, buffer, crypto, zlib, and SQLite operations. If you skip building it, those modules still work through their Erlang implementations.</p>`
+  `<p>The native NIF library (<code>sunbeam_nif.so</code>) accelerates filesystem, buffer, crypto, zlib, and SQLite operations. If you skip building it, those modules still work through their Erlang implementations.</p>`
 )}
 
 ${h2("Running your first script")}
@@ -132,7 +132,7 @@ ${codeBlock(
 
 ${codeBlock(
 `sb build hello.ts -o build
-sb disasm 'build/tsbeam\$mod\$hello_ts_'*.beam`,
+sb disasm 'build/sunbeam\$mod\$hello_ts_'*.beam`,
   "bash"
 )}
 

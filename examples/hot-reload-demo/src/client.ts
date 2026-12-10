@@ -1,6 +1,6 @@
 import process from "node:process";
 import strictAssert from "node:assert/strict";
-import { GenServer, Cluster } from "tsbeam";
+import { GenServer, Cluster } from "sunbeam";
 
 function main() {
   const phase = process.argv[2];

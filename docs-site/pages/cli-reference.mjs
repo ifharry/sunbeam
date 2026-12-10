@@ -22,6 +22,7 @@ ${table(
     ["<code>sb remove &lt;pkgs...&gt;</code>", "Uninstall npm packages (alias: <code>rm</code>)."],
     ["<code>sb install</code>", "Install dependencies from <code>package.json</code> (alias: <code>i</code>)."],
     ["<code>sb run &lt;file-or-script&gt;</code>", "Run a file with optional BEAM flags, or run a script from <code>package.json</code>."],
+    ["<code>sb watch &lt;file.ts&gt;</code>", "Run a file and automatically hot-reload changed modules on save without restarting (pass <code>--restart</code> to restart instead)."],
     ["<code>sb dev &lt;file.ts&gt;</code>", "Watch source files and restart automatically on change."],
     ["<code>sb test [paths...]</code>", "Discover and run tests (<code>node:test</code> compatible)."],
     ["<code>sb build &lt;entry&gt;</code>", "Compile a project into <code>.beam</code> bytecode files."],
@@ -85,6 +86,28 @@ ${table(
   ]
 )}
 
+${h3("sb watch <file.ts> [options] [-- args...]")}
+<p>
+  Starts your program as a local distributed BEAM node and watches project source files
+  (<code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.mjs</code>, <code>.cjs</code>,
+  <code>.erl</code>, <code>.hrl</code>, <code>.json</code>). On save, <code>sb watch</code> recompiles,
+  diffs <code>.beam</code> hashes, and pushes only the changed modules live via
+  <code>sunbeam_std_hot_reload:apply_remote_upgrade/1</code> without restarting processes or dropping
+  connections. If a save contains a syntax or compile error, the error is printed while the running node
+  stays alive.
+</p>
+${codeBlock(
+`# Live zero-downtime hot reload on save (default)
+sb watch src/index.ts
+
+# With explicit node name and cookie
+sb watch src/index.ts --sname dev_app --cookie dev_secret
+
+# Restart the VM on save instead of hot-reloading
+sb watch src/index.ts --restart`,
+  "bash"
+)}
+
 ${h3("sb dev <file.ts>")}
 <p>Watch project <code>.ts</code>, <code>.tsx</code>, <code>.js</code>, and <code>.erl</code> files and restart on save:</p>
 ${codeBlock(
@@ -127,7 +150,7 @@ ${codeBlock(
 ${h2("Inspection")}
 ${codeBlock(
 `sb check src/index.ts
-sb disasm 'build/ebin/tsbeam\$mod\$src_index_ts_'*.beam
+sb disasm 'build/ebin/sunbeam\$mod\$src_index_ts_'*.beam
 sb gen-otp-types -o types/otp
 sb --version`,
   "bash"
@@ -137,10 +160,10 @@ ${h2("Environment variables")}
 ${table(
   ["Variable", "Description"],
   [
-    ["<code>SUNBEAM_RUNTIME_DIR</code>", "Override path to the <code>runtime/</code> (or <code>runtime/erl</code>) directory. Falls back to <code>TSBEAM_RUNTIME_DIR</code>, then <code>../share/sunbeam/runtime</code> relative to the <code>sb</code> binary."],
-    ["<code>SUNBEAM_CACHE_DIR</code>", "Override directory for compiled runtime <code>.beam</code> files and <code>tsbeam_nif.so</code> (falls back to <code>TSBEAM_CACHE_DIR</code>, then system temp dir). Safe with read-only Homebrew installs."],
+    ["<code>SUNBEAM_RUNTIME_DIR</code>", "Override path to the <code>runtime/</code> (or <code>runtime/erl</code>) directory. Falls back to <code>SUNBEAM_RUNTIME_DIR</code>, then <code>../share/sunbeam/runtime</code> relative to the <code>sb</code> binary."],
+    ["<code>SUNBEAM_CACHE_DIR</code>", "Override directory for compiled runtime <code>.beam</code> files and <code>sunbeam_nif.so</code> (falls back to <code>SUNBEAM_CACHE_DIR</code>, then system temp dir). Safe with read-only Homebrew installs."],
     ["<code>SUNBEAM_ERL</code> / <code>SUNBEAM_ERLC</code>", "Explicit path to <code>erl</code> or <code>erlc</code> if not in <code>PATH</code>, <code>~/.local/bin</code>, or <code>/opt/homebrew/bin</code>."],
-    ["<code>TSBEAM_DEBUG_NIF</code>", "When set, prints compiler diagnostics if building <code>tsbeam_nif.so</code> fails."],
+    ["<code>SUNBEAM_DEBUG_NIF</code>", "When set, prints compiler diagnostics if building <code>sunbeam_nif.so</code> fails."],
   ]
 )}
 

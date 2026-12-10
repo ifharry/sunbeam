@@ -25,9 +25,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-latest
+          - os: macos-15-intel
             target: aarch64-apple-darwin
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
@@ -94,13 +94,13 @@ jobs:
             done
           done
 
-          cp runtime/nif/tsbeam_nif.c \
-             runtime/nif/tsbeam_nif.erl \
+          cp runtime/nif/sunbeam_nif.c \
+             runtime/nif/sunbeam_nif.erl \
              runtime/nif/build_nif.sh \
              "$STAGE/share/sunbeam/runtime/nif/"
           chmod +x "$STAGE/share/sunbeam/runtime/nif/build_nif.sh"
 
-          cp types/sunbeam.d.ts types/tsbeam.d.ts "$STAGE/share/sunbeam/types/"
+          cp types/sunbeam.d.ts "$STAGE/share/sunbeam/types/"
           cp README.md "$STAGE/README.md"
 
           tar -C "$STAGE" -czf "dist/${ARCHIVE}" bin share README.md

@@ -62,7 +62,7 @@ await check('in-memory DatabaseSync: exec, prepare, positional ? params, run/get
 });
 
 await check('named parameters ($name / :name) & file-backed persistence', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsbeam-sqlite-'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sunbeam-sqlite-'));
   const dbPath = path.join(tmpDir, 'test.sqlite');
   try {
     const db1 = new DatabaseSync(dbPath);

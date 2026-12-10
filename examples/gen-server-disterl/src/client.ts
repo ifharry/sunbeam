@@ -1,10 +1,10 @@
 import process from "node:process";
 import strictAssert from "node:assert/strict";
-import { GenServer, Cluster, Process } from "tsbeam";
+import { GenServer, Cluster, Process } from "sunbeam";
 
 function main() {
-  const targetNode = process.argv[2] || process.env.TSBEAM_SERVER_NODE;
-  strictAssert.ok(targetNode, "Expected server node name as argv[2] or TSBEAM_SERVER_NODE");
+  const targetNode = process.argv[2] || process.env.SUNBEAM_SERVER_NODE;
+  strictAssert.ok(targetNode, "Expected server node name as argv[2] or SUNBEAM_SERVER_NODE");
 
   const clientNode = Cluster.self();
   strictAssert.strictEqual(Cluster.isDistributed(), true, "Client must run as a distributed BEAM node");
@@ -24,12 +24,12 @@ function main() {
   strictAssert.strictEqual(GenServer.call(remote, { type: "increment", by: 5 }), 15);
 
   strictAssert.strictEqual(
-    GenServer.call(remote, { type: "put", key: "cluster", value: "tsbeam-disterl" }),
+    GenServer.call(remote, { type: "put", key: "cluster", value: "sunbeam-disterl" }),
     "ok",
   );
   strictAssert.strictEqual(
     GenServer.call(remote, { type: "get_kv", key: "cluster" }),
-    "tsbeam-disterl",
+    "sunbeam-disterl",
   );
 
   GenServer.cast(remote, { type: "add", by: 27 });

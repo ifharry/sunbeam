@@ -147,7 +147,7 @@ await check('perf_hooks performance.now, mark, measure', async () => {
 });
 
 await check('diagnostics_channel channel, subscribe, publish, unsubscribe', () => {
-  const ch = diagnosticsChannel.channel('tsbeam:test-chan');
+  const ch = diagnosticsChannel.channel('sunbeam:test-chan');
   assert.strictEqual(ch.hasSubscribers, false);
 
   const received = [];
@@ -158,7 +158,7 @@ await check('diagnostics_channel channel, subscribe, publish, unsubscribe', () =
   assert.strictEqual(ch.hasSubscribers, true);
 
   ch.publish({ value: 42 });
-  assert.deepStrictEqual(received, [['tsbeam:test-chan', { value: 42 }]]);
+  assert.deepStrictEqual(received, [['sunbeam:test-chan', { value: 42 }]]);
 
   ch.unsubscribe(sub);
   assert.strictEqual(ch.hasSubscribers, false);

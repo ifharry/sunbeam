@@ -1,4 +1,4 @@
-import { GenServer, Cluster, Process } from "tsbeam";
+import { GenServer, Cluster, Process } from "sunbeam";
 import { StatefulCounter } from "./counter_server.ts";
 
 const server = GenServer.startLink(StatefulCounter, 0, { name: "live_counter" });

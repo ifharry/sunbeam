@@ -16,7 +16,7 @@ const PBKDF2_ITERS = 10000;
 const SYMMETRIC_OPS = 2000;
 
 const key = Buffer.alloc(32, 0x42);
-const aad = Buffer.from('tsbeam-crypto-bench-aad-v1', 'utf8');
+const aad = Buffer.from('sunbeam-crypto-bench-aad-v1', 'utf8');
 const basePayload = Buffer.from('The quick brown fox jumps over the lazy dog 0123456789! '.repeat(4), 'utf8');
 
 const t0 = performance.now();
@@ -40,7 +40,7 @@ for (let i = 0; i < derivedKeys.length; i++) {
 // 2. 2,000 SHA-256 hashes + 2,000 HMAC-SHA256 + 2,000 AES-256-GCM encrypt+decrypt
 const iv = Buffer.alloc(12, 0);
 for (let i = 0; i < SYMMETRIC_OPS; i++) {
-  const msg = `${i}:tsbeam-bench-payload:${i * 7}`;
+  const msg = `${i}:sunbeam-bench-payload:${i * 7}`;
   const h = crypto.createHash('sha256').update(msg).digest();
   const mac = crypto.createHmac('sha256', key).update(h).digest();
 

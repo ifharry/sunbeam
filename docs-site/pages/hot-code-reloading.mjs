@@ -14,6 +14,30 @@ export default {
   restarting processes or losing live server state.
 </p>
 
+${h2("Automatic hot reload during development with sb watch")}
+<p>
+  During local development you do not have to bundle and run <code>sb reload</code> manually on every
+  edit. Run <code>sb watch</code> against your entry file:
+</p>
+
+${codeBlock(
+`sb watch src/index.ts`,
+  "bash"
+)}
+
+<p>
+  <code>sb watch</code> starts a local distributed BEAM node automatically and monitors project
+  <code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.erl</code>, and <code>.json</code> files.
+  Each time you save:
+</p>
+<ul>
+  <li>Changed modules are recompiled and pushed live into the running node with <code>codeChange</code>, preserving existing <code>GenServer</code> and <code>defineServer</code> state and open HTTP/SSE/WebSocket connections:
+    <code>[sb watch] hot-reloaded 1 module(s) (1 live GenServer(s) upgraded) in 92ms</code>.
+  </li>
+  <li>If you save a file with a syntax error mid-edit, <code>sb watch</code> prints the compiler error and keeps the running node alive until you fix and save again.</li>
+  <li>Pass <code>--restart</code> if you prefer a full VM restart on save instead of live module replacement.</li>
+</ul>
+
 ${h2("Bundling a release")}
 <p>
   Run <code>sb bundle</code> against your entry file:
@@ -31,7 +55,7 @@ ${codeBlock(
 ├── my_app          # Executable launcher
 ├── manifest.json   # App metadata and compiled module list
 ├── ebin/           # Your compiled .beam files
-└── rt/             # Runtime .beam files and tsbeam_nif.so`,
+└── rt/             # Runtime .beam files and sunbeam_nif.so`,
   "text"
 )}
 
@@ -143,8 +167,8 @@ ${codeBlock(
 `import { HotReload } from "sunbeam";
 import fs from "node:fs";
 
-const bytes = fs.readFileSync("./dist/ebin/tsbeam$mod$src_counter_ts_a1b2c3d4.beam");
-const res = HotReload.upgradeModule("tsbeam$mod$src_counter_ts_a1b2c3d4", bytes);
+const bytes = fs.readFileSync("./dist/ebin/sunbeam$mod$src_counter_ts_a1b2c3d4.beam");
+const res = HotReload.upgradeModule("sunbeam$mod$src_counter_ts_a1b2c3d4", bytes);
 console.log(res.upgradedModules, res.upgradedServers);
 
 // Or upgrade every module in a directory

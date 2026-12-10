@@ -10,7 +10,7 @@ export default {
 <p>
   A NIF (Native Implemented Function) is a C or Rust function compiled into a shared library and
   loaded directly into the BEAM VM address space. <code>sunbeam</code> itself uses an OTP 29 C NIF
-  (<code>runtime/nif/tsbeam_nif.c</code>) for OpenSSL crypto, zlib compression, POSIX filesystem
+  (<code>runtime/nif/sunbeam_nif.c</code>) for OpenSSL crypto, zlib compression, POSIX filesystem
   calls, and SQLite.
 </p>
 <p>

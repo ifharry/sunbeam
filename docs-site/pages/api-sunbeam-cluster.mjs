@@ -97,7 +97,7 @@ ${h3("Options and return type")}
 ${admonition(
   "note",
   "Remote upgrades",
-  `<p>From outside a running node, use the CLI command <code>sb reload --node &lt;target&gt; --cookie &lt;cookie&gt; &lt;entry-or-bundle&gt;</code>, which calls <code>tsbeam_std_hot_reload:apply_remote_upgrade/1</code> over Distributed Erlang.</p>`
+  `<p>From outside a running node, use the CLI command <code>sb reload --node &lt;target&gt; --cookie &lt;cookie&gt; &lt;entry-or-bundle&gt;</code>, which calls <code>sunbeam_std_hot_reload:apply_remote_upgrade/1</code> over Distributed Erlang.</p>`
 )}
 `,
 };

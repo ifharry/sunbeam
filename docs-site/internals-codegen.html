@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Codegen and BEAM JIT Fast Paths — sunbeam v0.2.0</title>
-  <meta name="description" content="Inside crates/tsbeam-codegen: Y-slot frame layout, uniform 3-arity JS function ABI, inline BeamAsm JIT fast paths, atomic closure cell increments, and zero-list-allocation call0..3 dispatch.">
+  <meta name="description" content="Inside crates/sunbeam-codegen: Y-slot frame layout, uniform 3-arity JS function ABI, inline BeamAsm JIT fast paths, atomic closure cell increments, and zero-list-allocation call0..3 dispatch.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
@@ -124,10 +124,10 @@
 
         
 <p>
-  <code>crates/tsbeam-codegen</code> lowers each validated <code>IrModule</code> into BEAM
+  <code>crates/sunbeam-codegen</code> lowers each validated <code>IrModule</code> into BEAM
   instructions through <code>BeamModuleBuilder</code>. Its design targets two goals simultaneously:
-  100% ECMAScript dynamic semantics (fallback calls into <code>tsbeam_js</code> and
-  <code>tsbeam_rt</code>) and direct BeamAsm JIT execution for hot integer arithmetic, bitwise
+  100% ECMAScript dynamic semantics (fallback calls into <code>sunbeam_js</code> and
+  <code>sunbeam_rt</code>) and direct BeamAsm JIT execution for hot integer arithmetic, bitwise
   operations, comparisons, control-flow branches, and low-arity function calls.
 </p>
 
@@ -141,7 +141,7 @@
 
 <ul>
   <li><code>x0</code> receives <code>This</code>. Non-arrow functions read <code>this</code> from <code>y(0)</code>; arrow functions ignore <code>x0</code> and read lexically captured <code>this</code> from <code>EnvTuple</code>.</li>
-  <li><code>x1</code> receives <code>ArgsList</code>, a proper Erlang list of arguments. Formal parameters are extracted in the prologue via <code>tsbeam_rt:arg_at/2</code> and <code>tsbeam_rt:rest_args/2</code> (applying default initializers when a slot is <code>undefined</code>).</li>
+  <li><code>x1</code> receives <code>ArgsList</code>, a proper Erlang list of arguments. Formal parameters are extracted in the prologue via <code>sunbeam_rt:arg_at/2</code> and <code>sunbeam_rt:rest_args/2</code> (applying default initializers when a slot is <code>undefined</code>).</li>
   <li><code>x2</code> receives <code>EnvTuple</code>, an Erlang tuple holding captured outer values (raw values for immutable captures, or <code>{ts_cell, Ref}</code> for mutable captures).</li>
 </ul>
 
@@ -153,11 +153,11 @@
   and wraps it via:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-fn">tsbeam_rt</span>:<span class="tok-fn">make_fn</span>(<span class="tok-type">BeamFun2</span>, <span class="tok-type">NameBin</span>, <span class="tok-type">ArityInt</span>, <span class="tok-type">KindAtom</span>)</code></pre></div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-fn">sunbeam_rt</span>:<span class="tok-fn">make_fn</span>(<span class="tok-type">BeamFun2</span>, <span class="tok-type">NameBin</span>, <span class="tok-type">ArityInt</span>, <span class="tok-type">KindAtom</span>)</code></pre></div>
 
 <p>
   <code>ArityInt</code> is the ECMAScript formal parameter count before the first default or
-  <code>...rest</code> parameter (<code>IrFunction::arity</code>). <code>tsbeam_rt:make_fn/4</code>
+  <code>...rest</code> parameter (<code>IrFunction::arity</code>). <code>sunbeam_rt:make_fn/4</code>
   installs <code>&lt;&lt;"length"&gt;&gt; =&gt; ArityInt</code> on the function object so libraries like
   Express can inspect <code>fn.length === 4</code> to identify error-handling middleware
   <code>(err, req, res, next)</code>.
@@ -167,7 +167,7 @@
 <p>
   Because arbitrary JavaScript subexpressions can invoke external runtime functions (which clobber
   all <code>X</code> registers on the BEAM), <code>FuncCompiler</code> in
-  <code>crates/tsbeam-codegen/src/func.rs</code> assigns every long-lived value a fixed
+  <code>crates/sunbeam-codegen/src/func.rs</code> assigns every long-lived value a fixed
   <code>Y</code> stack slot and uses <code>x0..x4</code> strictly as evaluation and call registers:
 </p>
 
@@ -197,23 +197,23 @@ y(temp_base .. max_y_slots-1)         Recycled LIFO temporary slots (alloc_temp 
 
 <h2 id="inline-beam-jit-fast-paths">Inline BEAM JIT fast paths<a class="heading-anchor" href="#inline-beam-jit-fast-paths" aria-label="Link to Inline BEAM JIT fast paths">#</a></h2>
 <p>
-  Calling into <code>tsbeam_js</code> for every arithmetic operation or loop counter comparison adds
+  Calling into <code>sunbeam_js</code> for every arithmetic operation or loop counter comparison adds
   an external call and dynamic type dispatch on every iteration. In
-  <code>crates/tsbeam-codegen/src/expr.rs</code>, codegen guards common integer and binary cases with
+  <code>crates/sunbeam-codegen/src/expr.rs</code>, codegen guards common integer and binary cases with
   inline BEAM type tests and <code>gc_bif</code> instructions that OTP 29's BeamAsm JIT compiles
-  directly to native x86-64 / ARM64 machine instructions, falling back to <code>tsbeam_js</code> on
+  directly to native x86-64 / ARM64 machine instructions, falling back to <code>sunbeam_js</code> on
   floats, strings, BigInts, objects, or overflow.
 </p>
 
-<div class="table-wrap"><table><thead><tr><th>Category</th><th>Inline Guard / Range</th><th>Fast-Path BEAM Instructions</th><th>Fallback MFA</th></tr></thead><tbody><tr><td><code>+</code>, <code>-</code></td><td>Both operands <code>is_integer</code> in <code>[-2^52 + 1, 2^52 - 1]</code> (guarantees exact IEEE-754 double result <code>&lt;= 2^53 - 1</code>)</td><td><code>gc_bif2</code> <code>erlang:'+'</code> / <code>erlang:'-'</code></td><td><code>tsbeam_js:add/2</code>, <code>sub/2</code></td></tr>
-<tr><td><code>*</code></td><td>Both operands <code>is_integer</code> in <code>[-2^26 + 1, 2^26 - 1]</code> (product <code>&lt;= 2^52</code>)</td><td><code>gc_bif2</code> <code>erlang:'*'</code></td><td><code>tsbeam_js:mul/2</code></td></tr>
-<tr><td><code>%</code></td><td>Both <code>is_integer</code>, <code>x0 &gt;= 0</code> (avoids <code>-0.0</code>), <code>x1 =/= 0</code></td><td><code>gc_bif2</code> <code>erlang:'rem'</code></td><td><code>tsbeam_js:rem_op/2</code></td></tr>
-<tr><td><code>&amp;</code>, <code>|</code>, <code>^</code></td><td>Both <code>is_integer</code> (including unsigned 32-bit values)</td><td><code>band</code> / <code>bor</code> / <code>bxor</code>, mask <code>0xFFFFFFFF</code>, sign-extend if <code>&gt;= 0x80000000</code></td><td><code>tsbeam_js:bit_and/2</code>, <code>bit_or/2</code>, <code>bit_xor/2</code></td></tr>
-<tr><td><code>&lt;&lt;</code>, <code>&gt;&gt;</code>, <code>&gt;&gt;&gt;</code></td><td>Shift count in <code>[0, 31]</code>; signed int32 guard for <code>&gt;&gt;</code></td><td><code>bsl</code> / <code>bsr</code> + 32-bit mask and sign-extension (unsigned mask before <code>bsr</code> for <code>&gt;&gt;&gt;</code>)</td><td><code>tsbeam_js:shl/2</code>, <code>shr/2</code>, <code>ushr/2</code></td></tr>
-<tr><td><code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code></td><td>Both <code>is_integer</code></td><td><code>is_lt</code> / <code>is_ge</code> (swapping operand order for <code>&gt;</code> and <code>&lt;=</code>)</td><td><code>tsbeam_js:lt/2</code> .. <code>gte/2</code></td></tr>
-<tr><td><code>===</code>, <code>!==</code></td><td>Both <code>is_integer</code> OR both <code>is_binary</code> (JS strings)</td><td><code>is_eq_exact</code> / <code>is_ne_exact</code></td><td><code>tsbeam_js:strict_eq/2</code>, <code>strict_neq/2</code></td></tr>
-<tr><td><code>Math.*</code></td><td><code>Global("Math")</code> with integer args: <code>imul</code>, <code>abs</code>, <code>floor</code>, <code>ceil</code>, <code>trunc</code>, <code>round</code>, 2-arg <code>min</code>/<code>max</code></td><td><code>erlang:'*'</code> + 32-bit wrap (<code>imul</code>), <code>erlang:abs/1</code>, identity no-op (<code>floor</code>..<code>round</code>), <code>is_lt</code> select (<code>min</code>/<code>max</code>)</td><td><code>tsbeam_rt:call_method*</code> on <code>Math</code></td></tr>
-<tr><td><code>Array.isArray(x)</code></td><td><code>Global("Array")</code>, 1 non-spread arg</td><td><code>is_tagged_tuple(x, 2, ts_arr)</code>; checks <code>ts_proxy</code> separately for Proxy safety</td><td><code>tsbeam_rt:call_method1</code> (if Proxy)</td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Category</th><th>Inline Guard / Range</th><th>Fast-Path BEAM Instructions</th><th>Fallback MFA</th></tr></thead><tbody><tr><td><code>+</code>, <code>-</code></td><td>Both operands <code>is_integer</code> in <code>[-2^52 + 1, 2^52 - 1]</code> (guarantees exact IEEE-754 double result <code>&lt;= 2^53 - 1</code>)</td><td><code>gc_bif2</code> <code>erlang:'+'</code> / <code>erlang:'-'</code></td><td><code>sunbeam_js:add/2</code>, <code>sub/2</code></td></tr>
+<tr><td><code>*</code></td><td>Both operands <code>is_integer</code> in <code>[-2^26 + 1, 2^26 - 1]</code> (product <code>&lt;= 2^52</code>)</td><td><code>gc_bif2</code> <code>erlang:'*'</code></td><td><code>sunbeam_js:mul/2</code></td></tr>
+<tr><td><code>%</code></td><td>Both <code>is_integer</code>, <code>x0 &gt;= 0</code> (avoids <code>-0.0</code>), <code>x1 =/= 0</code></td><td><code>gc_bif2</code> <code>erlang:'rem'</code></td><td><code>sunbeam_js:rem_op/2</code></td></tr>
+<tr><td><code>&amp;</code>, <code>|</code>, <code>^</code></td><td>Both <code>is_integer</code> (including unsigned 32-bit values)</td><td><code>band</code> / <code>bor</code> / <code>bxor</code>, mask <code>0xFFFFFFFF</code>, sign-extend if <code>&gt;= 0x80000000</code></td><td><code>sunbeam_js:bit_and/2</code>, <code>bit_or/2</code>, <code>bit_xor/2</code></td></tr>
+<tr><td><code>&lt;&lt;</code>, <code>&gt;&gt;</code>, <code>&gt;&gt;&gt;</code></td><td>Shift count in <code>[0, 31]</code>; signed int32 guard for <code>&gt;&gt;</code></td><td><code>bsl</code> / <code>bsr</code> + 32-bit mask and sign-extension (unsigned mask before <code>bsr</code> for <code>&gt;&gt;&gt;</code>)</td><td><code>sunbeam_js:shl/2</code>, <code>shr/2</code>, <code>ushr/2</code></td></tr>
+<tr><td><code>&lt;</code>, <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code></td><td>Both <code>is_integer</code></td><td><code>is_lt</code> / <code>is_ge</code> (swapping operand order for <code>&gt;</code> and <code>&lt;=</code>)</td><td><code>sunbeam_js:lt/2</code> .. <code>gte/2</code></td></tr>
+<tr><td><code>===</code>, <code>!==</code></td><td>Both <code>is_integer</code> OR both <code>is_binary</code> (JS strings)</td><td><code>is_eq_exact</code> / <code>is_ne_exact</code></td><td><code>sunbeam_js:strict_eq/2</code>, <code>strict_neq/2</code></td></tr>
+<tr><td><code>Math.*</code></td><td><code>Global("Math")</code> with integer args: <code>imul</code>, <code>abs</code>, <code>floor</code>, <code>ceil</code>, <code>trunc</code>, <code>round</code>, 2-arg <code>min</code>/<code>max</code></td><td><code>erlang:'*'</code> + 32-bit wrap (<code>imul</code>), <code>erlang:abs/1</code>, identity no-op (<code>floor</code>..<code>round</code>), <code>is_lt</code> select (<code>min</code>/<code>max</code>)</td><td><code>sunbeam_rt:call_method*</code> on <code>Math</code></td></tr>
+<tr><td><code>Array.isArray(x)</code></td><td><code>Global("Array")</code>, 1 non-spread arg</td><td><code>is_tagged_tuple(x, 2, ts_arr)</code>; checks <code>ts_proxy</code> separately for Proxy safety</td><td><code>sunbeam_rt:call_method1</code> (if Proxy)</td></tr></tbody></table></div>
 
 <h3 id="boolean-branch-elimination">Boolean branch elimination<a class="heading-anchor" href="#boolean-branch-elimination" aria-label="Link to Boolean branch elimination">#</a></h3>
 <p>
@@ -229,7 +229,7 @@ is_integer(slow_lbl, x1)
 is_lt(loop_exit_lbl, x0, x1)   % jumps straight to loop_exit_lbl when !(i &lt; n)
 jump(loop_body_lbl)
 label(slow_lbl)
-call_ext(2, tsbeam_js:lt/2)
+call_ext(2, sunbeam_js:lt/2)
 is_eq_exact(loop_exit_lbl, x0, true)
 label(loop_body_lbl)</code></pre></div>
 
@@ -257,30 +257,30 @@ label(loop_body_lbl)</code></pre></div>
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>% ++count  or  count += k
 move(y(cell_slot), x0)
 move(Delta, x1)
-call_ext(2, tsbeam_rt:cell_pre_incr/2)   % atomic ets:update_counter on integer cells
+call_ext(2, sunbeam_rt:cell_pre_incr/2)   % atomic ets:update_counter on integer cells
 
 % count++  or  count--
 move(y(cell_slot), x0)
 move(Delta, x1)
-call_ext(2, tsbeam_rt:cell_post_incr/2)  % returns previous value atomically</code></pre></div>
+call_ext(2, sunbeam_rt:cell_post_incr/2)  % returns previous value atomically</code></pre></div>
 
 <p>
-  In <code>tsbeam_rt</code>, <code>cell_pre_incr/2</code> and <code>cell_post_incr/2</code> execute
-  an atomic <code>ets:update_counter(tsbeam_heap, Ref, {3, Delta})</code> fast path against the
+  In <code>sunbeam_rt</code>, <code>cell_pre_incr/2</code> and <code>cell_post_incr/2</code> execute
+  an atomic <code>ets:update_counter(sunbeam_heap, Ref, {3, Delta})</code> fast path against the
   <code>{Ref, cell, Val}</code> tuple when the cell holds an integer and fall back to general JS
   numeric coercion only if the cell holds a float, BigInt, or non-numeric value.
 </p>
 
 <h2 id="zero-list-allocation-call0-3-and-call-method0-3-dispatch">Zero-list-allocation call0..3 and call_method0..3 dispatch<a class="heading-anchor" href="#zero-list-allocation-call0-3-and-call-method0-3-dispatch" aria-label="Link to Zero-list-allocation call0..3 and call_method0..3 dispatch">#</a></h2>
 <p>
-  Passing arguments through the generic <code>tsbeam_rt:call(Fn, This, [A1, A2])</code> requires
+  Passing arguments through the generic <code>sunbeam_rt:call(Fn, This, [A1, A2])</code> requires
   allocating one cons cell (2 heap words) per argument at every call site. Because most JavaScript
   calls pass 0 to 3 non-spread arguments, codegen checks <code>extract_fixed_call_args</code> and
   dispatches directly to specialized arity entry points:
 </p>
 
-<div class="table-wrap"><table><thead><tr><th>Call Form</th><th>0 Args</th><th>1 Arg</th><th>2 Args</th><th>3 Args</th></tr></thead><tbody><tr><td>Function call</td><td><code>tsbeam_rt:call0/2</code></td><td><code>tsbeam_rt:call1/3</code></td><td><code>tsbeam_rt:call2/4</code></td><td><code>tsbeam_rt:call3/5</code></td></tr>
-<tr><td>Method call</td><td><code>tsbeam_rt:call_method0/2</code></td><td><code>tsbeam_rt:call_method1/3</code></td><td><code>tsbeam_rt:call_method2/4</code></td><td><code>tsbeam_rt:call_method3/5</code></td></tr></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>Call Form</th><th>0 Args</th><th>1 Arg</th><th>2 Args</th><th>3 Args</th></tr></thead><tbody><tr><td>Function call</td><td><code>sunbeam_rt:call0/2</code></td><td><code>sunbeam_rt:call1/3</code></td><td><code>sunbeam_rt:call2/4</code></td><td><code>sunbeam_rt:call3/5</code></td></tr>
+<tr><td>Method call</td><td><code>sunbeam_rt:call_method0/2</code></td><td><code>sunbeam_rt:call_method1/3</code></td><td><code>sunbeam_rt:call_method2/4</code></td><td><code>sunbeam_rt:call_method3/5</code></td></tr></tbody></table></div>
 
 <p>
   Both <code>emit_call_fixed</code> and <code>emit_method_call_fixed</code> include a zero-spill fast
@@ -289,8 +289,8 @@ call_ext(2, tsbeam_rt:cell_post_incr/2)  % returns previous value atomically</co
   and zero heap allocations at the call site. For 1 to 3 complex arguments, exact JavaScript
   left-to-right evaluation order is preserved while evaluating the final argument directly into its
   destination <code>X</code> register. Calls with 4 or more arguments or <code>...spread</code>
-  arguments build an argument list and call <code>tsbeam_rt:call/3</code> or
-  <code>tsbeam_rt:call_method/3</code>.
+  arguments build an argument list and call <code>sunbeam_rt:call/3</code> or
+  <code>sunbeam_rt:call_method/3</code>.
 </p>
 
 <div class="admonition note"><div class="admonition-title">Exactness guarantees on every fast path</div><p>Every inline fast path preserves strict ECMAScript semantics: safe-integer bounds prevent silent bignum drift beyond <code>Number.MAX_SAFE_INTEGER</code>, remainder guards preserve <code>-0.0</code> on negative dividends, and <code>Array.isArray</code> checks for <code>{ts_proxy, Ref}</code> so revoked proxies still throw a <code>TypeError</code>.</p></div>

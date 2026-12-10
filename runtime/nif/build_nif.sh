@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Build tsbeam_nif.so and tsbeam_nif.beam cleanly with -O3 -march=native -flto.
+# Build sunbeam_nif.so and sunbeam_nif.beam cleanly with -O3 -march=native -flto.
 #
 # Usage:
 #   ./build_nif.sh [OUT_DIR] [--force]
 #
 # If OUT_DIR is omitted, outputs are placed next to this script (runtime/nif/).
-# Incremental: skips rebuilding tsbeam_nif.so / tsbeam_nif.beam when already up to date.
+# Incremental: skips rebuilding sunbeam_nif.so / sunbeam_nif.beam when already up to date.
 
 set -euo pipefail
 
@@ -26,10 +26,10 @@ done
 
 mkdir -p "$OUT_DIR"
 
-SRC_C="$SCRIPT_DIR/tsbeam_nif.c"
-SRC_ERL="$SCRIPT_DIR/tsbeam_nif.erl"
-OUT_SO="$OUT_DIR/tsbeam_nif.so"
-OUT_BEAM="$OUT_DIR/tsbeam_nif.beam"
+SRC_C="$SCRIPT_DIR/sunbeam_nif.c"
+SRC_ERL="$SCRIPT_DIR/sunbeam_nif.erl"
+OUT_SO="$OUT_DIR/sunbeam_nif.so"
+OUT_BEAM="$OUT_DIR/sunbeam_nif.beam"
 
 # Locate Erlang tools
 export PATH="/home/harry/.local/bin:$PATH"

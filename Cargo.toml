@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/tsbeam-beam",
-    "crates/tsbeam-ir",
-    "crates/tsbeam-frontend",
-    "crates/tsbeam-codegen",
-    "crates/tsbeam-cli",
+    "crates/sunbeam-beam",
+    "crates/sunbeam-ir",
+    "crates/sunbeam-frontend",
+    "crates/sunbeam-codegen",
+    "crates/sunbeam-cli",
 ]
 
 [workspace.package]
@@ -15,10 +15,10 @@ license = "MIT"
 
 [workspace.dependencies]
 # Internal crates
-tsbeam-beam = { path = "crates/tsbeam-beam" }
-tsbeam-ir = { path = "crates/tsbeam-ir" }
-tsbeam-frontend = { path = "crates/tsbeam-frontend" }
-tsbeam-codegen = { path = "crates/tsbeam-codegen" }
+sunbeam-beam = { path = "crates/sunbeam-beam" }
+sunbeam-ir = { path = "crates/sunbeam-ir" }
+sunbeam-frontend = { path = "crates/sunbeam-frontend" }
+sunbeam-codegen = { path = "crates/sunbeam-codegen" }
 
 # OXC TypeScript / JavaScript toolchain
 oxc_allocator = "0.162.0"

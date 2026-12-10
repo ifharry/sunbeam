@@ -56,8 +56,8 @@ const server = http.createServer((req, res) => {
   });
 
   if (req.url === '/hello') {
-    res.setHeader('X-Server', 'tsbeam-test');
-    assert.strictEqual(res.getHeader('x-server'), 'tsbeam-test');
+    res.setHeader('X-Server', 'sunbeam-test');
+    assert.strictEqual(res.getHeader('x-server'), 'sunbeam-test');
     assert.strictEqual(res.hasHeader('x-server'), true);
     res.setHeader('X-Temp', 'remove-me');
     res.removeHeader('X-Temp');
@@ -119,7 +119,7 @@ try {
       }).on('error', reject);
     });
     assert.strictEqual(result.statusCode, 200);
-    assert.strictEqual(result.headers['x-server'], 'tsbeam-test');
+    assert.strictEqual(result.headers['x-server'], 'sunbeam-test');
     assert.strictEqual(result.headers['x-temp'], undefined);
     assert.strictEqual(result.body, 'hello http');
     assert.ok(finishCount >= 1);
@@ -167,7 +167,7 @@ try {
   await check('fetch GET, POST JSON, custom headers, and redirect following', async () => {
     const r1 = await fetch(`${baseUrl}/hello`);
     assert.strictEqual(r1.status, 200);
-    assert.strictEqual(r1.headers.get('x-server'), 'tsbeam-test');
+    assert.strictEqual(r1.headers.get('x-server'), 'sunbeam-test');
     assert.strictEqual(await r1.text(), 'hello http');
 
     const r2 = await fetch(`${baseUrl}/echo`, {

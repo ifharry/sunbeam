@@ -1,5 +1,5 @@
 {
-  "name": "tsbeam-express-api",
+  "name": "sunbeam-express-api",
   "version": "1.0.0",
   "type": "module",
   "main": "./src/index.ts",

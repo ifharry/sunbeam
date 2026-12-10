@@ -22,7 +22,7 @@ ${h2("1. Multi-core HTTP and TCP connections")}
 <p>
   In <code>sunbeam</code>, <code>http.createServer</code>, <code>https.createServer</code>,
   <code>express()</code>, and <code>net.createServer</code> use a Ranch-style pool of acceptor processes
-  supervised by <code>tsbeam_node_sup</code>. Each accepted connection runs in its own BEAM process
+  supervised by <code>sunbeam_node_sup</code>. Each accepted connection runs in its own BEAM process
   scheduled preemptively across all available CPU cores.
 </p>
 
@@ -66,7 +66,7 @@ ${h2("2. Per-request crash isolation and supervision")}
 <p>
   Every HTTP and TCP listener started through <code>node:http</code>, <code>node:https</code>,
   <code>express</code>, or <code>node:net</code> runs under the OTP supervisor
-  <code>tsbeam_node_sup</code>. Because each connection runs inside its own BEAM process, an uncaught
+  <code>sunbeam_node_sup</code>. Because each connection runs inside its own BEAM process, an uncaught
   exception stays contained to that single request or socket:
 </p>
 <ul>

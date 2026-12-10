@@ -25,39 +25,39 @@ ${h2("End-to-end compilation pipeline")}
 ${codeBlock(
 `TypeScript / JavaScript / JSON / .erl sources
   │
-  ▼  Stage 1: Frontend (crates/tsbeam-frontend)
+  ▼  Stage 1: Frontend (crates/sunbeam-frontend)
   │  oxc_parser -> oxc_semantic -> oxc_transformer (strip TS / lower JSX)
   │  oxc_resolver (tsconfig.json + package.json + otp:/erl:/node:/sunbeam)
   │  Scope analysis, capture unboxing, mutable cell promotion fixpoint
   ▼
 IrProject { entry_module, modules: [IrModule], erl_externs: [ErlExternFile] }
-  │  (validated by tsbeam_ir::validate_module)
+  │  (validated by sunbeam_ir::validate_module)
   │
-  ▼  Stage 2: Codegen (crates/tsbeam-codegen)
+  ▼  Stage 2: Codegen (crates/sunbeam-codegen)
   │  Linear Y-slot & X-register allocation, uniform 3-arity JS function ABI,
   │  inline BEAM JIT fast paths (integer arithmetic, bitwise, comparisons,
   │  Math, atomic cell increment, call0..3 / call_method0..3)
   ▼
-BeamModuleBuilder (crates/tsbeam-beam)
+BeamModuleBuilder (crates/sunbeam-beam)
   │
-  ▼  Stage 3: Pure-Rust BEAM Emitter (crates/tsbeam-beam)
+  ▼  Stage 3: Pure-Rust BEAM Emitter (crates/sunbeam-beam)
   │  IFF FOR1/BEAM container: AtU8, Code, StrT, ImpT, ExpT, FunT, LitT, LocT, Line
   │  Compact term encoding, ETF + zlib literals, OTP 29 beam_validator invariants
   ▼
-tsbeam$mod$<sanitized>_<fnv1a32_hex8>.beam
+sunbeam$mod$<sanitized>_<fnv1a32_hex8>.beam
   │
-  ▼  Stage 4: Runtime & Extern Compilation (crates/tsbeam-cli/src/erl.rs)
+  ▼  Stage 4: Runtime & Extern Compilation (crates/sunbeam-cli/src/erl.rs)
   │  Incremental erlc (core/, node/, beam/, *.erl externs) under advisory lock
-  │  Optional native NIF copy or build (tsbeam_nif.so)
+  │  Optional native NIF copy or build (sunbeam_nif.so)
   ▼
 Stage 5: Erlang/OTP 29 Execution
   erl -noshell +P 1048576 +SDio 32 -pa <ebin> -pa <rt_cache> \\
-      -eval "tsbeam_rt:run_entry('<entry_module>')"`,
+      -eval "sunbeam_rt:run_entry('<entry_module>')"`,
   "text"
 )}
 
 <p>
-  For single-file scripts and project builds alike, <code>tsbeam-cli</code> passes
+  For single-file scripts and project builds alike, <code>sunbeam-cli</code> passes
   <code>DEFAULT_ERL_VM_FLAGS</code> (<code>+P 1048576</code> to raise the process limit to one million
   and <code>+SDio 32</code> to size the dirty I/O scheduler pool) when launching <code>erl</code>.
   When distribution flags (<code>--sname</code> or <code>--name</code>) are supplied, the driver
@@ -74,29 +74,29 @@ ${table(
   ["Crate", "Responsibility", "Key Dependencies / Outputs"],
   [
     [
-      "<code>crates/tsbeam-ir</code>",
+      "<code>crates/sunbeam-ir</code>",
       "Shared intermediate representation (<code>IrProject</code>, <code>IrModule</code>, <code>IrFunction</code>, <code>IrStmt</code>, <code>IrExpr</code>), deterministic module naming, built-in specifier tables, and <code>validate_module/1</code>.",
       "<code>serde</code>, <code>thiserror</code>. Zero OXC or BEAM binary dependencies.",
     ],
     [
-      "<code>crates/tsbeam-frontend</code>",
+      "<code>crates/sunbeam-frontend</code>",
       "Transitive module graph discovery, <code>tsconfig.json</code> (JSONC + <code>extends</code>) and <code>package.json</code> loading, OXC parsing and TS/JSX stripping, lexical scope analysis, and IR lowering.",
-      "<code>oxc_parser</code>, <code>oxc_semantic</code>, <code>oxc_transformer</code>, <code>oxc_resolver</code>, <code>tsbeam-ir</code>.",
+      "<code>oxc_parser</code>, <code>oxc_semantic</code>, <code>oxc_transformer</code>, <code>oxc_resolver</code>, <code>sunbeam-ir</code>.",
     ],
     [
-      "<code>crates/tsbeam-beam</code>",
+      "<code>crates/sunbeam-beam</code>",
       "Pure-Rust OTP 29 BEAM binary assembler: opcode definitions, compact term encoder, External Term Format (ETF) + zlib literal table, MD5 module checksum, and IFF chunk writer.",
       "<code>flate2</code>, <code>thiserror</code>. Produces loadable <code>.beam</code> byte vectors.",
     ],
     [
-      "<code>crates/tsbeam-codegen</code>",
+      "<code>crates/sunbeam-codegen</code>",
       "Translates validated <code>IrModule</code> graphs into <code>BeamModuleBuilder</code> instruction streams, allocating registers/Y-slots and emitting JIT-friendly fast paths.",
-      "<code>tsbeam-ir</code>, <code>tsbeam-beam</code>.",
+      "<code>sunbeam-ir</code>, <code>sunbeam-beam</code>.",
     ],
     [
-      "<code>crates/tsbeam-cli</code>",
-      "User-facing binaries (<code>sb</code>, <code>sunbeam</code>, <code>tsbeam</code>): subcommands <code>run</code>, <code>build</code>, <code>check</code>, <code>bundle</code>, <code>reload</code>, <code>dev</code>, <code>test</code>, <code>disasm</code>, <code>init</code>, <code>pkg</code>, and <code>otp-types</code>.",
-      "<code>clap</code>, <code>tsbeam-frontend</code>, <code>tsbeam-codegen</code>, <code>erl</code>/<code>erlc</code> orchestration.",
+      "<code>crates/sunbeam-cli</code>",
+      "User-facing binaries (<code>sb</code>, <code>sunbeam</code>, <code>sunbeam</code>): subcommands <code>run</code>, <code>build</code>, <code>check</code>, <code>bundle</code>, <code>reload</code>, <code>dev</code>, <code>test</code>, <code>disasm</code>, <code>init</code>, <code>pkg</code>, and <code>otp-types</code>.",
+      "<code>clap</code>, <code>sunbeam-frontend</code>, <code>sunbeam-codegen</code>, <code>erl</code>/<code>erlc</code> orchestration.",
     ],
   ]
 )}
@@ -113,23 +113,23 @@ ${table(
   [
     [
       "<code>runtime/erl/core/</code>",
-      "<code>tsbeam_rt</code>, <code>tsbeam_js</code>, <code>tsbeam_builtins</code>, <code>tsbeam_builtins_proto</code>, <code>tsbeam_otp</code>, <code>tsbeam_event_loop</code>",
+      "<code>sunbeam_rt</code>, <code>sunbeam_js</code>, <code>sunbeam_builtins</code>, <code>sunbeam_builtins_proto</code>, <code>sunbeam_otp</code>, <code>sunbeam_event_loop</code>",
       "VM bootstrap, CommonJS/ESM module cache, JS value representation, ETS object/array heap, ECMAScript prototypes, OTP/extern marshaling, lock-free event loop, promises, and generators.",
     ],
     [
       "<code>runtime/erl/beam/</code>",
-      "<code>tsbeam_std_registry</code>, <code>tsbeam_std_gen_server</code>, <code>tsbeam_std_supervisor</code>, <code>tsbeam_std_agent_task</code>, <code>tsbeam_std_ets_reg</code>, <code>tsbeam_std_cluster</code>, <code>tsbeam_std_hot_reload</code>, <code>tsbeam_std_pubsub</code>, <code>tsbeam_std_cache</code>, <code>tsbeam_std_app</code>",
-      "Typed BEAM/OTP standard library backing <code>\"sunbeam\"</code> and <code>\"sunbeam/*\"</code> (as well as legacy <code>\"tsbeam\"</code> aliases): GenServer, Supervisor, DynamicSupervisor, Agent, Task, ETS, Registry, Process, Cluster, PubSub, Cache, Application, and HotReload.",
+      "<code>sunbeam_std_registry</code>, <code>sunbeam_std_gen_server</code>, <code>sunbeam_std_supervisor</code>, <code>sunbeam_std_agent_task</code>, <code>sunbeam_std_ets_reg</code>, <code>sunbeam_std_cluster</code>, <code>sunbeam_std_hot_reload</code>, <code>sunbeam_std_pubsub</code>, <code>sunbeam_std_cache</code>, <code>sunbeam_std_app</code>",
+      "Typed BEAM/OTP standard library backing <code>\"sunbeam\"</code> and <code>\"sunbeam/*\"</code> (as well as legacy <code>\"sunbeam\"</code> aliases): GenServer, Supervisor, DynamicSupervisor, Agent, Task, ETS, Registry, Process, Cluster, PubSub, Cache, Application, and HotReload.",
     ],
     [
       "<code>runtime/erl/node/</code>",
-      "<code>tsbeam_node_registry</code>, <code>tsbeam_node_sup</code>, <code>tsbeam_node_http</code>, <code>tsbeam_node_net</code>, <code>tsbeam_node_fs</code>, <code>tsbeam_node_buffer</code>, <code>tsbeam_node_crypto</code>, <code>tsbeam_node_stream</code>, <code>tsbeam_node_zlib</code>, <code>tsbeam_node_timers</code>, <code>tsbeam_node_concurrency</code>, and 11 additional Node stdlib modules",
+      "<code>sunbeam_node_registry</code>, <code>sunbeam_node_sup</code>, <code>sunbeam_node_http</code>, <code>sunbeam_node_net</code>, <code>sunbeam_node_fs</code>, <code>sunbeam_node_buffer</code>, <code>sunbeam_node_crypto</code>, <code>sunbeam_node_stream</code>, <code>sunbeam_node_zlib</code>, <code>sunbeam_node_timers</code>, <code>sunbeam_node_concurrency</code>, and 11 additional Node stdlib modules",
       "Node.js built-in module implementations (58 recognized built-in specifiers), global installation (<code>Buffer</code>, <code>process</code>, <code>console</code>, timers, Web Streams/URL), and multi-acceptor TCP/HTTP supervision.",
     ],
     [
       "<code>runtime/nif/</code>",
-      "<code>tsbeam_nif.erl</code>, <code>tsbeam_nif.c</code>, <code>build_nif.sh</code>",
-      "Optional C/SIMD NIF library (<code>tsbeam_nif.so</code>) accelerating buffers, cryptography, TLS, compression, SQLite, POSIX filesystem I/O, and HTTP response framing, with pure-Erlang fallbacks when absent.",
+      "<code>sunbeam_nif.erl</code>, <code>sunbeam_nif.c</code>, <code>build_nif.sh</code>",
+      "Optional C/SIMD NIF library (<code>sunbeam_nif.so</code>) accelerating buffers, cryptography, TLS, compression, SQLite, POSIX filesystem I/O, and HTTP response framing, with pure-Erlang fallbacks when absent.",
     ],
   ]
 )}
@@ -138,11 +138,11 @@ ${h2("Deterministic module atom naming")}
 <p>
   Every compiled TypeScript, JavaScript, or JSON file emits one <code>.beam</code> file whose Erlang
   module atom is computed deterministically from its project-relative path by
-  <code>tsbeam_ir::module_atom_name(rel_path)</code>:
+  <code>sunbeam_ir::module_atom_name(rel_path)</code>:
 </p>
 
 ${codeBlock(
-`tsbeam$mod$<sanitized_rel_path>_<fnv1a32_hex8>`,
+`sunbeam$mod$<sanitized_rel_path>_<fnv1a32_hex8>`,
   "text"
 )}
 
@@ -151,7 +151,7 @@ ${codeBlock(
   <li>Normalize path separators (<code>\\</code> to <code>/</code>) and strip leading <code>./</code> and <code>/</code>.</li>
   <li>Compute a 32-bit FNV-1a hash over the normalized UTF-8 bytes (<code>offset = 0x811c9dc5</code>, <code>prime = 0x01000193</code>), formatted as 8 lowercase hex digits.</li>
   <li>Replace any byte outside <code>[A-Za-z0-9_]</code> with <code>_</code>, truncate to at most 80 characters, and trim leading/trailing <code>_</code> (falling back to <code>"mod"</code> if empty).</li>
-  <li>Concatenate as <code>tsbeam$mod$&lt;stem&gt;_&lt;hash8&gt;</code>.</li>
+  <li>Concatenate as <code>sunbeam$mod$&lt;stem&gt;_&lt;hash8&gt;</code>.</li>
 </ol>
 
 <p>
@@ -171,18 +171,18 @@ ${table(
   ["Exported MFA", "Implementation", "Purpose"],
   [
     [
-      "<code>'__tsbeam_init'/0</code>",
-      "Calls <code>tsbeam_rt:cjs_init(?MODULE, SourcePathBin, RequireMap)</code>, executes the lowered top-level body (<code>__fn_0_init</code>), and tail-calls <code>tsbeam_rt:cjs_finish(?MODULE)</code>.",
-      "One-time module evaluation invoked by <code>tsbeam_rt:import_mod/1</code> (or re-invoked by <code>tsbeam_rt:reload_module/1</code>).",
+      "<code>'__sunbeam_init'/0</code>",
+      "Calls <code>sunbeam_rt:cjs_init(?MODULE, SourcePathBin, RequireMap)</code>, executes the lowered top-level body (<code>__fn_0_init</code>), and tail-calls <code>sunbeam_rt:cjs_finish(?MODULE)</code>.",
+      "One-time module evaluation invoked by <code>sunbeam_rt:import_mod/1</code> (or re-invoked by <code>sunbeam_rt:reload_module/1</code>).",
     ],
     [
-      "<code>'__tsbeam_exports'/0</code>",
-      "Tail-calls <code>tsbeam_rt:import_mod(?MODULE)</code>.",
+      "<code>'__sunbeam_exports'/0</code>",
+      "Tail-calls <code>sunbeam_rt:import_mod(?MODULE)</code>.",
       "Returns the memoized module exports object, initializing the module if not yet loaded.",
     ],
     [
-      "<code>'__tsbeam_main'/0</code>",
-      "Tail-calls <code>tsbeam_rt:run_entry(?MODULE)</code>.",
+      "<code>'__sunbeam_main'/0</code>",
+      "Tail-calls <code>sunbeam_rt:run_entry(?MODULE)</code>.",
       "CLI entrypoint hook that initializes the runtime, runs the module, drains the event loop, and halts.",
     ],
     [
@@ -208,40 +208,40 @@ ${h2("Portable runtime discovery and caching")}
 <p>
   Installed binaries (such as Homebrew Cellar prefixes or GitHub release tarballs) often place
   <code>runtime/</code> in a read-only prefix such as <code>/opt/homebrew/Cellar/sunbeam/0.2.0/share/sunbeam/runtime</code>.
-  <code>crates/tsbeam-cli/src/erl.rs</code> separates runtime source discovery from compiled artifact storage so
+  <code>crates/sunbeam-cli/src/erl.rs</code> separates runtime source discovery from compiled artifact storage so
   read-only installation directories are never modified.
 </p>
 
 ${h3("Runtime source search order")}
 <p><code>find_runtime_dir()</code> locates the directory containing <code>core/</code> (accepting either <code>.../runtime</code> or <code>.../runtime/erl</code>) in strict priority order:</p>
 <ol>
-  <li>Environment variable <code>SUNBEAM_RUNTIME_DIR</code> (or legacy <code>TSBEAM_RUNTIME_DIR</code>).</li>
-  <li>Relative to <code>std::env::current_exe()</code> (checking the canonicalized symlink target first so Homebrew <code>bin/sb</code> symlinks resolve into the Cellar): <code>../share/sunbeam/runtime</code>, <code>../share/tsbeam/runtime</code>, <code>../libexec/runtime</code>, <code>runtime</code>, and then walking ancestor directories for <code>runtime/erl</code> in Cargo dev checkouts.</li>
+  <li>Environment variable <code>SUNBEAM_RUNTIME_DIR</code> (or legacy <code>SUNBEAM_RUNTIME_DIR</code>).</li>
+  <li>Relative to <code>std::env::current_exe()</code> (checking the canonicalized symlink target first so Homebrew <code>bin/sb</code> symlinks resolve into the Cellar): <code>../share/sunbeam/runtime</code>, <code>../share/sunbeam/runtime</code>, <code>../libexec/runtime</code>, <code>runtime</code>, and then walking ancestor directories for <code>runtime/erl</code> in Cargo dev checkouts.</li>
   <li>Compile-time workspace fallback <code>CARGO_MANIFEST_DIR/../../runtime</code>.</li>
   <li>Current working directory fallback <code>./runtime</code>.</li>
 </ol>
 
 ${h3("Version- and path-scoped cache directory")}
 <p>
-  Compiled runtime <code>.beam</code> files and <code>tsbeam_nif.so</code> are written into
+  Compiled runtime <code>.beam</code> files and <code>sunbeam_nif.so</code> are written into
   <code>default_runtime_cache_dir()</code>, rooted at <code>SUNBEAM_CACHE_DIR</code> (or
-  <code>TSBEAM_CACHE_DIR</code>, defaulting to <code>&lt;temp_dir&gt;/tsbeam-run-cache</code>):
+  <code>SUNBEAM_CACHE_DIR</code>, defaulting to <code>&lt;temp_dir&gt;/sunbeam-run-cache</code>):
 </p>
 
 ${codeBlock(
 `<cache_base>/rt_v<CARGO_PKG_VERSION>_<fnv1a32(runtime_dir)>.lock   % advisory file lock
 <cache_base>/rt_v<CARGO_PKG_VERSION>_<fnv1a32(runtime_dir)>/
-  ├── tsbeam_rt.beam
-  ├── tsbeam_js.beam
+  ├── sunbeam_rt.beam
+  ├── sunbeam_js.beam
   ├── ...                                                          % core/, node/, beam/, nif/
-  └── tsbeam_nif.so                                                % copied if prebuilt, else compiled`,
+  └── sunbeam_nif.so                                                % copied if prebuilt, else compiled`,
   "text"
 )}
 
 ${admonition(
   "note",
   "Concurrent node startup safety",
-  `<p><code>compile_runtime/1</code> acquires an exclusive advisory file lock on <code>&lt;out_rt_dir&gt;.lock</code> before invoking <code>erlc</code> or copying/building <code>tsbeam_nif.so</code>, and prunes stale <code>.beam</code> files left behind by renamed runtime modules. Multiple distributed nodes booting simultaneously against the same cache directory serialize cleanly without racing on partial <code>.beam</code> writes.</p>`
+  `<p><code>compile_runtime/1</code> acquires an exclusive advisory file lock on <code>&lt;out_rt_dir&gt;.lock</code> before invoking <code>erlc</code> or copying/building <code>sunbeam_nif.so</code>, and prunes stale <code>.beam</code> files left behind by renamed runtime modules. Multiple distributed nodes booting simultaneously against the same cache directory serialize cleanly without racing on partial <code>.beam</code> writes.</p>`
 )}
 `,
 };

@@ -1,4 +1,4 @@
-import { GenServer, Process } from "tsbeam";
+import { GenServer, Process } from "sunbeam";
 
 export interface CounterState {
   count: number;

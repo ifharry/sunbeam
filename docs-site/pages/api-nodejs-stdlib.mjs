@@ -40,7 +40,7 @@ ${h2("Networking and HTTP")}
 ${table(
   ["Module", "Key exports and behavior"],
   [
-    ["<code>node:http</code>", "<code>createServer</code>, <code>Server</code>, <code>IncomingMessage</code>, <code>ServerResponse</code>, <code>request</code>, <code>get</code>, <code>Agent</code>, <code>STATUS_CODES</code>, <code>METHODS</code>. Multi-acceptor supervised under <code>tsbeam_node_sup</code> with parallel per-connection BEAM processes and <code>'upgrade'</code> socket handoff."],
+    ["<code>node:http</code>", "<code>createServer</code>, <code>Server</code>, <code>IncomingMessage</code>, <code>ServerResponse</code>, <code>request</code>, <code>get</code>, <code>Agent</code>, <code>STATUS_CODES</code>, <code>METHODS</code>. Multi-acceptor supervised under <code>sunbeam_node_sup</code> with parallel per-connection BEAM processes and <code>'upgrade'</code> socket handoff."],
     ["<code>node:https</code>, <code>node:http2</code>", "<code>https.createServer({ key, cert }, handler)</code>, <code>https.request</code>, <code>https.get</code>. TLS 1.3 backed by OpenSSL 3.5.5."],
     ["<code>node:net</code>", "<code>createServer</code>, <code>createConnection</code> / <code>connect</code>, <code>Server</code>, <code>Socket</code>, <code>isIP</code>, <code>isIPv4</code>, <code>isIPv6</code>. Supervised multi-acceptor TCP with per-socket crash isolation."],
     ["<code>node:tls</code>", "<code>createServer</code>, <code>connect</code>, <code>TLSSocket</code>, <code>createSecureContext</code>."],

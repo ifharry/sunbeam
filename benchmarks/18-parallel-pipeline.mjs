@@ -17,7 +17,7 @@ const gunzipAsync = util.promisify(zlib.gunzip);
 const FILE_COUNT = 64;
 const PBKDF2_ITERS = 10000;
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsbeam-bench-pipe-'));
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sunbeam-bench-pipe-'));
 const filePaths = [];
 
 try {
