@@ -96,6 +96,24 @@ make_mutbuf_node_buffer(Res, Off, Len) ->
     tsbeam_js:put_heap(Ref, Entry),
     {ts_buf, Ref}.
 
+make_mutbuf_array_buffer(Res) ->
+    Len = tsbeam_nif:mutbuf_len(Res),
+    Ref = tsbeam_js:alloc_ref(),
+    Proto = tsbeam_rt:get_state({proto, array_buffer}, undefined),
+    Entry = #{
+        type => buf,
+        kind => array_buffer,
+        mutbuf => Res,
+        byte_offset => 0,
+        byte_length => Len,
+        props => #{},
+        order => [],
+        proto => Proto,
+        extensible => true
+    },
+    tsbeam_js:put_heap(Ref, Entry),
+    {ts_buf, Ref}.
+
 get_mutbuf_view({ts_buf, Ref}) ->
     case tsbeam_js:get_heap(Ref) of
         #{mutbuf := Res, byte_offset := Off, byte_length := Len} -> {ok, Res, Off, Len};
@@ -390,6 +408,8 @@ install_buffer_statics(Ctor) ->
         end
     end),
     ?H:set(Ctor, <<"poolSize">>, 8192),
+    SpeciesSym = tsbeam_builtins:well_known_symbol(species),
+    tsbeam_js:define_getter(Ctor, SpeciesSym, ?H:fn(fun(Self, _) -> Self end, <<"get [Symbol.species]">>, 0)),
     ok.
 
 do_buffer_from([B]) when is_binary(B) ->
@@ -421,15 +441,38 @@ do_buffer_from(Args) ->
         B when is_binary(B) ->
             Enc = case ?H:is_nullish(Arg1) of true -> <<"utf8">>; false -> ?H:to_bin(Arg1) end,
             from_binary(?H:encode_bytes(B, Enc));
-        {ts_buf, _} ->
-            Raw = get_bytes(Val),
-            case is_integer(Arg1) orelse is_float(Arg1) of
-                true ->
-                    Off = max(0, ?H:to_int(Arg1, 0)),
-                    Len = ?H:to_int(Arg2, max(0, byte_size(Raw) - Off)),
-                    from_binary(slice_bin(Raw, Off, Off + Len));
-                false ->
-                    from_binary(Raw)
+        {ts_buf, Ref} ->
+            case tsbeam_js:get_heap(Ref) of
+                #{kind := array_buffer, mutbuf := Res, byte_offset := BaseOff, byte_length := BaseLen} ->
+                    Off = case is_integer(Arg1) orelse is_float(Arg1) of
+                        true -> max(0, min(BaseLen, ?H:to_int(Arg1, 0)));
+                        false -> 0
+                    end,
+                    Len = case is_integer(Arg2) orelse is_float(Arg2) of
+                        true -> max(0, min(BaseLen - Off, ?H:to_int(Arg2, BaseLen - Off)));
+                        false -> max(0, BaseLen - Off)
+                    end,
+                    make_mutbuf_node_buffer(Res, BaseOff + Off, Len);
+                #{kind := array_buffer, bin := RawBin, byte_offset := BaseOff, byte_length := BaseLen} ->
+                    Off = case is_integer(Arg1) orelse is_float(Arg1) of
+                        true -> max(0, min(BaseLen, ?H:to_int(Arg1, 0)));
+                        false -> 0
+                    end,
+                    Len = case is_integer(Arg2) orelse is_float(Arg2) of
+                        true -> max(0, min(BaseLen - Off, ?H:to_int(Arg2, BaseLen - Off)));
+                        false -> max(0, BaseLen - Off)
+                    end,
+                    from_binary(slice_bin(RawBin, BaseOff + Off, BaseOff + Off + Len));
+                _ ->
+                    Raw = get_bytes(Val),
+                    case is_integer(Arg1) orelse is_float(Arg1) of
+                        true ->
+                            Off = max(0, ?H:to_int(Arg1, 0)),
+                            Len = ?H:to_int(Arg2, max(0, byte_size(Raw) - Off)),
+                            from_binary(slice_bin(Raw, Off, Off + Len));
+                        false ->
+                            from_binary(Raw)
+                    end
             end;
         {ts_typed_arr, _} ->
             from_binary(get_bytes(Val));
@@ -701,6 +744,14 @@ buf_call2(This, <<"writeInt32LE">>, Val, Off) when is_integer(Val), is_integer(O
         {ok, _, _, _} -> fallback;
         none -> fallback
     end;
+buf_call2(This, <<"set">>, Src, Off) when is_integer(Off), Off >= 0 ->
+    case {get_clean_mutbuf(This), get_mutbuf_view(Src)} of
+        {{ok, DstRes, DstBase, DstLen}, {ok, SrcRes, SrcBase, SrcLen}} when Off + SrcLen =< DstLen ->
+            if SrcLen > 0 -> _ = tsbeam_nif:mutbuf_copy(SrcRes, DstRes, DstBase + Off, SrcBase, SrcBase + SrcLen), ok; true -> ok end,
+            {ok, undefined};
+        _ ->
+            fallback
+    end;
 buf_call2(This, <<"subarray">>, Start, End) when is_integer(Start), is_integer(End) ->
     case get_clean_mutbuf(This) of
         {ok, Res, BaseOff, Len} ->
@@ -800,6 +851,83 @@ install_buffer_methods(Ctor) ->
     ?H:method(Ctor, <<"slice">>, SliceFn),
     ?H:method(Ctor, <<"subarray">>, SliceFn),
 
+    %% TypedArray getters: buffer, byteOffset
+    ?H:class_getter(Ctor, <<"buffer">>, fun(This, _) ->
+        case This of
+            {ts_buf, Ref} ->
+                case tsbeam_js:get_heap(Ref) of
+                    #{mutbuf := Res} ->
+                        make_mutbuf_array_buffer(Res);
+                    #{bin := Bin} ->
+                        tsbeam_builtins:buf_new(Bin, array_buffer);
+                    _ ->
+                        tsbeam_builtins:buf_new(get_bytes(This), array_buffer)
+                end;
+            _ ->
+                tsbeam_builtins:buf_new(get_bytes(This), array_buffer)
+        end
+    end),
+    ?H:class_getter(Ctor, <<"byteOffset">>, fun(This, _) ->
+        case This of
+            {ts_buf, Ref} ->
+                case tsbeam_js:get_heap(Ref) of
+                    #{byte_offset := Off} -> Off;
+                    _ -> 0
+                end;
+            _ -> 0
+        end
+    end),
+    %% TypedArray.prototype.set(source, offset?)
+    ?H:method(Ctor, <<"set">>, fun(This, Args) ->
+        Src = ?H:arg(Args, 0),
+        Off = ?H:to_int(?H:arg(Args, 1), 0),
+        case {get_mutbuf_view(This), get_mutbuf_view(Src)} of
+            {{ok, DstRes, DstBase, DstLen}, {ok, SrcRes, SrcBase, SrcLen}} ->
+                if
+                    Off < 0 orelse Off + SrcLen > DstLen ->
+                        ?H:throw_range_error(<<"offset is out of bounds">>);
+                    SrcLen =:= 0 ->
+                        undefined;
+                    true ->
+                        _ = tsbeam_nif:mutbuf_copy(SrcRes, DstRes, DstBase + Off, SrcBase, SrcBase + SrcLen),
+                        undefined
+                end;
+            _ ->
+                SrcBin = case Src of
+                    {ts_arr, _} ->
+                        <<<<(?H:to_int(E, 0) band 16#ff):8>> || E <- ?H:arr_to_list(Src)>>;
+                    _ ->
+                        get_bytes(Src)
+                end,
+                SrcLen = byte_size(SrcBin),
+                case get_mutbuf_view(This) of
+                    {ok, DstRes, DstBase, DstLen} ->
+                        if
+                            Off < 0 orelse Off + SrcLen > DstLen ->
+                                ?H:throw_range_error(<<"offset is out of bounds">>);
+                            SrcLen =:= 0 ->
+                                undefined;
+                            true ->
+                                _ = tsbeam_nif:mutbuf_write_bytes(DstRes, DstBase + Off, SrcBin),
+                                undefined
+                        end;
+                    none ->
+                        DstBin = get_bytes(This),
+                        DstLen = byte_size(DstBin),
+                        if
+                            Off < 0 orelse Off + SrcLen > DstLen ->
+                                ?H:throw_range_error(<<"offset is out of bounds">>);
+                            SrcLen =:= 0 ->
+                                undefined;
+                            true ->
+                                Prefix = binary:part(DstBin, 0, Off),
+                                Suffix = binary:part(DstBin, Off + SrcLen, DstLen - Off - SrcLen),
+                                set_bytes(This, <<Prefix/binary, SrcBin/binary, Suffix/binary>>),
+                                undefined
+                        end
+                end
+        end
+    end),
     %% copy(target, targetStart?, sourceStart?, sourceEnd?)
     ?H:method(Ctor, <<"copy">>, fun(This, Args) ->
         Target = ?H:arg(Args, 0),

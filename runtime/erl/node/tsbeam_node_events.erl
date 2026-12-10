@@ -243,25 +243,16 @@ do_remove_all_listeners(Obj, EventKey0) ->
     Obj.
 
 resolve_invoker({ts_fn, Ref} = Fn) ->
-    Spec = case persistent_term:get({tsbeam_pt, {fc, Ref}}, undefined) of
-        undefined ->
-            case ets:lookup(tsbeam_fn_call, Ref) of
-                [{Ref, K, CS}] -> {K, CS};
-                [] -> undefined
-            end;
-        Cached ->
-            Cached
-    end,
-    case Spec of
-        {arrow, {fun2, F}} -> {afun2, F};
-        {arrow, {mfa, M, F, Env}} -> {amfa, M, F, Env};
-        {arrow, {native, F}} -> {afun2, F};
-        {regular, {fun2, F}} -> {rfun2, F};
-        {method, {fun2, F}} -> {rfun2, F};
-        {regular, {mfa, M, F, Env}} -> {rmfa, M, F, Env};
-        {method, {mfa, M, F, Env}} -> {rmfa, M, F, Env};
-        {regular, {native, F}} -> {rfun2, F};
-        {method, {native, F}} -> {rfun2, F};
+    case tsbeam_rt:resolve_fn_call(Ref) of
+        {ok, arrow, {fun2, F}} -> {afun2, F};
+        {ok, arrow, {mfa, M, F, Env}} -> {amfa, M, F, Env};
+        {ok, arrow, {native, F}} -> {afun2, F};
+        {ok, regular, {fun2, F}} -> {rfun2, F};
+        {ok, method, {fun2, F}} -> {rfun2, F};
+        {ok, regular, {mfa, M, F, Env}} -> {rmfa, M, F, Env};
+        {ok, method, {mfa, M, F, Env}} -> {rmfa, M, F, Env};
+        {ok, regular, {native, F}} -> {rfun2, F};
+        {ok, method, {native, F}} -> {rfun2, F};
         _ -> {generic, Fn}
     end;
 resolve_invoker(Fn) ->

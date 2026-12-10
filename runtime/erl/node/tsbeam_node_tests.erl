@@ -854,3 +854,117 @@ recv_all_http(Sock, Acc) ->
         {error, closed} -> {ok, Acc};
         Err -> Err
     end.
+
+streaming_sse_and_upgrade_test() ->
+    setup_rt(),
+    Http = tsbeam_node_registry:import_node(<<"node:http">>),
+
+    %% 1. Streaming SSE: Event #1 arrives strictly before Event #2 is sent,
+    %%    and early client disconnect triggers server req 'close'.
+    Event2SentCell = tsbeam_rt:cell_new(0),
+    {CloseProm, ResolveClose, _} = ?H:make_deferred(),
+    SseHandler = ?H:fn(fun(_, A) ->
+        Req = ?H:arg(A, 0),
+        Res = ?H:arg(A, 1),
+        case ?H:get(Req, <<"url">>) of
+            <<"/sse">> ->
+                ?H:call_method(Res, <<"writeHead">>, [200, ?H:new_obj([
+                    {<<"Content-Type">>, <<"text/event-stream">>},
+                    {<<"Cache-Control">>, <<"no-cache">>}
+                ])]),
+                ?H:call_method(Res, <<"flushHeaders">>, []),
+                ?H:call_method(Res, <<"write">>, [<<"data: one\n\n">>]),
+                spawn(fun() ->
+                    timer:sleep(60),
+                    tsbeam_rt:cell_set(Event2SentCell, erlang:system_time(millisecond)),
+                    ?H:call_method(Res, <<"write">>, [<<"data: two\n\n">>]),
+                    ?H:call_method(Res, <<"end">>, [])
+                end),
+                undefined;
+            <<"/abort">> ->
+                ?H:call_method(Res, <<"writeHead">>, [200, ?H:new_obj([
+                    {<<"Content-Type">>, <<"text/event-stream">>}
+                ])]),
+                ?H:call_method(Res, <<"flushHeaders">>, []),
+                ?H:call_method(Res, <<"write">>, [<<"data: hi\n\n">>]),
+                ?H:call_method(Req, <<"on">>, [<<"close">>, ?H:fn(fun(_, _) ->
+                    ResolveClose(true),
+                    undefined
+                end, <<"onClose">>, 0)]),
+                undefined;
+            _ ->
+                ?H:call_method(Res, <<"writeHead">>, [404]),
+                ?H:call_method(Res, <<"end">>, [<<"not found">>]),
+                undefined
+        end
+    end, <<"sseHandler">>, 2),
+    Server = ?H:call_method(Http, <<"createServer">>, [SseHandler]),
+    %% Attach an 'upgrade' listener to test raw net.Socket handoff (ws@8.21.3 style)
+    ?H:call_method(Server, <<"on">>, [<<"upgrade">>, ?H:fn(fun(_, A) ->
+        _Req = ?H:arg(A, 0),
+        Sock = ?H:arg(A, 1),
+        ?assertEqual(true, ?H:get(Sock, <<"readable">>)),
+        ?assertEqual(true, ?H:get(Sock, <<"writable">>)),
+        ?H:call_method(Sock, <<"cork">>, []),
+        ?H:call_method(Sock, <<"write">>, [<<"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n">>]),
+        ?H:call_method(Sock, <<"uncork">>, []),
+        ?H:call_method(Sock, <<"on">>, [<<"data">>, ?H:fn(fun(_, DA) ->
+            B = tsbeam_node_buffer:get_bytes(?H:arg(DA, 0)),
+            ?H:call_method(Sock, <<"write">>, [<<"UP:", B/binary>>]),
+            undefined
+        end, <<"upData">>, 1)]),
+        undefined
+    end, <<"onUpgrade">>, 3)]),
+    ?H:call_method(Server, <<"listen">>, [0, <<"127.0.0.1">>]),
+    Port = ?H:get(?H:call_method(Server, <<"address">>, []), <<"port">>),
+
+    %% Verify SSE incremental arrival strictly BEFORE Event #2 is sent
+    {ok, S1} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}], 3000),
+    ok = gen_tcp:send(S1, <<"GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n">>),
+    FirstData = recv_until_substr(S1, <<"data: one\n\n">>, <<>>),
+    FirstArrival = erlang:system_time(millisecond),
+    ?assertNotEqual(nomatch, binary:match(FirstData, <<"Transfer-Encoding: chunked">>)),
+    %% Event #2 must not have been sent yet when Event #1 arrived!
+    ?assertEqual(0, tsbeam_rt:cell_get(Event2SentCell)),
+    RestData = recv_until_substr(S1, <<"0\r\n\r\n">>, FirstData),
+    Event2Sent = tsbeam_rt:cell_get(Event2SentCell),
+    ?assert(Event2Sent > 0),
+    ?assert(FirstArrival < Event2Sent),
+    ?assertNotEqual(nomatch, binary:match(RestData, <<"data: two\n\n">>)),
+    gen_tcp:close(S1),
+
+    %% Verify early client disconnect fires req.on('close') on the server
+    {ok, S2} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}], 3000),
+    ok = gen_tcp:send(S2, <<"GET /abort HTTP/1.1\r\nHost: localhost\r\n\r\n">>),
+    _ = recv_until_substr(S2, <<"data: hi\n\n">>, <<>>),
+    gen_tcp:close(S2),
+    ?assertEqual(true, tsbeam_rt:await(CloseProm)),
+
+    %% Verify HTTP 'upgrade' handoff to raw net.Socket
+    {ok, S3} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}], 3000),
+    ok = gen_tcp:send(S3, <<"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n">>),
+    UpResp = recv_until_substr(S3, <<"\r\n\r\n">>, <<>>),
+    ?assertNotEqual(nomatch, binary:match(UpResp, <<"101 Switching Protocols">>)),
+    ok = gen_tcp:send(S3, <<"ping">>),
+    {ok, <<"UP:ping">>} = gen_tcp:recv(S3, 7, 3000),
+    gen_tcp:close(S3),
+
+    ?H:call_method(Server, <<"close">>, []),
+    ok.
+
+recv_until_substr(Sock, Needle, Acc) ->
+    recv_until_substr(Sock, Needle, Acc, 150).
+
+recv_until_substr(_Sock, _Needle, _Acc, 0) ->
+    error(recv_until_substr_timeout);
+recv_until_substr(Sock, Needle, Acc, Retries) ->
+    case binary:match(Acc, Needle) of
+        {_, _} -> Acc;
+        nomatch ->
+            case gen_tcp:recv(Sock, 0, 20) of
+                {ok, Chunk} ->
+                    recv_until_substr(Sock, Needle, <<Acc/binary, Chunk/binary>>, Retries);
+                {error, timeout} ->
+                    recv_until_substr(Sock, Needle, Acc, Retries - 1)
+            end
+    end.

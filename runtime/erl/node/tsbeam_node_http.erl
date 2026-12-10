@@ -315,44 +315,49 @@ http_server_listen(This, Args) ->
     St = ?H:obj_state_get(http_server, This),
     IsTls = maps:get(is_tls, St, false),
     HandleId = maps:get(handle_id, St),
-    BaseOpts = [binary, {packet, raw}, {active, false}, {reuseaddr, true}, {nodelay, true}, {exit_on_close, false}, {backlog, Backlog}],
+    BaseOpts = [binary, {packet, raw}, {active, false}, {reuseaddr, true}, {nodelay, true}, {exit_on_close, false}, {backlog, max(Backlog, 1024)}],
     IpOpts = case parse_bind_ip(Host) of
         undefined -> BaseOpts;
         {ipv4, Ip} -> [{ip, Ip}, inet | BaseOpts];
         {ipv6, Ip} -> [{ip, Ip}, inet6 | BaseOpts]
     end,
-    ListenRes = case IsTls of
+    {ListenRes, TlsMode} = case IsTls of
         false ->
-            gen_tcp:listen(Port, IpOpts);
+            {gen_tcp:listen(Port, IpOpts), plain};
         true ->
-            _ = application:ensure_all_started(ssl),
-            TlsOpts = build_tls_server_opts(maps:get(tls_opts, St, undefined)),
-            ssl:listen(Port, IpOpts ++ TlsOpts)
+            case try_build_nif_tls_ctx(maps:get(tls_opts, St, undefined)) of
+                {ok, TlsCtx} ->
+                    {gen_tcp:listen(Port, IpOpts), {nif_tls, TlsCtx}};
+                fallback ->
+                    _ = application:ensure_all_started(ssl),
+                    TlsOpts = build_tls_server_opts(maps:get(tls_opts, St, undefined)),
+                    {ssl:listen(Port, IpOpts ++ TlsOpts), erl_ssl}
+            end
     end,
     case ListenRes of
         {ok, LSock} ->
-            {ok, {BoundIp, BoundPort}} = case IsTls of
-                false -> inet:sockname(LSock);
-                true -> ssl:sockname(LSock)
+            {ok, {BoundIp, BoundPort}} = case TlsMode of
+                erl_ssl -> ssl:sockname(LSock);
+                _ -> inet:sockname(LSock)
             end,
             AddrObj = make_address_obj(BoundIp, BoundPort),
-            CloseFun = case IsTls of
-                false -> fun() -> gen_tcp:close(LSock) end;
-                true -> fun() -> ssl:close(LSock) end
+            CloseFun = case TlsMode of
+                erl_ssl -> fun() -> ssl:close(LSock) end;
+                _ -> fun() -> gen_tcp:close(LSock) end
             end,
             {ok, HolderChildId, HolderPid} = tsbeam_node_sup:start_lsock_holder(CloseFun),
-            case IsTls of
-                false -> _ = gen_tcp:controlling_process(LSock, HolderPid);
-                true -> _ = ssl:controlling_process(LSock, HolderPid)
+            case TlsMode of
+                erl_ssl -> _ = ssl:controlling_process(LSock, HolderPid);
+                _ -> _ = gen_tcp:controlling_process(LSock, HolderPid)
             end,
-            AcceptorCnt = case IsTls of
-                false -> tsbeam_node_sup:acceptor_count();
-                true -> min(tsbeam_node_sup:acceptor_count(), 4)
+            AcceptorCnt = case TlsMode of
+                erl_ssl -> min(tsbeam_node_sup:acceptor_count(), 4);
+                _ -> tsbeam_node_sup:acceptor_count()
             end,
             AcceptorChildren = tsbeam_node_sup:start_acceptor_pool(
                 http,
                 AcceptorCnt,
-                fun() -> http_accept_loop(LSock, This, IsTls) end
+                fun() -> http_accept_loop(LSock, This, TlsMode) end
             ),
             ShouldRef = maps:get(wants_ref, St, true),
             case ShouldRef of
@@ -370,6 +375,7 @@ http_server_listen(This, Args) ->
             end,
             ?H:obj_state_put(http_server, This, St#{
                 lsock => LSock,
+                tls_mode => TlsMode,
                 holder_child => HolderChildId,
                 holder_pid => HolderPid,
                 acceptor_children => AcceptorChildren,
@@ -395,14 +401,14 @@ http_server_close(This, Args) ->
         false -> ok
     end,
     St = ?H:obj_state_get(http_server, This, #{}),
-    IsTls = maps:get(is_tls, St, false),
+    TlsMode = maps:get(tls_mode, St, plain),
     case maps:get(lsock, St, undefined) of
         undefined -> ok;
         LSock ->
             try
-                case IsTls of
-                    false -> gen_tcp:close(LSock);
-                    true -> ssl:close(LSock)
+                case TlsMode of
+                    erl_ssl -> ssl:close(LSock);
+                    _ -> gen_tcp:close(LSock)
                 end
             catch _:_ -> ok
             end
@@ -442,7 +448,7 @@ http_server_close(This, Args) ->
     ?H:post_callback(fun() -> ?EV:emit(This, <<"close">>, []) end),
     This.
 
-http_accept_loop(LSock, ServerObj, false) ->
+http_accept_loop(LSock, ServerObj, plain) ->
     case gen_tcp:accept(LSock) of
         {ok, CSock} ->
             Worker = spawn(fun() ->
@@ -452,11 +458,33 @@ http_accept_loop(LSock, ServerObj, false) ->
                 ok -> Worker ! go;
                 {error, _} -> try gen_tcp:close(CSock) catch _:_ -> ok end
             end,
-            http_accept_loop(LSock, ServerObj, false);
+            http_accept_loop(LSock, ServerObj, plain);
         {error, _} ->
             ok
     end;
-http_accept_loop(LSock, ServerObj, true) ->
+http_accept_loop(LSock, ServerObj, {nif_tls, TlsCtx} = Mode) ->
+    case gen_tcp:accept(LSock) of
+        {ok, CSock} ->
+            Worker = spawn(fun() ->
+                receive
+                    go ->
+                        case tsbeam_nif:tls_new(TlsCtx) of
+                            {ok, SslRes} ->
+                                handle_http_conn(CSock, {nif_tls, SslRes}, ServerObj);
+                            {error, _} ->
+                                try gen_tcp:close(CSock) catch _:_ -> ok end
+                        end
+                end
+            end),
+            case gen_tcp:controlling_process(CSock, Worker) of
+                ok -> Worker ! go;
+                {error, _} -> try gen_tcp:close(CSock) catch _:_ -> ok end
+            end,
+            http_accept_loop(LSock, ServerObj, Mode);
+        {error, _} ->
+            ok
+    end;
+http_accept_loop(LSock, ServerObj, erl_ssl) ->
     case ssl:transport_accept(LSock) of
         {ok, CSock} ->
             Worker = spawn(fun() ->
@@ -474,7 +502,7 @@ http_accept_loop(LSock, ServerObj, true) ->
                 ok -> Worker ! go;
                 {error, _} -> try ssl:close(CSock) catch _:_ -> ok end
             end,
-            http_accept_loop(LSock, ServerObj, true);
+            http_accept_loop(LSock, ServerObj, erl_ssl);
         {error, _} ->
             ok
     end.
@@ -484,73 +512,244 @@ handle_http_conn(Sock, Transport, ServerObj) ->
     handle_http_conn(Sock, Transport, ServerObj, SockInfo, <<>>, 30000).
 
 handle_http_conn(Sock, Transport, ServerObj, SockInfo, InitBuf, RecvTimeout) ->
-    case read_http_request(Sock, Transport, InitBuf, RecvTimeout) of
-        {ok, #{method := Method, url := Url, version := Ver, headers := HdrPairs, body := BodyBin, trailing := Trailing}} ->
-            ReqConn = find_header_ci(<<"connection">>, HdrPairs),
-            ReqKeepAlive = case Ver of
-                <<"1.1">> ->
-                    ReqConn =:= undefined orelse fast_lower(ReqConn) =/= <<"close">>;
-                _ ->
-                    ReqConn =/= undefined andalso fast_lower(ReqConn) =:= <<"keep-alive">>
-            end,
-            ConnPid = self(),
-            tsbeam_node_sup:inc_requests_served(),
-            tsbeam_event_loop:enter_active_proc(),
-            %% Execute request handler DIRECTLY inside this connection's BEAM process
-            %% across all 16 schedulers with automatic "Let It Crash" fault isolation!
-            ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
-            ResObj = make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive, Method =:= <<"HEAD">>),
-            erlang:put(tsbeam_http_local_ticks, []),
-            try
-                emit_http_request(ServerObj, ReqObj, ResObj),
-                drain_http_local_ticks()
-            catch
-                Class:Reason:Stack ->
-                    handle_isolated_http_crash(ResObj, Class, Reason, Stack)
-            after
-                erlang:erase(tsbeam_http_local_ticks)
-            end,
-            receive
-                {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
-                    tsbeam_event_loop:leave_active_proc(),
-                    case (try Transport:send(Sock, RawResp) catch _:_ -> {error, closed} end) of
-                        ok ->
-                            handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
-                        {error, _} ->
-                            try Transport:close(Sock) catch _:_ -> ok end
-                    end;
-                {send_resp, RawResp, _} ->
-                    tsbeam_event_loop:leave_active_proc(),
-                    try
-                        _ = Transport:send(Sock, RawResp),
-                        Transport:close(Sock)
-                    catch _:_ -> ok
-                    end;
-                {send_and_close, RawResp} ->
-                    tsbeam_event_loop:leave_active_proc(),
-                    try
-                        _ = Transport:send(Sock, RawResp),
-                        Transport:close(Sock)
-                    catch _:_ -> ok
-                    end;
-                close_conn ->
-                    tsbeam_event_loop:leave_active_proc(),
-                    try Transport:close(Sock) catch _:_ -> ok end
-            after 120000 ->
-                tsbeam_event_loop:leave_active_proc(),
-                try Transport:close(Sock) catch _:_ -> ok end
+    case read_http_request_or_upgrade(Sock, Transport, InitBuf, RecvTimeout) of
+        {upgrade, #{method := Method, url := Url, version := Ver, headers := HdrPairs, head := HeadBin}} ->
+            case ?EV:get_listeners(ServerObj, <<"upgrade">>) of
+                [] ->
+                    %% No 'upgrade' listener registered: handle as normal HTTP request
+                    ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, <<>>),
+                    dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, HdrPairs, ReqObj, HeadBin);
+                [_ | _] ->
+                    UpgradeSockObj = tsbeam_node_net:wrap_upgraded_socket(Sock, Transport, self()),
+                    ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, UpgradeSockObj, <<>>),
+                    HeadBuf = tsbeam_node_buffer:from_binary(HeadBin),
+                    tsbeam_node_sup:inc_connections_served(),
+                    tsbeam_event_loop:enter_active_proc(),
+                    UpgradeOk = try
+                        ?EV:emit(ServerObj, <<"upgrade">>, [ReqObj, UpgradeSockObj, HeadBuf]),
+                        true
+                    catch
+                        Class:Reason:Stack ->
+                            tsbeam_node_sup:inc_crashes_isolated(),
+                            Msg = format_http_crash_msg(Class, Reason),
+                            io:format(standard_error, "[tsbeam:sup] isolated HTTP upgrade crash: ~ts~n", [Msg]),
+                            transport_close(Transport, Sock),
+                            _ = Stack,
+                            false
+                    after
+                        tsbeam_event_loop:leave_active_proc()
+                    end,
+                    case UpgradeOk of
+                        true ->
+                            tsbeam_node_net:run_upgraded_socket_loop(Sock, Transport, UpgradeSockObj);
+                        false ->
+                            ok
+                    end
             end;
+        {ok, #{method := Method, url := Url, version := Ver, headers := HdrPairs, body := BodyBin, trailing := Trailing}} ->
+            ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
+            dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, HdrPairs, ReqObj, Trailing);
         {error, _} ->
-            try Transport:close(Sock) catch _:_ -> ok end
+            transport_close(Transport, Sock)
     end.
 
-emit_http_request(ServerObj, ReqObj, ResObj) ->
-    case ?EV:get_listeners(ServerObj, <<"request">>) of
-        [{Fn, false}] ->
-            Res = ?H:call(Fn, ServerObj, [ReqObj, ResObj]),
+dispatch_http_request_conn(Sock, Transport, ServerObj, SockInfo, Method, Ver, HdrPairs, ReqObj, Trailing) ->
+    ReqConn = find_header_ci(<<"connection">>, HdrPairs),
+    ReqKeepAlive = case Ver of
+        <<"1.1">> ->
+            ReqConn =:= undefined orelse fast_lower(ReqConn) =/= <<"close">>;
+        _ ->
+            ReqConn =/= undefined andalso fast_lower(ReqConn) =:= <<"keep-alive">>
+    end,
+    ConnPid = self(),
+    tsbeam_node_sup:inc_requests_served(),
+    tsbeam_event_loop:enter_active_proc(),
+    %% Execute request handler DIRECTLY inside this connection's BEAM process
+    %% across all schedulers with automatic "Let It Crash" fault isolation!
+    ResObj = make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive, Method =:= <<"HEAD">>),
+    erlang:put(tsbeam_http_local_ticks, []),
+    erlang:erase(tsbeam_http_inline_resp),
+    try
+        emit_http_request_fast(ServerObj, ReqObj, ResObj),
+        drain_http_local_ticks()
+    catch
+        Class:Reason:Stack ->
+            handle_isolated_http_crash(ResObj, Class, Reason, Stack)
+    after
+        erlang:erase(tsbeam_http_local_ticks)
+    end,
+    case erlang:erase(tsbeam_http_inline_resp) of
+        {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
+            tsbeam_event_loop:leave_active_proc(),
+            case (try transport_send(Transport, Sock, RawResp) catch _:_ -> {error, closed} end) of
+                ok ->
+                    handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
+                {error, _} ->
+                    transport_close(Transport, Sock)
+            end;
+        {send_resp, RawResp, _} ->
+            tsbeam_event_loop:leave_active_proc(),
+            _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
+            transport_close(Transport, Sock);
+        {stream_end, FinalBytes, true} when ReqKeepAlive =:= true ->
+            tsbeam_event_loop:leave_active_proc(),
+            SendOk = case iolist_size(FinalBytes) of
+                0 -> ok;
+                _ -> try transport_send(Transport, Sock, FinalBytes) catch _:_ -> {error, closed} end
+            end,
+            case SendOk of
+                ok ->
+                    handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
+                {error, _} ->
+                    transport_close(Transport, Sock)
+            end;
+        {stream_end, FinalBytes, _} ->
+            tsbeam_event_loop:leave_active_proc(),
+            case iolist_size(FinalBytes) of
+                0 -> ok;
+                _ -> _ = (try transport_send(Transport, Sock, FinalBytes) catch _:_ -> ok end)
+            end,
+            transport_close(Transport, Sock);
+        {send_and_close, RawResp} ->
+            tsbeam_event_loop:leave_active_proc(),
+            _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
+            transport_close(Transport, Sock);
+        undefined ->
+            %% Async or streaming SSE handler: leave active_proc so event loop
+            %% isn't held artificially by idle SSE connections, and monitor Sock
+            %% via {active, once} for immediate client disconnect detection!
+            tsbeam_event_loop:leave_active_proc(),
+            set_http_sock_active(Transport, Sock, once),
+            http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing)
+    end.
+
+http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing) ->
+    receive
+        {stream_write, Bytes} ->
+            case (try transport_send(Transport, Sock, Bytes) catch _:_ -> {error, closed} end) of
+                ok ->
+                    http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing);
+                {error, _} ->
+                    fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj)
+            end;
+        {stream_end, FinalBytes, true} when ReqKeepAlive =:= true ->
+            set_http_sock_active(Transport, Sock, false),
+            SendOk = case iolist_size(FinalBytes) of
+                0 -> ok;
+                _ -> try transport_send(Transport, Sock, FinalBytes) catch _:_ -> {error, closed} end
+            end,
+            case SendOk of
+                ok ->
+                    handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
+                {error, _} ->
+                    transport_close(Transport, Sock)
+            end;
+        {stream_end, FinalBytes, _} ->
+            set_http_sock_active(Transport, Sock, false),
+            case iolist_size(FinalBytes) of
+                0 -> ok;
+                _ -> _ = (try transport_send(Transport, Sock, FinalBytes) catch _:_ -> ok end)
+            end,
+            transport_close(Transport, Sock);
+        {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
+            set_http_sock_active(Transport, Sock, false),
+            case (try transport_send(Transport, Sock, RawResp) catch _:_ -> {error, closed} end) of
+                ok ->
+                    handle_http_conn(Sock, Transport, ServerObj, SockInfo, Trailing, 5000);
+                {error, _} ->
+                    transport_close(Transport, Sock)
+            end;
+        {send_resp, RawResp, _} ->
+            set_http_sock_active(Transport, Sock, false),
+            _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
+            transport_close(Transport, Sock);
+        {send_and_close, RawResp} ->
+            set_http_sock_active(Transport, Sock, false),
+            _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
+            transport_close(Transport, Sock);
+        close_conn ->
+            set_http_sock_active(Transport, Sock, false),
+            transport_close(Transport, Sock);
+        {tcp_closed, Sock} ->
+            fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj);
+        {ssl_closed, Sock} ->
+            fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj);
+        {tcp_error, Sock, _} ->
+            fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj);
+        {ssl_error, Sock, _} ->
+            fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj);
+        {tcp, Sock, CipherOrData} ->
+            case Transport of
+                {nif_tls, SslRes} ->
+                    case tsbeam_nif:tls_feed_and_read(SslRes, CipherOrData) of
+                        {closed, _, _} ->
+                            fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj);
+                        {error, _} ->
+                            fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj);
+                        {ok, Plain, CipherOut, _} ->
+                            case CipherOut of <<>> -> ok; _ -> _ = gen_tcp:send(Sock, CipherOut) end,
+                            set_http_sock_active(Transport, Sock, once),
+                            http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, <<Trailing/binary, Plain/binary>>)
+                    end;
+                _ ->
+                    set_http_sock_active(Transport, Sock, once),
+                    http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, <<Trailing/binary, CipherOrData/binary>>)
+            end;
+        {ssl, Sock, More} ->
+            set_http_sock_active(Transport, Sock, once),
+            http_stream_wait_loop(Sock, Transport, ServerObj, SockInfo, ReqObj, ResObj, ReqKeepAlive, <<Trailing/binary, More/binary>>)
+    after 300000 ->
+        set_http_sock_active(Transport, Sock, false),
+        transport_close(Transport, Sock)
+    end.
+
+set_http_sock_active(gen_tcp, Sock, Mode) ->
+    try inet:setopts(Sock, [{active, Mode}]) catch _:_ -> ok end;
+set_http_sock_active({nif_tls, _}, Sock, Mode) ->
+    try inet:setopts(Sock, [{active, Mode}]) catch _:_ -> ok end;
+set_http_sock_active(ssl, Sock, Mode) ->
+    try ssl:setopts(Sock, [{active, Mode}]) catch _:_ -> ok end.
+
+fire_http_client_disconnect(Sock, Transport, ReqObj, ResObj) ->
+    transport_close(Transport, Sock),
+    St0 = get_server_res_state(ResObj),
+    case maps:get(ended, St0, false) of
+        true ->
+            ok;
+        false ->
+            ?H:obj_state_put(server_res, ResObj, St0#{ended => true, chunks => []}),
+            ?H:set_props(ResObj, [
+                {<<"writable">>, false},
+                {<<"destroyed">>, true}
+            ]),
+            ?H:set_props(ReqObj, [
+                {<<"aborted">>, true},
+                {<<"destroyed">>, true}
+            ]),
+            ?H:post_callback(fun() ->
+                ?EV:emit(ReqObj, <<"aborted">>, []),
+                ?EV:emit(ReqObj, <<"close">>, []),
+                ?EV:emit(ResObj, <<"close">>, [])
+            end),
+            ok
+    end.
+
+emit_http_request_fast(ServerObj, ReqObj, ResObj) ->
+    Ver = ?EV:mut_version(),
+    case erlang:get({http_req_inv, ServerObj}) of
+        {Ver, Inv} ->
+            Res = ?EV:invoke_fast(Inv, ServerObj, [ReqObj, ResObj]),
             maybe_attach_async_crash_guard(Res, ResObj);
         _ ->
-            ?EV:emit(ServerObj, <<"request">>, [ReqObj, ResObj])
+            case ?EV:get_listeners(ServerObj, <<"request">>) of
+                [{Fn, false}] ->
+                    Inv = ?EV:resolve_invoker(Fn),
+                    erlang:put({http_req_inv, ServerObj}, {Ver, Inv}),
+                    Res = ?EV:invoke_fast(Inv, ServerObj, [ReqObj, ResObj]),
+                    maybe_attach_async_crash_guard(Res, ResObj);
+                _ ->
+                    ?EV:emit(ServerObj, <<"request">>, [ReqObj, ResObj])
+            end
     end.
 
 maybe_attach_async_crash_guard({ts_promise, PRef} = Prom, ResObj) ->
@@ -592,7 +791,10 @@ handle_isolated_http_crash(ResObj, Class, Reason, _Stack) ->
             ]),
             Raw500 = <<"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 21\r\nConnection: close\r\n\r\nInternal Server Error">>,
             case maps:get(conn_pid, St0, undefined) of
-                Pid when is_pid(Pid) -> Pid ! {send_and_close, Raw500};
+                Pid when is_pid(Pid), Pid =:= self() ->
+                    erlang:put(tsbeam_http_inline_resp, {send_and_close, Raw500});
+                Pid when is_pid(Pid) ->
+                    Pid ! {send_and_close, Raw500};
                 _ -> ok
             end
     end.
@@ -740,6 +942,10 @@ incoming_message_ctor() ->
                     true ->
                         ?H:method(Ctor, MName, fun(Self, MArgs) ->
                             ensure_im_readable_state(Self),
+                            case MName of
+                                <<"destroy">> -> close_im_client_sock(Self);
+                                _ -> ok
+                            end,
                             ?H:call(Orig, Self, MArgs)
                         end);
                     false -> ok
@@ -850,6 +1056,7 @@ make_http_socket_info(Sock, Transport, ConnPid) ->
     PeerRes = try
         case Transport of
             gen_tcp -> inet:peername(Sock);
+            {nif_tls, _} -> inet:peername(Sock);
             ssl -> ssl:peername(Sock)
         end
     catch _:_ -> error
@@ -857,6 +1064,7 @@ make_http_socket_info(Sock, Transport, ConnPid) ->
     SockRes = try
         case Transport of
             gen_tcp -> inet:sockname(Sock);
+            {nif_tls, _} -> inet:sockname(Sock);
             ssl -> ssl:sockname(Sock)
         end
     catch _:_ -> error
@@ -869,12 +1077,17 @@ make_http_socket_info(Sock, Transport, ConnPid) ->
         {ok, {LIp, LPort}} -> {format_ip(LIp), LPort};
         _ -> {<<"127.0.0.1">>, 0}
     end,
+    IsEncrypted = case Transport of
+        ssl -> true;
+        {nif_tls, _} -> true;
+        _ -> false
+    end,
     SockObj = ?H:new_obj_proto(http_socket_proto(), [
         {<<"remoteAddress">>, RemoteAddr},
         {<<"remotePort">>, RemotePort},
         {<<"localAddress">>, LocalAddr},
         {<<"localPort">>, LocalPort},
-        {<<"encrypted">>, Transport =:= ssl},
+        {<<"encrypted">>, IsEncrypted},
         {<<"writable">>, true},
         {<<"readable">>, true},
         {<<"destroyed">>, false}
@@ -994,6 +1207,15 @@ make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin) ->
     ]),
     ?H:obj_state_put(im_meta, Req, {HdrPairs, BodyBin, false}),
     Req.
+
+close_im_client_sock(Self) ->
+    case ?H:obj_state_get(im_client_sock, Self) of
+        {Transport, Sock} ->
+            ?H:obj_state_put(im_client_sock, Self, closed),
+            transport_close(Transport, Sock);
+        _ ->
+            ok
+    end.
 
 make_incoming_message_res(StatusCode, StatusMsg, <<"1.1">>, HdrPairs, BodyBin) ->
     Res = ?H:new_obj_proto(incoming_message_proto(), [
@@ -1158,12 +1380,36 @@ server_response_ctor() ->
             end),
             ?H:method(Ctor, <<"write">>, fun(This, Args) ->
                 {ChunkBin, Cb} = parse_write_args(Args),
-                St = get_server_res_state(This),
-                case maps:get(ended, St, false) of
+                St0 = get_server_res_state(This),
+                case maps:get(ended, St0, false) of
                     true -> false;
                     false ->
-                        ?H:obj_state_put(server_res, This, St#{chunks => [ChunkBin | maps:get(chunks, St)]}),
-                        ?H:set(This, <<"headersSent">>, true),
+                        case maps:get(conn_pid, St0, undefined) of
+                            undefined ->
+                                %% Detached/mock response: buffer chunks until end()
+                                ?H:obj_state_put(server_res, This, St0#{chunks => [ChunkBin | maps:get(chunks, St0)]}),
+                                ?H:set(This, <<"headersSent">>, true);
+                            ConnPid ->
+                                St1 = case maps:get(headers_sent, St0, false) of
+                                    true -> St0;
+                                    false -> flush_response_headers(This, St0)
+                                end,
+                                IsHead = maps:get(is_head, St1, false),
+                                NoBody = maps:get(no_body_status, St1, false),
+                                case (not IsHead) andalso (not NoBody) andalso byte_size(ChunkBin) > 0 of
+                                    true ->
+                                        WireChunk = case maps:get(streaming_chunked, St1, false) of
+                                            true ->
+                                                HexLen = string:lowercase(integer_to_binary(byte_size(ChunkBin), 16)),
+                                                [HexLen, <<"\r\n">>, ChunkBin, <<"\r\n">>];
+                                            false ->
+                                                ChunkBin
+                                        end,
+                                        send_stream_bytes(ConnPid, St1, WireChunk);
+                                    false ->
+                                        ok
+                                end
+                        end,
                         case ?H:is_callable(Cb) of
                             true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
                             false -> ok
@@ -1182,50 +1428,84 @@ server_response_ctor() ->
                         end,
                         This;
                     false ->
-                        Chunks0 = maps:get(chunks, St0),
-                        BodyBin = case {Chunks0, DataOpt, Enc} of
-                            {[], undefined, _} -> <<>>;
-                            {[], D, undefined} when is_binary(D) -> D;
-                            {[], D, <<"utf8">>} when is_binary(D) -> D;
-                            {[], D, <<"utf-8">>} when is_binary(D) -> D;
-                            _ ->
-                                Chunks1 = case DataOpt of
-                                    undefined -> Chunks0;
-                                    D ->
-                                        B = case is_binary(D) of
-                                            true -> ?H:encode_bytes(D, Enc);
-                                            false -> ?H:to_bytes(D, Enc)
-                                        end,
-                                        [B | Chunks0]
+                        case maps:get(headers_sent, St0, false) of
+                            true ->
+                                %% Streaming SSE / chunked completion path
+                                TailBin = case DataOpt of
+                                    undefined -> <<>>;
+                                    D when is_binary(D) -> ?H:encode_bytes(D, Enc);
+                                    D -> ?H:to_bytes(D, Enc)
                                 end,
-                                iolist_to_binary(lists:reverse(Chunks1))
-                        end,
-                        {StatusCode, StatusMsg} = read_res_status(This),
-                        IsHead = case maps:find(is_head, St0) of
-                            {ok, IH} -> IH;
-                            error ->
-                                case ?H:get(This, <<"req">>) of
-                                    ReqObj when is_tuple(ReqObj) -> ?H:get(ReqObj, <<"method">>) =:= <<"HEAD">>;
-                                    _ -> false
-                                end
-                        end,
-                        HdrsMap = maps:get(headers, St0),
-                        ReqKeepAlive = maps:get(keep_alive, St0, false),
-                        {RawResp, UseKeepAlive} = encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin, IsHead, ReqKeepAlive),
-                        ConnPid = maps:get(conn_pid, St0, undefined),
-                        case ConnPid of
-                            Pid when is_pid(Pid) ->
-                                Pid ! {send_resp, RawResp, UseKeepAlive};
-                            _ ->
-                                Sock = maps:get(sock, St0),
-                                Transport = maps:get(transport, St0),
-                                case Sock of
-                                    undefined -> ok;
+                                IsHead = maps:get(is_head, St0, false),
+                                NoBody = maps:get(no_body_status, St0, false),
+                                UseChunked = maps:get(streaming_chunked, St0, false),
+                                FinalBytes = case IsHead orelse NoBody of
+                                    true -> <<>>;
+                                    false ->
+                                        case {UseChunked, byte_size(TailBin)} of
+                                            {true, 0} -> <<"0\r\n\r\n">>;
+                                            {true, N} ->
+                                                HexLen = string:lowercase(integer_to_binary(N, 16)),
+                                                [HexLen, <<"\r\n">>, TailBin, <<"\r\n0\r\n\r\n">>];
+                                            {false, _} -> TailBin
+                                        end
+                                end,
+                                UseKeepAlive = maps:get(stream_keep_alive, St0, false),
+                                ConnPid = maps:get(conn_pid, St0, undefined),
+                                case ConnPid of
+                                    Pid when is_pid(Pid), Pid =:= self() ->
+                                        erlang:put(tsbeam_http_inline_resp, {stream_end, FinalBytes, UseKeepAlive});
+                                    Pid when is_pid(Pid) ->
+                                        Pid ! {stream_end, FinalBytes, UseKeepAlive};
                                     _ ->
-                                        try
-                                            _ = Transport:send(Sock, RawResp),
-                                            Transport:close(Sock)
-                                        catch _:_ -> ok
+                                        ok
+                                end;
+                            false ->
+                                %% Fast single-shot buffered response path (zero overhead for Express/raw HTTP!)
+                                Chunks0 = maps:get(chunks, St0),
+                                BodyBin = case {Chunks0, DataOpt, Enc} of
+                                    {[], undefined, _} -> <<>>;
+                                    {[], D, undefined} when is_binary(D) -> D;
+                                    {[], D, <<"utf8">>} when is_binary(D) -> D;
+                                    {[], D, <<"utf-8">>} when is_binary(D) -> D;
+                                    _ ->
+                                        Chunks1 = case DataOpt of
+                                            undefined -> Chunks0;
+                                            D ->
+                                                B = case is_binary(D) of
+                                                    true -> ?H:encode_bytes(D, Enc);
+                                                    false -> ?H:to_bytes(D, Enc)
+                                                end,
+                                                [B | Chunks0]
+                                        end,
+                                        iolist_to_binary(lists:reverse(Chunks1))
+                                end,
+                                {StatusCode, StatusMsg} = read_res_status(This),
+                                IsHead = case maps:find(is_head, St0) of
+                                    {ok, IH} -> IH;
+                                    error ->
+                                        case ?H:get(This, <<"req">>) of
+                                            ReqObj when is_tuple(ReqObj) -> ?H:get(ReqObj, <<"method">>) =:= <<"HEAD">>;
+                                            _ -> false
+                                        end
+                                end,
+                                HdrsMap = maps:get(headers, St0),
+                                ReqKeepAlive = maps:get(keep_alive, St0, false),
+                                {RawResp, UseKeepAlive} = encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin, IsHead, ReqKeepAlive),
+                                ConnPid = maps:get(conn_pid, St0, undefined),
+                                case ConnPid of
+                                    Pid when is_pid(Pid), Pid =:= self() ->
+                                        erlang:put(tsbeam_http_inline_resp, {send_resp, RawResp, UseKeepAlive});
+                                    Pid when is_pid(Pid) ->
+                                        Pid ! {send_resp, RawResp, UseKeepAlive};
+                                    _ ->
+                                        Sock = maps:get(sock, St0),
+                                        Transport = maps:get(transport, St0),
+                                        case Sock of
+                                            undefined -> ok;
+                                            _ ->
+                                                _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
+                                                transport_close(Transport, Sock)
                                         end
                                 end
                         end,
@@ -1259,7 +1539,19 @@ server_response_ctor() ->
                 end
             end),
             ?H:method(Ctor, <<"flushHeaders">>, fun(This, _Args) ->
-                ?H:set(This, <<"headersSent">>, true),
+                St0 = get_server_res_state(This),
+                case maps:get(ended, St0, false) orelse maps:get(headers_sent, St0, false) of
+                    true ->
+                        ?H:set(This, <<"headersSent">>, true);
+                    false ->
+                        case maps:get(conn_pid, St0, undefined) of
+                            undefined ->
+                                ?H:set(This, <<"headersSent">>, true);
+                            _ ->
+                                _ = flush_response_headers(This, St0),
+                                ok
+                        end
+                end,
                 undefined
             end),
             ?H:method(Ctor, <<"writeContinue">>, fun(_This, _Args) -> undefined end),
@@ -1373,9 +1665,76 @@ make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive, I
         is_head => IsHead,
         headers => #{},
         chunks => [],
+        headers_sent => false,
+        streaming_chunked => false,
+        stream_keep_alive => ReqKeepAlive,
+        no_body_status => false,
         ended => false
     }),
     Res.
+
+flush_response_headers(This, St0) ->
+    {StatusCode, StatusMsg} = read_res_status(This),
+    NoBodyStatus = (StatusCode =:= 204) orelse (StatusCode =:= 304) orelse (StatusCode >= 100 andalso StatusCode < 200),
+    HdrsMap0 = maps:get(headers, St0),
+    HdrsMap = case NoBodyStatus of
+        true -> maps:remove(<<"content-length">>, HdrsMap0);
+        false -> HdrsMap0
+    end,
+    HasCL = maps:is_key(<<"content-length">>, HdrsMap),
+    HasTE = maps:is_key(<<"transfer-encoding">>, HdrsMap),
+    ExplicitChunked = case maps:find(<<"transfer-encoding">>, HdrsMap) of
+        {ok, {_, TEV}} -> binary:match(fast_lower(?H:to_bin(TEV)), <<"chunked">>) =/= nomatch;
+        error -> false
+    end,
+    AddTEHeader = (not NoBodyStatus) andalso (not HasCL) andalso (not HasTE),
+    UseChunked = (not NoBodyStatus) andalso (ExplicitChunked orelse AddTEHeader),
+    ReqKeepAlive = maps:get(keep_alive, St0, false),
+    ExplicitConn = case maps:find(<<"connection">>, HdrsMap) of
+        {ok, {_, CV}} -> fast_lower_hdr(?H:to_bin(CV));
+        error -> undefined
+    end,
+    UseKeepAlive = ReqKeepAlive andalso (ExplicitConn =/= <<"close">>),
+    StatusLine = status_line_bin(StatusCode, StatusMsg),
+    HdrLines = maps:fold(fun(_Lower, {OrigName, Val}, Acc) ->
+        [format_header_lines(OrigName, Val) | Acc]
+    end, [], HdrsMap),
+    TEHeader = case AddTEHeader of
+        true -> <<"Transfer-Encoding: chunked\r\n">>;
+        false -> []
+    end,
+    ConnHeader = case ExplicitConn of
+        undefined ->
+            case UseKeepAlive of
+                true -> <<"Connection: keep-alive\r\n">>;
+                false -> <<"Connection: close\r\n">>
+            end;
+        _ ->
+            []
+    end,
+    HeadData = [StatusLine, HdrLines, TEHeader, ConnHeader, <<"\r\n">>],
+    ConnPid = maps:get(conn_pid, St0, undefined),
+    St1 = St0#{
+        headers_sent => true,
+        streaming_chunked => UseChunked,
+        stream_keep_alive => UseKeepAlive,
+        no_body_status => NoBodyStatus
+    },
+    ?H:obj_state_put(server_res, This, St1),
+    ?H:set(This, <<"headersSent">>, true),
+    send_stream_bytes(ConnPid, St1, HeadData),
+    St1.
+
+send_stream_bytes(ConnPid, St, Bytes) when is_pid(ConnPid), ConnPid =:= self() ->
+    Sock = maps:get(sock, St),
+    Transport = maps:get(transport, St),
+    _ = (try transport_send(Transport, Sock, Bytes) catch _:_ -> ok end),
+    ok;
+send_stream_bytes(ConnPid, _St, Bytes) when is_pid(ConnPid) ->
+    ConnPid ! {stream_write, Bytes},
+    ok;
+send_stream_bytes(_, _, _) ->
+    ok.
 
 status_line_bin(200, <<"OK">>) -> <<"HTTP/1.1 200 OK\r\n">>;
 status_line_bin(201, <<"Created">>) -> <<"HTTP/1.1 201 Created\r\n">>;
@@ -1559,6 +1918,7 @@ client_request_ctor() ->
                 end
             end),
             ?H:method(Ctor, <<"abort">>, fun(This, _Args) ->
+                close_client_req_sock(This),
                 ?H:set(This, <<"aborted">>, true),
                 ?H:set(This, <<"destroyed">>, true),
                 ?EV:emit(This, <<"abort">>, []),
@@ -1567,6 +1927,7 @@ client_request_ctor() ->
             end),
             ?H:method(Ctor, <<"destroy">>, fun(This, Args) ->
                 Err = ?H:arg(Args, 0),
+                close_client_req_sock(This),
                 ?H:set(This, <<"destroyed">>, true),
                 case ?H:is_nullish(Err) of
                     false -> ?EV:emit(This, <<"error">>, [Err]);
@@ -1638,61 +1999,354 @@ do_http_get(DefaultTls, Args) ->
     execute_client_request(ReqObj, ReqSpec, <<>>),
     ReqObj.
 
+close_client_req_sock(ReqObj) ->
+    case ?H:obj_state_get(client_req_sock, ReqObj) of
+        {Transport, Sock} ->
+            ?H:obj_state_put(client_req_sock, ReqObj, closed),
+            transport_close(Transport, Sock);
+        _ ->
+            ok
+    end.
+
+is_streaming_response(HdrPairs, IsHead, StatusCode) ->
+    NoBody = IsHead orelse StatusCode =:= 204 orelse StatusCode =:= 304 orelse (StatusCode >= 100 andalso StatusCode < 200),
+    case NoBody of
+        true ->
+            false;
+        false ->
+            IsChunked = case find_header_ci(<<"transfer-encoding">>, HdrPairs) of
+                undefined -> false;
+                TE -> binary:match(fast_lower(TE), <<"chunked">>) =/= nomatch
+            end,
+            IsEventStream = case find_header_ci(<<"content-type">>, HdrPairs) of
+                undefined -> false;
+                CT -> binary:match(fast_lower(CT), <<"text/event-stream">>) =/= nomatch
+            end,
+            HasCL = find_header_ci(<<"content-length">>, HdrPairs) =/= undefined,
+            IsChunked orelse IsEventStream orelse (not HasCL)
+    end.
+
+make_streaming_incoming_message(StatusCode, StatusMsg, Ver, HdrPairs, Transport, Sock) ->
+    Res = case Ver of
+        <<"1.1">> ->
+            ?H:new_obj_proto(incoming_message_proto(), [
+                {<<"statusCode">>, StatusCode},
+                {<<"statusMessage">>, StatusMsg}
+            ]);
+        _ ->
+            {Maj, Min} = parse_http_version(Ver),
+            ?H:new_obj_proto(incoming_message_proto(), [
+                {<<"httpVersion">>, Ver},
+                {<<"httpVersionMajor">>, Maj},
+                {<<"httpVersionMinor">>, Min},
+                {<<"statusCode">>, StatusCode},
+                {<<"statusMessage">>, StatusMsg}
+            ])
+    end,
+    ?H:obj_state_put(im_meta, Res, {HdrPairs, <<>>, stream_init}),
+    ?H:obj_state_put(im_client_sock, Res, {Transport, Sock}),
+    ?H:obj_state_put(readable_state, Res, #{
+        buffer => [],
+        buffer_back => [],
+        ended => false,
+        end_emitted => false,
+        flowing => false,
+        paused => false,
+        destroyed => false,
+        encoding => undefined,
+        object_mode => false,
+        reading => false
+    }),
+    ?EV:add_listener(Res, <<"end">>, im_on_end_fn()),
+    Res.
+
 execute_client_request(ReqObj, ReqSpec, BodyBin) ->
     tsbeam_event_loop:enter_active_proc(),
     HasRespAtStart = ?EV:get_listeners(ReqObj, <<"response">>) =/= [],
     spawn(fun() ->
-        Res = perform_raw_http_request(ReqSpec#{body => BodyBin}),
-        Prepared = case Res of
-            {ok, #{status := Status, status_text := StatusText, version := Ver, headers := HdrPairs, body := RespBody}} ->
-                PreBody = case byte_size(RespBody) > 0 of
-                    true -> tsbeam_node_buffer:from_binary(RespBody);
-                    false -> <<>>
-                end,
-                {ok, make_incoming_message_res(Status, StatusText, Ver, HdrPairs, PreBody)};
-            {error, Reason} ->
-                {error, Reason}
-        end,
-        case {Prepared, HasRespAtStart} of
-            {{ok, ResMsg}, true} ->
-                %% Execute client response + body drain directly on this BEAM core
-                %% (16-core parallel client delivery, zero single-thread funnel!)
-                erlang:put(tsbeam_http_local_ticks, []),
-                try
-                    case ?H:get(ReqObj, <<"destroyed">>, false) of
-                        true -> ok;
-                        false ->
-                            ?EV:emit(ReqObj, <<"response">>, [ResMsg]),
-                            drain_http_local_ticks()
-                    end
-                catch
-                    throw:{ts_throw, CbErr} ->
-                        ?H:post_callback(fun() -> tsbeam_rt:throw_js(CbErr) end);
-                    Class:ErrReason:Stack ->
-                        JsE = tsbeam_rt:catch_error(Class, ErrReason, Stack),
-                        ?H:post_callback(fun() -> tsbeam_rt:throw_js(JsE) end)
-                after
-                    erlang:erase(tsbeam_http_local_ticks),
-                    tsbeam_event_loop:leave_active_proc()
-                end;
-            _ ->
-                ?H:post_callback(fun() ->
-                    tsbeam_event_loop:leave_active_proc(),
-                    case ?H:get(ReqObj, <<"destroyed">>, false) of
-                        true -> ok;
-                        false ->
-                            case Prepared of
-                                {ok, ResMsg2} ->
-                                    ?EV:emit(ReqObj, <<"response">>, [ResMsg2]);
-                                {error, Reason2} ->
-                                    Err = ?H:make_sys_error(?H:posix_code(Reason2), <<"connect">>, undefined, ?H:posix_message(Reason2)),
-                                    ?EV:emit(ReqObj, <<"error">>, [Err]),
-                                    ?EV:emit(ReqObj, <<"close">>, [])
+        case perform_raw_http_request_head(ReqSpec#{body => BodyBin}) of
+            {ok, #{status := Status, status_text := StatusText, version := Ver, headers := HdrPairs,
+                   rest_bin := RestBin, sock := Sock, transport := Transport, is_head := IsHead,
+                   want_keep_alive := WantKeepAlive, host := Host, port := Port, timeout := Timeout,
+                   from_pool := FromPool}} ->
+                case is_streaming_response(HdrPairs, IsHead, Status) of
+                    true ->
+                        ?H:obj_state_put(client_req_sock, ReqObj, {Transport, Sock}),
+                        ResMsg = make_streaming_incoming_message(Status, StatusText, Ver, HdrPairs, Transport, Sock),
+                        %% Emit 'response' FIRST and wait until JS attaches res.on('data')/'end' before pumping chunks!
+                        Self = self(),
+                        AckRef = make_ref(),
+                        ?H:post_callback(fun() ->
+                            case ?H:get(ReqObj, <<"destroyed">>, false) of
+                                true -> ok;
+                                false -> ?EV:emit(ReqObj, <<"response">>, [ResMsg])
+                            end,
+                            Self ! {resp_emitted, AckRef}
+                        end),
+                        receive {resp_emitted, AckRef} -> ok after 10000 -> ok end,
+                        IsChunked = case find_header_ci(<<"transfer-encoding">>, HdrPairs) of
+                            undefined -> false;
+                            TE -> binary:match(fast_lower(TE), <<"chunked">>) =/= nomatch
+                        end,
+                        PushChunk = fun(ChunkBin) ->
+                            case ?H:get(ReqObj, <<"destroyed">>, false) orelse ?H:get(ResMsg, <<"destroyed">>, false) of
+                                true -> stop;
+                                false ->
+                                    Buf = tsbeam_node_buffer:from_binary(ChunkBin),
+                                    ?H:post_callback(fun() ->
+                                        case ?H:get(ResMsg, <<"destroyed">>, false) of
+                                            true -> ok;
+                                            false -> _ = tsbeam_node_stream:readable_push(ResMsg, Buf, undefined)
+                                        end
+                                    end),
+                                    ok
                             end
-                    end
-                end)
+                        end,
+                        pump_streaming_http_body(Sock, Transport, RestBin, IsChunked, Timeout, PushChunk),
+                        transport_close(Transport, Sock),
+                        ?H:post_callback(fun() ->
+                            case ?H:get(ResMsg, <<"destroyed">>, false) of
+                                true -> ok;
+                                false -> _ = tsbeam_node_stream:readable_push(ResMsg, null, undefined)
+                            end
+                        end),
+                        tsbeam_event_loop:leave_active_proc();
+                    false ->
+                        %% Fast buffered Content-Length / NoBody path with HTTP keep-alive connection pooling!
+                        NoBody = IsHead orelse Status =:= 204 orelse Status =:= 304 orelse (Status >= 100 andalso Status < 200),
+                        BodyRes = read_http_body(Sock, Transport, HdrPairs, RestBin, NoBody, false, Timeout),
+                        Prepared = case BodyRes of
+                            {ok, RespBody, Trailing, BodyReusable} ->
+                                RespConn = find_header_ci(<<"connection">>, HdrPairs),
+                                CanReuse = BodyReusable andalso
+                                    (Trailing =:= <<>>) andalso
+                                    (Ver =:= <<"1.1">>) andalso
+                                    (RespConn =:= undefined orelse fast_lower(RespConn) =/= <<"close">>),
+                                case {CanReuse, WantKeepAlive, Transport} of
+                                    {true, true, gen_tcp} ->
+                                        case FromPool of
+                                            true -> http_pool_checkin_pooled(Host, Port, Sock);
+                                            false -> http_pool_checkin(Host, Port, Sock)
+                                        end;
+                                    _ ->
+                                        transport_close(Transport, Sock)
+                                end,
+                                PreBody = case byte_size(RespBody) > 0 of
+                                    true -> tsbeam_node_buffer:from_binary(RespBody);
+                                    false -> <<>>
+                                end,
+                                {ok, make_incoming_message_res(Status, StatusText, Ver, HdrPairs, PreBody)};
+                            {error, Reason} ->
+                                transport_close(Transport, Sock),
+                                {error, Reason}
+                        end,
+                        deliver_buffered_client_response(ReqObj, Prepared, HasRespAtStart)
+                end;
+            {error, Reason} ->
+                deliver_buffered_client_response(ReqObj, {error, Reason}, HasRespAtStart)
         end
     end).
+
+deliver_buffered_client_response(ReqObj, Prepared, HasRespAtStart) ->
+    case {Prepared, HasRespAtStart} of
+        {{ok, ResMsg}, true} ->
+            %% Execute client response + body drain directly on this BEAM core
+            %% (16-core parallel client delivery, zero single-thread funnel!)
+            erlang:put(tsbeam_http_local_ticks, []),
+            try
+                case ?H:get(ReqObj, <<"destroyed">>, false) of
+                    true -> ok;
+                    false ->
+                        ?EV:emit(ReqObj, <<"response">>, [ResMsg]),
+                        drain_http_local_ticks()
+                end
+            catch
+                throw:{ts_throw, CbErr} ->
+                    ?H:post_callback(fun() -> tsbeam_rt:throw_js(CbErr) end);
+                Class:ErrReason:Stack ->
+                    JsE = tsbeam_rt:catch_error(Class, ErrReason, Stack),
+                    ?H:post_callback(fun() -> tsbeam_rt:throw_js(JsE) end)
+            after
+                erlang:erase(tsbeam_http_local_ticks),
+                tsbeam_event_loop:leave_active_proc()
+            end;
+        _ ->
+            ?H:post_callback(fun() ->
+                tsbeam_event_loop:leave_active_proc(),
+                case ?H:get(ReqObj, <<"destroyed">>, false) of
+                    true -> ok;
+                    false ->
+                        case Prepared of
+                            {ok, ResMsg2} ->
+                                ?EV:emit(ReqObj, <<"response">>, [ResMsg2]);
+                            {error, Reason2} ->
+                                Err = ?H:make_sys_error(?H:posix_code(Reason2), <<"connect">>, undefined, ?H:posix_message(Reason2)),
+                                ?EV:emit(ReqObj, <<"error">>, [Err]),
+                                ?EV:emit(ReqObj, <<"close">>, [])
+                        end
+                end
+            end)
+    end.
+
+pump_streaming_http_body(Sock, Transport, InitBuf, true, Timeout, PushChunk) ->
+    pump_chunked_stream(Sock, Transport, InitBuf, Timeout, PushChunk);
+pump_streaming_http_body(Sock, Transport, InitBuf, false, Timeout, PushChunk) ->
+    Cont = case byte_size(InitBuf) > 0 of
+        true -> PushChunk(InitBuf);
+        false -> ok
+    end,
+    case Cont of
+        stop -> ok;
+        ok -> pump_raw_stream(Sock, Transport, Timeout, PushChunk)
+    end.
+
+pump_raw_stream(Sock, Transport, Timeout, PushChunk) ->
+    case transport_recv(Transport, Sock, Timeout) of
+        {ok, Chunk} when byte_size(Chunk) > 0 ->
+            case PushChunk(Chunk) of
+                ok -> pump_raw_stream(Sock, Transport, Timeout, PushChunk);
+                stop -> ok
+            end;
+        {ok, <<>>} ->
+            pump_raw_stream(Sock, Transport, Timeout, PushChunk);
+        {error, _} ->
+            ok
+    end.
+
+pump_chunked_stream(Sock, Transport, Buf, Timeout, PushChunk) ->
+    case binary:match(Buf, <<"\r\n">>) of
+        {Pos, 2} ->
+            SizeLine = binary:part(Buf, 0, Pos),
+            AfterLine = binary:part(Buf, Pos + 2, byte_size(Buf) - Pos - 2),
+            HexPart = case binary:split(SizeLine, <<";">>) of
+                [H | _] -> string:trim(H);
+                _ -> string:trim(SizeLine)
+            end,
+            ChunkLen = try binary_to_integer(HexPart, 16) catch _:_ -> 0 end,
+            case ChunkLen of
+                0 ->
+                    ok;
+                N ->
+                    Need = N + 2,
+                    case read_at_least(Sock, Transport, AfterLine, Need, Timeout) of
+                        {ok, FullBuf} ->
+                            ChunkData = binary:part(FullBuf, 0, N),
+                            Remaining = binary:part(FullBuf, Need, byte_size(FullBuf) - Need),
+                            case PushChunk(ChunkData) of
+                                ok -> pump_chunked_stream(Sock, Transport, Remaining, Timeout, PushChunk);
+                                stop -> ok
+                            end;
+                        {error, _} ->
+                            ok
+                    end
+            end;
+        nomatch ->
+            case transport_recv(Transport, Sock, Timeout) of
+                {ok, More} ->
+                    pump_chunked_stream(Sock, Transport, <<Buf/binary, More/binary>>, Timeout, PushChunk);
+                {error, _} ->
+                    ok
+            end
+    end.
+
+perform_raw_http_request_head(Spec) ->
+    IsTls = maps:get(is_tls, Spec, false),
+    Host = maps:get(hostname, Spec, <<"127.0.0.1">>),
+    Port = maps:get(port, Spec, case IsTls of true -> 443; false -> 80 end),
+    Path = maps:get(path, Spec, <<"/">>),
+    Method = fast_upper_method(maps:get(method, Spec, <<"GET">>)),
+    HdrsMap = maps:get(headers, Spec, #{}),
+    BodyBin = maps:get(body, Spec, <<>>),
+    Timeout = maps:get(timeout, Spec, 30000),
+    RejectUnauth = maps:get(reject_unauth, Spec, true),
+    IsHead = Method =:= <<"HEAD">>,
+    WantKeepAlive = (not IsTls) andalso (case maps:find(<<"connection">>, HdrsMap) of
+        {ok, {_, CV}} -> fast_lower(?H:to_bin(CV)) =/= <<"close">>;
+        error -> true
+    end),
+    RawReq = encode_http_request(Method, Path, Host, Port, IsTls, HdrsMap, BodyBin, WantKeepAlive),
+    case WantKeepAlive of
+        true ->
+            case http_pool_checkout(Host, Port) of
+                {ok, PooledSock} ->
+                    case send_and_recv_http_head(PooledSock, gen_tcp, RawReq, Timeout) of
+                        {ok, Ver, StatusCode, StatusText, HdrPairs, RestBin} ->
+                            {ok, #{
+                                version => Ver, status => StatusCode, status_text => StatusText,
+                                headers => HdrPairs, rest_bin => RestBin,
+                                sock => PooledSock, transport => gen_tcp, is_head => IsHead,
+                                want_keep_alive => true, host => Host, port => Port,
+                                timeout => Timeout, from_pool => true
+                            }};
+                        {error, _} ->
+                            try gen_tcp:close(PooledSock) catch _:_ -> ok end,
+                            perform_fresh_http_head(Host, Port, IsTls, RejectUnauth, RawReq, IsHead, Timeout, true)
+                    end;
+                none ->
+                    perform_fresh_http_head(Host, Port, IsTls, RejectUnauth, RawReq, IsHead, Timeout, true)
+            end;
+        false ->
+            perform_fresh_http_head(Host, Port, IsTls, RejectUnauth, RawReq, IsHead, Timeout, false)
+    end.
+
+perform_fresh_http_head(Host, Port, IsTls, RejectUnauth, RawReq, IsHead, Timeout, WantKeepAlive) ->
+    HostStr = binary_to_list(Host),
+    ConnRes = case IsTls of
+        false ->
+            gen_tcp:connect(HostStr, Port, [binary, {packet, raw}, {active, false}, {nodelay, true}, {exit_on_close, false}], Timeout);
+        true ->
+            _ = application:ensure_all_started(ssl),
+            SslOpts = build_tls_client_opts(HostStr, RejectUnauth),
+            ssl:connect(HostStr, Port, SslOpts, Timeout)
+    end,
+    case ConnRes of
+        {ok, Sock} ->
+            Transport = case IsTls of true -> ssl; false -> gen_tcp end,
+            case send_and_recv_http_head(Sock, Transport, RawReq, Timeout) of
+                {ok, Ver, StatusCode, StatusText, HdrPairs, RestBin} ->
+                    {ok, #{
+                        version => Ver, status => StatusCode, status_text => StatusText,
+                        headers => HdrPairs, rest_bin => RestBin,
+                        sock => Sock, transport => Transport, is_head => IsHead,
+                        want_keep_alive => WantKeepAlive, host => Host, port => Port,
+                        timeout => Timeout, from_pool => false
+                    }};
+                {error, Reason} ->
+                    transport_close(Transport, Sock),
+                    {error, Reason}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+send_and_recv_http_head(Sock, Transport, RawReq, Timeout) ->
+    case transport_send(Transport, Sock, RawReq) of
+        ok ->
+            HeadRes = case ?H:nif_loaded() of
+                true -> read_http_response_nif(Sock, Transport, <<>>, Timeout);
+                false ->
+                    case read_until_header_end(Sock, Transport, <<>>, Timeout) of
+                        {ok, HeaderBin, RestBin} ->
+                            case parse_response_head(HeaderBin) of
+                                {ok, V, SC, ST, H} -> {ok, V, SC, ST, H, RestBin};
+                                {error, R} -> {error, R}
+                            end;
+                        {error, R} -> {error, R}
+                    end
+            end,
+            case HeadRes of
+                {ok, Ver, StatusCode, StatusText0, HdrPairs, RestBin1} ->
+                    StatusText = case StatusText0 of
+                        <<>> -> status_text_for(StatusCode);
+                        _ -> StatusText0
+                    end,
+                    {ok, Ver, StatusCode, StatusText, HdrPairs, RestBin1};
+                {error, R1} ->
+                    {error, R1}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
 
 -define(HTTP_POOL_TAB, tsbeam_http_pool).
 
@@ -1791,80 +2445,6 @@ http_pool_close_port(Port) ->
             catch
                 _:_ -> ok
             end
-    end.
-
-perform_raw_http_request(Spec) ->
-    IsTls = maps:get(is_tls, Spec, false),
-    Host = maps:get(hostname, Spec, <<"127.0.0.1">>),
-    Port = maps:get(port, Spec, case IsTls of true -> 443; false -> 80 end),
-    Path = maps:get(path, Spec, <<"/">>),
-    Method = fast_upper_method(maps:get(method, Spec, <<"GET">>)),
-    HdrsMap = maps:get(headers, Spec, #{}),
-    BodyBin = maps:get(body, Spec, <<>>),
-    Timeout = maps:get(timeout, Spec, 30000),
-    RejectUnauth = maps:get(reject_unauth, Spec, true),
-    WantKeepAlive = (not IsTls) andalso (case maps:find(<<"connection">>, HdrsMap) of
-        {ok, {_, CV}} -> fast_lower(?H:to_bin(CV)) =/= <<"close">>;
-        error -> true
-    end),
-    RawReq = encode_http_request(Method, Path, Host, Port, IsTls, HdrsMap, BodyBin, WantKeepAlive),
-    case WantKeepAlive of
-        true ->
-            case http_pool_checkout(Host, Port) of
-                {ok, PooledSock} ->
-                    case send_and_recv_http(PooledSock, gen_tcp, RawReq, Method =:= <<"HEAD">>, Timeout) of
-                        {ok, Resp, true} ->
-                            http_pool_checkin_pooled(Host, Port, PooledSock),
-                            {ok, Resp};
-                        {ok, Resp, false} ->
-                            try gen_tcp:close(PooledSock) catch _:_ -> ok end,
-                            {ok, Resp};
-                        {error, _} ->
-                            %% Pooled socket was stale/closed by peer; retry on a fresh socket
-                            try gen_tcp:close(PooledSock) catch _:_ -> ok end,
-                            perform_fresh_http_request(Host, Port, IsTls, RejectUnauth, RawReq, Method =:= <<"HEAD">>, Timeout, true)
-                    end;
-                none ->
-                    perform_fresh_http_request(Host, Port, IsTls, RejectUnauth, RawReq, Method =:= <<"HEAD">>, Timeout, true)
-            end;
-        false ->
-            perform_fresh_http_request(Host, Port, IsTls, RejectUnauth, RawReq, Method =:= <<"HEAD">>, Timeout, false)
-    end.
-
-perform_fresh_http_request(Host, Port, IsTls, RejectUnauth, RawReq, IsHead, Timeout, WantKeepAlive) ->
-    HostStr = binary_to_list(Host),
-    ConnRes = case IsTls of
-        false ->
-            gen_tcp:connect(HostStr, Port, [binary, {packet, raw}, {active, false}, {nodelay, true}, {exit_on_close, false}], Timeout);
-        true ->
-            _ = application:ensure_all_started(ssl),
-            SslOpts = build_tls_client_opts(HostStr, RejectUnauth),
-            ssl:connect(HostStr, Port, SslOpts, Timeout)
-    end,
-    case ConnRes of
-        {ok, Sock} ->
-            Transport = case IsTls of true -> ssl; false -> gen_tcp end,
-            case send_and_recv_http(Sock, Transport, RawReq, IsHead, Timeout) of
-                {ok, Resp, true} when WantKeepAlive =:= true, IsTls =:= false ->
-                    http_pool_checkin(Host, Port, Sock),
-                    {ok, Resp};
-                {ok, Resp, _} ->
-                    try Transport:close(Sock) catch _:_ -> ok end,
-                    {ok, Resp};
-                {error, Reason} ->
-                    try Transport:close(Sock) catch _:_ -> ok end,
-                    {error, Reason}
-            end;
-        {error, Reason} ->
-            {error, Reason}
-    end.
-
-send_and_recv_http(Sock, Transport, RawReq, IsHead, Timeout) ->
-    case Transport:send(Sock, RawReq) of
-        ok ->
-            read_http_response(Sock, Transport, IsHead, Timeout);
-        {error, Reason} ->
-            {error, Reason}
     end.
 
 encode_http_request(<<"GET">>, Path, Host, Port, false, HdrsMap, <<>>, true) when map_size(HdrsMap) =:= 0 ->
@@ -1970,7 +2550,69 @@ fast_lower(Bin) when is_binary(Bin) ->
         false -> <<<<(if C >= $A, C =< $Z -> C + 32; true -> C end)>> || <<C>> <= Bin>>
     end.
 
-read_http_request(Sock, Transport, InitBuf, Timeout) ->
+transport_recv(gen_tcp, Sock, Timeout) ->
+    gen_tcp:recv(Sock, 0, Timeout);
+transport_recv(ssl, Sock, Timeout) ->
+    ssl:recv(Sock, 0, Timeout);
+transport_recv({nif_tls, SslRes}, Sock, Timeout) ->
+    nif_tls_recv(Sock, SslRes, Timeout).
+
+nif_tls_recv(Sock, SslRes, Timeout) ->
+    case gen_tcp:recv(Sock, 0, Timeout) of
+        {ok, CipherIn} ->
+            case tsbeam_nif:tls_feed_and_read(SslRes, CipherIn) of
+                {ok, Plain, CipherOut, _Done} ->
+                    case CipherOut of
+                        <<>> -> ok;
+                        _ -> _ = gen_tcp:send(Sock, CipherOut)
+                    end,
+                    case Plain of
+                        <<>> -> nif_tls_recv(Sock, SslRes, Timeout);
+                        _ -> {ok, Plain}
+                    end;
+                {closed, Plain, CipherOut} ->
+                    case CipherOut of
+                        <<>> -> ok;
+                        _ -> _ = gen_tcp:send(Sock, CipherOut)
+                    end,
+                    case Plain of
+                        <<>> -> {error, closed};
+                        _ -> {ok, Plain}
+                    end;
+                {error, Reason} ->
+                    {error, Reason}
+            end;
+        {error, Reason} ->
+            {error, Reason}
+    end.
+
+transport_send(gen_tcp, Sock, Data) ->
+    gen_tcp:send(Sock, Data);
+transport_send(ssl, Sock, Data) ->
+    ssl:send(Sock, Data);
+transport_send({nif_tls, SslRes}, Sock, Data) ->
+    case tsbeam_nif:tls_write(SslRes, Data) of
+        {ok, <<>>} -> ok;
+        {ok, CipherOut} -> gen_tcp:send(Sock, CipherOut);
+        {error, Reason} -> {error, Reason}
+    end.
+
+transport_close(gen_tcp, Sock) ->
+    try gen_tcp:close(Sock) catch _:_ -> ok end;
+transport_close(ssl, Sock) ->
+    try ssl:close(Sock) catch _:_ -> ok end;
+transport_close({nif_tls, SslRes}, Sock) ->
+    try
+        case tsbeam_nif:tls_shutdown(SslRes) of
+            {ok, <<>>} -> ok;
+            {ok, CipherOut} -> _ = gen_tcp:send(Sock, CipherOut);
+            _ -> ok
+        end
+    catch _:_ -> ok
+    end,
+    try gen_tcp:close(Sock) catch _:_ -> ok end.
+
+read_http_request_or_upgrade(Sock, Transport, InitBuf, Timeout) ->
     HeadRes = case ?H:nif_loaded() of
         true -> read_http_request_nif(Sock, Transport, InitBuf, Timeout);
         false ->
@@ -1985,23 +2627,34 @@ read_http_request(Sock, Transport, InitBuf, Timeout) ->
     end,
     case HeadRes of
         {ok, Method, Url, Ver, HdrPairs, RestBin1} ->
-            case read_http_body(Sock, Transport, HdrPairs, RestBin1, false, true, Timeout) of
-                {ok, BodyBin, Trailing, _Reusable} ->
-                    {ok, #{
+            case find_header_ci(<<"upgrade">>, HdrPairs) of
+                undefined ->
+                    case read_http_body(Sock, Transport, HdrPairs, RestBin1, false, true, Timeout) of
+                        {ok, BodyBin, Trailing, _Reusable} ->
+                            {ok, #{
+                                method => Method,
+                                url => Url,
+                                version => Ver,
+                                headers => HdrPairs,
+                                body => BodyBin,
+                                trailing => Trailing
+                            }};
+                        {error, R2} -> {error, R2}
+                    end;
+                _UpgradeVal ->
+                    {upgrade, #{
                         method => Method,
                         url => Url,
                         version => Ver,
                         headers => HdrPairs,
-                        body => BodyBin,
-                        trailing => Trailing
-                    }};
-                {error, R2} -> {error, R2}
+                        head => RestBin1
+                    }}
             end;
         {error, R1} -> {error, R1}
     end.
 
 read_http_request_nif(Sock, Transport, <<>>, Timeout) ->
-    case Transport:recv(Sock, 0, Timeout) of
+    case transport_recv(Transport, Sock, Timeout) of
         {ok, Chunk} -> read_http_request_nif(Sock, Transport, Chunk, Timeout);
         {error, Reason} -> {error, Reason}
     end;
@@ -2010,7 +2663,7 @@ read_http_request_nif(Sock, Transport, Acc, Timeout) ->
         {ok, Method, Target, Ver, Hdrs, RestBin} ->
             {ok, Method, Target, Ver, Hdrs, RestBin};
         incomplete ->
-            case Transport:recv(Sock, 0, Timeout) of
+            case transport_recv(Transport, Sock, Timeout) of
                 {ok, Chunk} -> read_http_request_nif(Sock, Transport, <<Acc/binary, Chunk/binary>>, Timeout);
                 {error, Reason} -> {error, Reason}
             end;
@@ -2018,47 +2671,8 @@ read_http_request_nif(Sock, Transport, Acc, Timeout) ->
             {error, invalid_request_line}
     end.
 
-read_http_response(Sock, Transport, IsHead, Timeout) ->
-    HeadRes = case ?H:nif_loaded() of
-        true -> read_http_response_nif(Sock, Transport, <<>>, Timeout);
-        false ->
-            case read_until_header_end(Sock, Transport, <<>>, Timeout) of
-                {ok, HeaderBin, RestBin} ->
-                    case parse_response_head(HeaderBin) of
-                        {ok, V, SC, ST, H} -> {ok, V, SC, ST, H, RestBin};
-                        {error, R} -> {error, R}
-                    end;
-                {error, R} -> {error, R}
-            end
-    end,
-    case HeadRes of
-        {ok, Ver, StatusCode, StatusText0, HdrPairs, RestBin1} ->
-            StatusText = case StatusText0 of
-                <<>> -> status_text_for(StatusCode);
-                _ -> StatusText0
-            end,
-            NoBody = IsHead orelse StatusCode =:= 204 orelse StatusCode =:= 304 orelse (StatusCode >= 100 andalso StatusCode < 200),
-            case read_http_body(Sock, Transport, HdrPairs, RestBin1, NoBody, false, Timeout) of
-                {ok, BodyBin, Trailing, BodyReusable} ->
-                    RespConn = find_header_ci(<<"connection">>, HdrPairs),
-                    CanReuse = BodyReusable andalso
-                        (Trailing =:= <<>>) andalso
-                        (Ver =:= <<"1.1">>) andalso
-                        (RespConn =:= undefined orelse fast_lower(RespConn) =/= <<"close">>),
-                    {ok, #{
-                        version => Ver,
-                        status => StatusCode,
-                        status_text => StatusText,
-                        headers => HdrPairs,
-                        body => BodyBin
-                    }, CanReuse};
-                {error, R2} -> {error, R2}
-            end;
-        {error, R1} -> {error, R1}
-    end.
-
 read_http_response_nif(Sock, Transport, <<>>, Timeout) ->
-    case Transport:recv(Sock, 0, Timeout) of
+    case transport_recv(Transport, Sock, Timeout) of
         {ok, Chunk} -> read_http_response_nif(Sock, Transport, Chunk, Timeout);
         {error, Reason} -> {error, Reason}
     end;
@@ -2067,7 +2681,7 @@ read_http_response_nif(Sock, Transport, Acc, Timeout) ->
         {ok, Ver, StatusCode, StatusText, Hdrs, RestBin} ->
             {ok, Ver, StatusCode, StatusText, Hdrs, RestBin};
         incomplete ->
-            case Transport:recv(Sock, 0, Timeout) of
+            case transport_recv(Transport, Sock, Timeout) of
                 {ok, Chunk} -> read_http_response_nif(Sock, Transport, <<Acc/binary, Chunk/binary>>, Timeout);
                 {error, Reason} -> {error, Reason}
             end;
@@ -2082,7 +2696,7 @@ read_until_header_end(Sock, Transport, Acc, Timeout) ->
             RestPart = binary:part(Acc, Pos + 4, byte_size(Acc) - Pos - 4),
             {ok, HeaderPart, RestPart};
         nomatch ->
-            case Transport:recv(Sock, 0, Timeout) of
+            case transport_recv(Transport, Sock, Timeout) of
                 {ok, Chunk} ->
                     NextAcc = case Acc of
                         <<>> -> Chunk;
@@ -2193,7 +2807,7 @@ read_exact_len(_Sock, _Transport, Buf, Len, _Timeout) when byte_size(Buf) =:= Le
 read_exact_len(_Sock, _Transport, Buf, Len, _Timeout) when byte_size(Buf) > Len ->
     {ok, binary:part(Buf, 0, Len), binary:part(Buf, Len, byte_size(Buf) - Len)};
 read_exact_len(Sock, Transport, Buf, Len, Timeout) ->
-    case Transport:recv(Sock, 0, Timeout) of
+    case transport_recv(Transport, Sock, Timeout) of
         {ok, Chunk} ->
             read_exact_len(Sock, Transport, <<Buf/binary, Chunk/binary>>, Len, Timeout);
         {error, closed} ->
@@ -2203,7 +2817,7 @@ read_exact_len(Sock, Transport, Buf, Len, Timeout) ->
     end.
 
 read_until_eof(Sock, Transport, Acc, Timeout) ->
-    case Transport:recv(Sock, 0, Timeout) of
+    case transport_recv(Transport, Sock, Timeout) of
         {ok, Chunk} ->
             read_until_eof(Sock, Transport, [Chunk | Acc], Timeout);
         {error, closed} ->
@@ -2237,7 +2851,7 @@ read_chunked_body(Sock, Transport, Buf, Acc, Timeout) ->
                     end
             end;
         nomatch ->
-            case Transport:recv(Sock, 0, Timeout) of
+            case transport_recv(Transport, Sock, Timeout) of
                 {ok, More} ->
                     read_chunked_body(Sock, Transport, <<Buf/binary, More/binary>>, Acc, Timeout);
                 {error, closed} ->
@@ -2250,7 +2864,7 @@ read_chunked_body(Sock, Transport, Buf, Acc, Timeout) ->
 read_at_least(_Sock, _Transport, Buf, Need, _Timeout) when byte_size(Buf) >= Need ->
     {ok, Buf};
 read_at_least(Sock, Transport, Buf, Need, Timeout) ->
-    case Transport:recv(Sock, 0, Timeout) of
+    case transport_recv(Transport, Sock, Timeout) of
         {ok, More} ->
             read_at_least(Sock, Transport, <<Buf/binary, More/binary>>, Need, Timeout);
         {error, R} ->
@@ -2706,49 +3320,66 @@ response_ctor() ->
 
 attach_body_mixin_methods(Ctor) ->
     ?H:method(Ctor, <<"text">>, fun(This, _Args) ->
-        BodyBin = consume_web_body(This),
-        ?H:resolved_promise(?H:decode_bytes(BodyBin, <<"utf8">>))
+        consume_web_body_async(This, fun(BodyBin) -> ?H:decode_bytes(BodyBin, <<"utf8">>) end)
     end),
     ?H:method(Ctor, <<"json">>, fun(This, _Args) ->
-        BodyBin = consume_web_body(This),
-        Str = ?H:decode_bytes(BodyBin, <<"utf8">>),
-        try
+        consume_web_body_async(This, fun(BodyBin) ->
+            Str = ?H:decode_bytes(BodyBin, <<"utf8">>),
             JsonObj = tsbeam_rt:get_global(<<"JSON">>),
-            Parsed = ?H:call_method(JsonObj, <<"parse">>, [Str]),
-            ?H:resolved_promise(Parsed)
-        catch
-            throw:{ts_throw, E} -> ?H:rejected_promise(E);
-            _:R -> ?H:rejected_promise(?H:make_error(<<"SyntaxError">>, iolist_to_binary(io_lib:format("~p", [R]))))
-        end
+            ?H:call_method(JsonObj, <<"parse">>, [Str])
+        end)
     end),
     ?H:method(Ctor, <<"arrayBuffer">>, fun(This, _Args) ->
-        BodyBin = consume_web_body(This),
-        ?H:resolved_promise(binary_to_array_buffer(BodyBin))
+        consume_web_body_async(This, fun(BodyBin) -> binary_to_array_buffer(BodyBin) end)
     end),
     ?H:method(Ctor, <<"bytes">>, fun(This, _Args) ->
-        BodyBin = consume_web_body(This),
-        ?H:resolved_promise(binary_to_uint8array(BodyBin))
+        consume_web_body_async(This, fun(BodyBin) -> binary_to_uint8array(BodyBin) end)
     end),
     ?H:method(Ctor, <<"blob">>, fun(This, _Args) ->
-        BodyBin = consume_web_body(This),
-        Hdrs = ?H:get(This, <<"headers">>),
-        CT = case ?H:is_nullish(Hdrs) of
-            true -> <<>>;
-            false ->
-                case ?H:call_method(Hdrs, <<"get">>, [<<"content-type">>]) of
-                    null -> <<>>;
-                    V -> ?H:to_bin(V)
-                end
-        end,
-        BlobCtor = tsbeam_node_buffer:blob_ctor(),
-        Blob = ?H:construct(BlobCtor, [?H:list_to_arr([?H:from_bytes(BodyBin)]), ?H:new_obj([{<<"type">>, CT}])]),
-        ?H:resolved_promise(Blob)
+        consume_web_body_async(This, fun(BodyBin) ->
+            Hdrs = ?H:get(This, <<"headers">>),
+            CT = case ?H:is_nullish(Hdrs) of
+                true -> <<>>;
+                false ->
+                    case ?H:call_method(Hdrs, <<"get">>, [<<"content-type">>]) of
+                        null -> <<>>;
+                        V -> ?H:to_bin(V)
+                    end
+            end,
+            BlobCtor = tsbeam_node_buffer:blob_ctor(),
+            ?H:construct(BlobCtor, [?H:list_to_arr([?H:from_bytes(BodyBin)]), ?H:new_obj([{<<"type">>, CT}])])
+        end)
     end),
     ok.
 
-consume_web_body(This) ->
+consume_web_body_async(This, TransformFun) ->
     ?H:set(This, <<"bodyUsed">>, true),
-    ?H:obj_state_get(web_body, This, <<>>).
+    case ?H:obj_state_get(web_body, This, <<>>) of
+        {streaming_body, BodyStream, HdrPairs} ->
+            tsbeam_rt:async_spawn(fun() ->
+                Reader = ?H:call_method(BodyStream, <<"getReader">>, []),
+                RawBin = drain_web_reader_all(Reader, []),
+                Decoded = maybe_decompress_body(HdrPairs, RawBin),
+                TransformFun(Decoded)
+            end);
+        BodyBin when is_binary(BodyBin) ->
+            try
+                ?H:resolved_promise(TransformFun(BodyBin))
+            catch
+                throw:{ts_throw, E} -> ?H:rejected_promise(E);
+                _:R -> ?H:rejected_promise(?H:make_error(<<"SyntaxError">>, iolist_to_binary(io_lib:format("~p", [R]))))
+            end
+    end.
+
+drain_web_reader_all(Reader, Acc) ->
+    Step = tsbeam_rt:await(?H:call_method(Reader, <<"read">>, [])),
+    case ?H:get(Step, <<"done">>) of
+        true ->
+            iolist_to_binary(lists:reverse(Acc));
+        _ ->
+            Val = ?H:get(Step, <<"value">>),
+            drain_web_reader_all(Reader, [?H:to_bytes(Val) | Acc])
+    end.
 
 %%--------------------------------------------------------------------
 %% fetch(input, init?)
@@ -2785,6 +3416,41 @@ fetch_fn() ->
                                     tsbeam_builtins:promise_reject(Prom, make_abort_error(Signal));
                                 false ->
                                     case Res of
+                                        {stream, #{status := Status, status_text := StatusText, headers := HdrPairs,
+                                                   rest_bin := RestBin, sock := Sock, transport := Transport,
+                                                   timeout := Timeout, url := FinalUrl, redirected := Redirected}} ->
+                                            {BodyStream, PushFun, CloseFun, _ErrFun} =
+                                                tsbeam_node_stream:new_push_readable_stream(fun() -> transport_close(Transport, Sock) end),
+                                            RespHdrs = ?H:construct(headers_ctor(), []),
+                                            ?H:obj_state_put(web_headers, RespHdrs, [{string:lowercase(K), V} || {K, V} <- HdrPairs]),
+                                            RespInit = ?H:new_obj([
+                                                {<<"status">>, Status},
+                                                {<<"statusText">>, StatusText},
+                                                {<<"headers">>, RespHdrs}
+                                            ]),
+                                            RespObj = ?H:construct(response_ctor(), [null, RespInit]),
+                                            ?H:set(RespObj, <<"body">>, BodyStream),
+                                            ?H:set(RespObj, <<"url">>, FinalUrl),
+                                            ?H:set(RespObj, <<"redirected">>, Redirected),
+                                            ?H:set(RespObj, <<"type">>, <<"basic">>),
+                                            ?H:obj_state_put(web_body, RespObj, {streaming_body, BodyStream, HdrPairs}),
+                                            %% Resolve fetch() IMMEDIATELY on response headers so reader.read() receives SSE chunks live!
+                                            tsbeam_builtins:promise_resolve(Prom, RespObj),
+                                            IsChunked = case find_header_ci(<<"transfer-encoding">>, HdrPairs) of
+                                                undefined -> false;
+                                                TE -> binary:match(fast_lower(TE), <<"chunked">>) =/= nomatch
+                                            end,
+                                            PushChunk = fun(ChunkBin) ->
+                                                case is_signal_aborted(Signal) of
+                                                    true -> stop;
+                                                    false ->
+                                                        PushFun(tsbeam_builtins:typed_array_new(uint8, ChunkBin)),
+                                                        ok
+                                                end
+                                            end,
+                                            pump_streaming_http_body(Sock, Transport, RestBin, IsChunked, Timeout, PushChunk),
+                                            transport_close(Transport, Sock),
+                                            CloseFun();
                                         {ok, #{status := Status, status_text := StatusText, headers := HdrPairs, body := RespBody, url := FinalUrl, redirected := Redirected}} ->
                                             DecodedBody = maybe_decompress_body(HdrPairs, RespBody),
                                             RespHdrs = ?H:construct(headers_ctor(), []),
@@ -2795,6 +3461,13 @@ fetch_fn() ->
                                                 {<<"headers">>, RespHdrs}
                                             ]),
                                             RespObj = ?H:construct(response_ctor(), [tsbeam_node_buffer:from_binary(DecodedBody), RespInit]),
+                                            {BodyStream, PushFun, CloseFun, _ErrFun} = tsbeam_node_stream:new_push_readable_stream(undefined),
+                                            case byte_size(DecodedBody) > 0 of
+                                                true -> PushFun(tsbeam_builtins:typed_array_new(uint8, DecodedBody));
+                                                false -> ok
+                                            end,
+                                            CloseFun(),
+                                            ?H:set(RespObj, <<"body">>, BodyStream),
                                             ?H:set(RespObj, <<"url">>, FinalUrl),
                                             ?H:set(RespObj, <<"redirected">>, Redirected),
                                             ?H:set(RespObj, <<"type">>, <<"basic">>),
@@ -2851,14 +3524,19 @@ do_fetch_with_redirects(Url, Method, HdrsMap, BodyBin, RedirectMode, Count, Redi
         timeout => 30000,
         reject_unauth => true
     },
-    case perform_raw_http_request(Spec) of
-        {ok, Resp = #{status := Status, headers := HdrPairs}} ->
+    case perform_raw_http_request_head(Spec) of
+        {ok, Head = #{status := Status, status_text := StatusText, version := Ver, headers := HdrPairs,
+                      rest_bin := RestBin, sock := Sock, transport := Transport, is_head := IsHead,
+                      want_keep_alive := WantKeepAlive, host := Host, port := ReqPort,
+                      timeout := Timeout, from_pool := FromPool}} ->
             IsRedirect = lists:member(Status, [301, 302, 303, 307, 308]),
             Loc = find_header_ci(<<"location">>, HdrPairs),
             case {IsRedirect, Loc, RedirectMode} of
                 {true, LocBin, <<"error">>} when is_binary(LocBin) ->
+                    transport_close(Transport, Sock),
                     {error, ?H:make_error(<<"TypeError">>, <<"fetch failed: unexpected redirect">>)};
                 {true, LocBin, <<"follow">>} when is_binary(LocBin) ->
+                    transport_close(Transport, Sock),
                     NextUrl = resolve_redirect_url(UrlMap, LocBin),
                     {NextMethod, NextBody, NextHdrs} = case Status of
                         S when S =:= 303 orelse ((S =:= 301 orelse S =:= 302) andalso Method =:= <<"POST">>) ->
@@ -2868,7 +3546,41 @@ do_fetch_with_redirects(Url, Method, HdrsMap, BodyBin, RedirectMode, Count, Redi
                     end,
                     do_fetch_with_redirects(NextUrl, NextMethod, maps:remove(<<"host">>, NextHdrs), NextBody, RedirectMode, Count + 1, true);
                 _ ->
-                    {ok, Resp#{url => Url, redirected => Redirected}}
+                    case is_streaming_response(HdrPairs, IsHead, Status) of
+                        true ->
+                            {stream, Head#{url => Url, redirected => Redirected}};
+                        false ->
+                            NoBody = IsHead orelse Status =:= 204 orelse Status =:= 304 orelse (Status >= 100 andalso Status < 200),
+                            case read_http_body(Sock, Transport, HdrPairs, RestBin, NoBody, false, Timeout) of
+                                {ok, RespBody, Trailing, BodyReusable} ->
+                                    RespConn = find_header_ci(<<"connection">>, HdrPairs),
+                                    CanReuse = BodyReusable andalso
+                                        (Trailing =:= <<>>) andalso
+                                        (Ver =:= <<"1.1">>) andalso
+                                        (RespConn =:= undefined orelse fast_lower(RespConn) =/= <<"close">>),
+                                    case {CanReuse, WantKeepAlive, Transport} of
+                                        {true, true, gen_tcp} ->
+                                            case FromPool of
+                                                true -> http_pool_checkin_pooled(Host, ReqPort, Sock);
+                                                false -> http_pool_checkin(Host, ReqPort, Sock)
+                                            end;
+                                        _ ->
+                                            transport_close(Transport, Sock)
+                                    end,
+                                    {ok, #{
+                                        version => Ver,
+                                        status => Status,
+                                        status_text => StatusText,
+                                        headers => HdrPairs,
+                                        body => RespBody,
+                                        url => Url,
+                                        redirected => Redirected
+                                    }};
+                                {error, Reason} ->
+                                    transport_close(Transport, Sock),
+                                    {error, Reason}
+                            end
+                    end
             end;
         {error, Reason} ->
             {error, Reason}
@@ -3287,6 +3999,38 @@ build_tls_client_opts(HostStr, RejectUnauth) ->
         {error, _} -> [{server_name_indication, HostStr}]
     end,
     [binary, {packet, raw}, {active, false}] ++ VerifyOpts ++ SniOpt.
+
+try_build_nif_tls_ctx(Opts) ->
+    case ?H:nif_loaded() andalso not ?H:is_nullish(Opts) of
+        false ->
+            fallback;
+        true ->
+            %% Fall back to Erlang ssl only if mTLS / PFX / custom ALPN options are requested
+            HasExotic =
+                ?H:get(Opts, <<"requestCert">>) =:= true orelse
+                not ?H:is_nullish(?H:get(Opts, <<"pfx">>)) orelse
+                not ?H:is_nullish(?H:get(Opts, <<"ALPNProtocols">>)),
+            case HasExotic of
+                true ->
+                    fallback;
+                false ->
+                    CertVal = ?H:get(Opts, <<"cert">>),
+                    KeyVal = ?H:get(Opts, <<"key">>),
+                    case {?H:is_nullish(CertVal), ?H:is_nullish(KeyVal)} of
+                        {false, false} ->
+                            CertBin = ?H:to_bytes(CertVal),
+                            KeyBin = ?H:to_bytes(KeyVal),
+                            try tsbeam_nif:tls_ctx_new(CertBin, KeyBin) of
+                                {ok, CtxRes} -> {ok, CtxRes};
+                                _ -> fallback
+                            catch
+                                _:_ -> fallback
+                            end;
+                        _ ->
+                            fallback
+                    end
+            end
+    end.
 
 build_tls_server_opts(Opts) ->
     case ?H:is_nullish(Opts) of

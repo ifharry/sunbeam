@@ -47,9 +47,9 @@ worker_threads_exports() ->
         {<<"moveMessagePortToContext">>, ?H:fn(fun(_, Args) -> ?H:arg(Args, 0) end, <<"moveMessagePortToContext">>, 2)},
         {<<"resourceLimits">>, ?H:new_obj()}
     ]),
-    %% Dynamic getters reading current BEAM process context (propagated via {tsbeam_als, tsbeam_worker_ctx}!)
+    %% Dynamic getters reading current BEAM process context (propagated via tsbeam_rt ALS!)
     ?H:getter(Mod, <<"isMainThread">>, fun(_, _) ->
-        case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+        case tsbeam_rt:als_get({tsbeam_als, tsbeam_worker_ctx}) of
             #{is_main := false} -> false;
             _ ->
                 case erlang:get(tsbeam_worker_is_main) of
@@ -59,7 +59,7 @@ worker_threads_exports() ->
         end
     end),
     ?H:getter(Mod, <<"parentPort">>, fun(_, _) ->
-        case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+        case tsbeam_rt:als_get({tsbeam_als, tsbeam_worker_ctx}) of
             #{parent_port := P} -> P;
             _ ->
                 case erlang:get(tsbeam_worker_parent_port) of
@@ -69,7 +69,7 @@ worker_threads_exports() ->
         end
     end),
     ?H:getter(Mod, <<"workerData">>, fun(_, _) ->
-        case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+        case tsbeam_rt:als_get({tsbeam_als, tsbeam_worker_ctx}) of
             #{data := D} -> D;
             _ ->
                 case erlang:get(tsbeam_worker_data) of
@@ -79,7 +79,7 @@ worker_threads_exports() ->
         end
     end),
     ?H:getter(Mod, <<"threadId">>, fun(_, _) ->
-        case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+        case tsbeam_rt:als_get({tsbeam_als, tsbeam_worker_ctx}) of
             #{thread_id := Id} -> Id;
             _ ->
                 case erlang:get(tsbeam_worker_thread_id) of
@@ -89,7 +89,7 @@ worker_threads_exports() ->
         end
     end),
     ?H:getter(Mod, <<"threadName">>, fun(_, _) ->
-        case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+        case tsbeam_rt:als_get({tsbeam_als, tsbeam_worker_ctx}) of
             #{thread_name := N} -> N;
             _ ->
                 case erlang:get(tsbeam_worker_thread_name) of
@@ -101,7 +101,7 @@ worker_threads_exports() ->
     Mod.
 
 current_worker_pid() ->
-    case erlang:get({tsbeam_als, tsbeam_worker_ctx}) of
+    case tsbeam_rt:als_get({tsbeam_als, tsbeam_worker_ctx}) of
         #{worker_pid := Pid} when is_pid(Pid) -> Pid;
         _ -> undefined
     end.
@@ -889,7 +889,7 @@ run_worker_process(WorkerObj, WorkerPortId, WorkerDrainFlag, RefId, ExitedFlag, 
         thread_name => ThreadName,
         worker_pid => self()
     },
-    erlang:put({tsbeam_als, tsbeam_worker_ctx}, WorkerCtx),
+    tsbeam_rt:als_put({tsbeam_als, tsbeam_worker_ctx}, WorkerCtx),
     erlang:put(tsbeam_worker_is_main, false),
     erlang:put(tsbeam_worker_data, WorkerData),
     erlang:put(tsbeam_worker_parent_port, ParentPort),
@@ -1219,7 +1219,7 @@ make_als_ctor() ->
             false -> undefined;
             true ->
                 AlsId = ?H:obj_state_get(als_id, This),
-                erlang:get({tsbeam_als, AlsId})
+                tsbeam_rt:als_get({tsbeam_als, AlsId})
         end
     end),
 
@@ -1227,7 +1227,8 @@ make_als_ctor() ->
         Store = ?H:arg(Args, 0),
         AlsId = ?H:obj_state_get(als_id, This),
         ?H:obj_state_put(als_enabled, This, true),
-        erlang:put({tsbeam_als, AlsId}, Store),
+        mark_als_used(),
+        tsbeam_rt:als_put({tsbeam_als, AlsId}, Store),
         undefined
     end),
 
@@ -1240,13 +1241,14 @@ make_als_ctor() ->
         end,
         AlsId = ?H:obj_state_get(als_id, This),
         ?H:obj_state_put(als_enabled, This, true),
+        mark_als_used(),
         Key = {tsbeam_als, AlsId},
-        Prev = erlang:get(Key),
-        erlang:put(Key, Store),
+        Prev = tsbeam_rt:als_get(Key),
+        tsbeam_rt:als_put(Key, Store),
         try
             ?H:call(Fn, undefined, RestArgs)
         after
-            restore_pdict(Key, Prev)
+            restore_als(Key, Prev)
         end
     end),
 
@@ -1258,18 +1260,18 @@ make_als_ctor() ->
         end,
         AlsId = ?H:obj_state_get(als_id, This),
         Key = {tsbeam_als, AlsId},
-        Prev = erlang:erase(Key),
+        Prev = tsbeam_rt:als_erase(Key),
         try
             ?H:call(Fn, undefined, RestArgs)
         after
-            restore_pdict(Key, Prev)
+            restore_als(Key, Prev)
         end
     end),
 
     ?H:method(Cls, <<"disable">>, fun(This, _Args) ->
         AlsId = ?H:obj_state_get(als_id, This),
         ?H:obj_state_put(als_enabled, This, false),
-        erlang:erase({tsbeam_als, AlsId}),
+        tsbeam_rt:als_erase({tsbeam_als, AlsId}),
         undefined
     end),
 
@@ -1400,24 +1402,54 @@ get_exec_async_resource() ->
         R -> R
     end.
 
-capture_als_snapshot() ->
-    lists:foldl(fun
-        ({{tsbeam_als, _} = K, V}, Acc) -> Acc#{K => V};
-        (_, Acc) -> Acc
-    end, #{}, erlang:get()).
+als_used_atomic() ->
+    case persistent_term:get(tsbeam_node_als_used_atomic, undefined) of
+        undefined ->
+            Ref = atomics:new(1, [{signed, false}]),
+            persistent_term:put(tsbeam_node_als_used_atomic, Ref),
+            Ref;
+        Ref ->
+            Ref
+    end.
 
+mark_als_used() ->
+    A = als_used_atomic(),
+    case atomics:get(A, 1) of
+        1 -> ok;
+        _ -> atomics:put(A, 1, 1)
+    end.
+
+capture_als_snapshot() ->
+    case erlang:get(tsbeam_als_map) of
+        Map when is_map(Map) -> Map;
+        _ ->
+            case atomics:get(als_used_atomic(), 1) of
+                0 -> #{};
+                _ -> #{}
+            end
+    end.
+
+with_als_snapshot(Snap, Thunk) when map_size(Snap) =:= 0 ->
+    case erlang:get(tsbeam_als_map) of
+        undefined ->
+            Thunk();
+        PrevMap ->
+            erlang:erase(tsbeam_als_map),
+            try Thunk()
+            after erlang:put(tsbeam_als_map, PrevMap)
+            end
+    end;
 with_als_snapshot(Snap, Thunk) ->
-    PrevSnap = capture_als_snapshot(),
-    %% Clear current ALS keys
-    lists:foreach(fun(K) -> erlang:erase(K) end, maps:keys(PrevSnap)),
-    %% Install snapshot keys
-    maps:foreach(fun(K, V) -> erlang:put(K, V) end, Snap),
+    PrevMap = erlang:get(tsbeam_als_map),
+    erlang:put(tsbeam_als_map, Snap),
     try
         Thunk()
     after
-        lists:foreach(fun(K) -> erlang:erase(K) end, maps:keys(Snap)),
-        maps:foreach(fun(K, V) -> erlang:put(K, V) end, PrevSnap)
+        restore_pdict(tsbeam_als_map, PrevMap)
     end.
+
+restore_als(Key, undefined) -> tsbeam_rt:als_erase(Key);
+restore_als(Key, Val) -> tsbeam_rt:als_put(Key, Val).
 
 restore_pdict(Key, undefined) -> erlang:erase(Key);
 restore_pdict(Key, Val) -> erlang:put(Key, Val).

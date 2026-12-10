@@ -22,6 +22,8 @@
     transform_stream_ctor/0,
     init_readable_state/2,
     init_writable_state/2,
+    readable_push/3,
+    new_push_readable_stream/1,
     new_readable/1,
     new_writable/1,
     new_transform/1
@@ -288,12 +290,19 @@ init_readable_state(Obj, Opts) ->
         object_mode => ObjectMode,
         reading => false
     }),
-    ?H:set(Obj, <<"readable">>, true),
-    ?H:set(Obj, <<"readableEnded">>, false),
-    ?H:set(Obj, <<"readableFlowing">>, null),
-    ?H:set(Obj, <<"readableObjectMode">>, ObjectMode),
-    ?H:set(Obj, <<"readableAborted">>, false),
-    ?H:set(Obj, <<"destroyed">>, false),
+    ?H:set_props(Obj, [
+        {<<"readable">>, true},
+        {<<"readableEnded">>, false},
+        {<<"readableFlowing">>, null},
+        {<<"readableObjectMode">>, ObjectMode},
+        {<<"readableAborted">>, false},
+        {<<"destroyed">>, false},
+        {<<"_readableState">>, ?H:new_obj([
+            {<<"endEmitted">>, false},
+            {<<"length">>, 0},
+            {<<"objectMode">>, ObjectMode}
+        ])}
+    ]),
     case ?H:is_nullish(Opts) of
         false ->
             case ?H:get(Opts, <<"read">>) of
@@ -726,10 +735,19 @@ init_writable_state(Obj, Opts) ->
         hwm => Hwm,
         need_drain => false
     }),
-    ?H:set(Obj, <<"writable">>, true),
-    ?H:set(Obj, <<"writableEnded">>, false),
-    ?H:set(Obj, <<"writableFinished">>, false),
-    ?H:set(Obj, <<"destroyed">>, false),
+    ?H:set_props(Obj, [
+        {<<"writable">>, true},
+        {<<"writableEnded">>, false},
+        {<<"writableFinished">>, false},
+        {<<"destroyed">>, false},
+        {<<"_writableState">>, ?H:new_obj([
+            {<<"finished">>, false},
+            {<<"errorEmitted">>, false},
+            {<<"length">>, 0},
+            {<<"needDrain">>, false},
+            {<<"objectMode">>, ObjectMode}
+        ])}
+    ]),
     case ?H:is_nullish(Opts) of
         false ->
             case ?H:get(Opts, <<"write">>) of
@@ -922,6 +940,10 @@ writable_end(Obj, Args) ->
         ?H:obj_state_put(writable_state, Obj, St2#{finished => true}),
         ?H:set(Obj, <<"writableFinished">>, true),
         ?H:set(Obj, <<"writable">>, false),
+        case ?H:get(Obj, <<"_writableState">>) of
+            {ts_obj, _} = WS -> ?H:set(WS, <<"finished">>, true);
+            _ -> ok
+        end,
         case ?H:is_callable(Cb) of
             true -> ?H:call(Cb, Obj, []);
             false -> ok
@@ -1486,11 +1508,129 @@ readable_stream_ctor() ->
                 _ = ?H:call_method(This, <<"pipeTo">>, [W]),
                 R
             end),
+            AsyncIterSym = tsbeam_builtins:well_known_symbol(async_iterator),
+            ?H:method(Ctor, AsyncIterSym, fun(This, _Args) ->
+                Reader = ?H:call_method(This, <<"getReader">>, []),
+                Iter = ?H:new_obj([
+                    {<<"next">>, ?H:fn(fun(_, _) ->
+                        ?H:call_method(Reader, <<"read">>, [])
+                    end, <<"next">>, 0)},
+                    {<<"return">>, ?H:fn(fun(_, _) ->
+                        _ = ?H:call_method(Reader, <<"cancel">>, []),
+                        ?H:resolved_promise(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]))
+                    end, <<"return">>, 0)}
+                ]),
+                ?H:set(Iter, AsyncIterSym, ?H:fn(fun(Self, _) -> Self end, <<"[Symbol.asyncIterator]">>, 0)),
+                Iter
+            end),
             ?H:state_put(ctor_web_readable_stream, Ctor),
             Ctor;
         Cached ->
             Cached
     end.
+
+%% Actor-backed concurrent-safe live ReadableStream for streaming fetch() / SSE.
+%% Returns {StreamObj, PushFun, CloseFun, ErrorFun}.
+new_push_readable_stream(OnCancelFun) ->
+    Ctor = readable_stream_ctor(),
+    Proto = ?H:get(Ctor, <<"prototype">>),
+    StreamObj = ?H:new_obj_proto(Proto, [{<<"locked">>, false}]),
+    ActorPid = spawn(fun() ->
+        push_rs_actor_loop(queue:new(), queue:new(), false, undefined, OnCancelFun)
+    end),
+    ?H:set(StreamObj, <<"getReader">>, ?H:fn(fun(This, _Args) ->
+        ?H:set(This, <<"locked">>, true),
+        ?H:new_obj([
+            {<<"read">>, ?H:fn(fun(_, _) ->
+                Prom = tsbeam_builtins:promise_new(),
+                ActorPid ! {read, Prom},
+                Prom
+            end, <<"read">>, 0)},
+            {<<"releaseLock">>, ?H:fn(fun(_, _) ->
+                ?H:set(This, <<"locked">>, false),
+                undefined
+            end, <<"releaseLock">>, 0)},
+            {<<"cancel">>, ?H:fn(fun(_, _) ->
+                ActorPid ! cancel,
+                ?H:resolved_promise(undefined)
+            end, <<"cancel">>, 0)}
+        ])
+    end, <<"getReader">>, 0)),
+    ?H:set(StreamObj, <<"cancel">>, ?H:fn(fun(_, _) ->
+        ActorPid ! cancel,
+        ?H:resolved_promise(undefined)
+    end, <<"cancel">>, 0)),
+    PushFun = fun(Chunk) -> ActorPid ! {enqueue, Chunk}, ok end,
+    CloseFun = fun() -> ActorPid ! close, ok end,
+    ErrorFun = fun(Err) -> ActorPid ! {err, Err}, ok end,
+    {StreamObj, PushFun, CloseFun, ErrorFun}.
+
+push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, OnCancelFun) ->
+    receive
+        {enqueue, Chunk} ->
+            case Closed orelse ErrVal =/= undefined of
+                true ->
+                    push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, OnCancelFun);
+                false ->
+                    case queue:out(WaitersQ) of
+                        {{value, Prom}, WaitersQ2} ->
+                            Step = ?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]),
+                            tsbeam_builtins:promise_resolve(Prom, Step),
+                            push_rs_actor_loop(ChunksQ, WaitersQ2, Closed, ErrVal, OnCancelFun);
+                        {empty, _} ->
+                            push_rs_actor_loop(queue:in(Chunk, ChunksQ), WaitersQ, Closed, ErrVal, OnCancelFun)
+                    end
+            end;
+        close ->
+            drain_waiters_done(WaitersQ),
+            push_rs_actor_loop(ChunksQ, queue:new(), true, ErrVal, OnCancelFun);
+        {err, Err} ->
+            drain_waiters_err(WaitersQ, Err),
+            push_rs_actor_loop(ChunksQ, queue:new(), true, Err, OnCancelFun);
+        cancel ->
+            case is_function(OnCancelFun, 0) of
+                true -> try OnCancelFun() catch _:_ -> ok end;
+                false -> ok
+            end,
+            drain_waiters_done(WaitersQ),
+            ok;
+        {read, Prom} ->
+            case queue:out(ChunksQ) of
+                {{value, Chunk}, ChunksQ2} ->
+                    Step = ?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]),
+                    tsbeam_builtins:promise_resolve(Prom, Step),
+                    push_rs_actor_loop(ChunksQ2, WaitersQ, Closed, ErrVal, OnCancelFun);
+                {empty, _} ->
+                    case ErrVal of
+                        undefined ->
+                            case Closed of
+                                true ->
+                                    Step = ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]),
+                                    tsbeam_builtins:promise_resolve(Prom, Step),
+                                    push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, OnCancelFun);
+                                false ->
+                                    push_rs_actor_loop(ChunksQ, queue:in(Prom, WaitersQ), Closed, ErrVal, OnCancelFun)
+                            end;
+                        E ->
+                            tsbeam_builtins:promise_reject(Prom, E),
+                            push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, OnCancelFun)
+                    end
+            end
+    after 300000 ->
+        drain_waiters_done(WaitersQ),
+        ok
+    end.
+
+drain_waiters_done(WaitersQ) ->
+    lists:foreach(fun(Prom) ->
+        Step = ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]),
+        tsbeam_builtins:promise_resolve(Prom, Step)
+    end, queue:to_list(WaitersQ)).
+
+drain_waiters_err(WaitersQ, Err) ->
+    lists:foreach(fun(Prom) ->
+        tsbeam_builtins:promise_reject(Prom, Err)
+    end, queue:to_list(WaitersQ)).
 
 pipe_web_loop(Reader, Writer) ->
     Step = tsbeam_rt:await(?H:call_method(Reader, <<"read">>, [])),

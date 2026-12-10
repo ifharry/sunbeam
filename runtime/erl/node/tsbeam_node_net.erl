@@ -11,7 +11,9 @@
     dgram_exports/0,
     dns_exports/0,
     dns_promises_exports/0,
-    tls_exports/0
+    tls_exports/0,
+    wrap_upgraded_socket/3,
+    run_upgraded_socket_loop/3
 ]).
 
 -define(H, tsbeam_node_helpers).
@@ -391,7 +393,7 @@ run_accepted_tcp_conn(CSock, Transport, ServerObj) ->
                 false ->
                     Paused = maps:get(paused, St, false),
                     case Paused of
-                        false -> set_sock_active_once(Transport, CSock);
+                        false -> set_sock_active_n(Transport, CSock);
                         true -> ok
                     end,
                     tcp_reader_loop(CSock, Transport, SockObj, Paused, infinity, true)
@@ -414,7 +416,7 @@ isolate_tcp_crash(SockObj, Transport, Sock, Class, Reason, _Stack) ->
             iolist_to_binary(io_lib:format("~p:~p", [Class, Reason]))
     end,
     io:format(standard_error, "[tsbeam:sup] isolated TCP connection crash: ~ts~n", [Msg]),
-    try Transport:close(Sock) catch _:_ -> ok end,
+    close_over_transport(Transport, Sock),
     St = ?H:obj_state_get(net_socket, SockObj, #{}),
     case maps:get(destroyed, St, false) of
         true -> ok;
@@ -445,6 +447,7 @@ net_socket_ctor() ->
 init_socket_obj(This, Transport) ->
     ?EV:init_emitter(This),
     HandleId = {net_socket, erlang:unique_integer([positive])},
+    Counters = atomics:new(2, [{signed, false}]),
     ?H:obj_state_put(net_socket, This, #{
         handle_id => HandleId,
         transport => Transport,
@@ -457,29 +460,103 @@ init_socket_obj(This, Transport) ->
         refed => false,
         destroyed => false,
         paused => false,
-        bytes_read => 0,
-        bytes_written => 0,
+        counters => Counters,
         server => undefined
     }),
-    ?H:set(This, <<"readyState">>, <<"closed">>),
-    ?H:set(This, <<"connecting">>, false),
-    ?H:set(This, <<"destroyed">>, false),
-    ?H:set(This, <<"writableEnded">>, false),
-    ?H:set(This, <<"readableEnded">>, false),
-    ?H:set(This, <<"bytesRead">>, 0),
-    ?H:set(This, <<"bytesWritten">>, 0),
-    ?H:set(This, <<"remoteAddress">>, undefined),
-    ?H:set(This, <<"remotePort">>, undefined),
-    ?H:set(This, <<"remoteFamily">>, undefined),
-    ?H:set(This, <<"localAddress">>, undefined),
-    ?H:set(This, <<"localPort">>, undefined),
+    ReadableState = ?H:new_obj([
+        {<<"endEmitted">>, false},
+        {<<"length">>, 0},
+        {<<"objectMode">>, false}
+    ]),
+    WritableState = ?H:new_obj([
+        {<<"finished">>, false},
+        {<<"errorEmitted">>, false},
+        {<<"length">>, 0},
+        {<<"needDrain">>, false},
+        {<<"objectMode">>, false}
+    ]),
+    ?H:set_props(This, [
+        {<<"readyState">>, <<"closed">>},
+        {<<"connecting">>, false},
+        {<<"destroyed">>, false},
+        {<<"readable">>, true},
+        {<<"writable">>, true},
+        {<<"writableEnded">>, false},
+        {<<"readableEnded">>, false},
+        {<<"writableNeedDrain">>, false},
+        {<<"writableLength">>, 0},
+        {<<"_readableState">>, ReadableState},
+        {<<"_writableState">>, WritableState},
+        {<<"remoteAddress">>, undefined},
+        {<<"remotePort">>, undefined},
+        {<<"remoteFamily">>, undefined},
+        {<<"localAddress">>, undefined},
+        {<<"localPort">>, undefined}
+    ]),
     This.
 
 attach_socket_methods(Ctor) ->
+    ?H:class_getter(Ctor, <<"bytesRead">>, fun(This, _) ->
+        case ?H:obj_state_get(net_socket, This) of
+            #{counters := C} -> atomics:get(C, 1);
+            _ -> 0
+        end
+    end),
+    ?H:class_getter(Ctor, <<"bytesWritten">>, fun(This, _) ->
+        case ?H:obj_state_get(net_socket, This) of
+            #{counters := C} -> atomics:get(C, 2);
+            _ -> 0
+        end
+    end),
     ?H:method(Ctor, <<"connect">>, fun net_socket_connect/2),
     ?H:method(Ctor, <<"write">>, fun net_socket_write/2),
     ?H:method(Ctor, <<"end">>, fun net_socket_end/2),
     ?H:method(Ctor, <<"destroy">>, fun net_socket_destroy/2),
+    ?H:method(Ctor, <<"cork">>, fun(This, _Args) ->
+        case erlang:get({net_cork, This}) of
+            undefined -> erlang:put({net_cork, This}, {1, [], []});
+            {Depth, Chunks, Cbs} -> erlang:put({net_cork, This}, {Depth + 1, Chunks, Cbs})
+        end,
+        undefined
+    end),
+    ?H:method(Ctor, <<"uncork">>, fun(This, _Args) ->
+        case erlang:get({net_cork, This}) of
+            undefined ->
+                undefined;
+            {1, [], []} ->
+                erlang:erase({net_cork, This}),
+                undefined;
+            {1, RevChunks, RevCbs} ->
+                erlang:erase({net_cork, This}),
+                flush_corked_writes(This, lists:reverse(RevChunks), lists:reverse(RevCbs)),
+                undefined;
+            {Depth, Chunks, Cbs} when Depth > 1 ->
+                erlang:put({net_cork, This}, {Depth - 1, Chunks, Cbs}),
+                undefined
+        end
+    end),
+    ?H:method(Ctor, <<"unshift">>, fun(This, Args) ->
+        Chunk = ?H:arg(Args, 0),
+        case Chunk of
+            undefined -> ok;
+            null -> ok;
+            _ ->
+                Bin = case is_binary(Chunk) of
+                    true -> Chunk;
+                    false -> ?H:to_bytes(Chunk)
+                end,
+                case byte_size(Bin) of
+                    0 -> ok;
+                    _ ->
+                        St = ?H:obj_state_get(net_socket, This, #{}),
+                        case maps:get(reader, St, undefined) of
+                            Pid when is_pid(Pid) -> Pid ! {unshift_data, Bin};
+                            _ -> ?H:next_tick(fun() -> ?EV:emit1(This, <<"data">>, tsbeam_node_buffer:from_binary(Bin)) end)
+                        end
+                end
+        end,
+        undefined
+    end),
     ?H:method(Ctor, <<"setEncoding">>, fun(This, Args) ->
         Enc = ?H:arg(Args, 0),
         St = ?H:obj_state_get(net_socket, This),
@@ -572,9 +649,27 @@ attach_socket_methods(Ctor) ->
     end),
     ok.
 
+wrap_upgraded_socket(CSock, Transport, ReaderPid) ->
+    wrap_accepted_socket(CSock, Transport, ReaderPid, undefined).
+
+run_upgraded_socket_loop(CSock, Transport, SockObj) ->
+    St = ?H:obj_state_get(net_socket, SockObj, #{}),
+    case maps:get(destroyed, St, false) of
+        true ->
+            ok;
+        false ->
+            Paused = maps:get(paused, St, false),
+            case Paused of
+                false -> set_sock_active_n(Transport, CSock);
+                true -> ok
+            end,
+            tcp_reader_loop(CSock, Transport, SockObj, Paused, infinity, true)
+    end.
+
 wrap_accepted_socket(CSock, Transport, ReaderPid, ServerObj) ->
     Ctor = case Transport of
         ssl -> tls_socket_ctor();
+        {nif_tls, _} -> tls_socket_ctor();
         _ -> net_socket_ctor()
     end,
     SockObj = ?H:construct(Ctor, []),
@@ -595,8 +690,12 @@ wrap_accepted_socket(CSock, Transport, ReaderPid, ServerObj) ->
         server => ServerObj
     }),
     update_socket_addresses(SockObj, Transport, CSock),
-    ?H:set(SockObj, <<"readyState">>, <<"open">>),
-    ?H:set(SockObj, <<"connecting">>, false),
+    ?H:set_props(SockObj, [
+        {<<"readyState">>, <<"open">>},
+        {<<"connecting">>, false},
+        {<<"readable">>, true},
+        {<<"writable">>, true}
+    ]),
     case ServerObj of
         undefined -> ok;
         _ ->
@@ -665,19 +764,54 @@ net_socket_connect(This, Args) ->
     This.
 
 net_socket_write(This, Args) ->
-    Data = ?H:arg(Args, 0, <<>>),
-    A1 = ?H:arg(Args, 1),
-    A2 = ?H:arg(Args, 2),
-    {Enc, Cb} = case ?H:is_callable(A1) of
-        true -> {<<"utf8">>, A1};
-        false ->
-            E = case ?H:is_nullish(A1) of true -> <<"utf8">>; false -> ?H:to_bin(A1) end,
-            {E, A2}
+    {Data, Enc, Cb} = case Args of
+        [D] -> {D, <<"utf8">>, undefined};
+        [D, A1] ->
+            case ?H:is_callable(A1) of
+                true -> {D, <<"utf8">>, A1};
+                false ->
+                    E = case ?H:is_nullish(A1) of true -> <<"utf8">>; false -> ?H:to_bin(A1) end,
+                    {D, E, undefined}
+            end;
+        [D, A1, A2 | _] ->
+            case ?H:is_callable(A1) of
+                true -> {D, <<"utf8">>, A1};
+                false ->
+                    E = case ?H:is_nullish(A1) of true -> <<"utf8">>; false -> ?H:to_bin(A1) end,
+                    {D, E, A2}
+            end;
+        [] -> {<<>>, <<"utf8">>, undefined}
     end,
-    Bin = case is_binary(Data) of
-        true -> ?H:encode_bytes(Data, Enc);
-        false -> ?H:to_bytes(Data, Enc)
+    Bin = case Data of
+        B when is_binary(B), (Enc =:= <<"utf8">> orelse Enc =:= <<"utf-8">>) -> B;
+        {ts_buf, _} -> tsbeam_node_buffer:get_bytes(Data);
+        B when is_binary(B) -> ?H:encode_bytes(B, Enc);
+        _ -> ?H:to_bytes(Data, Enc)
     end,
+    case erlang:get({net_cork, This}) of
+        {Depth, Chunks, Cbs} ->
+            NewCbs = case ?H:is_callable(Cb) of true -> [Cb | Cbs]; false -> Cbs end,
+            erlang:put({net_cork, This}, {Depth, [Bin | Chunks], NewCbs}),
+            true;
+        undefined ->
+            St = ?H:obj_state_get(net_socket, This),
+            case maps:get(destroyed, St, false) of
+                true ->
+                    false;
+                false ->
+                    case maps:get(sock, St, undefined) of
+                        undefined ->
+                            %% Still connecting: buffer writes
+                            PW = maps:get(pending_writes, St, []),
+                            ?H:obj_state_put(net_socket, This, St#{pending_writes => PW ++ [{Bin, Cb}]}),
+                            true;
+                        Sock ->
+                            do_sock_send(This, St, maps:get(transport, St, gen_tcp), Sock, Bin, Cb)
+                    end
+            end
+    end.
+
+flush_corked_writes(This, Chunks, Cbs) ->
     St = ?H:obj_state_get(net_socket, This),
     case maps:get(destroyed, St, false) of
         true ->
@@ -685,12 +819,41 @@ net_socket_write(This, Args) ->
         false ->
             case maps:get(sock, St, undefined) of
                 undefined ->
-                    %% Still connecting: buffer writes
+                    Bin = iolist_to_binary(Chunks),
                     PW = maps:get(pending_writes, St, []),
-                    ?H:obj_state_put(net_socket, This, St#{pending_writes => PW ++ [{Bin, Cb}]}),
+                    Entries = case Cbs of
+                        [] -> [{Bin, undefined}];
+                        [OneCb] -> [{Bin, OneCb}];
+                        Many ->
+                            [{Bin, ?H:fn(fun(Self, A) ->
+                                lists:foreach(fun(F) -> ?H:call(F, Self, A) end, Many),
+                                undefined
+                            end, <<"corkCbs">>)}]
+                    end,
+                    ?H:obj_state_put(net_socket, This, St#{pending_writes => PW ++ Entries}),
                     true;
                 Sock ->
-                    do_sock_send(This, maps:get(transport, St, gen_tcp), Sock, Bin, Cb)
+                    Transport = maps:get(transport, St, gen_tcp),
+                    SendRes = send_over_transport(Transport, Sock, St, Chunks),
+                    case SendRes of
+                        ok ->
+                            case maps:get(counters, St, undefined) of
+                                undefined -> ok;
+                                C -> atomics:add(C, 2, iolist_size(Chunks))
+                            end,
+                            case Cbs of
+                                [] -> ok;
+                                _ -> ?H:next_tick(fun() -> lists:foreach(fun(F) -> ?H:call(F, This, []) end, Cbs) end)
+                            end,
+                            true;
+                        {error, Reason} ->
+                            Err = ?H:make_sys_error(?H:posix_code(Reason), <<"write">>, undefined, ?H:posix_message(Reason)),
+                            ?H:post_callback(fun() ->
+                                lists:foreach(fun(F) -> ?H:call(F, This, [Err]) end, Cbs),
+                                ?EV:emit(This, <<"error">>, [Err])
+                            end),
+                            false
+                    end
             end
     end.
 
@@ -749,7 +912,7 @@ net_socket_destroy(This, Args) ->
             Transport = maps:get(transport, St, gen_tcp),
             case maps:get(sock, St, undefined) of
                 undefined -> ok;
-                Sock -> try Transport:close(Sock) catch _:_ -> ok end
+                Sock -> close_over_transport(Transport, Sock)
             end,
             case maps:get(reader, St, undefined) of
                 Pid when is_pid(Pid) -> Pid ! stop;
@@ -779,7 +942,7 @@ flush_pending_writes(This) ->
     PEndCb = maps:get(pending_end_cb, St, undefined),
     ?H:obj_state_put(net_socket, This, St#{pending_writes => [], pending_end => false, pending_end_cb => undefined}),
     lists:foreach(fun({Bin, Cb}) ->
-        do_sock_send(This, Transport, Sock, Bin, Cb)
+        do_sock_send(This, St, Transport, Sock, Bin, Cb)
     end, PW),
     case PEnd of
         true ->
@@ -793,13 +956,45 @@ flush_pending_writes(This) ->
             ok
     end.
 
-do_sock_send(This, Transport, Sock, Bin, Cb) ->
-    case Transport:send(Sock, Bin) of
+send_over_transport(gen_tcp, Sock, _St, IoData) ->
+    gen_tcp:send(Sock, IoData);
+send_over_transport(ssl, Sock, _St, IoData) ->
+    ssl:send(Sock, IoData);
+send_over_transport({nif_tls, SslRes}, Sock, St, IoData) ->
+    case maps:get(reader, St, undefined) of
+        Pid when is_pid(Pid), Pid =/= self() ->
+            Pid ! {tls_send, IoData},
+            ok;
+        _ ->
+            case tsbeam_nif:tls_write(SslRes, IoData) of
+                {ok, <<>>} -> ok;
+                {ok, CipherOut} -> gen_tcp:send(Sock, CipherOut);
+                {error, Reason} -> {error, Reason}
+            end
+    end.
+
+close_over_transport(gen_tcp, Sock) ->
+    try gen_tcp:close(Sock) catch _:_ -> ok end;
+close_over_transport(ssl, Sock) ->
+    try ssl:close(Sock) catch _:_ -> ok end;
+close_over_transport({nif_tls, SslRes}, Sock) ->
+    try
+        case tsbeam_nif:tls_shutdown(SslRes) of
+            {ok, <<>>} -> ok;
+            {ok, CipherOut} -> _ = gen_tcp:send(Sock, CipherOut);
+            _ -> ok
+        end
+    catch _:_ -> ok
+    end,
+    try gen_tcp:close(Sock) catch _:_ -> ok end.
+
+do_sock_send(This, St, Transport, Sock, Bin, Cb) ->
+    case send_over_transport(Transport, Sock, St, Bin) of
         ok ->
-            CurSt = ?H:obj_state_get(net_socket, This),
-            BW = maps:get(bytes_written, CurSt, 0) + byte_size(Bin),
-            ?H:obj_state_put(net_socket, This, CurSt#{bytes_written => BW}),
-            ?H:set(This, <<"bytesWritten">>, BW),
+            case maps:get(counters, St, undefined) of
+                undefined -> ok;
+                C -> atomics:add(C, 2, byte_size(Bin))
+            end,
             case ?H:is_callable(Cb) of
                 true -> ?H:next_tick(fun() -> ?H:call(Cb, This, []) end);
                 false -> ok
@@ -820,25 +1015,106 @@ do_sock_send(This, Transport, Sock, Bin, Cb) ->
 tcp_reader_wait_start(Sock, Transport, IsServerConn) ->
     receive
         {start_reading, SockObj} ->
-            set_sock_active_once(Transport, Sock),
+            set_sock_active_n(Transport, Sock),
             tcp_reader_loop(Sock, Transport, SockObj, false, infinity, IsServerConn);
         stop ->
             ok
     end.
 
+tcp_reader_loop(Sock, {nif_tls, SslRes} = Transport, SockObj, Paused, Timeout, IsServerConn) ->
+    receive
+        {unshift_data, Bin} ->
+            case deliver_socket_data_direct(SockObj, Transport, Sock, Bin, IsServerConn) of
+                ok -> tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn);
+                crashed -> ok
+            end;
+        {tls_send, IoData} ->
+            case tsbeam_nif:tls_write(SslRes, IoData) of
+                {ok, <<>>} -> ok;
+                {ok, CipherOut} -> _ = gen_tcp:send(Sock, CipherOut);
+                _ -> ok
+            end,
+            tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn);
+        {tcp, Sock, CipherIn} ->
+            case tsbeam_nif:tls_feed_and_read(SslRes, CipherIn) of
+                {ok, Plain, CipherOut, _Done} ->
+                    case CipherOut of
+                        <<>> -> ok;
+                        _ -> _ = gen_tcp:send(Sock, CipherOut)
+                    end,
+                    NextOk = case Plain of
+                        <<>> -> ok;
+                        _ -> deliver_socket_data_direct(SockObj, Transport, Sock, Plain, IsServerConn)
+                    end,
+                    case NextOk of
+                        ok -> tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn);
+                        crashed -> ok
+                    end;
+                {closed, Plain, CipherOut} ->
+                    case CipherOut of
+                        <<>> -> ok;
+                        _ -> _ = gen_tcp:send(Sock, CipherOut)
+                    end,
+                    case Plain of
+                        <<>> -> ok;
+                        _ -> _ = deliver_socket_data_direct(SockObj, Transport, Sock, Plain, IsServerConn)
+                    end,
+                    _ = deliver_socket_end_direct(SockObj, Transport, Sock, false, undefined, IsServerConn),
+                    ok;
+                {error, Reason} ->
+                    _ = deliver_socket_end_direct(SockObj, Transport, Sock, true, Reason, IsServerConn),
+                    ok
+            end;
+        {tcp_passive, Sock} ->
+            case Paused of
+                false -> set_sock_active_n(Transport, Sock);
+                true -> ok
+            end,
+            tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn);
+        {tcp_closed, Sock} ->
+            case deliver_socket_end_direct(SockObj, Transport, Sock, false, undefined, IsServerConn) of
+                half_open -> wait_half_open_stop(SockObj);
+                closed -> ok
+            end;
+        {tcp_error, Sock, Reason} ->
+            _ = deliver_socket_end_direct(SockObj, Transport, Sock, true, Reason, IsServerConn),
+            ok;
+        pause ->
+            tcp_reader_loop(Sock, Transport, SockObj, true, Timeout, IsServerConn);
+        resume ->
+            set_sock_active_n(Transport, Sock),
+            tcp_reader_loop(Sock, Transport, SockObj, false, Timeout, IsServerConn);
+        {set_timeout, Ms} ->
+            NewT = case Ms > 0 of true -> Ms; false -> infinity end,
+            tcp_reader_loop(Sock, Transport, SockObj, Paused, NewT, IsServerConn);
+        stop ->
+            ok
+    after Timeout ->
+        ?H:post_callback(fun() ->
+            ?EV:emit(SockObj, <<"timeout">>, [])
+        end),
+        tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn)
+    end;
 tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn) ->
     receive
+        {unshift_data, Bin} ->
+            case deliver_socket_data_direct(SockObj, Transport, Sock, Bin, IsServerConn) of
+                ok -> tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn);
+                crashed -> ok
+            end;
         {tcp, Sock, Data} ->
             case deliver_socket_data_direct(SockObj, Transport, Sock, Data, IsServerConn) of
                 ok ->
-                    case Paused of
-                        false -> set_sock_active_once(Transport, Sock);
-                        true -> ok
-                    end,
                     tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn);
                 crashed ->
                     ok
             end;
+        {tcp_passive, Sock} ->
+            case Paused of
+                false -> set_sock_active_n(Transport, Sock);
+                true -> ok
+            end,
+            tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn);
         {ssl, Sock, Data} ->
             case deliver_socket_data_direct(SockObj, Transport, Sock, Data, IsServerConn) of
                 ok ->
@@ -869,7 +1145,7 @@ tcp_reader_loop(Sock, Transport, SockObj, Paused, Timeout, IsServerConn) ->
         pause ->
             tcp_reader_loop(Sock, Transport, SockObj, true, Timeout, IsServerConn);
         resume ->
-            set_sock_active_once(Transport, Sock),
+            set_sock_active_n(Transport, Sock),
             tcp_reader_loop(Sock, Transport, SockObj, false, Timeout, IsServerConn);
         {set_timeout, Ms} ->
             NewT = case Ms > 0 of true -> Ms; false -> infinity end,
@@ -897,14 +1173,15 @@ deliver_socket_data_direct(SockObj, Transport, Sock, Data, IsServerConn) ->
         case maps:get(destroyed, St, false) of
             true -> ok;
             false ->
-                BR = maps:get(bytes_read, St, 0) + byte_size(Data),
-                ?H:obj_state_put(net_socket, SockObj, St#{bytes_read => BR}),
-                ?H:set(SockObj, <<"bytesRead">>, BR),
+                case maps:get(counters, St, undefined) of
+                    undefined -> ok;
+                    C -> atomics:add(C, 1, byte_size(Data))
+                end,
                 Payload = case maps:get(encoding, St, undefined) of
                     undefined -> tsbeam_node_buffer:from_binary(Data);
                     Enc -> ?H:decode_bytes(Data, Enc)
                 end,
-                ?EV:emit(SockObj, <<"data">>, [Payload]),
+                ?EV:emit1(SockObj, <<"data">>, Payload),
                 ok
         end
     catch
@@ -938,12 +1215,20 @@ deliver_socket_end_direct(SockObj, Transport, Sock, HadErr, Reason, IsServerConn
                     true ->
                         ?H:obj_state_put(net_socket, SockObj, St#{peer_closed => true}),
                         ?H:set(SockObj, <<"readableEnded">>, true),
+                        case ?H:get(SockObj, <<"_readableState">>) of
+                            {ts_obj, _} = RS0 -> ?H:set(RS0, <<"endEmitted">>, true);
+                            _ -> ok
+                        end,
                         ?H:set(SockObj, <<"readyState">>, <<"writeOnly">>),
                         ?EV:emit(SockObj, <<"end">>, []),
                         half_open;
                     false ->
                         ?H:obj_state_put(net_socket, SockObj, St#{peer_closed => true}),
                         ?H:set(SockObj, <<"readableEnded">>, true),
+                        case ?H:get(SockObj, <<"_readableState">>) of
+                            {ts_obj, _} = RS1 -> ?H:set(RS1, <<"endEmitted">>, true);
+                            _ -> ok
+                        end,
                         case HadErr of
                             true ->
                                 Err = ?H:make_sys_error(?H:posix_code(Reason), <<"read">>, undefined, ?H:posix_message(Reason)),
@@ -959,7 +1244,7 @@ deliver_socket_end_direct(SockObj, Transport, Sock, HadErr, Reason, IsServerConn
                                 T2 = maps:get(transport, St2, Transport),
                                 case maps:get(sock, St2, undefined) of
                                     undefined -> ok;
-                                    S -> try T2:close(S) catch _:_ -> ok end
+                                    S -> close_over_transport(T2, S)
                                 end,
                                 maybe_unref_socket(SockObj, St2#{destroyed => true, sock => undefined}),
                                 ?H:set(SockObj, <<"readyState">>, <<"closed">>),
@@ -1006,7 +1291,16 @@ maybe_unref_socket(SockObj, St) ->
     end,
     ?H:obj_state_put(net_socket, SockObj, St#{refed => false, server => undefined}).
 
+set_sock_active_n(gen_tcp, Sock) ->
+    try inet:setopts(Sock, [{active, 32}]) catch _:_ -> ok end;
+set_sock_active_n({nif_tls, _}, Sock) ->
+    try inet:setopts(Sock, [{active, 32}]) catch _:_ -> ok end;
+set_sock_active_n(ssl, Sock) ->
+    try ssl:setopts(Sock, [{active, once}]) catch _:_ -> ok end.
+
 set_sock_active_once(gen_tcp, Sock) ->
+    try inet:setopts(Sock, [{active, once}]) catch _:_ -> ok end;
+set_sock_active_once({nif_tls, _}, Sock) ->
     try inet:setopts(Sock, [{active, once}]) catch _:_ -> ok end;
 set_sock_active_once(ssl, Sock) ->
     try ssl:setopts(Sock, [{active, once}]) catch _:_ -> ok end.
@@ -1014,15 +1308,19 @@ set_sock_active_once(ssl, Sock) ->
 set_sock_opt(_, undefined, _) -> ok;
 set_sock_opt(gen_tcp, Sock, Opt) ->
     try inet:setopts(Sock, [Opt]) catch _:_ -> ok end;
+set_sock_opt({nif_tls, _}, Sock, Opt) ->
+    try inet:setopts(Sock, [Opt]) catch _:_ -> ok end;
 set_sock_opt(ssl, Sock, Opt) ->
     try ssl:setopts(Sock, [Opt]) catch _:_ -> ok end.
 
 get_sockname(_, undefined) -> {error, closed};
 get_sockname(gen_tcp, Sock) -> inet:sockname(Sock);
+get_sockname({nif_tls, _}, Sock) -> inet:sockname(Sock);
 get_sockname(ssl, Sock) -> ssl:sockname(Sock).
 
 get_peername(_, undefined) -> {error, closed};
 get_peername(gen_tcp, Sock) -> inet:peername(Sock);
+get_peername({nif_tls, _}, Sock) -> inet:peername(Sock);
 get_peername(ssl, Sock) -> ssl:peername(Sock).
 
 update_socket_addresses(SockObj, Transport, Sock) ->
