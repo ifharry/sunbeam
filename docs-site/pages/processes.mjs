@@ -24,7 +24,7 @@ ${h2("Spawning processes")}
 </p>
 
 ${codeBlock(
-`import { Process } from "tsbeam";
+`import { Process } from "sunbeam";
 
 const pid = Process.spawn(() => {
   console.log("Running in child process");
@@ -47,7 +47,7 @@ ${h2("Sending and receiving messages")}
 </p>
 
 ${codeBlock(
-`import { Process } from "tsbeam";
+`import { Process } from "sunbeam";
 
 const parent = Process.self();
 
@@ -109,7 +109,7 @@ ${h2("State with Agent")}
 </p>
 
 ${codeBlock(
-`import { Agent } from "tsbeam";
+`import { Agent } from "sunbeam";
 
 const store = Agent.startLink<Record<string, number>>(() => ({}), {
   name: "kv",
@@ -140,33 +140,46 @@ Was: 3 Now: 4`,
 
 ${h2("Parallel work with Task")}
 <p>
-  <code>Task</code> spawns a process for a single computation and returns a handle you can await later.
+  <code>Task</code> spawns a process for a computation and returns a handle you can await later.
   This is useful when you want to run independent work concurrently across CPU cores.
 </p>
 
-${h3("Task.async and Task.await")}
+${h3("Task.async, Task.parallel, and Task.race")}
 ${codeBlock(
-`import { Task } from "tsbeam";
+`import { Task, Process } from "sunbeam";
 
 function fib(n: number): number {
   return n <= 1 ? n : fib(n - 1) + fib(n - 2);
 }
 
+// Spawn individual tasks and await them
 const a = Task.async(() => fib(26));
 const b = Task.async(() => fib(27));
+console.log(a.await(), b.await());
 
-console.log(a.await(), b.await());`,
+// Run several functions in parallel and collect results in order
+const both = Task.parallel([() => fib(24), () => fib(25)]);
+console.log(both);
+
+// Return whichever computation finishes first
+const fastest = Task.race([
+  () => { Process.sleep(50); return "slow"; },
+  () => { Process.sleep(5); return "fast"; },
+]);
+console.log(fastest);`,
   "ts"
 )}
 
 ${codeBlock(
-`121393 196418`,
+`121393 196418
+[ 46368, 75025 ]
+fast`,
   "text"
 )}
 
 <p>
-  To wait for an array of tasks at once, call <code>Task.awaitMany(tasks)</code>. For non-blocking checks,
-  use <code>Task.yield(task, timeoutMs)</code> and <code>Task.shutdown(task)</code>.
+  To wait for an array of <code>TaskRef</code>s at once, call <code>Task.awaitMany(tasks)</code>. For
+  non-blocking checks, use <code>Task.yield(task, timeoutMs)</code> and <code>Task.shutdown(task)</code>.
 </p>
 
 ${h3("Bounded parallelism with Task.asyncStream")}
@@ -176,7 +189,7 @@ ${h3("Bounded parallelism with Task.asyncStream")}
 </p>
 
 ${codeBlock(
-`import { Task } from "tsbeam";
+`import { Task } from "sunbeam";
 
 const squares = Task.asyncStream([1, 2, 3, 4, 5, 6], (n) => n * n, {
   maxConcurrency: 4,
@@ -195,7 +208,7 @@ ${codeBlock(
 ${admonition(
   "note",
   "Note",
-  `<p>Use <code>Task</code> for one-off or parallel computations and <code>Agent</code> for simple shared state. When a process needs a structured request/reply protocol, timers, or live code upgrades, use <code>GenServer</code>, covered in the next chapter.</p>`
+  `<p>Use <code>Task</code> for one-off or parallel computations and <code>Agent</code> for simple shared state. When a process needs a structured request/reply protocol, timers, or live code upgrades, use <code>defineServer</code> or <code>GenServer</code>, covered in the next chapter.</p>`
 )}
 `,
 };

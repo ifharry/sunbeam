@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Bundling and Hot Upgrades — tsbeam v0.1.0</title>
-  <meta name="description" content="Package an application with tsbeam bundle and upgrade running GenServers without downtime using codeChange and tsbeam reload.">
+  <title>Bundling and Hot Upgrades — sunbeam v0.2.0</title>
+  <meta name="description" content="Package an application with sb bundle and upgrade running servers without downtime using codeChange and sb reload.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
         document.documentElement.setAttribute("data-theme", "dark");
       }
     })();
@@ -20,7 +20,7 @@
       <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="mobile-brand" href="introduction.html">tsbeam</a>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
     </div>
     <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
@@ -30,8 +30,8 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="sidebar-title" href="introduction.html">tsbeam</a>
-        <div class="sidebar-version">v0.1.0</div>
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
       </div>
 
       <div class="sidebar-search">
@@ -68,7 +68,7 @@
 
       <div class="sidebar-footer">
         <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
@@ -76,23 +76,23 @@
       <main class="content">
         <div class="page-header">
           <h1>Bundling and Hot Upgrades</h1>
-          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/hot-code-reloading.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/hot-code-reloading.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
         </div>
 
         
 <p>
-  When you are ready to run an application outside of development, <code>tsbeam bundle</code> packages
+  When you are ready to run an application outside of development, <code>sb bundle</code> packages
   your compiled bytecode, the runtime modules, and a launcher script into a single directory. While a
-  bundled node is running, <code>tsbeam reload</code> can replace compiled modules in memory without
-  restarting processes or losing live <code>GenServer</code> state.
+  bundled node is running, <code>sb reload</code> can replace compiled modules in memory without
+  restarting processes or losing live server state.
 </p>
 
 <h2 id="bundling-a-release">Bundling a release<a class="heading-anchor" href="#bundling-a-release" aria-label="Link to Bundling a release">#</a></h2>
 <p>
-  Run <code>tsbeam bundle</code> against your entry file:
+  Run <code>sb bundle</code> against your entry file:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">tsbeam</span> bundle src/index.ts <span class="tok-atom">-o</span> dist <span class="tok-atom">--name</span> my_app <span class="tok-atom">--version</span> 1.0.0</code></pre></div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> bundle src/index.ts <span class="tok-atom">-o</span> dist <span class="tok-atom">--name</span> my_app <span class="tok-atom">--version</span> 1.0.0</code></pre></div>
 
 <p>This creates a standalone directory:</p>
 
@@ -111,7 +111,7 @@
   Suppose version 1 of a <code>Counter</code> server holds <code>{ count: number }</code>:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">export</span> <span class="tok-kw">class</span> <span class="tok-type">Counter</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;{ count: <span class="tok-kw">number</span> }&gt; {
   <span class="tok-fn">init</span>(start: <span class="tok-kw">number</span>) {
@@ -121,19 +121,20 @@
   <span class="tok-fn">handleCall</span>(msg: { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span>; by?: <span class="tok-kw">number</span> } | { <span class="tok-kw">type</span>: <span class="tok-str">&quot;info&quot;</span> }, _from: <span class="tok-kw">unknown</span>, state: { count: <span class="tok-kw">number</span> }) {
     <span class="tok-kw">if</span> (msg.<span class="tok-kw">type</span> === <span class="tok-str">&quot;inc&quot;</span>) {
       <span class="tok-kw">const</span> next = { count: state.count + (msg.by ?? <span class="tok-num">1</span>) };
-      <span class="tok-kw">return</span> { reply: next.count, state: next };
+      <span class="tok-kw">return</span> <span class="tok-type">GenServer</span>.<span class="tok-fn">reply</span>(next.count, next);
     }
-    <span class="tok-kw">return</span> { reply: { version: <span class="tok-str">&quot;v1&quot;</span>, count: state.count }, state };
+    <span class="tok-kw">return</span> <span class="tok-type">GenServer</span>.<span class="tok-fn">reply</span>({ version: <span class="tok-str">&quot;v1&quot;</span>, count: state.count }, state);
   }
 }</code></pre></div>
 
 <p>
   Now suppose the running server has been incremented to <code>count = 42</code>, and we want to deploy
   version 2 where increments multiply by <code>2</code> and state includes a <code>version</code> field.
-  Add a <code>codeChange(oldVsn, state, extra)</code> method to convert the live v1 state into v2 state:
+  Add a <code>codeChange(oldVsn, state, extra)</code> method (also supported directly on
+  <code>defineServer</code>) to convert the live v1 state into v2 state:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">interface</span> <span class="tok-type">StateV2</span> {
   count: <span class="tok-kw">number</span>;
@@ -148,9 +149,9 @@
   <span class="tok-fn">handleCall</span>(msg: { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span>; by?: <span class="tok-kw">number</span> } | { <span class="tok-kw">type</span>: <span class="tok-str">&quot;info&quot;</span> }, _from: <span class="tok-kw">unknown</span>, state: <span class="tok-type">StateV2</span>) {
     <span class="tok-kw">if</span> (msg.<span class="tok-kw">type</span> === <span class="tok-str">&quot;inc&quot;</span>) {
       <span class="tok-kw">const</span> next = { ...state, count: state.count + (msg.by ?? <span class="tok-num">1</span>) * <span class="tok-num">2</span> };
-      <span class="tok-kw">return</span> { reply: next.count, state: next };
+      <span class="tok-kw">return</span> <span class="tok-type">GenServer</span>.<span class="tok-fn">reply</span>(next.count, next);
     }
-    <span class="tok-kw">return</span> { reply: { version: state.version, count: state.count }, state };
+    <span class="tok-kw">return</span> <span class="tok-type">GenServer</span>.<span class="tok-fn">reply</span>({ version: state.version, count: state.count }, state);
   }
 
   <span class="tok-fn">codeChange</span>(_oldVsn: <span class="tok-kw">unknown</span>, oldState: { count: <span class="tok-kw">number</span> }, _extra: <span class="tok-kw">unknown</span>) {
@@ -160,10 +161,10 @@
 
 <h2 id="reloading-a-live-node">Reloading a live node<a class="heading-anchor" href="#reloading-a-live-node" aria-label="Link to Reloading a live node">#</a></h2>
 <p>
-  Push the updated code to the running node with <code>tsbeam reload</code>:
+  Push the updated code to the running node with <code>sb reload</code>:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">tsbeam</span> reload <span class="tok-atom">--node</span> my_app@<span class="tok-type">$(hostname</span> <span class="tok-atom">-s</span>) <span class="tok-atom">--cookie</span> release_secret src/index.ts</code></pre></div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> reload <span class="tok-atom">--node</span> my_app@<span class="tok-type">$(hostname</span> <span class="tok-atom">-s</span>) <span class="tok-atom">--cookie</span> release_secret src/index.ts</code></pre></div>
 
 <p>Output:</p>
 
@@ -190,7 +191,7 @@
   <code>HotReload</code> module:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">HotReload</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">HotReload</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 <span class="tok-kw">import</span> fs <span class="tok-kw">from</span> <span class="tok-str">&quot;node:fs&quot;</span>;
 
 <span class="tok-kw">const</span> bytes = fs.<span class="tok-fn">readFileSync</span>(<span class="tok-str">&quot;./dist/ebin/tsbeam$mod$src_counter_ts_a1b2c3d4.beam&quot;</span>);
@@ -214,8 +215,8 @@ console.<span class="tok-fn">log</span>(res.upgradedModules, res.upgradedServers
     </nav>
 
         <footer class="site-footer">
-          <span>tsbeam v0.1.0</span>
-          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
         </footer>
       </main>
     </div>

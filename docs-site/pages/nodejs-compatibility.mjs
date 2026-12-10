@@ -8,7 +8,7 @@ export default {
     "Supported Node.js standard library modules, upstream test coverage, and benchmark measurements against Bun and Node.js.",
   body: `
 <p>
-  <code>tsbeam</code> implements the Node.js v24.22.3 standard library on top of Erlang/OTP 29 and
+  <code>sunbeam</code> implements the Node.js v24.22.3 standard library on top of Erlang/OTP 29 and
   native C NIFs. This page summarizes supported modules, test coverage, and benchmark results.
 </p>
 
@@ -29,7 +29,7 @@ ${h2("Test coverage")}
 ${table(
   ["Suite", "Status", "Details"],
   [
-    ["Official <code>nodejs/node</code> v24.22.3 upstream tests", "122 / 122 pass", "Unmodified tests from <code>nodejs/node</code> running on both <code>node</code> and <code>tsbeam</code>."],
+    ["Official <code>nodejs/node</code> v24.22.3 upstream tests", "122 / 122 pass", "Unmodified tests from <code>nodejs/node</code> running on both <code>node</code> and <code>sb</code>."],
     ["Differential compatibility suite", "20 / 20 pass", "Output compared byte-for-byte against Node.js v24.22.3."],
     ["Express 4.21.2 end-to-end test", "Pass", "147 compiled <code>.beam</code> modules covering routing, middleware, static files, and error handlers."],
     ["OTP 29 <code>beam_validator</code>", "Pass", "Emitted <code>.beam</code> files validated with <code>erlc</code> absent from <code>PATH</code>."],
@@ -39,8 +39,8 @@ ${table(
 ${h2("Benchmarks")}
 <p>
   The 18 scripts in <code>benchmarks/01-*.mjs</code> through <code>18-*.mjs</code> use standard
-  <code>node:*</code> APIs with no <code>otp:*</code> or <code>tsbeam</code> imports. Each benchmark
-  verifies identical output checksums across Bun 1.4.4, Node.js v24.22.3, and <code>tsbeam</code>
+  <code>node:*</code> APIs with no <code>otp:*</code> or <code>sunbeam</code> imports. Each benchmark
+  verifies identical output checksums across Bun 1.4.4, Node.js v24.22.3, and <code>sunbeam</code>
   (Erlang/OTP 29 JIT, 16 cores, <code>+P 1048576 +SDio 32</code>, NIF enabled).
 </p>
 <p>
@@ -48,7 +48,7 @@ ${h2("Benchmarks")}
 </p>
 
 ${table(
-  ["Benchmark", "Bun 1.4.4 (ms)", "Node 24.22 (ms)", "tsbeam (ms)", "vs Bun", "vs Node"],
+  ["Benchmark", "Bun 1.4.4 (ms)", "Node 24.22 (ms)", "sunbeam (ms)", "vs Bun", "vs Node"],
   [
     ["<code>01-worker-spawn</code> (64 workers)", "297.83", "413.22", "5.21", "57.17x faster", "79.3x faster"],
     ["<code>15-worker-fanout-1024</code> (1024 workers)", "3009.76", "3063.05", "81.21", "37.06x faster", "37.7x faster"],
@@ -76,25 +76,25 @@ ${h3("Tail latency under CPU load")}
 <p>
   In <code>17-http-no-blocking</code>, 64 lightweight <code>/ping</code> requests run alongside 16
   synchronous <code>pbkdf2Sync(50000)</code> HTTP requests. Because single-threaded event loops stall
-  while synchronous crypto runs, their <code>/ping</code> latency spikes, whereas <code>tsbeam</code>
+  while synchronous crypto runs, their <code>/ping</code> latency spikes, whereas <code>sunbeam</code>
   schedules each HTTP connection in its own BEAM process:
 </p>
 <ul>
-  <li><strong>tsbeam</strong>: <code>p95 = 14.83ms</code>, <code>max = 16.05ms</code></li>
+  <li><strong>sunbeam</strong>: <code>p95 = 14.83ms</code>, <code>max = 16.05ms</code></li>
   <li><strong>Bun 1.4.4</strong>: <code>p95 = 84.77ms</code>, <code>max = 84.81ms</code> (5.7x higher p95)</li>
   <li><strong>Node.js v24.22.3</strong>: <code>p95 = 105.32ms</code>, <code>max = 105.59ms</code> (7.1x higher p95)</li>
 </ul>
 
 ${h3("Trade-offs")}
 <p>
-  <code>tsbeam</code> beats both Bun 1.4.4 and Node.js v24.22.3 on 9 of the 18 benchmarks: concurrent
+  <code>sunbeam</code> beats both Bun 1.4.4 and Node.js v24.22.3 on 9 of the 18 benchmarks: concurrent
   <code>worker_threads</code> (29x to 57x faster), parallel HTTP servers (3.06x to 4.33x faster),
   parallel I/O + CPU pipelines (1.87x faster), parallel <code>zlib</code> (1.56x faster), and concurrent
   <code>node:net</code> TCP echo (1.33x faster).
 </p>
 <p>
   Tight single-threaded JavaScript loops (such as 100k EventEmitter dispatches or 20k small URL parses)
-  remain faster on V8 and JavaScriptCore, because <code>tsbeam</code> stores mutable JS objects in
+  remain faster on V8 and JavaScriptCore, because <code>sunbeam</code> stores mutable JS objects in
   concurrent ETS tables rather than single-threaded inline-cached object layouts. Overall geometric mean
   across all 18 benchmarks is <code>0.85x</code> relative to Bun 1.4.4.
 </p>

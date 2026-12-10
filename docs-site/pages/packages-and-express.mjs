@@ -5,10 +5,10 @@ export default {
   title: "Packages and HTTP",
   group: "Getting Started",
   description:
-    "Install npm packages with tsbeam add and run an Express HTTP API compiled to BEAM bytecode.",
+    "Install npm packages with sb add and run an Express or node:http server with automatic BEAM parallelism and crash isolation.",
   body: `
 <p>
-  <code>tsbeam</code> resolves packages from <code>node_modules</code> using <code>oxc_resolver</code>,
+  <code>sunbeam</code> resolves packages from <code>node_modules</code> using <code>oxc_resolver</code>,
   handling both ES modules and CommonJS, <code>package.json</code> <code>exports</code> maps, JSON imports,
   and circular <code>require()</code> calls. Every imported file in <code>node_modules</code> is compiled
   to <code>.beam</code> bytecode alongside your source files.
@@ -20,16 +20,16 @@ ${h2("Installing npm packages")}
 </p>
 
 ${codeBlock(
-`tsbeam init web_demo
+`sb init web_demo
 cd web_demo
-tsbeam add express
-tsbeam add -D @types/express`,
+sb add express
+sb add -D @types/express`,
   "bash"
 )}
 
 <p>
-  Other package commands follow the same pattern: <code>tsbeam install</code> (or <code>tsbeam i</code>)
-  installs dependencies listed in <code>package.json</code>, and <code>tsbeam remove &lt;pkg&gt;</code>
+  Other package commands follow the same pattern: <code>sb install</code> (or <code>sb i</code>)
+  installs dependencies listed in <code>package.json</code>, and <code>sb remove &lt;pkg&gt;</code>
   removes them.
 </p>
 
@@ -84,7 +84,7 @@ app.listen(3000, () => {
 <p>Start the server:</p>
 
 ${codeBlock(
-`tsbeam src/index.ts`,
+`sb src/index.ts`,
   "bash"
 )}
 
@@ -102,15 +102,15 @@ curl -s -X POST http://127.0.0.1:3000/todos \\
 )}
 
 <p>
-  While developing, you can run <code>tsbeam dev src/index.ts</code> to watch your source files and
+  While developing, you can run <code>sb dev src/index.ts</code> to watch your source files and
   restart the server automatically when you save.
 </p>
 
 ${h2("Automatic parallelism and crash isolation")}
 <p>
-  You do not have to import anything from <code>"tsbeam"</code> or <code>"otp:*"</code> to benefit from
+  You do not have to import anything from <code>"sunbeam"</code> or <code>"otp:*"</code> to benefit from
   the BEAM runtime. Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code>
-  servers automatically get three properties when compiled with <code>tsbeam</code>:
+  servers automatically get three properties when compiled with <code>sunbeam</code>:
 </p>
 <ul>
   <li><strong>Parallel per-connection processes across all CPU cores</strong> — each incoming connection runs in its own BEAM process, so CPU-heavy work in one route does not block health checks or other requests.</li>
@@ -119,7 +119,7 @@ ${h2("Automatic parallelism and crash isolation")}
 </ul>
 
 <p>
-  Here is a plain <code>node:http</code> server with zero <code>tsbeam</code> imports that demonstrates
+  Here is a plain <code>node:http</code> server with zero <code>sunbeam</code> imports that demonstrates
   all three behaviors:
 </p>
 
@@ -155,7 +155,7 @@ server.listen(3000, "127.0.0.1");`,
 
 ${h2("Mixing ESM and CommonJS")}
 <p>
-  Many npm packages still ship CommonJS. Inside a <code>tsbeam</code> project you can import CommonJS
+  Many npm packages still ship CommonJS. Inside a <code>sunbeam</code> project you can import CommonJS
   packages using standard <code>import</code> syntax or call <code>require()</code> directly. Standard
   CommonJS globals (<code>__filename</code>, <code>__dirname</code>, <code>require.resolve</code>, and
   <code>require.cache</code>) are supported, and compiled functions preserve their formal
@@ -165,7 +165,7 @@ ${h2("Mixing ESM and CommonJS")}
 ${admonition(
   "tip",
   "Tip",
-  `<p>You can combine Express routes with the BEAM primitives from the next chapters — for example, storing request counters in an <code>ETS</code> table or forwarding writes to a supervised <code>GenServer</code>.</p>`
+  `<p>You can combine Express routes with the BEAM primitives from the next chapters — for example, storing cached responses in a <code>Cache</code> or forwarding writes to a supervised <code>defineServer</code> actor.</p>`
 )}
 
 <p>

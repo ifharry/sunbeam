@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>GenServer — tsbeam v0.1.0</title>
-  <meta name="description" content="Build stateful OTP GenServer processes step-by-step in TypeScript using classes or plain objects.">
+  <title>GenServer — sunbeam v0.2.0</title>
+  <meta name="description" content="Build typed OTP GenServer processes in TypeScript using defineServer or GenServer, with handleContinue, timeouts, and remote calls.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
         document.documentElement.setAttribute("data-theme", "dark");
       }
     })();
@@ -20,7 +20,7 @@
       <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="mobile-brand" href="introduction.html">tsbeam</a>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
     </div>
     <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
@@ -30,8 +30,8 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="sidebar-title" href="introduction.html">tsbeam</a>
-        <div class="sidebar-version">v0.1.0</div>
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
       </div>
 
       <div class="sidebar-search">
@@ -68,7 +68,7 @@
 
       <div class="sidebar-footer">
         <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
@@ -76,28 +76,74 @@
       <main class="content">
         <div class="page-header">
           <h1>GenServer</h1>
-          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/gen-server.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/gen-server.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
         </div>
 
         
 <p>
   A <code>GenServer</code> (generic server) is a BEAM process that holds state and processes messages one
   at a time. It handles synchronous requests (<code>call</code>), asynchronous fire-and-forget messages
-  (<code>cast</code>), raw process messages (<code>handleInfo</code>), shutdown hooks
-  (<code>terminate</code>), and live code upgrades (<code>codeChange</code>).
+  (<code>cast</code>), raw process messages (<code>handleInfo</code>), post-init work
+  (<code>handleContinue</code>), inactivity timeouts, shutdown hooks (<code>terminate</code>), and live
+  code upgrades (<code>codeChange</code>).
 </p>
 <p>
-  Every <code>tsbeam</code> <code>GenServer</code> runs on Erlang/OTP's real <code>gen_server</code>
-  behavior. Messages and replies are normal TypeScript values — you do not need Erlang tuples or atoms.
+  Every server runs on Erlang/OTP's real <code>gen_server</code> behavior, and all messages and replies
+  are plain TypeScript values.
 </p>
 
-<h2 id="building-a-counter-genserver">Building a counter GenServer<a class="heading-anchor" href="#building-a-counter-genserver" aria-label="Link to Building a counter GenServer">#</a></h2>
+<h2 id="defining-a-typed-server-with-defineserver">Defining a typed server with defineServer<a class="heading-anchor" href="#defining-a-typed-server-with-defineserver" aria-label="Link to Defining a typed server with defineServer">#</a></h2>
 <p>
-  Let's build a small stateful counter step by step. Start by defining the message types and a class that
-  implements <code>GenServer&lt;State, Call, Cast&gt;</code>:
+  The cleanest way to write a <code>GenServer</code> in <code>sunbeam</code> is <code>defineServer</code>.
+  Instead of switching on tagged message objects by hand, you declare named <code>calls</code>
+  (synchronous) and <code>casts</code> (asynchronous) methods directly:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span>, <span class="tok-kw">type</span> <span class="tok-type">GenServerFrom</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { defineServer } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> <span class="tok-type">Counter</span> = <span class="tok-fn">defineServer</span>({
+  init: (start: <span class="tok-kw">number</span>) =&gt; start,
+  calls: {
+    get: (state) =&gt; [state, state],
+    inc: (state, by: <span class="tok-kw">number</span>) =&gt; [state + by, state + by],
+  },
+  casts: {
+    reset: () =&gt; <span class="tok-num">0</span>,
+  },
+});
+
+<span class="tok-kw">const</span> c = <span class="tok-type">Counter</span>.<span class="tok-fn">startLink</span>(<span class="tok-num">10</span>, { name: <span class="tok-str">&quot;counter&quot;</span> });
+
+console.<span class="tok-fn">log</span>(c.<span class="tok-fn">get</span>());    <span class="tok-comment">// 10</span>
+console.<span class="tok-fn">log</span>(c.<span class="tok-fn">inc</span>(<span class="tok-num">5</span>));   <span class="tok-comment">// 15</span>
+c.<span class="tok-fn">reset</span>();
+console.<span class="tok-fn">log</span>(c.<span class="tok-fn">get</span>());    <span class="tok-comment">// 0</span>
+
+c.<span class="tok-fn">stop</span>();</code></pre></div>
+
+<p>Save and run this file with <code>sb</code> to see:</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>10
+15
+0</code></pre></div>
+
+<p>
+  Notice how <code>defineServer</code> works anywhere you address a server:
+</p>
+<ul>
+  <li><code>Counter.childSpec(10, { name: "counter" })</code> plugs straight into a <code>Supervisor</code> or <code>Application.start</code>.</li>
+  <li><code>Counter.connect("counter")</code> returns a typed handle to an already-running local server.</li>
+  <li><code>Counter.remote("counter", "app@host").inc(5)</code> calls the server on another node over Distributed Erlang with the exact same typed methods.</li>
+</ul>
+
+<h2 id="using-a-class-or-plain-genserver-object">Using a class or plain GenServer object<a class="heading-anchor" href="#using-a-class-or-plain-genserver-object" aria-label="Link to Using a class or plain GenServer object">#</a></h2>
+<p>
+  When you want direct control over the raw <code>GenServer</code> callbacks (or want a class with
+  methods), implement <code>GenServer&lt;State, Call, Cast&gt;</code> and use the helper builders
+  <code>GenServer.reply(value, state)</code> and <code>GenServer.noreply(state)</code>:
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span>, <span class="tok-kw">type</span> <span class="tok-type">GenServerFrom</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">type</span> <span class="tok-type">CallMsg</span> = { <span class="tok-kw">type</span>: <span class="tok-str">&quot;get&quot;</span> } | { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span>; by: <span class="tok-kw">number</span> };
 <span class="tok-kw">type</span> <span class="tok-type">CastMsg</span> = { <span class="tok-kw">type</span>: <span class="tok-str">&quot;add&quot;</span>; by: <span class="tok-kw">number</span> };
@@ -109,94 +155,89 @@
 
   <span class="tok-fn">handleCall</span>(msg: <span class="tok-type">CallMsg</span>, _from: <span class="tok-type">GenServerFrom</span>, count: <span class="tok-kw">number</span>) {
     <span class="tok-kw">if</span> (msg.<span class="tok-kw">type</span> === <span class="tok-str">&quot;inc&quot;</span>) {
-      <span class="tok-kw">const</span> next = count + msg.by;
-      <span class="tok-kw">return</span> { reply: next, state: next };
+      <span class="tok-kw">return</span> <span class="tok-type">GenServer</span>.<span class="tok-fn">reply</span>(count + msg.by, count + msg.by);
     }
-    <span class="tok-kw">return</span> { reply: count, state: count };
+    <span class="tok-kw">return</span> <span class="tok-type">GenServer</span>.<span class="tok-fn">reply</span>(count, count);
   }
 
   <span class="tok-fn">handleCast</span>(msg: <span class="tok-type">CastMsg</span>, count: <span class="tok-kw">number</span>) {
-    <span class="tok-kw">return</span> { noreply: count + msg.by };
+    <span class="tok-kw">return</span> <span class="tok-type">GenServer</span>.<span class="tok-fn">noreply</span>(count + msg.by);
   }
-}</code></pre></div>
+}
 
-<p>Now start the server with <code>GenServer.startLink</code> and interact with it:</p>
-
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">const</span> counter = <span class="tok-type">GenServer</span>.<span class="tok-fn">startLink</span>(<span class="tok-type">Counter</span>, <span class="tok-num">10</span>, { name: <span class="tok-str">&quot;counter&quot;</span> });
-
-console.<span class="tok-fn">log</span>(counter.<span class="tok-fn">call</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;get&quot;</span> }));
-console.<span class="tok-fn">log</span>(counter.<span class="tok-fn">call</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span>, by: <span class="tok-num">5</span> }));
-
-counter.<span class="tok-fn">cast</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;add&quot;</span>, by: <span class="tok-num">20</span> });
+<span class="tok-kw">const</span> ref = <span class="tok-type">GenServer</span>.<span class="tok-fn">startLink</span>(<span class="tok-type">Counter</span>, <span class="tok-num">10</span>, { name: <span class="tok-str">&quot;counter&quot;</span> });
+console.<span class="tok-fn">log</span>(ref.<span class="tok-fn">call</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span>, by: <span class="tok-num">5</span> }));
+ref.<span class="tok-fn">cast</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;add&quot;</span>, by: <span class="tok-num">20</span> });
 console.<span class="tok-fn">log</span>(<span class="tok-type">GenServer</span>.<span class="tok-fn">call</span>(<span class="tok-str">&quot;counter&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;get&quot;</span> }));
+ref.<span class="tok-fn">stop</span>();</code></pre></div>
 
-counter.<span class="tok-fn">stop</span>();</code></pre></div>
-
-<p>Save and run this file to see:</p>
-
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>10
-15
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>15
 35</code></pre></div>
 
-<p>Notice two things:</p>
-<ul>
-  <li><code>call</code> blocks until <code>handleCall</code> returns a reply.</li>
-  <li><code>cast</code> returns immediately without waiting. Because messages are processed in order, the <code>get</code> call right after <code>cast</code> sees the updated value <code>35</code>.</li>
-</ul>
-
-<h2 id="using-a-plain-object-instead-of-a-class">Using a plain object instead of a class<a class="heading-anchor" href="#using-a-plain-object-instead-of-a-class" aria-label="Link to Using a plain object instead of a class">#</a></h2>
 <p>
-  If you prefer not to use classes, you can pass a plain object literal typed with <code>GenServer</code>
-  directly to <code>GenServer.startLink</code>:
+  You can also pass a plain object literal typed as <code>GenServer&lt;State, Call, Cast&gt;</code>
+  instead of a class.
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
-
-<span class="tok-kw">const</span> <span class="tok-type">AuditLog</span>: <span class="tok-type">GenServer</span>&lt;<span class="tok-kw">string</span>[], { <span class="tok-kw">type</span>: <span class="tok-str">&quot;list&quot;</span> }, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;log&quot;</span>; entry: <span class="tok-kw">string</span> }&gt; = {
-  <span class="tok-fn">init</span>(seed: <span class="tok-kw">string</span>[] = []) {
-    <span class="tok-kw">return</span> { ok: [...seed] };
-  },
-
-  <span class="tok-fn">handleCall</span>(_msg, _from, entries) {
-    <span class="tok-kw">return</span> [entries, entries];
-  },
-
-  <span class="tok-fn">handleCast</span>(msg, entries) {
-    <span class="tok-kw">return</span> [...entries, msg.entry];
-  },
-};
-
-<span class="tok-kw">const</span> log = <span class="tok-type">GenServer</span>.<span class="tok-fn">startLink</span>(<span class="tok-type">AuditLog</span>, [<span class="tok-str">&quot;started&quot;</span>]);
-log.<span class="tok-fn">cast</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;log&quot;</span>, entry: <span class="tok-str">&quot;user signed in&quot;</span> });
-console.<span class="tok-fn">log</span>(log.<span class="tok-fn">call</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;list&quot;</span> }));
-log.<span class="tok-fn">stop</span>();</code></pre></div>
-
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>[ 'started', 'user signed in' ]</code></pre></div>
-
-<h2 id="callback-return-values">Callback return values<a class="heading-anchor" href="#callback-return-values" aria-label="Link to Callback return values">#</a></h2>
-<p>
-  Callbacks accept either explicit objects or short forms:
-</p>
-
-<div class="table-wrap"><table><thead><tr><th>Callback</th><th>Accepted return shapes</th></tr></thead><tbody><tr><td><code>init(arg)</code></td><td><code>{ ok: state }</code>, <code>{ stop: reason }</code>, <code>{ ignore: true }</code>, or <code>state</code></td></tr>
-<tr><td><code>handleCall(msg, from, state)</code></td><td><code>{ reply, state }</code>, <code>[reply, state]</code>, <code>{ noreply: state }</code>, <code>{ stop: reason, reply, state }</code>, or <code>{ stop: reason, state }</code></td></tr>
-<tr><td><code>handleCast(msg, state)</code></td><td><code>{ noreply: state }</code>, <code>{ stop: reason, state }</code>, or <code>newState</code></td></tr>
-<tr><td><code>handleInfo(msg, state)</code></td><td><code>{ noreply: state }</code>, <code>{ stop: reason, state }</code>, or <code>newState</code></td></tr>
+<h2 id="callback-return-shapes">Callback return shapes<a class="heading-anchor" href="#callback-return-shapes" aria-label="Link to Callback return shapes">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Callback</th><th>Accepted return shapes</th></tr></thead><tbody><tr><td><code>init(arg)</code></td><td><code>{ ok: state, continue?, timeout?, hibernate? }</code>, <code>{ stop: reason }</code>, <code>{ ignore: true }</code>, or <code>state</code></td></tr>
+<tr><td><code>handleCall(msg, from, state)</code></td><td><code>GenServer.reply(val, state, opts?)</code>, <code>[val, state]</code>, <code>GenServer.noreply(state, opts?)</code>, or <code>GenServer.stopResult(reason, state, reply?)</code></td></tr>
+<tr><td><code>handleCast(msg, state)</code></td><td><code>GenServer.noreply(state, opts?)</code>, <code>GenServer.stopResult(reason, state)</code>, or <code>newState</code></td></tr>
+<tr><td><code>handleInfo(msg, state)</code></td><td><code>GenServer.noreply(state, opts?)</code>, <code>GenServer.stopResult(reason, state)</code>, or <code>newState</code></td></tr>
+<tr><td><code>handleContinue(arg, state)</code></td><td><code>GenServer.noreply(state, opts?)</code>, <code>GenServer.stopResult(reason, state)</code>, or <code>newState</code></td></tr>
 <tr><td><code>codeChange(oldVsn, state, extra)</code></td><td><code>{ ok: newState }</code> or <code>newState</code></td></tr>
 <tr><td><code>terminate(reason, state)</code></td><td>Optional cleanup hook returning <code>void</code></td></tr></tbody></table></div>
 
-<h2 id="handleinfo-and-deferred-replies">handleInfo and deferred replies<a class="heading-anchor" href="#handleinfo-and-deferred-replies" aria-label="Link to handleInfo and deferred replies">#</a></h2>
+<h2 id="handlecontinue-and-inactivity-timeouts">handleContinue and inactivity timeouts<a class="heading-anchor" href="#handlecontinue-and-inactivity-timeouts" aria-label="Link to handleContinue and inactivity timeouts">#</a></h2>
 <p>
-  Messages sent with <code>Process.send</code> arrive in <code>handleInfo(msg, state)</code> rather than
-  <code>handleCall</code> or <code>handleCast</code>.
+  To finish <code>init</code> quickly without blocking the parent supervisor, return
+  <code>{ ok: state, continue: arg }</code>. OTP immediately invokes <code>continue</code> (in
+  <code>defineServer</code>) or <code>handleContinue</code> (on a <code>GenServer</code> class) before
+  processing any incoming messages.
 </p>
 <p>
-  If a <code>handleCall</code> needs to do slow work without blocking other callers, return
-  <code>{ noreply: state }</code> and answer later from a spawned process using
+  You can also pass <code>timeout: ms</code> on any transition; if no message arrives within
+  <code>ms</code> milliseconds, OTP delivers <code>"timeout"</code> to <code>info</code> /
+  <code>handleInfo</code>. Passing <code>hibernate: true</code> compacts the process heap while idle.
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { defineServer, <span class="tok-type">GenServer</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> <span class="tok-type">Loader</span> = <span class="tok-fn">defineServer</span>({
+  init: (source: <span class="tok-kw">string</span>) =&gt; ({
+    ok: { source, loaded: <span class="tok-kw">false</span> },
+    <span class="tok-kw">continue</span>: <span class="tok-str">&quot;load_data&quot;</span>,
+  }),
+  <span class="tok-kw">continue</span>: (_step, state) =&gt;
+    <span class="tok-type">GenServer</span>.<span class="tok-fn">noreply</span>({ ...state, loaded: <span class="tok-kw">true</span> }, { timeout: <span class="tok-num">50</span> }),
+  calls: {
+    status: (state) =&gt; [state, state],
+  },
+  info: (msg, state) =&gt; {
+    <span class="tok-kw">if</span> (msg === <span class="tok-str">&quot;timeout&quot;</span>) {
+      console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Idle timeout reached for&quot;</span>, state.source);
+    }
+    <span class="tok-kw">return</span> state;
+  },
+});
+
+<span class="tok-kw">const</span> srv = <span class="tok-type">Loader</span>.<span class="tok-fn">startLink</span>(<span class="tok-str">&quot;config.json&quot;</span>);
+console.<span class="tok-fn">log</span>(srv.<span class="tok-fn">status</span>());
+<span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">80</span>);
+srv.<span class="tok-fn">stop</span>();</code></pre></div>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>{ source: 'config.json', loaded: true }
+Idle timeout reached for config.json</code></pre></div>
+
+<h2 id="handleinfo-and-deferred-replies">handleInfo and deferred replies<a class="heading-anchor" href="#handleinfo-and-deferred-replies" aria-label="Link to handleInfo and deferred replies">#</a></h2>
+<p>
+  Messages sent with <code>Process.send</code> arrive in <code>handleInfo(msg, state)</code>. If a
+  <code>handleCall</code> wants to offload slow work without blocking other callers, return
+  <code>GenServer.noreply(state)</code> and answer later from a spawned process with
   <code>GenServer.reply(from, value)</code>:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span>, <span class="tok-type">Process</span>, <span class="tok-kw">type</span> <span class="tok-type">GenServerFrom</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span>, <span class="tok-type">Process</span>, <span class="tok-kw">type</span> <span class="tok-type">GenServerFrom</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">class</span> <span class="tok-type">LookupServer</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-kw">number</span>&gt; {
   <span class="tok-fn">init</span>() {
@@ -208,37 +249,17 @@ log.<span class="tok-fn">stop</span>();</code></pre></div>
       <span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">20</span>);
       <span class="tok-type">GenServer</span>.<span class="tok-fn">reply</span>(<span class="tok-kw">from</span>, <span class="tok-str">`value-for-${msg.key}`</span>);
     });
-    <span class="tok-kw">return</span> { noreply: count + <span class="tok-num">1</span> };
-  }
-
-  <span class="tok-fn">handleInfo</span>(msg: <span class="tok-kw">unknown</span>, count: <span class="tok-kw">number</span>) {
-    console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Received info:&quot;</span>, msg);
-    <span class="tok-kw">return</span> { noreply: count };
+    <span class="tok-kw">return</span> <span class="tok-type">GenServer</span>.<span class="tok-fn">noreply</span>(count + <span class="tok-num">1</span>);
   }
 }
 
 <span class="tok-kw">const</span> srv = <span class="tok-type">GenServer</span>.<span class="tok-fn">startLink</span>(<span class="tok-type">LookupServer</span>);
-<span class="tok-type">Process</span>.<span class="tok-fn">send</span>(srv, <span class="tok-str">&quot;ping&quot;</span>);
 console.<span class="tok-fn">log</span>(srv.<span class="tok-fn">call</span>({ key: <span class="tok-str">&quot;abc&quot;</span> }));
 srv.<span class="tok-fn">stop</span>();</code></pre></div>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Received info: ping
-value-for-abc</code></pre></div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>value-for-abc</code></pre></div>
 
-<h2 id="naming-and-addressing">Naming and addressing<a class="heading-anchor" href="#naming-and-addressing" aria-label="Link to Naming and addressing">#</a></h2>
-<p>
-  <code>GenServer.call</code>, <code>GenServer.cast</code>, <code>GenServer.stop</code>, and
-  <code>GenServer.whereis</code> accept any of these targets:
-</p>
-<ul>
-  <li>A <code>GenServerRef</code> returned by <code>startLink</code> or <code>whereis</code></li>
-  <li>A raw <code>Pid</code></li>
-  <li>A local string name (registered with <code>{ name: "counter" }</code>)</li>
-  <li>A remote node target: <code>{ name: "counter", node: "app@host" }</code></li>
-  <li>A cluster-wide global name (registered with <code>{ global: "counter" }</code>): <code>{ global: "counter" }</code></li>
-</ul>
-
-<div class="admonition note"><div class="admonition-title">Note</div><p>Starting a <code>GenServer</code> directly with <code>startLink</code> links it to the current process. In real applications, start your servers under a <code>Supervisor</code> so they restart automatically if they crash. That is the topic of the next chapter.</p></div>
+<div class="admonition note"><div class="admonition-title">Note</div><p>Starting a server directly with <code>startLink</code> links it to the calling process. In real applications, start your servers under a <code>Supervisor</code> or <code>Application.start</code> so they restart automatically if they crash. That is the topic of the next chapter.</p></div>
 
 
         <nav class="pager" aria-label="Chapter navigation">
@@ -247,8 +268,8 @@ value-for-abc</code></pre></div>
     </nav>
 
         <footer class="site-footer">
-          <span>tsbeam v0.1.0</span>
-          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
         </footer>
       </main>
     </div>

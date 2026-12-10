@@ -5,22 +5,22 @@ export default {
   title: "Bundling and Hot Upgrades",
   group: "Getting Started",
   description:
-    "Package an application with tsbeam bundle and upgrade running GenServers without downtime using codeChange and tsbeam reload.",
+    "Package an application with sb bundle and upgrade running servers without downtime using codeChange and sb reload.",
   body: `
 <p>
-  When you are ready to run an application outside of development, <code>tsbeam bundle</code> packages
+  When you are ready to run an application outside of development, <code>sb bundle</code> packages
   your compiled bytecode, the runtime modules, and a launcher script into a single directory. While a
-  bundled node is running, <code>tsbeam reload</code> can replace compiled modules in memory without
-  restarting processes or losing live <code>GenServer</code> state.
+  bundled node is running, <code>sb reload</code> can replace compiled modules in memory without
+  restarting processes or losing live server state.
 </p>
 
 ${h2("Bundling a release")}
 <p>
-  Run <code>tsbeam bundle</code> against your entry file:
+  Run <code>sb bundle</code> against your entry file:
 </p>
 
 ${codeBlock(
-`tsbeam bundle src/index.ts -o dist --name my_app --version 1.0.0`,
+`sb bundle src/index.ts -o dist --name my_app --version 1.0.0`,
   "bash"
 )}
 
@@ -48,7 +48,7 @@ ${h2("Migrating state with codeChange")}
 </p>
 
 ${codeBlock(
-`import { GenServer } from "tsbeam";
+`import { GenServer } from "sunbeam";
 
 export class Counter implements GenServer<{ count: number }> {
   init(start: number) {
@@ -58,9 +58,9 @@ export class Counter implements GenServer<{ count: number }> {
   handleCall(msg: { type: "inc"; by?: number } | { type: "info" }, _from: unknown, state: { count: number }) {
     if (msg.type === "inc") {
       const next = { count: state.count + (msg.by ?? 1) };
-      return { reply: next.count, state: next };
+      return GenServer.reply(next.count, next);
     }
-    return { reply: { version: "v1", count: state.count }, state };
+    return GenServer.reply({ version: "v1", count: state.count }, state);
   }
 }`,
   "ts"
@@ -69,11 +69,12 @@ export class Counter implements GenServer<{ count: number }> {
 <p>
   Now suppose the running server has been incremented to <code>count = 42</code>, and we want to deploy
   version 2 where increments multiply by <code>2</code> and state includes a <code>version</code> field.
-  Add a <code>codeChange(oldVsn, state, extra)</code> method to convert the live v1 state into v2 state:
+  Add a <code>codeChange(oldVsn, state, extra)</code> method (also supported directly on
+  <code>defineServer</code>) to convert the live v1 state into v2 state:
 </p>
 
 ${codeBlock(
-`import { GenServer } from "tsbeam";
+`import { GenServer } from "sunbeam";
 
 interface StateV2 {
   count: number;
@@ -88,9 +89,9 @@ export class Counter implements GenServer<StateV2> {
   handleCall(msg: { type: "inc"; by?: number } | { type: "info" }, _from: unknown, state: StateV2) {
     if (msg.type === "inc") {
       const next = { ...state, count: state.count + (msg.by ?? 1) * 2 };
-      return { reply: next.count, state: next };
+      return GenServer.reply(next.count, next);
     }
-    return { reply: { version: state.version, count: state.count }, state };
+    return GenServer.reply({ version: state.version, count: state.count }, state);
   }
 
   codeChange(_oldVsn: unknown, oldState: { count: number }, _extra: unknown) {
@@ -102,11 +103,11 @@ export class Counter implements GenServer<StateV2> {
 
 ${h2("Reloading a live node")}
 <p>
-  Push the updated code to the running node with <code>tsbeam reload</code>:
+  Push the updated code to the running node with <code>sb reload</code>:
 </p>
 
 ${codeBlock(
-`tsbeam reload --node my_app@$(hostname -s) --cookie release_secret src/index.ts`,
+`sb reload --node my_app@$(hostname -s) --cookie release_secret src/index.ts`,
   "bash"
 )}
 
@@ -139,7 +140,7 @@ ${h2("Programmatic upgrades with HotReload")}
 </p>
 
 ${codeBlock(
-`import { HotReload } from "tsbeam";
+`import { HotReload } from "sunbeam";
 import fs from "node:fs";
 
 const bytes = fs.readFileSync("./dist/ebin/tsbeam$mod$src_counter_ts_a1b2c3d4.beam");

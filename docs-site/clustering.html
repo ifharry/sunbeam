@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Clustering — tsbeam v0.1.0</title>
-  <meta name="description" content="Connect multiple BEAM nodes with Cluster discovery strategies, call remote GenServers, and broadcast with distributed process groups.">
+  <title>Clustering — sunbeam v0.2.0</title>
+  <meta name="description" content="Connect multiple BEAM nodes with Cluster discovery strategies, call remote servers, broadcast across nodes, and share PubSub topics.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
         document.documentElement.setAttribute("data-theme", "dark");
       }
     })();
@@ -20,7 +20,7 @@
       <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="mobile-brand" href="introduction.html">tsbeam</a>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
     </div>
     <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
@@ -30,8 +30,8 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="sidebar-title" href="introduction.html">tsbeam</a>
-        <div class="sidebar-version">v0.1.0</div>
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
       </div>
 
       <div class="sidebar-search">
@@ -68,7 +68,7 @@
 
       <div class="sidebar-footer">
         <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
@@ -76,14 +76,14 @@
       <main class="content">
         <div class="page-header">
           <h1>Clustering</h1>
-          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/clustering.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/clustering.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
         </div>
 
         
 <p>
   BEAM nodes can connect to each other over a network using Distributed Erlang. Once connected, processes
-  on one node can send messages to processes on another node, call remote <code>GenServer</code>s, and
-  join cluster-wide process groups.
+  on one node can call remote servers, broadcast to every node in the cluster, and share
+  <code>PubSub</code> topics without an external message broker.
 </p>
 
 <h2 id="starting-two-named-nodes">Starting two named nodes<a class="heading-anchor" href="#starting-two-named-nodes" aria-label="Link to Starting two named nodes">#</a></h2>
@@ -93,51 +93,47 @@
 </p>
 
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-comment"># Terminal 1</span>
-<span class="tok-kw">tsbeam</span> run <span class="tok-atom">--sname</span> node_a <span class="tok-atom">--cookie</span> my_secret src/node.ts
+<span class="tok-kw">sb</span> run <span class="tok-atom">--sname</span> node_a <span class="tok-atom">--cookie</span> my_secret src/node.ts
 
 <span class="tok-comment"># Terminal 2</span>
-<span class="tok-kw">tsbeam</span> run <span class="tok-atom">--sname</span> node_b <span class="tok-atom">--cookie</span> my_secret src/node.ts</code></pre></div>
+<span class="tok-kw">sb</span> run <span class="tok-atom">--sname</span> node_b <span class="tok-atom">--cookie</span> my_secret src/node.ts</code></pre></div>
 
 <p>
-  Nodes with different cookies cannot connect to each other. <code>tsbeam</code> starts <code>epmd</code>
+  Nodes with different cookies cannot connect to each other. <code>sb</code> starts <code>epmd</code>
   automatically when you pass <code>--sname</code> or <code>--name</code>.
 </p>
 
-<h2 id="automatic-discovery-with-cluster">Automatic discovery with Cluster<a class="heading-anchor" href="#automatic-discovery-with-cluster" aria-label="Link to Automatic discovery with Cluster">#</a></h2>
+<h2 id="automatic-discovery-with-application-and-cluster">Automatic discovery with Application and Cluster<a class="heading-anchor" href="#automatic-discovery-with-application-and-cluster" aria-label="Link to Automatic discovery with Application and Cluster">#</a></h2>
 <p>
-  Rather than connecting nodes manually, add <code>Cluster.childSpec</code> to your supervisor with a
-  discovery strategy. On a single machine during development, <code>Cluster.Strategy.LocalEpmd</code>
-  queries the local EPMD daemon and connects to sibling nodes matching a prefix:
+  Pass a <code>cluster</code> topology directly to <code>Application.start</code> (or add
+  <code>Cluster.childSpec</code> to a <code>Supervisor</code>). On a single machine during development,
+  <code>Cluster.Strategy.LocalEpmd</code> queries the local EPMD daemon and connects to sibling nodes
+  matching a prefix:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span>, <span class="tok-type">GenServer</span>, <span class="tok-type">Supervisor</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Application</span>, <span class="tok-type">Cluster</span>, defineServer, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
-<span class="tok-kw">class</span> <span class="tok-type">Counter</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-kw">number</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span> }&gt; {
-  <span class="tok-fn">init</span>() {
-    <span class="tok-kw">return</span> { ok: <span class="tok-num">0</span> };
-  }
+<span class="tok-kw">const</span> <span class="tok-type">Counter</span> = <span class="tok-fn">defineServer</span>({
+  init: (start: <span class="tok-kw">number</span>) =&gt; start,
+  calls: {
+    inc: (n, by: <span class="tok-kw">number</span>) =&gt; [n + by, n + by],
+    get: (n) =&gt; [n, n],
+  },
+});
 
-  <span class="tok-fn">handleCall</span>(_msg: { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span> }, _from: <span class="tok-kw">unknown</span>, n: <span class="tok-kw">number</span>) {
-    <span class="tok-kw">return</span> { reply: n + <span class="tok-num">1</span>, state: n + <span class="tok-num">1</span> };
-  }
-}
-
-<span class="tok-type">Supervisor</span>.<span class="tok-fn">startLink</span>({
-  strategy: <span class="tok-str">&quot;one_for_one&quot;</span>,
+<span class="tok-type">Application</span>.<span class="tok-fn">start</span>({
+  cluster: {
+    local: <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">LocalEpmd</span>({ prefix: <span class="tok-str">&quot;node_&quot;</span>, pollingInterval: <span class="tok-num">1000</span> }),
+  },
   children: [
-    <span class="tok-type">Cluster</span>.<span class="tok-fn">childSpec</span>({
-      topologies: {
-        local: <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">LocalEpmd</span>({ prefix: <span class="tok-str">&quot;node_&quot;</span>, pollingInterval: <span class="tok-num">1000</span> }),
-      },
-    }),
-    <span class="tok-type">GenServer</span>.<span class="tok-fn">childSpec</span>(<span class="tok-type">Counter</span>, <span class="tok-kw">undefined</span>, { name: <span class="tok-str">&quot;counter&quot;</span> }),
+    <span class="tok-type">Counter</span>.<span class="tok-fn">childSpec</span>(<span class="tok-num">0</span>, { name: <span class="tok-str">&quot;counter&quot;</span> }),
   ],
 });
 
 <span class="tok-type">Cluster</span>.<span class="tok-fn">onNodeUp</span>((peer) =&gt; {
   console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Connected to:&quot;</span>, peer);
-  <span class="tok-kw">const</span> reply = <span class="tok-type">GenServer</span>.<span class="tok-fn">call</span>({ name: <span class="tok-str">&quot;counter&quot;</span>, node: peer }, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span> });
-  console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Remote counter on&quot;</span>, peer, <span class="tok-str">&quot;is now&quot;</span>, reply);
+  <span class="tok-kw">const</span> remote = <span class="tok-type">Counter</span>.<span class="tok-fn">remote</span>(<span class="tok-str">&quot;counter&quot;</span>, peer);
+  console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Remote counter on&quot;</span>, peer, <span class="tok-str">&quot;is now&quot;</span>, remote.<span class="tok-fn">inc</span>(<span class="tok-num">1</span>));
 });
 
 console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Running as:&quot;</span>, <span class="tok-type">Cluster</span>.<span class="tok-fn">self</span>());
@@ -160,7 +156,7 @@ Remote counter on node_a@myhost is now 1</code></pre></div>
 <tr><td><code>Cluster.Strategy.Dns</code></td><td><code>{ query, nodeBasename, pollingInterval? }</code></td><td>Kubernetes headless services, Fly.io, or DNS-based service discovery.</td></tr></tbody></table></div>
 
 <h3 id="dns-and-gossip-examples">DNS and Gossip examples<a class="heading-anchor" href="#dns-and-gossip-examples" aria-label="Link to DNS and Gossip examples">#</a></h3>
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-comment">// Kubernetes headless service or Fly.io internal DNS</span>
 <span class="tok-kw">const</span> dns = <span class="tok-type">Cluster</span>.<span class="tok-type">Strategy</span>.<span class="tok-type">Dns</span>({
@@ -175,42 +171,45 @@ Remote counter on node_a@myhost is now 1</code></pre></div>
   secret: process.env.<span class="tok-type">GOSSIP_SECRET</span> ?? <span class="tok-str">&quot;dev-secret&quot;</span>,
 });</code></pre></div>
 
-<h2 id="global-servers-and-distributed-process-groups">Global servers and distributed process groups<a class="heading-anchor" href="#global-servers-and-distributed-process-groups" aria-label="Link to Global servers and distributed process groups">#</a></h2>
+<h2 id="cluster-wide-calls-and-pubsub">Cluster-wide calls and PubSub<a class="heading-anchor" href="#cluster-wide-calls-and-pubsub" aria-label="Link to Cluster-wide calls and PubSub">#</a></h2>
 <p>
-  If you start a server with <code>{ global: "billing" }</code>, OTP registers it across the entire
-  cluster. Any node can then call it without knowing which machine hosts it:
+  To call a locally registered <code>GenServer</code> on <em>every</em> node in the cluster at once and
+  gather all replies, use <code>Cluster.broadcastCall</code>:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
-<span class="tok-kw">const</span> res = <span class="tok-type">Cluster</span>.<span class="tok-fn">callGlobal</span>(<span class="tok-str">&quot;billing&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;status&quot;</span> });
-<span class="tok-type">Cluster</span>.<span class="tok-fn">castGlobal</span>(<span class="tok-str">&quot;billing&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;refresh&quot;</span> });</code></pre></div>
+<span class="tok-kw">const</span> { replies, badNodes } = <span class="tok-type">Cluster</span>.<span class="tok-fn">broadcastCall</span>(<span class="tok-str">&quot;metrics&quot;</span>, { <span class="tok-kw">type</span>: <span class="tok-str">&quot;snapshot&quot;</span> });
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Replies by node:&quot;</span>, replies);
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Unreachable nodes:&quot;</span>, badNodes);</code></pre></div>
 
 <p>
-  For cluster-wide pubsub or worker pools, use OTP's built-in process groups (<code>pg</code>).
-  Membership syncs across all connected nodes and cleans up automatically when a process or node exits:
+  If you start a server with <code>{ global: "billing" }</code>, OTP registers it once across the entire
+  cluster so any node can reach it with <code>Cluster.callGlobal("billing", msg)</code> or
+  <code>Cluster.castGlobal("billing", msg)</code>.
+</p>
+<p>
+  For cluster-wide event fan-out, use <code>PubSub.subscribe</code> and <code>PubSub.broadcast</code>
+  (backed by OTP <code>pg</code>, which syncs membership automatically across all connected nodes):
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span>, <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cluster</span>, <span class="tok-type">PubSub</span>, defineServer } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
-<span class="tok-kw">class</span> <span class="tok-type">Listener</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-kw">null</span>&gt; {
-  <span class="tok-fn">init</span>() {
-    <span class="tok-type">Cluster</span>.<span class="tok-fn">pgJoin</span>(<span class="tok-str">&quot;orders&quot;</span>);
-    <span class="tok-kw">return</span> { ok: <span class="tok-kw">null</span> };
-  }
+<span class="tok-kw">const</span> <span class="tok-type">OrderWatcher</span> = <span class="tok-fn">defineServer</span>({
+  init: () =&gt; {
+    <span class="tok-type">PubSub</span>.<span class="tok-fn">subscribe</span>(<span class="tok-str">&quot;orders&quot;</span>);
+    <span class="tok-kw">return</span> <span class="tok-kw">null</span>;
+  },
+  info: (event, state) =&gt; {
+    console.<span class="tok-fn">log</span>(<span class="tok-str">`[${Cluster.self()}] order event:`</span>, event);
+    <span class="tok-kw">return</span> state;
+  },
+});
 
-  <span class="tok-fn">handleInfo</span>(event: <span class="tok-kw">unknown</span>, state: <span class="tok-kw">null</span>) {
-    console.<span class="tok-fn">log</span>(<span class="tok-str">`[${Cluster.self()}] received:`</span>, event);
-    <span class="tok-kw">return</span> { noreply: state };
-  }
-}
+<span class="tok-type">OrderWatcher</span>.<span class="tok-fn">startLink</span>(<span class="tok-kw">undefined</span>);
+<span class="tok-type">PubSub</span>.<span class="tok-fn">broadcast</span>(<span class="tok-str">&quot;orders&quot;</span>, { orderId: <span class="tok-num">1042</span>, paid: <span class="tok-kw">true</span> });</code></pre></div>
 
-<span class="tok-type">GenServer</span>.<span class="tok-fn">startLink</span>(<span class="tok-type">Listener</span>);
-
-<span class="tok-comment">// Broadcast to every member in &quot;orders&quot; across all connected nodes</span>
-<span class="tok-type">Cluster</span>.<span class="tok-fn">pgBroadcast</span>(<span class="tok-str">&quot;orders&quot;</span>, { orderId: <span class="tok-num">1042</span>, paid: <span class="tok-kw">true</span> });</code></pre></div>
-
-<div class="admonition note"><div class="admonition-title">Note</div><p>You can inspect connected peers with <code>Cluster.nodes()</code>, subscribe to disconnects with <code>Cluster.onNodeDown(cb)</code>, or invoke a remote module function directly with <code>Cluster.rpc(node, mod, fun, args)</code>.</p></div>
+<div class="admonition note"><div class="admonition-title">Note</div><p>You can inspect connected peers with <code>Cluster.nodes()</code>, subscribe to disconnects with <code>Cluster.onNodeDown(cb)</code>, or call any remote Erlang function directly with <code>Cluster.rpc(node, mod, fun, args)</code>.</p></div>
 
 <p>
   Now that we can run distributed nodes, let's look at bundling an application and upgrading running code
@@ -224,8 +223,8 @@ Remote counter on node_a@myhost is now 1</code></pre></div>
     </nav>
 
         <footer class="site-footer">
-          <span>tsbeam v0.1.0</span>
-          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
         </footer>
       </main>
     </div>

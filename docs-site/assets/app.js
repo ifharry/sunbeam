@@ -2,7 +2,7 @@
   "use strict";
 
   // Theme toggle (light default, cycles Light / Dark, persisted in localStorage)
-  const STORAGE_KEY = "tsbeam-docs-theme";
+  const STORAGE_KEY = "sunbeam-docs-theme";
   const root = document.documentElement;
 
   function getTheme() {

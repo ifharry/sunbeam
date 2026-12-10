@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Processes — tsbeam v0.1.0</title>
+  <title>Processes — sunbeam v0.2.0</title>
   <meta name="description" content="Spawn BEAM processes, send and receive messages, use links and monitors, and run parallel work with Agent and Task.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
         document.documentElement.setAttribute("data-theme", "dark");
       }
     })();
@@ -20,7 +20,7 @@
       <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="mobile-brand" href="introduction.html">tsbeam</a>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
     </div>
     <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
@@ -30,8 +30,8 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="sidebar-title" href="introduction.html">tsbeam</a>
-        <div class="sidebar-version">v0.1.0</div>
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
       </div>
 
       <div class="sidebar-search">
@@ -68,7 +68,7 @@
 
       <div class="sidebar-footer">
         <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
@@ -76,7 +76,7 @@
       <main class="content">
         <div class="page-header">
           <h1>Processes</h1>
-          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/processes.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/processes.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
         </div>
 
         
@@ -96,7 +96,7 @@
   <code>Pid</code> (process identifier):
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">const</span> pid = <span class="tok-type">Process</span>.<span class="tok-fn">spawn</span>(() =&gt; {
   console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Running in child process&quot;</span>);
@@ -116,7 +116,7 @@ console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Still alive?
   the next message from your own mailbox with <code>Process.receive(timeoutMs?)</code>:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">const</span> parent = <span class="tok-type">Process</span>.<span class="tok-fn">self</span>();
 
@@ -167,7 +167,7 @@ console.<span class="tok-fn">log</span>(reply);</code></pre></div>
   update it by passing functions:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Agent</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Agent</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">const</span> store = <span class="tok-type">Agent</span>.startLink&lt;<span class="tok-type">Record</span>&lt;<span class="tok-kw">string</span>, <span class="tok-kw">number</span>&gt;&gt;(() =&gt; ({}), {
   name: <span class="tok-str">&quot;kv&quot;</span>,
@@ -193,27 +193,40 @@ Was: 3 Now: 4</code></pre></div>
 
 <h2 id="parallel-work-with-task">Parallel work with Task<a class="heading-anchor" href="#parallel-work-with-task" aria-label="Link to Parallel work with Task">#</a></h2>
 <p>
-  <code>Task</code> spawns a process for a single computation and returns a handle you can await later.
+  <code>Task</code> spawns a process for a computation and returns a handle you can await later.
   This is useful when you want to run independent work concurrently across CPU cores.
 </p>
 
-<h3 id="task-async-and-task-await">Task.async and Task.await<a class="heading-anchor" href="#task-async-and-task-await" aria-label="Link to Task.async and Task.await">#</a></h3>
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Task</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<h3 id="task-async-task-parallel-and-task-race">Task.async, Task.parallel, and Task.race<a class="heading-anchor" href="#task-async-task-parallel-and-task-race" aria-label="Link to Task.async, Task.parallel, and Task.race">#</a></h3>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Task</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">function</span> <span class="tok-fn">fib</span>(n: <span class="tok-kw">number</span>): <span class="tok-kw">number</span> {
   <span class="tok-kw">return</span> n &lt;= <span class="tok-num">1</span> ? n : <span class="tok-fn">fib</span>(n - <span class="tok-num">1</span>) + <span class="tok-fn">fib</span>(n - <span class="tok-num">2</span>);
 }
 
+<span class="tok-comment">// Spawn individual tasks and await them</span>
 <span class="tok-kw">const</span> a = <span class="tok-type">Task</span>.<span class="tok-kw">async</span>(() =&gt; <span class="tok-fn">fib</span>(<span class="tok-num">26</span>));
 <span class="tok-kw">const</span> b = <span class="tok-type">Task</span>.<span class="tok-kw">async</span>(() =&gt; <span class="tok-fn">fib</span>(<span class="tok-num">27</span>));
+console.<span class="tok-fn">log</span>(a.<span class="tok-kw">await</span>(), b.<span class="tok-kw">await</span>());
 
-console.<span class="tok-fn">log</span>(a.<span class="tok-kw">await</span>(), b.<span class="tok-kw">await</span>());</code></pre></div>
+<span class="tok-comment">// Run several functions in parallel and collect results in order</span>
+<span class="tok-kw">const</span> both = <span class="tok-type">Task</span>.<span class="tok-fn">parallel</span>([() =&gt; <span class="tok-fn">fib</span>(<span class="tok-num">24</span>), () =&gt; <span class="tok-fn">fib</span>(<span class="tok-num">25</span>)]);
+console.<span class="tok-fn">log</span>(both);
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>121393 196418</code></pre></div>
+<span class="tok-comment">// Return whichever computation finishes first</span>
+<span class="tok-kw">const</span> fastest = <span class="tok-type">Task</span>.<span class="tok-fn">race</span>([
+  () =&gt; { <span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">50</span>); <span class="tok-kw">return</span> <span class="tok-str">&quot;slow&quot;</span>; },
+  () =&gt; { <span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">5</span>); <span class="tok-kw">return</span> <span class="tok-str">&quot;fast&quot;</span>; },
+]);
+console.<span class="tok-fn">log</span>(fastest);</code></pre></div>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>121393 196418
+[ 46368, 75025 ]
+fast</code></pre></div>
 
 <p>
-  To wait for an array of tasks at once, call <code>Task.awaitMany(tasks)</code>. For non-blocking checks,
-  use <code>Task.yield(task, timeoutMs)</code> and <code>Task.shutdown(task)</code>.
+  To wait for an array of <code>TaskRef</code>s at once, call <code>Task.awaitMany(tasks)</code>. For
+  non-blocking checks, use <code>Task.yield(task, timeoutMs)</code> and <code>Task.shutdown(task)</code>.
 </p>
 
 <h3 id="bounded-parallelism-with-task-asyncstream">Bounded parallelism with Task.asyncStream<a class="heading-anchor" href="#bounded-parallelism-with-task-asyncstream" aria-label="Link to Bounded parallelism with Task.asyncStream">#</a></h3>
@@ -222,7 +235,7 @@ console.<span class="tok-fn">log</span>(a.<span class="tok-kw">await</span>(), b
   <code>Task.asyncStream</code>:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Task</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Task</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">const</span> squares = <span class="tok-type">Task</span>.<span class="tok-fn">asyncStream</span>([<span class="tok-num">1</span>, <span class="tok-num">2</span>, <span class="tok-num">3</span>, <span class="tok-num">4</span>, <span class="tok-num">5</span>, <span class="tok-num">6</span>], (n) =&gt; n * n, {
   maxConcurrency: <span class="tok-num">4</span>,
@@ -233,7 +246,7 @@ console.<span class="tok-fn">log</span>(squares);</code></pre></div>
 
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>[ 1, 4, 9, 16, 25, 36 ]</code></pre></div>
 
-<div class="admonition note"><div class="admonition-title">Note</div><p>Use <code>Task</code> for one-off or parallel computations and <code>Agent</code> for simple shared state. When a process needs a structured request/reply protocol, timers, or live code upgrades, use <code>GenServer</code>, covered in the next chapter.</p></div>
+<div class="admonition note"><div class="admonition-title">Note</div><p>Use <code>Task</code> for one-off or parallel computations and <code>Agent</code> for simple shared state. When a process needs a structured request/reply protocol, timers, or live code upgrades, use <code>defineServer</code> or <code>GenServer</code>, covered in the next chapter.</p></div>
 
 
         <nav class="pager" aria-label="Chapter navigation">
@@ -242,8 +255,8 @@ console.<span class="tok-fn">log</span>(squares);</code></pre></div>
     </nav>
 
         <footer class="site-footer">
-          <span>tsbeam v0.1.0</span>
-          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
         </footer>
       </main>
     </div>

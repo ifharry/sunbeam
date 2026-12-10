@@ -8,7 +8,7 @@ export default {
     "Import custom .erl files from TypeScript, call installed OTP modules via otp:*, generate type declarations, and understand JS to Erlang value mapping.",
   body: `
 <p>
-  <code>tsbeam</code> can call any Erlang module installed in your OTP 29 environment as well as custom
+  <code>sunbeam</code> can call any Erlang module installed in your OTP 29 environment as well as custom
   <code>.erl</code> files in your project. Arguments and return values are converted between JavaScript
   and Erlang terms automatically.
 </p>
@@ -35,7 +35,7 @@ apply_twice(Fun, X) ->
 )}
 
 <p>
-  Import it from TypeScript using its relative path. <code>tsbeam</code> compiles the <code>.erl</code>
+  Import it from TypeScript using its relative path. <code>sunbeam</code> compiles the <code>.erl</code>
   file with <code>erlc</code> automatically and lets you pass TypeScript functions as Erlang funs:
 </p>
 
@@ -85,12 +85,12 @@ ${codeBlock(
 
 ${h2("Generating TypeScript declarations for OTP")}
 <p>
-  Run <code>tsbeam gen-otp-types</code> to inspect all OTP modules installed on your system and write
+  Run <code>sb gen-otp-types</code> to inspect all OTP modules installed on your system and write
   <code>declare module "otp:*"</code> files for your editor:
 </p>
 
 ${codeBlock(
-`tsbeam gen-otp-types -o types/otp`,
+`sb gen-otp-types -o types/otp`,
   "bash"
 )}
 
@@ -116,8 +116,9 @@ ${table(
 
 ${h3("Explicit Erlang terms with otp:interop")}
 <p>
-  When you use the <code>"tsbeam"</code> standard library (<code>GenServer</code>, <code>Supervisor</code>,
-  <code>ETS</code>, <code>Cluster</code>), you do not need <code>"otp:interop"</code>. If you call a
+  When you use the <code>"sunbeam"</code> standard library (<code>defineServer</code>,
+  <code>GenServer</code>, <code>Supervisor</code>, <code>ETS</code>, <code>Cache</code>,
+  <code>PubSub</code>, <code>Cluster</code>), you do not need <code>"otp:interop"</code>. If you call a
   low-level Erlang function that specifically requires an atom, tuple, or charlist,
   <code>"otp:interop"</code> provides explicit constructors:
 </p>
@@ -142,7 +143,7 @@ ${codeBlock(
 ${admonition(
   "note",
   "Native NIFs",
-  `<p><code>tsbeam</code> also includes a C NIF library in <code>runtime/nif/tsbeam_nif.c</code> using Erlang dirty-CPU and dirty-IO schedulers for POSIX filesystem calls, mutable SIMD buffers, OpenSSL crypto, libdeflate/zlib, and libsqlite3.</p>`
+  `<p><code>sunbeam</code> also includes a C NIF library in <code>runtime/nif/tsbeam_nif.c</code> using Erlang dirty-CPU and dirty-IO schedulers for POSIX filesystem calls, mutable SIMD buffers, OpenSSL crypto, libdeflate/zlib, HTTP response building, and libsqlite3.</p>`
 )}
 `,
 };

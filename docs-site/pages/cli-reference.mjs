@@ -5,69 +5,70 @@ export default {
   title: "CLI Reference",
   group: "Interop and Reference",
   description:
-    "Command-line reference for the tsbeam CLI: running files, scaffolding projects, managing packages, testing, bundling, and hot reloading.",
+    "Command-line reference for sb (sunbeam): running files, scaffolding projects, managing packages, testing, bundling, and hot reloading.",
   body: `
 <p>
-  This page lists all <code>tsbeam</code> commands and their options.
+  This page lists all <code>sb</code> commands and their options. Every command can also be invoked as
+  <code>sunbeam</code> (an identical alias for <code>sb</code>).
 </p>
 
 ${h2("Summary")}
 ${table(
   ["Command", "Description"],
   [
-    ["<code>tsbeam &lt;file.ts&gt; [args...]</code>", "Compile and run a TypeScript or JavaScript file directly."],
-    ["<code>tsbeam init [dir]</code>", "Create a new project with <code>package.json</code>, <code>tsconfig.json</code>, <code>tsbeam.d.ts</code>, and <code>src/index.ts</code>."],
-    ["<code>tsbeam add &lt;pkgs...&gt; [-D]</code>", "Install npm packages (pass <code>-D</code> or <code>--dev</code> for devDependencies)."],
-    ["<code>tsbeam remove &lt;pkgs...&gt;</code>", "Uninstall npm packages (alias: <code>rm</code>)."],
-    ["<code>tsbeam install</code>", "Install dependencies from <code>package.json</code> (alias: <code>i</code>)."],
-    ["<code>tsbeam run &lt;file-or-script&gt;</code>", "Run a file with optional BEAM flags, or run a script from <code>package.json</code>."],
-    ["<code>tsbeam dev &lt;file.ts&gt;</code>", "Watch source files and restart automatically on change."],
-    ["<code>tsbeam test [paths...]</code>", "Discover and run tests (<code>node:test</code> compatible)."],
-    ["<code>tsbeam build &lt;entry&gt;</code>", "Compile a project into <code>.beam</code> bytecode files."],
-    ["<code>tsbeam bundle &lt;entry&gt;</code>", "Build a standalone BEAM release bundle with a launcher script."],
-    ["<code>tsbeam reload --node &lt;node&gt; &lt;entry&gt;</code>", "Hot-reload updated modules into a running BEAM node."],
-    ["<code>tsbeam check &lt;entry&gt;</code>", "Parse and resolve a project with <code>oxc</code> without emitting bytecode."],
-    ["<code>tsbeam disasm &lt;file.beam&gt;</code>", "Disassemble a <code>.beam</code> file with <code>beam_disasm:file/1</code>."],
-    ["<code>tsbeam gen-otp-types</code>", "Generate <code>declare module \"otp:*\"</code> files for installed OTP modules."],
+    ["<code>sb &lt;file.ts&gt; [args...]</code>", "Compile and run a TypeScript or JavaScript file directly."],
+    ["<code>sb init [dir]</code>", "Create a new project with <code>package.json</code>, <code>tsconfig.json</code>, <code>sunbeam.d.ts</code>, and <code>src/index.ts</code>."],
+    ["<code>sb add &lt;pkgs...&gt; [-D]</code>", "Install npm packages (pass <code>-D</code> or <code>--dev</code> for devDependencies)."],
+    ["<code>sb remove &lt;pkgs...&gt;</code>", "Uninstall npm packages (alias: <code>rm</code>)."],
+    ["<code>sb install</code>", "Install dependencies from <code>package.json</code> (alias: <code>i</code>)."],
+    ["<code>sb run &lt;file-or-script&gt;</code>", "Run a file with optional BEAM flags, or run a script from <code>package.json</code>."],
+    ["<code>sb dev &lt;file.ts&gt;</code>", "Watch source files and restart automatically on change."],
+    ["<code>sb test [paths...]</code>", "Discover and run tests (<code>node:test</code> compatible)."],
+    ["<code>sb build &lt;entry&gt;</code>", "Compile a project into <code>.beam</code> bytecode files."],
+    ["<code>sb bundle &lt;entry&gt;</code>", "Build a standalone BEAM release bundle with a launcher script."],
+    ["<code>sb reload --node &lt;node&gt; &lt;entry&gt;</code>", "Hot-reload updated modules into a running BEAM node."],
+    ["<code>sb check &lt;entry&gt;</code>", "Parse and resolve a project with <code>oxc</code> without emitting bytecode."],
+    ["<code>sb disasm &lt;file.beam&gt;</code>", "Disassemble a <code>.beam</code> file with <code>beam_disasm:file/1</code>."],
+    ["<code>sb gen-otp-types</code>", "Generate <code>declare module \"otp:*\"</code> files for installed OTP modules."],
   ]
 )}
 
 ${h2("Running and developing")}
 
-${h3("tsbeam <file.ts> [args...]")}
+${h3("sb <file.ts> [args...]")}
 <p>Compile and execute a file directly:</p>
 ${codeBlock(
-`tsbeam hello.ts
-tsbeam src/server.ts --port 3000`,
+`sb hello.ts
+sb src/server.ts --port 3000`,
   "bash"
 )}
 
-${h3("tsbeam init [dir] [--force]")}
+${h3("sb init [dir] [--force]")}
 <p>Scaffold a new project in <code>dir</code> (defaults to the current directory):</p>
 ${codeBlock(
-`tsbeam init my_app
+`sb init my_app
 cd my_app
-tsbeam src/index.ts`,
+sb src/index.ts`,
   "bash"
 )}
 
-${h3("tsbeam add / remove / install")}
+${h3("sb add / remove / install")}
 ${codeBlock(
-`tsbeam add express
-tsbeam add -D @types/express
-tsbeam remove express
-tsbeam install`,
+`sb add express
+sb add -D @types/express
+sb remove express
+sb install`,
   "bash"
 )}
 
-${h3("tsbeam run <file-or-script> [options] [-- args...]")}
+${h3("sb run <file-or-script> [options] [-- args...]")}
 <p>
-  If the argument is not a file path, <code>tsbeam run</code> looks it up under <code>"scripts"</code> in
+  If the argument is not a file path, <code>sb run</code> looks it up under <code>"scripts"</code> in
   <code>package.json</code>. Otherwise it compiles and runs the file on OTP 29.
 </p>
 ${codeBlock(
-`tsbeam run start
-tsbeam run src/node.ts --sname app_a --cookie secret -- --env=dev`,
+`sb run start
+sb run src/node.ts --sname app_a --cookie secret -- --env=dev`,
   "bash"
 )}
 
@@ -84,50 +85,50 @@ ${table(
   ]
 )}
 
-${h3("tsbeam dev <file.ts>")}
+${h3("sb dev <file.ts>")}
 <p>Watch project <code>.ts</code>, <code>.tsx</code>, <code>.js</code>, and <code>.erl</code> files and restart on save:</p>
 ${codeBlock(
-`tsbeam dev src/index.ts`,
+`sb dev src/index.ts`,
   "bash"
 )}
 
-${h3("tsbeam test [paths...]")}
+${h3("sb test [paths...]")}
 <p>Run test files matching <code>*.test.*</code> or <code>*.spec.*</code>:</p>
 ${codeBlock(
-`tsbeam test
-tsbeam test tests/ --filter "counter" --bail`,
+`sb test
+sb test tests/ --filter "counter" --bail`,
   "bash"
 )}
 
 ${h2("Building, bundling, and reloading")}
 
-${h3("tsbeam build <entry> [-o <dir>] [--no-runtime]")}
+${h3("sb build <entry> [-o <dir>] [--no-runtime]")}
 <p>Emit <code>.beam</code> bytecode files without running the program:</p>
 ${codeBlock(
-`tsbeam build src/index.ts -o build/ebin`,
+`sb build src/index.ts -o build/ebin`,
   "bash"
 )}
 
-${h3("tsbeam bundle <entry> [-o <dir>] [--name <app>] [--version <v>]")}
+${h3("sb bundle <entry> [-o <dir>] [--name <app>] [--version <v>]")}
 <p>Create a self-contained release directory with compiled modules, runtime, manifest, and launcher:</p>
 ${codeBlock(
-`tsbeam bundle src/index.ts -o dist --name my_app --version 1.0.0
+`sb bundle src/index.ts -o dist --name my_app --version 1.0.0
 ./dist/my_app --sname my_app --cookie secret`,
   "bash"
 )}
 
-${h3("tsbeam reload --node <target> [--cookie <cookie>] <entry-or-bundle>")}
+${h3("sb reload --node <target> [--cookie <cookie>] <entry-or-bundle>")}
 <p>Compile updated modules and push them to a running node over Distributed Erlang:</p>
 ${codeBlock(
-`tsbeam reload --node my_app@$(hostname -s) --cookie secret src/index.ts`,
+`sb reload --node my_app@$(hostname -s) --cookie secret src/index.ts`,
   "bash"
 )}
 
 ${h2("Inspection")}
 ${codeBlock(
-`tsbeam check src/index.ts
-tsbeam disasm 'build/ebin/tsbeam\$mod\$src_index_ts_'*.beam
-tsbeam gen-otp-types -o types/otp`,
+`sb check src/index.ts
+sb disasm 'build/ebin/tsbeam\$mod\$src_index_ts_'*.beam
+sb gen-otp-types -o types/otp`,
   "bash"
 )}
 `,

@@ -5,12 +5,12 @@ export default {
   title: "Clustering",
   group: "Getting Started",
   description:
-    "Connect multiple BEAM nodes with Cluster discovery strategies, call remote GenServers, and broadcast with distributed process groups.",
+    "Connect multiple BEAM nodes with Cluster discovery strategies, call remote servers, broadcast across nodes, and share PubSub topics.",
   body: `
 <p>
   BEAM nodes can connect to each other over a network using Distributed Erlang. Once connected, processes
-  on one node can send messages to processes on another node, call remote <code>GenServer</code>s, and
-  join cluster-wide process groups.
+  on one node can call remote servers, broadcast to every node in the cluster, and share
+  <code>PubSub</code> topics without an external message broker.
 </p>
 
 ${h2("Starting two named nodes")}
@@ -21,54 +21,50 @@ ${h2("Starting two named nodes")}
 
 ${codeBlock(
 `# Terminal 1
-tsbeam run --sname node_a --cookie my_secret src/node.ts
+sb run --sname node_a --cookie my_secret src/node.ts
 
 # Terminal 2
-tsbeam run --sname node_b --cookie my_secret src/node.ts`,
+sb run --sname node_b --cookie my_secret src/node.ts`,
   "bash"
 )}
 
 <p>
-  Nodes with different cookies cannot connect to each other. <code>tsbeam</code> starts <code>epmd</code>
+  Nodes with different cookies cannot connect to each other. <code>sb</code> starts <code>epmd</code>
   automatically when you pass <code>--sname</code> or <code>--name</code>.
 </p>
 
-${h2("Automatic discovery with Cluster")}
+${h2("Automatic discovery with Application and Cluster")}
 <p>
-  Rather than connecting nodes manually, add <code>Cluster.childSpec</code> to your supervisor with a
-  discovery strategy. On a single machine during development, <code>Cluster.Strategy.LocalEpmd</code>
-  queries the local EPMD daemon and connects to sibling nodes matching a prefix:
+  Pass a <code>cluster</code> topology directly to <code>Application.start</code> (or add
+  <code>Cluster.childSpec</code> to a <code>Supervisor</code>). On a single machine during development,
+  <code>Cluster.Strategy.LocalEpmd</code> queries the local EPMD daemon and connects to sibling nodes
+  matching a prefix:
 </p>
 
 ${codeBlock(
-`import { Cluster, GenServer, Supervisor, Process } from "tsbeam";
+`import { Application, Cluster, defineServer, Process } from "sunbeam";
 
-class Counter implements GenServer<number, { type: "inc" }> {
-  init() {
-    return { ok: 0 };
-  }
+const Counter = defineServer({
+  init: (start: number) => start,
+  calls: {
+    inc: (n, by: number) => [n + by, n + by],
+    get: (n) => [n, n],
+  },
+});
 
-  handleCall(_msg: { type: "inc" }, _from: unknown, n: number) {
-    return { reply: n + 1, state: n + 1 };
-  }
-}
-
-Supervisor.startLink({
-  strategy: "one_for_one",
+Application.start({
+  cluster: {
+    local: Cluster.Strategy.LocalEpmd({ prefix: "node_", pollingInterval: 1000 }),
+  },
   children: [
-    Cluster.childSpec({
-      topologies: {
-        local: Cluster.Strategy.LocalEpmd({ prefix: "node_", pollingInterval: 1000 }),
-      },
-    }),
-    GenServer.childSpec(Counter, undefined, { name: "counter" }),
+    Counter.childSpec(0, { name: "counter" }),
   ],
 });
 
 Cluster.onNodeUp((peer) => {
   console.log("Connected to:", peer);
-  const reply = GenServer.call({ name: "counter", node: peer }, { type: "inc" });
-  console.log("Remote counter on", peer, "is now", reply);
+  const remote = Counter.remote("counter", peer);
+  console.log("Remote counter on", peer, "is now", remote.inc(1));
 });
 
 console.log("Running as:", Cluster.self());
@@ -102,7 +98,7 @@ ${table(
 
 ${h3("DNS and Gossip examples")}
 ${codeBlock(
-`import { Cluster } from "tsbeam";
+`import { Cluster } from "sunbeam";
 
 // Kubernetes headless service or Fly.io internal DNS
 const dns = Cluster.Strategy.Dns({
@@ -119,51 +115,54 @@ const gossip = Cluster.Strategy.Gossip({
   "ts"
 )}
 
-${h2("Global servers and distributed process groups")}
+${h2("Cluster-wide calls and PubSub")}
 <p>
-  If you start a server with <code>{ global: "billing" }</code>, OTP registers it across the entire
-  cluster. Any node can then call it without knowing which machine hosts it:
+  To call a locally registered <code>GenServer</code> on <em>every</em> node in the cluster at once and
+  gather all replies, use <code>Cluster.broadcastCall</code>:
 </p>
 
 ${codeBlock(
-`import { Cluster } from "tsbeam";
+`import { Cluster } from "sunbeam";
 
-const res = Cluster.callGlobal("billing", { type: "status" });
-Cluster.castGlobal("billing", { type: "refresh" });`,
+const { replies, badNodes } = Cluster.broadcastCall("metrics", { type: "snapshot" });
+console.log("Replies by node:", replies);
+console.log("Unreachable nodes:", badNodes);`,
   "ts"
 )}
 
 <p>
-  For cluster-wide pubsub or worker pools, use OTP's built-in process groups (<code>pg</code>).
-  Membership syncs across all connected nodes and cleans up automatically when a process or node exits:
+  If you start a server with <code>{ global: "billing" }</code>, OTP registers it once across the entire
+  cluster so any node can reach it with <code>Cluster.callGlobal("billing", msg)</code> or
+  <code>Cluster.castGlobal("billing", msg)</code>.
+</p>
+<p>
+  For cluster-wide event fan-out, use <code>PubSub.subscribe</code> and <code>PubSub.broadcast</code>
+  (backed by OTP <code>pg</code>, which syncs membership automatically across all connected nodes):
 </p>
 
 ${codeBlock(
-`import { Cluster, GenServer } from "tsbeam";
+`import { Cluster, PubSub, defineServer } from "sunbeam";
 
-class Listener implements GenServer<null> {
-  init() {
-    Cluster.pgJoin("orders");
-    return { ok: null };
-  }
+const OrderWatcher = defineServer({
+  init: () => {
+    PubSub.subscribe("orders");
+    return null;
+  },
+  info: (event, state) => {
+    console.log(\`[\${Cluster.self()}] order event:\`, event);
+    return state;
+  },
+});
 
-  handleInfo(event: unknown, state: null) {
-    console.log(\`[\${Cluster.self()}] received:\`, event);
-    return { noreply: state };
-  }
-}
-
-GenServer.startLink(Listener);
-
-// Broadcast to every member in "orders" across all connected nodes
-Cluster.pgBroadcast("orders", { orderId: 1042, paid: true });`,
+OrderWatcher.startLink(undefined);
+PubSub.broadcast("orders", { orderId: 1042, paid: true });`,
   "ts"
 )}
 
 ${admonition(
   "note",
   "Note",
-  `<p>You can inspect connected peers with <code>Cluster.nodes()</code>, subscribe to disconnects with <code>Cluster.onNodeDown(cb)</code>, or invoke a remote module function directly with <code>Cluster.rpc(node, mod, fun, args)</code>.</p>`
+  `<p>You can inspect connected peers with <code>Cluster.nodes()</code>, subscribe to disconnects with <code>Cluster.onNodeDown(cb)</code>, or call any remote Erlang function directly with <code>Cluster.rpc(node, mod, fun, args)</code>.</p>`
 )}
 
 <p>

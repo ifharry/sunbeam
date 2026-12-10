@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Introduction — tsbeam v0.1.0</title>
-  <meta name="description" content="Install tsbeam, run your first TypeScript script on the BEAM, and create a new project.">
+  <title>Introduction — sunbeam v0.2.0</title>
+  <meta name="description" content="Install sunbeam, run your first TypeScript script with sb, and create a new project.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
         document.documentElement.setAttribute("data-theme", "dark");
       }
     })();
@@ -20,7 +20,7 @@
       <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="mobile-brand" href="introduction.html">tsbeam</a>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
     </div>
     <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
@@ -30,8 +30,8 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="sidebar-title" href="introduction.html">tsbeam</a>
-        <div class="sidebar-version">v0.1.0</div>
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
       </div>
 
       <div class="sidebar-search">
@@ -68,7 +68,7 @@
 
       <div class="sidebar-footer">
         <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
@@ -76,30 +76,32 @@
       <main class="content">
         <div class="page-header">
           <h1>Introduction</h1>
-          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/introduction.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/introduction.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
         </div>
 
         
 <p>Welcome!</p>
 <p>
-  This guide introduces <code>tsbeam</code> — a compiler that turns TypeScript, JavaScript, and
+  This guide introduces <code>sunbeam</code> — a compiler that turns TypeScript, JavaScript, and
   <code>npm</code> packages directly into Erlang/OTP 29 <code>.beam</code> bytecode. Standard
   <code>node:http</code>, <code>express</code>, and <code>node:net</code> programs automatically run
   across all CPU cores with per-request crash isolation, and you can also import OTP's process model,
-  supervision trees, ETS tables, clustering, and live code upgrades directly when you need them.
+  supervision trees, ETS tables, pubsub, caching, clustering, and live code upgrades directly from
+  <code>"sunbeam"</code>.
 </p>
 <p>
-  This chapter covers installing <code>tsbeam</code>, running a standalone script, and creating your first project.
+  This chapter covers installing <code>sunbeam</code> (CLI command <code>sb</code>, with
+  <code>sunbeam</code> as an alias), running a standalone script, and creating your first project.
 </p>
 
 <h2 id="installation">Installation<a class="heading-anchor" href="#installation" aria-label="Link to Installation">#</a></h2>
 <p>
-  On macOS and Linux, the quickest way to install <code>tsbeam</code> is with Homebrew (this also
+  On macOS and Linux, the quickest way to install <code>sunbeam</code> is with Homebrew (this also
   installs Erlang/OTP automatically):
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>brew install ifharry/tap/tsbeam
-<span class="tok-kw">tsbeam</span> <span class="tok-atom">--version</span></code></pre></div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">brew</span> install ifharry/tap/sunbeam
+<span class="tok-kw">sb</span> <span class="tok-atom">--version</span></code></pre></div>
 
 <p>
   To build from source instead, you need Rust (<code>cargo</code> and <code>rustc</code>),
@@ -107,12 +109,12 @@
   for the optional native NIF library:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">git</span> clone https://github.com/ifharry/tsbeam.git
-<span class="tok-kw">cd</span> tsbeam
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">git</span> clone https://github.com/ifharry/sunbeam.git
+<span class="tok-kw">cd</span> sunbeam
 <span class="tok-kw">cargo</span> build <span class="tok-atom">--release</span> <span class="tok-atom">--workspace</span>
 <span class="tok-kw">bash</span> runtime/nif/build_nif.sh
 <span class="tok-kw">export</span> PATH=<span class="tok-str">&quot;$PWD/target/release:$PATH&quot;</span>
-<span class="tok-kw">tsbeam</span> <span class="tok-atom">--help</span></code></pre></div>
+<span class="tok-kw">sb</span> <span class="tok-atom">--help</span></code></pre></div>
 
 <div class="admonition note"><div class="admonition-title">Note</div><p>The native NIF library (<code>tsbeam_nif.so</code>) accelerates filesystem, buffer, crypto, zlib, and SQLite operations. If you skip building it, those modules still work through their Erlang implementations.</p></div>
 
@@ -129,9 +131,9 @@
 console.<span class="tok-fn">log</span>(<span class="tok-fn">greet</span>(<span class="tok-str">&quot;world&quot;</span>));
 console.<span class="tok-fn">log</span>(<span class="tok-num">40</span> + <span class="tok-num">2</span>);</code></pre></div>
 
-<p>Save the file and run it with <code>tsbeam</code>:</p>
+<p>Save the file and run it with <code>sb</code>:</p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">tsbeam</span> hello.ts</code></pre></div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> hello.ts</code></pre></div>
 
 <p>You should see:</p>
 
@@ -139,17 +141,17 @@ console.<span class="tok-fn">log</span>(<span class="tok-num">40</span> + <span 
 42</code></pre></div>
 
 <p>
-  When you run <code>tsbeam hello.ts</code>, the compiler parses the TypeScript file with <code>oxc</code>,
+  When you run <code>sb hello.ts</code>, the compiler parses the TypeScript file with <code>oxc</code>,
   strips type annotations, emits a <code>.beam</code> bytecode file directly from Rust, and executes it on
   the Erlang/OTP 29 VM.
 </p>
 
 <h2 id="creating-a-project">Creating a project<a class="heading-anchor" href="#creating-a-project" aria-label="Link to Creating a project">#</a></h2>
 <p>
-  For applications with more than one file, scaffold a project with <code>tsbeam init</code>:
+  For applications with more than one file, scaffold a project with <code>sb init</code>:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">tsbeam</span> init my_app
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> init my_app
 <span class="tok-kw">cd</span> my_app</code></pre></div>
 
 <p>This creates four files:</p>
@@ -157,27 +159,27 @@ console.<span class="tok-fn">log</span>(<span class="tok-num">40</span> + <span 
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>my_app/
 ├── package.json
 ├── tsconfig.json
-├── tsbeam.d.ts
+├── sunbeam.d.ts
 └── src/
     └── index.ts</code></pre></div>
 
 <p>
-  <code>tsbeam.d.ts</code> contains the TypeScript type definitions for the built-in <code>"tsbeam"</code>
+  <code>sunbeam.d.ts</code> contains the TypeScript type definitions for the built-in <code>"sunbeam"</code>
   modules so your editor provides autocomplete and type checking. Run the generated entry file:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">tsbeam</span> src/index.ts</code></pre></div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> src/index.ts</code></pre></div>
 
 <p>
-  You can also inspect the compiled bytecode at any time by running <code>tsbeam build</code> and
-  <code>tsbeam disasm</code>:
+  You can also inspect the compiled bytecode at any time by running <code>sb build</code> and
+  <code>sb disasm</code>:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">tsbeam</span> build hello.ts <span class="tok-atom">-o</span> build
-<span class="tok-kw">tsbeam</span> disasm <span class="tok-str">'build/tsbeam$mod$hello_ts_'</span>*.beam</code></pre></div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">sb</span> build hello.ts <span class="tok-atom">-o</span> build
+<span class="tok-kw">sb</span> disasm <span class="tok-str">'build/tsbeam$mod$hello_ts_'</span>*.beam</code></pre></div>
 
 <p>
-  Now that <code>tsbeam</code> is working on your machine, let's look at how TypeScript types, values,
+  Now that <code>sb</code> is working on your machine, let's look at how TypeScript types, values,
   functions, and async code behave on the BEAM in the next chapter.
 </p>
 
@@ -188,8 +190,8 @@ console.<span class="tok-fn">log</span>(<span class="tok-num">40</span> + <span 
     </nav>
 
         <footer class="site-footer">
-          <span>tsbeam v0.1.0</span>
-          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
         </footer>
       </main>
     </div>

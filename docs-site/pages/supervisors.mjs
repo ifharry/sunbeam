@@ -1,11 +1,11 @@
-import { codeBlock, admonition, h2, h3, table } from "../lib/render.mjs";
+import { codeBlock, admonition, h2, table } from "../lib/render.mjs";
 
 export default {
   slug: "supervisors",
   title: "Supervisors",
   group: "Getting Started",
   description:
-    "Supervise GenServer workers with Supervisor and DynamicSupervisor so crashed processes restart automatically.",
+    "Supervise workers with Application.start, Supervisor, and DynamicSupervisor so crashed processes restart automatically.",
   body: `
 <p>
   In the previous chapter we started a <code>GenServer</code> directly. If that process encounters an
@@ -17,37 +17,32 @@ export default {
   the worker crash and let its supervisor start a clean instance.
 </p>
 
-${h2("Starting a supervisor")}
+${h2("Starting an application supervision tree")}
 <p>
-  Use <code>GenServer.childSpec</code> to describe how a worker should be started, and pass it to
-  <code>Supervisor.startLink</code>:
+  <code>Application.start</code> starts a top-level OTP supervisor for your children (and optionally a
+  <code>Cluster</code> topology ahead of them):
 </p>
 
 ${codeBlock(
-`import { GenServer, Supervisor, Process } from "tsbeam";
+`import { Application, defineServer, Process } from "sunbeam";
 
-type Call = { type: "get" } | { type: "inc" };
+const Counter = defineServer({
+  init: (start: number) => start,
+  calls: {
+    get: (n) => [n, n],
+    inc: (n) => [n + 1, n + 1],
+  },
+});
 
-class Counter implements GenServer<number, Call> {
-  init(start: number) {
-    return { ok: start };
-  }
-
-  handleCall(msg: Call, _from: unknown, count: number) {
-    if (msg.type === "inc") return { reply: count + 1, state: count + 1 };
-    return { reply: count, state: count };
-  }
-}
-
-const sup = Supervisor.startLink({
-  name: "app_sup",
+const app = Application.start({
+  name: "my_app",
   strategy: "one_for_one",
   children: [
-    GenServer.childSpec(Counter, 100, { id: "counter", name: "counter" }),
+    Counter.childSpec(100, { id: "counter", name: "counter" }),
   ],
 });
 
-console.log(sup.countChildren());`,
+console.log(app.supervisor.countChildren());`,
   "ts"
 )}
 
@@ -58,6 +53,11 @@ ${codeBlock(
   "text"
 )}
 
+<p>
+  You can also create supervisors directly with <code>Supervisor.startLink({ strategy, children })</code>
+  and compose nested supervision trees with <code>Supervisor.childSpec(...)</code>.
+</p>
+
 ${h2("Watching a crashed child restart")}
 <p>
   Now let's crash the <code>"counter"</code> process on purpose with <code>Process.exit</code> and see
@@ -65,21 +65,23 @@ ${h2("Watching a crashed child restart")}
 </p>
 
 ${codeBlock(
-`const first = GenServer.whereis("counter")!;
-console.log("Before crash:", first.call({ type: "inc" }));
+`import { GenServer, Process } from "sunbeam";
+
+const first = Counter.connect("counter");
+console.log("Before crash:", first.inc());
 
 // Kill the child process abnormally
 Process.exit(first.pid, "boom");
 Process.sleep(50);
 
 // Look up "counter" again — the supervisor already started a new process
-const restarted = GenServer.whereis("counter")!;
+const restarted = Counter.connect("counter");
 console.log("Old PID alive?", Process.alive(first.pid));
 console.log("New PID alive?", restarted.alive());
 console.log("Different PID?", restarted.pid !== first.pid);
-console.log("State after restart:", restarted.call({ type: "get" }));
+console.log("State after restart:", restarted.get());
 
-sup.stop();`,
+app.stop();`,
   "ts"
 )}
 
@@ -117,7 +119,7 @@ ${table(
 <p>
   You can also configure <code>maxRestarts</code> (default <code>3</code>) and <code>maxSeconds</code>
   (default <code>5</code>) to control how many restarts are allowed before the supervisor itself gives up.
-  Each child spec also accepts a <code>restart</code> policy: <code>"permanent"</code> (always restart),
+  Each child spec accepts a <code>restart</code> policy: <code>"permanent"</code> (always restart),
   <code>"transient"</code> (restart only on abnormal exit), or <code>"temporary"</code> (never restart).
 </p>
 
@@ -129,24 +131,21 @@ ${h2("DynamicSupervisor")}
 </p>
 
 ${codeBlock(
-`import { DynamicSupervisor, GenServer } from "tsbeam";
+`import { DynamicSupervisor, defineServer } from "sunbeam";
 
-class Worker implements GenServer<string> {
-  init(name: string) {
-    return { ok: name };
-  }
-
-  handleCall(_msg: "who", _from: unknown, name: string) {
-    return { reply: name, state: name };
-  }
-}
+const Worker = defineServer({
+  init: (name: string) => name,
+  calls: {
+    who: (name) => [name, name],
+  },
+});
 
 const dyn = DynamicSupervisor.startLink({ name: "workers" });
 
-const p1 = dyn.startChild(GenServer.childSpec(Worker, "alice", { restart: "transient" }));
-const p2 = dyn.startChild(GenServer.childSpec(Worker, "bob", { restart: "transient" }));
+const p1 = dyn.startChild(Worker.childSpec("alice", { restart: "transient" }));
+const p2 = dyn.startChild(Worker.childSpec("bob", { restart: "transient" }));
 
-console.log(GenServer.call(p1, "who"), GenServer.call(p2, "who"));
+console.log(Worker.connect(p1).who(), Worker.connect(p2).who());
 console.log("Active:", dyn.countChildren().active);
 
 dyn.terminateChild(p2);
@@ -166,12 +165,12 @@ Active after stop: 1`,
 ${admonition(
   "tip",
   "Tip",
-  `<p>Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code> servers are already supervised automatically under <code>tsbeam_node_sup</code>. Use explicit <code>Supervisor</code> trees for your own stateful <code>GenServer</code>s and workers; you can also nest supervisors by passing <code>Supervisor.childSpec(...)</code> or <code>DynamicSupervisor.childSpec(...)</code> inside a parent supervisor's <code>children</code> array.</p>`
+  `<p>Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code> servers are already supervised automatically under <code>tsbeam_node_sup</code>. Use explicit <code>Application.start</code> and <code>Supervisor</code> trees for your own stateful workers and caches.</p>`
 )}
 
 <p>
-  When a supervised process restarts, its in-memory state resets. If you want shared in-memory data that
-  lives outside any single worker process, ETS is the right tool. We cover ETS and Registry next.
+  When a supervised process restarts, its in-memory state resets. For shared in-memory data, TTL caching,
+  process lookup, and pubsub, let's look at ETS, Cache, Registry, and PubSub next.
 </p>
 `,
 };

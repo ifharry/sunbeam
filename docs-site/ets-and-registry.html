@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ETS and Registry — tsbeam v0.1.0</title>
-  <meta name="description" content="Store shared in-memory key-value data in ETS tables and map dynamic keys to live processes with Registry.">
+  <title>ETS and Registry — sunbeam v0.2.0</title>
+  <meta name="description" content="Store shared in-memory data in ETS tables and TTL-aware Caches, look up dynamic processes with Registry, and broadcast topics with PubSub.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
         document.documentElement.setAttribute("data-theme", "dark");
       }
     })();
@@ -20,7 +20,7 @@
       <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="mobile-brand" href="introduction.html">tsbeam</a>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
     </div>
     <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
@@ -30,8 +30,8 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="sidebar-title" href="introduction.html">tsbeam</a>
-        <div class="sidebar-version">v0.1.0</div>
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
       </div>
 
       <div class="sidebar-search">
@@ -68,7 +68,7 @@
 
       <div class="sidebar-footer">
         <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
@@ -76,7 +76,7 @@
       <main class="content">
         <div class="page-header">
           <h1>ETS and Registry</h1>
-          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/ets-and-registry.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/ets-and-registry.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
         </div>
 
         
@@ -86,8 +86,9 @@
   shared in-memory tables that any process on the same node can read and write concurrently.
 </p>
 <p>
-  <code>Registry</code> builds on ETS and process monitors to let you look up processes by arbitrary keys
-  or publish messages to groups of local subscribers.
+  <code>sunbeam</code> also includes three higher-level tools built on ETS and OTP process groups:
+  <code>Cache</code> (TTL-aware ETS cache), <code>Registry</code> (local dynamic process lookup), and
+  <code>PubSub</code> (cluster-wide topic broadcast).
 </p>
 
 <h2 id="creating-and-using-an-ets-table">Creating and using an ETS table<a class="heading-anchor" href="#creating-and-using-an-ets-table" aria-label="Link to Creating and using an ETS table">#</a></h2>
@@ -95,7 +96,7 @@
   Create a typed table with <code>ETS.new&lt;K, V&gt;(opts?)</code>:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">ETS</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">ETS</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">interface</span> <span class="tok-type">Session</span> {
   userId: <span class="tok-kw">string</span>;
@@ -133,7 +134,7 @@ Keys: [ 'tok_1' ]</code></pre></div>
   concurrent processes:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">ETS</span>, <span class="tok-type">Task</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">ETS</span>, <span class="tok-type">Task</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">const</span> metrics = <span class="tok-type">ETS</span>.<span class="tok-kw">new</span>&lt;<span class="tok-kw">string</span>, <span class="tok-kw">number</span>&gt;({ writeConcurrency: <span class="tok-str">&quot;auto&quot;</span> });
 
@@ -148,12 +149,38 @@ metrics.<span class="tok-fn">drop</span>();</code></pre></div>
 
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Total hits: 100</code></pre></div>
 
-<div class="table-wrap"><table><thead><tr><th>Option or method</th><th>Description</th></tr></thead><tbody><tr><td><code>type</code></td><td><code>"set"</code> (default), <code>"ordered_set"</code>, <code>"bag"</code>, or <code>"duplicate_bag"</code>.</td></tr>
-<tr><td><code>access</code></td><td><code>"public"</code> (default), <code>"protected"</code>, or <code>"private"</code>.</td></tr>
-<tr><td><code>get</code>, <code>set</code>, <code>put</code>, <code>has</code>, <code>delete</code></td><td>Basic key-value operations.</td></tr>
-<tr><td><code>keys</code>, <code>values</code>, <code>entries</code>, <code>size</code></td><td>Inspect table contents.</td></tr>
-<tr><td><code>clear</code>, <code>drop</code></td><td>Remove all rows or delete the table.</td></tr>
-<tr><td><code>updateCounter(k, incr, default?)</code></td><td>Atomically increment or decrement an integer entry.</td></tr></tbody></table></div>
+<h2 id="ttl-caching-with-cache">TTL caching with Cache<a class="heading-anchor" href="#ttl-caching-with-cache" aria-label="Link to TTL caching with Cache">#</a></h2>
+<p>
+  When you want an ETS cache with automatic entry expiration, compute-on-miss (<code>fetch</code>), and
+  hit/miss statistics, use <code>Cache</code> (which runs a supervised background sweeper):
+</p>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Cache</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> cache = <span class="tok-type">Cache</span>.startLink&lt;<span class="tok-kw">string</span>, <span class="tok-kw">string</span>&gt;({
+  name: <span class="tok-str">&quot;profiles&quot;</span>,
+  ttlMs: <span class="tok-num">200</span>,
+  sweepIntervalMs: <span class="tok-num">100</span>,
+});
+
+<span class="tok-comment">// Compute and cache on first call; return cached value on second call</span>
+<span class="tok-kw">const</span> v1 = cache.<span class="tok-fn">fetch</span>(<span class="tok-str">&quot;user:1&quot;</span>, () =&gt; <span class="tok-str">&quot;Ada Lovelace&quot;</span>);
+<span class="tok-kw">const</span> v2 = cache.<span class="tok-fn">fetch</span>(<span class="tok-str">&quot;user:1&quot;</span>, () =&gt; <span class="tok-str">&quot;never called&quot;</span>);
+console.<span class="tok-fn">log</span>(v1, <span class="tok-str">&quot;|&quot;</span>, v2, <span class="tok-str">&quot;| stats:&quot;</span>, cache.<span class="tok-fn">stats</span>());
+
+<span class="tok-comment">// Override TTL per entry</span>
+cache.<span class="tok-fn">set</span>(<span class="tok-str">&quot;temp&quot;</span>, <span class="tok-str">&quot;short-lived&quot;</span>, <span class="tok-num">40</span>);
+<span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">60</span>);
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;temp after expiry:&quot;</span>, cache.<span class="tok-fn">get</span>(<span class="tok-str">&quot;temp&quot;</span>));
+
+cache.<span class="tok-fn">stop</span>();</code></pre></div>
+
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Ada Lovelace | Ada Lovelace | stats: { size: 1, hits: 1, misses: 1, evictions: 0 }
+temp after expiry: undefined</code></pre></div>
+
+<p>
+  Add a cache to your supervision tree with <code>Cache.childSpec({ name: "profiles", ttlMs: 60_000 })</code>.
+</p>
 
 <h2 id="process-lookup-with-registry">Process lookup with Registry<a class="heading-anchor" href="#process-lookup-with-registry" aria-label="Link to Process lookup with Registry">#</a></h2>
 <p>
@@ -163,7 +190,7 @@ metrics.<span class="tok-fn">drop</span>();</code></pre></div>
   registry removes its entries automatically.
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Registry</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Registry</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">const</span> reg = <span class="tok-type">Registry</span>.startLink&lt;<span class="tok-kw">string</span>, { role: <span class="tok-kw">string</span> }&gt;({
   name: <span class="tok-str">&quot;workers&quot;</span>,
@@ -190,42 +217,40 @@ reg.<span class="tok-fn">stop</span>();</code></pre></div>
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Lookup: 1 { role: 'encoder' }
 Worker received: start</code></pre></div>
 
-<h2 id="local-pubsub-with-duplicate-keys">Local pubsub with duplicate keys<a class="heading-anchor" href="#local-pubsub-with-duplicate-keys" aria-label="Link to Local pubsub with duplicate keys">#</a></h2>
+<h2 id="topic-broadcasting-with-pubsub">Topic broadcasting with PubSub<a class="heading-anchor" href="#topic-broadcasting-with-pubsub" aria-label="Link to Topic broadcasting with PubSub">#</a></h2>
 <p>
-  With <code>keys: "duplicate"</code>, multiple processes can register under the same key. Calling
-  <code>dispatch(key, fn)</code> passes all current subscribers for that key to your callback:
+  <code>PubSub</code> provides topic-based publish/subscribe backed by OTP's distributed <code>pg</code>
+  process groups. It works identically on a single node and across a multi-node cluster, with no external
+  broker:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Registry</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
-
-<span class="tok-kw">const</span> pubsub = <span class="tok-type">Registry</span>.startLink&lt;<span class="tok-kw">string</span>, <span class="tok-kw">string</span>&gt;({
-  name: <span class="tok-str">&quot;events&quot;</span>,
-  keys: <span class="tok-str">&quot;duplicate&quot;</span>,
-});
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">PubSub</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
 <span class="tok-kw">for</span> (<span class="tok-kw">const</span> name <span class="tok-kw">of</span> [<span class="tok-str">&quot;alice&quot;</span>, <span class="tok-str">&quot;bob&quot;</span>]) {
   <span class="tok-type">Process</span>.<span class="tok-fn">spawn</span>(() =&gt; {
-    <span class="tok-type">Registry</span>.<span class="tok-fn">register</span>(<span class="tok-str">&quot;events&quot;</span>, <span class="tok-str">&quot;news&quot;</span>, name);
+    <span class="tok-type">PubSub</span>.<span class="tok-fn">subscribe</span>(<span class="tok-str">&quot;room:general&quot;</span>);
     <span class="tok-kw">const</span> msg = <span class="tok-type">Process</span>.<span class="tok-fn">receive</span>(<span class="tok-num">5000</span>);
     console.<span class="tok-fn">log</span>(name, <span class="tok-str">&quot;got:&quot;</span>, msg);
   });
 }
 
 <span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">20</span>);
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Subscribers:&quot;</span>, <span class="tok-type">PubSub</span>.<span class="tok-fn">subscribers</span>(<span class="tok-str">&quot;room:general&quot;</span>).length);
 
-pubsub.<span class="tok-fn">dispatch</span>(<span class="tok-str">&quot;news&quot;</span>, (entries) =&gt; {
-  <span class="tok-kw">for</span> (<span class="tok-kw">const</span> { pid } <span class="tok-kw">of</span> entries) {
-    <span class="tok-type">Process</span>.<span class="tok-fn">send</span>(pid, <span class="tok-str">&quot;hello subscribers&quot;</span>);
-  }
-});
+<span class="tok-type">PubSub</span>.<span class="tok-fn">broadcast</span>(<span class="tok-str">&quot;room:general&quot;</span>, { <span class="tok-kw">from</span>: <span class="tok-str">&quot;system&quot;</span>, text: <span class="tok-str">&quot;Welcome&quot;</span> });
+<span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">20</span>);</code></pre></div>
 
-<span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">20</span>);
-pubsub.<span class="tok-fn">stop</span>();</code></pre></div>
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>Subscribers: 2
+alice got: { from: 'system', text: 'Welcome' }
+bob got: { from: 'system', text: 'Welcome' }</code></pre></div>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>alice got: hello subscribers
-bob got: hello subscribers</code></pre></div>
+<div class="table-wrap"><table><thead><tr><th>PubSub method</th><th>Purpose</th></tr></thead><tbody><tr><td><code>PubSub.subscribe(topic, pid?)</code></td><td>Subscribe the current process (or <code>pid</code>) to <code>topic</code>.</td></tr>
+<tr><td><code>PubSub.unsubscribe(topic, pid?)</code></td><td>Unsubscribe from <code>topic</code>.</td></tr>
+<tr><td><code>PubSub.broadcast(topic, msg)</code></td><td>Send <code>msg</code> to every subscriber across all connected nodes.</td></tr>
+<tr><td><code>PubSub.broadcastFrom(fromPid, topic, msg)</code></td><td>Send <code>msg</code> to every subscriber except <code>fromPid</code>.</td></tr>
+<tr><td><code>PubSub.subscribers(topic)</code></td><td>Return all subscriber PIDs across the cluster.</td></tr></tbody></table></div>
 
-<div class="admonition note"><div class="admonition-title">Note</div><p>You can place <code>Registry.childSpec({ name: "workers", keys: "unique" })</code> inside a <code>Supervisor</code> so the registry starts before any workers that depend on it.</p></div>
+<div class="admonition note"><div class="admonition-title">Note</div><p>You can also use <code>Registry</code> with <code>keys: "duplicate"</code> and <code>dispatch(key, fn)</code> when you want node-local pubsub with per-subscriber metadata.</p></div>
 
 <p>
   Up to this point everything has run on a single BEAM node. In the next chapter, we connect multiple
@@ -239,8 +264,8 @@ bob got: hello subscribers</code></pre></div>
     </nav>
 
         <footer class="site-footer">
-          <span>tsbeam v0.1.0</span>
-          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
         </footer>
       </main>
     </div>

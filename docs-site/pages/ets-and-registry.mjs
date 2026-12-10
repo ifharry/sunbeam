@@ -5,7 +5,7 @@ export default {
   title: "ETS and Registry",
   group: "Getting Started",
   description:
-    "Store shared in-memory key-value data in ETS tables and map dynamic keys to live processes with Registry.",
+    "Store shared in-memory data in ETS tables and TTL-aware Caches, look up dynamic processes with Registry, and broadcast topics with PubSub.",
   body: `
 <p>
   A <code>GenServer</code> processes one message at a time, which is great for serialized state transitions
@@ -13,8 +13,9 @@ export default {
   shared in-memory tables that any process on the same node can read and write concurrently.
 </p>
 <p>
-  <code>Registry</code> builds on ETS and process monitors to let you look up processes by arbitrary keys
-  or publish messages to groups of local subscribers.
+  <code>sunbeam</code> also includes three higher-level tools built on ETS and OTP process groups:
+  <code>Cache</code> (TTL-aware ETS cache), <code>Registry</code> (local dynamic process lookup), and
+  <code>PubSub</code> (cluster-wide topic broadcast).
 </p>
 
 ${h2("Creating and using an ETS table")}
@@ -23,7 +24,7 @@ ${h2("Creating and using an ETS table")}
 </p>
 
 ${codeBlock(
-`import { ETS } from "tsbeam";
+`import { ETS } from "sunbeam";
 
 interface Session {
   userId: string;
@@ -67,7 +68,7 @@ ${h3("Atomic counters")}
 </p>
 
 ${codeBlock(
-`import { ETS, Task } from "tsbeam";
+`import { ETS, Task } from "sunbeam";
 
 const metrics = ETS.new<string, number>({ writeConcurrency: "auto" });
 
@@ -87,17 +88,44 @@ ${codeBlock(
   "text"
 )}
 
-${table(
-  ["Option or method", "Description"],
-  [
-    ["<code>type</code>", "<code>\"set\"</code> (default), <code>\"ordered_set\"</code>, <code>\"bag\"</code>, or <code>\"duplicate_bag\"</code>."],
-    ["<code>access</code>", "<code>\"public\"</code> (default), <code>\"protected\"</code>, or <code>\"private\"</code>."],
-    ["<code>get</code>, <code>set</code>, <code>put</code>, <code>has</code>, <code>delete</code>", "Basic key-value operations."],
-    ["<code>keys</code>, <code>values</code>, <code>entries</code>, <code>size</code>", "Inspect table contents."],
-    ["<code>clear</code>, <code>drop</code>", "Remove all rows or delete the table."],
-    ["<code>updateCounter(k, incr, default?)</code>", "Atomically increment or decrement an integer entry."],
-  ]
+${h2("TTL caching with Cache")}
+<p>
+  When you want an ETS cache with automatic entry expiration, compute-on-miss (<code>fetch</code>), and
+  hit/miss statistics, use <code>Cache</code> (which runs a supervised background sweeper):
+</p>
+
+${codeBlock(
+`import { Cache, Process } from "sunbeam";
+
+const cache = Cache.startLink<string, string>({
+  name: "profiles",
+  ttlMs: 200,
+  sweepIntervalMs: 100,
+});
+
+// Compute and cache on first call; return cached value on second call
+const v1 = cache.fetch("user:1", () => "Ada Lovelace");
+const v2 = cache.fetch("user:1", () => "never called");
+console.log(v1, "|", v2, "| stats:", cache.stats());
+
+// Override TTL per entry
+cache.set("temp", "short-lived", 40);
+Process.sleep(60);
+console.log("temp after expiry:", cache.get("temp"));
+
+cache.stop();`,
+  "ts"
 )}
+
+${codeBlock(
+`Ada Lovelace | Ada Lovelace | stats: { size: 1, hits: 1, misses: 1, evictions: 0 }
+temp after expiry: undefined`,
+  "text"
+)}
+
+<p>
+  Add a cache to your supervision tree with <code>Cache.childSpec({ name: "profiles", ttlMs: 60_000 })</code>.
+</p>
 
 ${h2("Process lookup with Registry")}
 <p>
@@ -108,7 +136,7 @@ ${h2("Process lookup with Registry")}
 </p>
 
 ${codeBlock(
-`import { Registry, Process } from "tsbeam";
+`import { Registry, Process } from "sunbeam";
 
 const reg = Registry.startLink<string, { role: string }>({
   name: "workers",
@@ -140,51 +168,54 @@ Worker received: start`,
   "text"
 )}
 
-${h2("Local pubsub with duplicate keys")}
+${h2("Topic broadcasting with PubSub")}
 <p>
-  With <code>keys: "duplicate"</code>, multiple processes can register under the same key. Calling
-  <code>dispatch(key, fn)</code> passes all current subscribers for that key to your callback:
+  <code>PubSub</code> provides topic-based publish/subscribe backed by OTP's distributed <code>pg</code>
+  process groups. It works identically on a single node and across a multi-node cluster, with no external
+  broker:
 </p>
 
 ${codeBlock(
-`import { Registry, Process } from "tsbeam";
-
-const pubsub = Registry.startLink<string, string>({
-  name: "events",
-  keys: "duplicate",
-});
+`import { PubSub, Process } from "sunbeam";
 
 for (const name of ["alice", "bob"]) {
   Process.spawn(() => {
-    Registry.register("events", "news", name);
+    PubSub.subscribe("room:general");
     const msg = Process.receive(5000);
     console.log(name, "got:", msg);
   });
 }
 
 Process.sleep(20);
+console.log("Subscribers:", PubSub.subscribers("room:general").length);
 
-pubsub.dispatch("news", (entries) => {
-  for (const { pid } of entries) {
-    Process.send(pid, "hello subscribers");
-  }
-});
-
-Process.sleep(20);
-pubsub.stop();`,
+PubSub.broadcast("room:general", { from: "system", text: "Welcome" });
+Process.sleep(20);`,
   "ts"
 )}
 
 ${codeBlock(
-`alice got: hello subscribers
-bob got: hello subscribers`,
+`Subscribers: 2
+alice got: { from: 'system', text: 'Welcome' }
+bob got: { from: 'system', text: 'Welcome' }`,
   "text"
+)}
+
+${table(
+  ["PubSub method", "Purpose"],
+  [
+    ["<code>PubSub.subscribe(topic, pid?)</code>", "Subscribe the current process (or <code>pid</code>) to <code>topic</code>."],
+    ["<code>PubSub.unsubscribe(topic, pid?)</code>", "Unsubscribe from <code>topic</code>."],
+    ["<code>PubSub.broadcast(topic, msg)</code>", "Send <code>msg</code> to every subscriber across all connected nodes."],
+    ["<code>PubSub.broadcastFrom(fromPid, topic, msg)</code>", "Send <code>msg</code> to every subscriber except <code>fromPid</code>."],
+    ["<code>PubSub.subscribers(topic)</code>", "Return all subscriber PIDs across the cluster."],
+  ]
 )}
 
 ${admonition(
   "note",
   "Note",
-  `<p>You can place <code>Registry.childSpec({ name: "workers", keys: "unique" })</code> inside a <code>Supervisor</code> so the registry starts before any workers that depend on it.</p>`
+  `<p>You can also use <code>Registry</code> with <code>keys: "duplicate"</code> and <code>dispatch(key, fn)</code> when you want node-local pubsub with per-subscriber metadata.</p>`
 )}
 
 <p>

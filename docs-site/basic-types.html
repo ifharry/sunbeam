@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>TypeScript on the BEAM — tsbeam v0.1.0</title>
+  <title>TypeScript on the BEAM — sunbeam v0.2.0</title>
   <meta name="description" content="How TypeScript types, numbers, strings, objects, closures, classes, and async/await work when compiled to BEAM bytecode.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
         document.documentElement.setAttribute("data-theme", "dark");
       }
     })();
@@ -20,7 +20,7 @@
       <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="mobile-brand" href="introduction.html">tsbeam</a>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
     </div>
     <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
@@ -30,8 +30,8 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="sidebar-title" href="introduction.html">tsbeam</a>
-        <div class="sidebar-version">v0.1.0</div>
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
       </div>
 
       <div class="sidebar-search">
@@ -68,7 +68,7 @@
 
       <div class="sidebar-footer">
         <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
@@ -76,7 +76,7 @@
       <main class="content">
         <div class="page-header">
           <h1>TypeScript on the BEAM</h1>
-          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/basic-types.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/basic-types.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
         </div>
 
         
@@ -88,7 +88,7 @@
 
 <h2 id="type-annotations">Type annotations<a class="heading-anchor" href="#type-annotations" aria-label="Link to Type annotations">#</a></h2>
 <p>
-  <code>tsbeam</code> parses <code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.mjs</code>, and
+  <code>sunbeam</code> parses <code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.mjs</code>, and
   <code>.cjs</code> files with <code>oxc</code>. Static syntax such as interfaces, type aliases,
   <code>implements</code>, <code>as</code>, and <code>satisfies</code> is removed during compilation.
   Runtime TypeScript features like <code>enum</code>, parameter properties, and namespaces are compiled
@@ -133,7 +133,7 @@ console.<span class="tok-fn">log</span>(<span class="tok-fn">formatTicket</span>
 <tr><td><code>Buffer</code>, TypedArray</td><td><code>{ts_buf, Ref}</code>, <code>{ts_typed_arr, Ref}</code></td></tr>
 <tr><td>BEAM <code>Pid</code>, <code>MonitorRef</code></td><td>native <code>pid()</code>, <code>reference()</code></td></tr></tbody></table></div>
 
-<div class="admonition note"><div class="admonition-title">Note</div><p>Because mutable JavaScript objects live in a public ETS table, lightweight processes on the same node can read and update shared objects. When you send messages across <em>separate</em> BEAM nodes, <code>tsbeam</code> converts objects and arrays into plain Erlang terms automatically.</p></div>
+<div class="admonition note"><div class="admonition-title">Note</div><p>Because mutable JavaScript objects live in a public ETS table, lightweight processes on the same node can read and update shared objects. When you send messages across <em>separate</em> BEAM nodes, <code>sunbeam</code> converts objects and arrays into plain Erlang terms automatically.</p></div>
 
 <h2 id="functions-and-closures">Functions and closures<a class="heading-anchor" href="#functions-and-closures" aria-label="Link to Functions and closures">#</a></h2>
 <p>
@@ -226,8 +226,8 @@ console.<span class="tok-fn">log</span>(acct.owner, acct.<span class="tok-fn">de
     </nav>
 
         <footer class="site-footer">
-          <span>tsbeam v0.1.0</span>
-          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
         </footer>
       </main>
     </div>

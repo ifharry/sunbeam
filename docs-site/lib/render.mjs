@@ -1,7 +1,7 @@
-// ExDoc-style static HTML renderer & syntax highlighter for tsbeam docs.
+// ExDoc-style static HTML renderer & syntax highlighter for sunbeam docs.
 
-export const REPO_URL = "https://github.com/ifharry/tsbeam";
-export const DOCS_VERSION = "v0.1.0";
+export const REPO_URL = "https://github.com/ifharry/sunbeam";
+export const DOCS_VERSION = "v0.2.0";
 
 export const NAV_GROUPS = [
   {
@@ -74,7 +74,7 @@ const ERL_KEYWORDS = new Set([
 
 const BASH_KEYWORDS = new Set([
   "cd", "export", "bash", "cargo", "npm", "node", "erl", "erlc", "epmd",
-  "curl", "tsbeam", "git",
+  "curl", "sb", "sunbeam", "brew", "git",
 ]);
 
 export function highlightCode(rawCode, lang = "text") {
@@ -296,12 +296,12 @@ export function renderPage(page, outputSlug = page.slug) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${escapeHtml(title)} — tsbeam ${escapeHtml(DOCS_VERSION)}</title>
+  <title>${escapeHtml(title)} — sunbeam ${escapeHtml(DOCS_VERSION)}</title>
   <meta name="description" content="${escapeHtml(description)}">${canonical}
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
         document.documentElement.setAttribute("data-theme", "dark");
       }
     })();
@@ -313,7 +313,7 @@ export function renderPage(page, outputSlug = page.slug) {
       <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="mobile-brand" href="introduction.html">tsbeam</a>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
     </div>
     <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
@@ -323,7 +323,7 @@ export function renderPage(page, outputSlug = page.slug) {
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="sidebar-title" href="introduction.html">tsbeam</a>
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
         <div class="sidebar-version">${escapeHtml(DOCS_VERSION)}</div>
       </div>
 
@@ -354,8 +354,8 @@ export function renderPage(page, outputSlug = page.slug) {
         ${pagerHtml}
 
         <footer class="site-footer">
-          <span>tsbeam ${escapeHtml(DOCS_VERSION)}</span>
-          <a href="${REPO_URL}" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+          <span>sunbeam ${escapeHtml(DOCS_VERSION)}</span>
+          <a href="${REPO_URL}" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
         </footer>
       </main>
     </div>

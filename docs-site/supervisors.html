@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Supervisors — tsbeam v0.1.0</title>
-  <meta name="description" content="Supervise GenServer workers with Supervisor and DynamicSupervisor so crashed processes restart automatically.">
+  <title>Supervisors — sunbeam v0.2.0</title>
+  <meta name="description" content="Supervise workers with Application.start, Supervisor, and DynamicSupervisor so crashed processes restart automatically.">
   <link rel="stylesheet" href="assets/style.css">
   <script>
     (function(){
-      if (localStorage.getItem("tsbeam-docs-theme") === "dark") {
+      if (localStorage.getItem("sunbeam-docs-theme") === "dark") {
         document.documentElement.setAttribute("data-theme", "dark");
       }
     })();
@@ -20,7 +20,7 @@
       <button id="mobile-menu-btn" class="menu-btn" type="button" aria-label="Toggle navigation" aria-expanded="false">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
       </button>
-      <a class="mobile-brand" href="introduction.html">tsbeam</a>
+      <a class="mobile-brand" href="introduction.html">sunbeam</a>
     </div>
     <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
   </header>
@@ -30,8 +30,8 @@
   <div class="layout">
     <aside class="sidebar" id="sidebar" aria-label="Documentation navigation">
       <div class="sidebar-header">
-        <a class="sidebar-title" href="introduction.html">tsbeam</a>
-        <div class="sidebar-version">v0.1.0</div>
+        <a class="sidebar-title" href="introduction.html">sunbeam</a>
+        <div class="sidebar-version">v0.2.0</div>
       </div>
 
       <div class="sidebar-search">
@@ -68,7 +68,7 @@
 
       <div class="sidebar-footer">
         <button class="theme-btn" type="button" data-theme-toggle>Dark theme</button>
-        <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">GitHub</a>
       </div>
     </aside>
 
@@ -76,7 +76,7 @@
       <main class="content">
         <div class="page-header">
           <h1>Supervisors</h1>
-          <a class="source-link" href="https://github.com/ifharry/tsbeam/blob/main/docs-site/pages/supervisors.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
+          <a class="source-link" href="https://github.com/ifharry/sunbeam/blob/main/docs-site/pages/supervisors.mjs" target="_blank" rel="noopener noreferrer">View Source</a>
         </div>
 
         
@@ -90,40 +90,40 @@
   the worker crash and let its supervisor start a clean instance.
 </p>
 
-<h2 id="starting-a-supervisor">Starting a supervisor<a class="heading-anchor" href="#starting-a-supervisor" aria-label="Link to Starting a supervisor">#</a></h2>
+<h2 id="starting-an-application-supervision-tree">Starting an application supervision tree<a class="heading-anchor" href="#starting-an-application-supervision-tree" aria-label="Link to Starting an application supervision tree">#</a></h2>
 <p>
-  Use <code>GenServer.childSpec</code> to describe how a worker should be started, and pass it to
-  <code>Supervisor.startLink</code>:
+  <code>Application.start</code> starts a top-level OTP supervisor for your children (and optionally a
+  <code>Cluster</code> topology ahead of them):
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span>, <span class="tok-type">Supervisor</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">Application</span>, defineServer, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
-<span class="tok-kw">type</span> <span class="tok-type">Call</span> = { <span class="tok-kw">type</span>: <span class="tok-str">&quot;get&quot;</span> } | { <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span> };
+<span class="tok-kw">const</span> <span class="tok-type">Counter</span> = <span class="tok-fn">defineServer</span>({
+  init: (start: <span class="tok-kw">number</span>) =&gt; start,
+  calls: {
+    get: (n) =&gt; [n, n],
+    inc: (n) =&gt; [n + <span class="tok-num">1</span>, n + <span class="tok-num">1</span>],
+  },
+});
 
-<span class="tok-kw">class</span> <span class="tok-type">Counter</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-kw">number</span>, <span class="tok-type">Call</span>&gt; {
-  <span class="tok-fn">init</span>(start: <span class="tok-kw">number</span>) {
-    <span class="tok-kw">return</span> { ok: start };
-  }
-
-  <span class="tok-fn">handleCall</span>(msg: <span class="tok-type">Call</span>, _from: <span class="tok-kw">unknown</span>, count: <span class="tok-kw">number</span>) {
-    <span class="tok-kw">if</span> (msg.<span class="tok-kw">type</span> === <span class="tok-str">&quot;inc&quot;</span>) <span class="tok-kw">return</span> { reply: count + <span class="tok-num">1</span>, state: count + <span class="tok-num">1</span> };
-    <span class="tok-kw">return</span> { reply: count, state: count };
-  }
-}
-
-<span class="tok-kw">const</span> sup = <span class="tok-type">Supervisor</span>.<span class="tok-fn">startLink</span>({
-  name: <span class="tok-str">&quot;app_sup&quot;</span>,
+<span class="tok-kw">const</span> app = <span class="tok-type">Application</span>.<span class="tok-fn">start</span>({
+  name: <span class="tok-str">&quot;my_app&quot;</span>,
   strategy: <span class="tok-str">&quot;one_for_one&quot;</span>,
   children: [
-    <span class="tok-type">GenServer</span>.<span class="tok-fn">childSpec</span>(<span class="tok-type">Counter</span>, <span class="tok-num">100</span>, { id: <span class="tok-str">&quot;counter&quot;</span>, name: <span class="tok-str">&quot;counter&quot;</span> }),
+    <span class="tok-type">Counter</span>.<span class="tok-fn">childSpec</span>(<span class="tok-num">100</span>, { id: <span class="tok-str">&quot;counter&quot;</span>, name: <span class="tok-str">&quot;counter&quot;</span> }),
   ],
 });
 
-console.<span class="tok-fn">log</span>(sup.<span class="tok-fn">countChildren</span>());</code></pre></div>
+console.<span class="tok-fn">log</span>(app.supervisor.<span class="tok-fn">countChildren</span>());</code></pre></div>
 
 <p>Output:</p>
 
 <div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code>{ specs: 1, active: 1, supervisors: 0, workers: 1 }</code></pre></div>
+
+<p>
+  You can also create supervisors directly with <code>Supervisor.startLink({ strategy, children })</code>
+  and compose nested supervision trees with <code>Supervisor.childSpec(...)</code>.
+</p>
 
 <h2 id="watching-a-crashed-child-restart">Watching a crashed child restart<a class="heading-anchor" href="#watching-a-crashed-child-restart" aria-label="Link to Watching a crashed child restart">#</a></h2>
 <p>
@@ -131,21 +131,23 @@ console.<span class="tok-fn">log</span>(sup.<span class="tok-fn">countChildren</
   what the supervisor does:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">const</span> first = <span class="tok-type">GenServer</span>.<span class="tok-fn">whereis</span>(<span class="tok-str">&quot;counter&quot;</span>)!;
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Before crash:&quot;</span>, first.<span class="tok-fn">call</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;inc&quot;</span> }));
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">GenServer</span>, <span class="tok-type">Process</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
+
+<span class="tok-kw">const</span> first = <span class="tok-type">Counter</span>.<span class="tok-fn">connect</span>(<span class="tok-str">&quot;counter&quot;</span>);
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Before crash:&quot;</span>, first.<span class="tok-fn">inc</span>());
 
 <span class="tok-comment">// Kill the child process abnormally</span>
 <span class="tok-type">Process</span>.<span class="tok-fn">exit</span>(first.pid, <span class="tok-str">&quot;boom&quot;</span>);
 <span class="tok-type">Process</span>.<span class="tok-fn">sleep</span>(<span class="tok-num">50</span>);
 
 <span class="tok-comment">// Look up &quot;counter&quot; again — the supervisor already started a new process</span>
-<span class="tok-kw">const</span> restarted = <span class="tok-type">GenServer</span>.<span class="tok-fn">whereis</span>(<span class="tok-str">&quot;counter&quot;</span>)!;
+<span class="tok-kw">const</span> restarted = <span class="tok-type">Counter</span>.<span class="tok-fn">connect</span>(<span class="tok-str">&quot;counter&quot;</span>);
 console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Old PID alive?&quot;</span>, <span class="tok-type">Process</span>.<span class="tok-fn">alive</span>(first.pid));
 console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;New PID alive?&quot;</span>, restarted.<span class="tok-fn">alive</span>());
 console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Different PID?&quot;</span>, restarted.pid !== first.pid);
-console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;State after restart:&quot;</span>, restarted.<span class="tok-fn">call</span>({ <span class="tok-kw">type</span>: <span class="tok-str">&quot;get&quot;</span> }));
+console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;State after restart:&quot;</span>, restarted.<span class="tok-fn">get</span>());
 
-sup.<span class="tok-fn">stop</span>();</code></pre></div>
+app.<span class="tok-fn">stop</span>();</code></pre></div>
 
 <p>Output:</p>
 
@@ -173,7 +175,7 @@ State after restart: 100</code></pre></div>
 <p>
   You can also configure <code>maxRestarts</code> (default <code>3</code>) and <code>maxSeconds</code>
   (default <code>5</code>) to control how many restarts are allowed before the supervisor itself gives up.
-  Each child spec also accepts a <code>restart</code> policy: <code>"permanent"</code> (always restart),
+  Each child spec accepts a <code>restart</code> policy: <code>"permanent"</code> (always restart),
   <code>"transient"</code> (restart only on abnormal exit), or <code>"temporary"</code> (never restart).
 </p>
 
@@ -184,24 +186,21 @@ State after restart: 100</code></pre></div>
   use <code>DynamicSupervisor</code>:
 </p>
 
-<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">DynamicSupervisor</span>, <span class="tok-type">GenServer</span> } <span class="tok-kw">from</span> <span class="tok-str">&quot;tsbeam&quot;</span>;
+<div class="code-wrap"><button class="copy-btn" type="button" aria-label="Copy code">Copy</button><pre><code><span class="tok-kw">import</span> { <span class="tok-type">DynamicSupervisor</span>, defineServer } <span class="tok-kw">from</span> <span class="tok-str">&quot;sunbeam&quot;</span>;
 
-<span class="tok-kw">class</span> <span class="tok-type">Worker</span> <span class="tok-kw">implements</span> <span class="tok-type">GenServer</span>&lt;<span class="tok-kw">string</span>&gt; {
-  <span class="tok-fn">init</span>(name: <span class="tok-kw">string</span>) {
-    <span class="tok-kw">return</span> { ok: name };
-  }
-
-  <span class="tok-fn">handleCall</span>(_msg: <span class="tok-str">&quot;who&quot;</span>, _from: <span class="tok-kw">unknown</span>, name: <span class="tok-kw">string</span>) {
-    <span class="tok-kw">return</span> { reply: name, state: name };
-  }
-}
+<span class="tok-kw">const</span> <span class="tok-type">Worker</span> = <span class="tok-fn">defineServer</span>({
+  init: (name: <span class="tok-kw">string</span>) =&gt; name,
+  calls: {
+    who: (name) =&gt; [name, name],
+  },
+});
 
 <span class="tok-kw">const</span> dyn = <span class="tok-type">DynamicSupervisor</span>.<span class="tok-fn">startLink</span>({ name: <span class="tok-str">&quot;workers&quot;</span> });
 
-<span class="tok-kw">const</span> p1 = dyn.<span class="tok-fn">startChild</span>(<span class="tok-type">GenServer</span>.<span class="tok-fn">childSpec</span>(<span class="tok-type">Worker</span>, <span class="tok-str">&quot;alice&quot;</span>, { restart: <span class="tok-str">&quot;transient&quot;</span> }));
-<span class="tok-kw">const</span> p2 = dyn.<span class="tok-fn">startChild</span>(<span class="tok-type">GenServer</span>.<span class="tok-fn">childSpec</span>(<span class="tok-type">Worker</span>, <span class="tok-str">&quot;bob&quot;</span>, { restart: <span class="tok-str">&quot;transient&quot;</span> }));
+<span class="tok-kw">const</span> p1 = dyn.<span class="tok-fn">startChild</span>(<span class="tok-type">Worker</span>.<span class="tok-fn">childSpec</span>(<span class="tok-str">&quot;alice&quot;</span>, { restart: <span class="tok-str">&quot;transient&quot;</span> }));
+<span class="tok-kw">const</span> p2 = dyn.<span class="tok-fn">startChild</span>(<span class="tok-type">Worker</span>.<span class="tok-fn">childSpec</span>(<span class="tok-str">&quot;bob&quot;</span>, { restart: <span class="tok-str">&quot;transient&quot;</span> }));
 
-console.<span class="tok-fn">log</span>(<span class="tok-type">GenServer</span>.<span class="tok-fn">call</span>(p1, <span class="tok-str">&quot;who&quot;</span>), <span class="tok-type">GenServer</span>.<span class="tok-fn">call</span>(p2, <span class="tok-str">&quot;who&quot;</span>));
+console.<span class="tok-fn">log</span>(<span class="tok-type">Worker</span>.<span class="tok-fn">connect</span>(p1).<span class="tok-fn">who</span>(), <span class="tok-type">Worker</span>.<span class="tok-fn">connect</span>(p2).<span class="tok-fn">who</span>());
 console.<span class="tok-fn">log</span>(<span class="tok-str">&quot;Active:&quot;</span>, dyn.<span class="tok-fn">countChildren</span>().active);
 
 dyn.<span class="tok-fn">terminateChild</span>(p2);
@@ -213,11 +212,11 @@ dyn.<span class="tok-fn">stop</span>();</code></pre></div>
 Active: 2
 Active after stop: 1</code></pre></div>
 
-<div class="admonition tip"><div class="admonition-title">Tip</div><p>Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code> servers are already supervised automatically under <code>tsbeam_node_sup</code>. Use explicit <code>Supervisor</code> trees for your own stateful <code>GenServer</code>s and workers; you can also nest supervisors by passing <code>Supervisor.childSpec(...)</code> or <code>DynamicSupervisor.childSpec(...)</code> inside a parent supervisor's <code>children</code> array.</p></div>
+<div class="admonition tip"><div class="admonition-title">Tip</div><p>Standard <code>node:http</code>, <code>express()</code>, and <code>node:net</code> servers are already supervised automatically under <code>tsbeam_node_sup</code>. Use explicit <code>Application.start</code> and <code>Supervisor</code> trees for your own stateful workers and caches.</p></div>
 
 <p>
-  When a supervised process restarts, its in-memory state resets. If you want shared in-memory data that
-  lives outside any single worker process, ETS is the right tool. We cover ETS and Registry next.
+  When a supervised process restarts, its in-memory state resets. For shared in-memory data, TTL caching,
+  process lookup, and pubsub, let's look at ETS, Cache, Registry, and PubSub next.
 </p>
 
 
@@ -227,8 +226,8 @@ Active after stop: 1</code></pre></div>
     </nav>
 
         <footer class="site-footer">
-          <span>tsbeam v0.1.0</span>
-          <a href="https://github.com/ifharry/tsbeam" target="_blank" rel="noopener noreferrer">ifharry/tsbeam</a>
+          <span>sunbeam v0.2.0</span>
+          <a href="https://github.com/ifharry/sunbeam" target="_blank" rel="noopener noreferrer">ifharry/sunbeam</a>
         </footer>
       </main>
     </div>

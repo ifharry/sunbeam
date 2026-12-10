@@ -15,7 +15,7 @@ export default {
 
 ${h2("Type annotations")}
 <p>
-  <code>tsbeam</code> parses <code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.mjs</code>, and
+  <code>sunbeam</code> parses <code>.ts</code>, <code>.tsx</code>, <code>.js</code>, <code>.mjs</code>, and
   <code>.cjs</code> files with <code>oxc</code>. Static syntax such as interfaces, type aliases,
   <code>implements</code>, <code>as</code>, and <code>satisfies</code> is removed during compilation.
   Runtime TypeScript features like <code>enum</code>, parameter properties, and namespaces are compiled
@@ -74,7 +74,7 @@ ${table(
 ${admonition(
   "note",
   "Note",
-  `<p>Because mutable JavaScript objects live in a public ETS table, lightweight processes on the same node can read and update shared objects. When you send messages across <em>separate</em> BEAM nodes, <code>tsbeam</code> converts objects and arrays into plain Erlang terms automatically.</p>`
+  `<p>Because mutable JavaScript objects live in a public ETS table, lightweight processes on the same node can read and update shared objects. When you send messages across <em>separate</em> BEAM nodes, <code>sunbeam</code> converts objects and arrays into plain Erlang terms automatically.</p>`
 )}
 
 ${h2("Functions and closures")}
