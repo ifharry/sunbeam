@@ -60,7 +60,24 @@ pub enum ImportSource {
     },
 }
 
-/// Built-in `"tsbeam"` / `"tsbeam/*"` BEAM/OTP standard library module specifiers.
+/// Built-in `"sunbeam"` / `"sunbeam/*"` BEAM/OTP standard library module specifiers.
+pub const SUNBEAM_BUILTINS: &[&str] = &[
+    "sunbeam",
+    "sunbeam/gen_server",
+    "sunbeam/supervisor",
+    "sunbeam/agent",
+    "sunbeam/task",
+    "sunbeam/ets",
+    "sunbeam/registry",
+    "sunbeam/process",
+    "sunbeam/cluster",
+    "sunbeam/hot_reload",
+    "sunbeam/pubsub",
+    "sunbeam/cache",
+    "sunbeam/application",
+];
+
+/// Backwards-compatible `"tsbeam"` / `"tsbeam/*"` aliases for `SUNBEAM_BUILTINS`.
 pub const TSBEAM_BUILTINS: &[&str] = &[
     "tsbeam",
     "tsbeam/gen_server",
@@ -72,11 +89,35 @@ pub const TSBEAM_BUILTINS: &[&str] = &[
     "tsbeam/process",
     "tsbeam/cluster",
     "tsbeam/hot_reload",
+    "tsbeam/pubsub",
+    "tsbeam/cache",
+    "tsbeam/application",
 ];
 
-/// Returns `true` if `spec` is `"tsbeam"` or one of the built-in `"tsbeam/*"` OTP modules.
+/// Normalize `"sunbeam"`/`"sunbeam/*"` or legacy `"tsbeam"`/`"tsbeam/*"` specifiers to canonical
+/// `"sunbeam"` / `"sunbeam/*"` form, returning `None` if not a valid built-in OTP module.
+pub fn normalize_sunbeam_builtin(spec: &str) -> Option<String> {
+    if SUNBEAM_BUILTINS.contains(&spec) {
+        return Some(spec.to_string());
+    }
+    if TSBEAM_BUILTINS.contains(&spec) {
+        return Some(if spec == "tsbeam" {
+            "sunbeam".to_string()
+        } else {
+            format!("sunbeam{}", &spec["tsbeam".len()..])
+        });
+    }
+    None
+}
+
+/// Returns `true` if `spec` is `"sunbeam"`/`"sunbeam/*"` or legacy `"tsbeam"`/`"tsbeam/*"`.
+pub fn is_sunbeam_builtin(spec: &str) -> bool {
+    SUNBEAM_BUILTINS.contains(&spec) || TSBEAM_BUILTINS.contains(&spec)
+}
+
+/// Alias for `is_sunbeam_builtin` (kept for backwards compatibility across workspace crates).
 pub fn is_tsbeam_builtin(spec: &str) -> bool {
-    TSBEAM_BUILTINS.contains(&spec)
+    is_sunbeam_builtin(spec)
 }
 
 /// An external `.erl` file discovered in the project graph that must be compiled with `erlc`.

@@ -18,8 +18,9 @@ pub use func::{CaptureSource, FunctionKind, IrCapture, IrFunction, IrLocal, IrPa
 pub use module::{IrImport, IrModule, IrProject};
 pub use stmt::{IrCatchClause, IrStmt, IrStmtKind, IrSwitchCase};
 pub use types::{
-    CaptureId, ErlExternFile, FuncId, ImportSource, LocalId, ModuleFormat, SpanInfo,
-    TSBEAM_BUILTINS, is_tsbeam_builtin, module_atom_name,
+    CaptureId, ErlExternFile, FuncId, ImportSource, LocalId, ModuleFormat, SUNBEAM_BUILTINS,
+    SpanInfo, TSBEAM_BUILTINS, is_sunbeam_builtin, is_tsbeam_builtin, module_atom_name,
+    normalize_sunbeam_builtin,
 };
 
 use thiserror::Error;
@@ -229,16 +230,25 @@ mod tests {
 
     #[test]
     fn test_tsbeam_builtins_helper() {
-        assert!(is_tsbeam_builtin("tsbeam"));
-        assert!(is_tsbeam_builtin("tsbeam/gen_server"));
-        assert!(is_tsbeam_builtin("tsbeam/supervisor"));
-        assert!(is_tsbeam_builtin("tsbeam/agent"));
-        assert!(is_tsbeam_builtin("tsbeam/task"));
-        assert!(is_tsbeam_builtin("tsbeam/ets"));
-        assert!(is_tsbeam_builtin("tsbeam/registry"));
-        assert!(is_tsbeam_builtin("tsbeam/process"));
-        assert!(is_tsbeam_builtin("tsbeam/cluster"));
-        assert!(is_tsbeam_builtin("tsbeam/hot_reload"));
+        for spec in SUNBEAM_BUILTINS {
+            assert!(is_sunbeam_builtin(spec));
+            assert!(is_tsbeam_builtin(spec));
+            assert_eq!(normalize_sunbeam_builtin(spec).as_deref(), Some(*spec));
+        }
+        for spec in TSBEAM_BUILTINS {
+            assert!(is_sunbeam_builtin(spec));
+            assert!(is_tsbeam_builtin(spec));
+            let expected = if *spec == "tsbeam" {
+                "sunbeam".to_string()
+            } else {
+                format!("sunbeam{}", &spec["tsbeam".len()..])
+            };
+            assert_eq!(normalize_sunbeam_builtin(spec), Some(expected));
+        }
+        assert!(is_sunbeam_builtin("sunbeam/pubsub"));
+        assert!(is_sunbeam_builtin("sunbeam/cache"));
+        assert!(is_sunbeam_builtin("sunbeam/application"));
+        assert!(!is_sunbeam_builtin("sunbeam/nonexistent"));
         assert!(!is_tsbeam_builtin("tsbeam/nonexistent"));
         assert!(!is_tsbeam_builtin("node:fs"));
     }

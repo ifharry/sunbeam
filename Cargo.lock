@@ -1337,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "tsbeam-beam"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "thiserror",
@@ -1345,7 +1345,7 @@ dependencies = [
 
 [[package]]
 name = "tsbeam-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1358,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "tsbeam-codegen"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror",
  "tsbeam-beam",
@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "tsbeam-frontend"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -1387,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "tsbeam-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",

@@ -209,7 +209,7 @@ When `tsbeam_rt:call(FnVal, ThisVal, ArgsList)` is called:
 |---|---|---|
 | Relative / Package TS/JS | `import { x } from "./util"` | `tsbeam_rt:import_mod('tsbeam$mod$...')` |
 | Node.js Stdlib | `import fs from "node:fs"` or `"fs"` | `tsbeam_rt:import_node(<<"fs">>)` |
-| `tsbeam` BEAM/OTP Stdlib | `import { GenServer } from "tsbeam"` | `tsbeam_rt:import_tsbeam(<<"tsbeam">>)` |
+| `sunbeam` BEAM/OTP Stdlib | `import { defineServer, GenServer } from "sunbeam"` (or `"tsbeam"`) | `tsbeam_rt:import_tsbeam(<<"sunbeam">>)` |
 | OTP Library | `import * as lists from "otp:lists"` | `tsbeam_rt:import_otp(lists)` |
 | `.erl` Extern | `import * as kv from "./kv_server.erl"` | `tsbeam_rt:import_extern(kv_server)` |
 | Dynamic Import | `await import(expr)` | `tsbeam_rt:dynamic_import(ExprVal, ?MODULE)` |
@@ -294,7 +294,15 @@ tsbeam_rt:make_fn(BeamFun2 :: fun((JsVal, [JsVal]) -> JsVal), NameBin :: binary(
 tsbeam_rt:make_fn(BeamFun2 :: fun((JsVal, [JsVal]) -> JsVal), NameBin :: binary(), Arity :: non_neg_integer(), Kind :: atom(), Meta :: map()) -> JsVal.
 tsbeam_rt:make_fn_mfa(Mod :: atom(), Fun :: atom(), Env :: tuple(), NameBin :: binary(), Arity :: non_neg_integer(), Kind :: atom()) -> JsVal.
 tsbeam_rt:call(FnVal :: JsVal, ThisVal :: JsVal, ArgsList :: [JsVal]) -> JsVal.
+tsbeam_rt:call0(FnVal :: JsVal, ThisVal :: JsVal) -> JsVal.
+tsbeam_rt:call1(FnVal :: JsVal, ThisVal :: JsVal, A1 :: JsVal) -> JsVal.
+tsbeam_rt:call2(FnVal :: JsVal, ThisVal :: JsVal, A1 :: JsVal, A2 :: JsVal) -> JsVal.
+tsbeam_rt:call3(FnVal :: JsVal, ThisVal :: JsVal, A1 :: JsVal, A2 :: JsVal, A3 :: JsVal) -> JsVal.
 tsbeam_rt:call_method(ObjVal :: JsVal, KeyVal :: JsVal, ArgsList :: [JsVal]) -> JsVal.
+tsbeam_rt:call_method0(ObjVal :: JsVal, KeyVal :: JsVal) -> JsVal.
+tsbeam_rt:call_method1(ObjVal :: JsVal, KeyVal :: JsVal, A1 :: JsVal) -> JsVal.
+tsbeam_rt:call_method2(ObjVal :: JsVal, KeyVal :: JsVal, A1 :: JsVal, A2 :: JsVal) -> JsVal.
+tsbeam_rt:call_method3(ObjVal :: JsVal, KeyVal :: JsVal, A1 :: JsVal, A2 :: JsVal, A3 :: JsVal) -> JsVal.
 tsbeam_rt:construct(CtorVal :: JsVal, ArgsList :: [JsVal]) -> JsVal.
 tsbeam_rt:construct_super(SuperCtor :: JsVal, ThisVal :: JsVal, ArgsList :: [JsVal]) -> JsVal.
 tsbeam_rt:call_super_method(SuperClass :: JsVal, ThisVal :: JsVal, KeyVal :: JsVal, ArgsList :: [JsVal]) -> JsVal.
@@ -425,23 +433,31 @@ tsbeam_std_hot_reload:apply_remote_upgrade(Modules :: [{ModAtom :: atom(), File 
 
 ---
 
-## 8. First-Class `tsbeam` BEAM/OTP Stdlib, Hot Code Reloading & Distributed Erlang (`disterl`)
+## 8. First-Class `sunbeam` BEAM/OTP Stdlib, Hot Code Reloading & Distributed Erlang (`disterl`)
 
-### 8.1 Built-in `"tsbeam"` and `"tsbeam/*"` Modules (`runtime/erl/beam/`)
-TypeScript projects import first-class OTP behaviors directly from `"tsbeam"` (or any subpath) with zero `otp:interop` boilerplate (`types/tsbeam.d.ts` provides full TypeScript declarations):
+### 8.1 Built-in `"sunbeam"` and `"sunbeam/*"` Modules (`runtime/erl/beam/`)
+TypeScript projects import first-class OTP behaviors directly from `"sunbeam"` (or any subpath; legacy `"tsbeam"` / `"tsbeam/*"` aliases remain 100% supported) with zero `otp:interop` boilerplate (`types/sunbeam.d.ts` provides full TypeScript declarations):
 
 | Specifier | Exports | Backing Erlang Module |
 |---|---|---|
-| `"tsbeam"` | Barrel re-export of all BEAM/OTP APIs below | `tsbeam_std_registry` |
-| `"tsbeam/gen_server"` | `GenServer`, `default` | `tsbeam_std_gen_server` (`-behaviour(gen_server)`) |
-| `"tsbeam/supervisor"` | `Supervisor`, `DynamicSupervisor`, `default` | `tsbeam_std_supervisor` (`-behaviour(supervisor)`) |
-| `"tsbeam/agent"` | `Agent`, `default` | `tsbeam_std_agent_task` |
-| `"tsbeam/task"` | `Task`, `default` | `tsbeam_std_agent_task` |
-| `"tsbeam/ets"` | `ETS`, `default` | `tsbeam_std_ets_reg` |
-| `"tsbeam/registry"` | `Registry`, `default` | `tsbeam_std_ets_reg` |
-| `"tsbeam/process"` | `Process`, `default` | `tsbeam_std_ets_reg` |
-| `"tsbeam/cluster"` | `Cluster`, `default` | `tsbeam_std_cluster` (`libcluster`-style strategies + `pg`) |
-| `"tsbeam/hot_reload"` | `HotReload`, `default` | `tsbeam_std_hot_reload` |
+| `"sunbeam"` | Barrel re-export of all BEAM/OTP APIs below | `tsbeam_std_registry` |
+| `"sunbeam/gen_server"` | `GenServer`, `defineServer`, `default` | `tsbeam_std_gen_server` (`-behaviour(gen_server)`) |
+| `"sunbeam/supervisor"` | `Supervisor`, `DynamicSupervisor`, `default` | `tsbeam_std_supervisor` (`-behaviour(supervisor)`) |
+| `"sunbeam/agent"` | `Agent`, `default` | `tsbeam_std_agent_task` |
+| `"sunbeam/task"` | `Task` (`async`, `await`, `awaitMany`, `asyncStream`, `parallel`, `race`), `default` | `tsbeam_std_agent_task` |
+| `"sunbeam/ets"` | `ETS`, `default` | `tsbeam_std_ets_reg` |
+| `"sunbeam/registry"` | `Registry`, `default` | `tsbeam_std_ets_reg` |
+| `"sunbeam/process"` | `Process`, `default` | `tsbeam_std_ets_reg` |
+| `"sunbeam/cluster"` | `Cluster` (`Strategy`, `pg*`, `broadcastCall`), `default` | `tsbeam_std_cluster` (`libcluster`-style strategies + `pg`) |
+| `"sunbeam/hot_reload"` | `HotReload`, `default` | `tsbeam_std_hot_reload` |
+| `"sunbeam/pubsub"` | `PubSub`, `default` | `tsbeam_std_pubsub` (cluster-wide topic pubsub over OTP `pg`) |
+| `"sunbeam/cache"` | `Cache`, `default` | `tsbeam_std_cache` (TTL-aware ETS cache with background sweeper) |
+| `"sunbeam/application"` | `Application`, `default` | `tsbeam_std_app` (top-level OTP supervision tree + optional cluster) |
+
+**GenServer ergonomic features**:
+- `defineServer({ init, calls, casts, info?, continue?, codeChange?, terminate? })`: generates a typed server definition with `.startLink`, `.start`, `.childSpec`, `.connect(nameOrPid)`, and `.remote(name, node)` whose handles expose direct typed methods matching `calls` (`{ __sb_call, args }`) and `casts` (`{ __sb_cast, args }`).
+- `GenServer.reply(reply, state)` / `GenServer.noreply(state)` / `GenServer.stopResult(reason, state, reply?)` return-value helpers (with `GenServer.reply(from, value)` disambiguated automatically when arg 1 is a `{ts_gs_from, _}` caller handle).
+- Full OTP `handle_continue/2` (`{ ok: state, continue: arg }` → `handleContinue(arg, state)`), idle `timeout` (`timeout: ms` → delivers `"timeout"` to `handleInfo`), and `hibernate: true` support.
 
 ### 8.2 Cross-Node `disterl` Marshaling Invariant
 - `GenServer` / `Cluster` / `Process` calls crossing distributed Erlang nodes (`{ name, node }` or `{ global }`) automatically marshal outgoing JS values via `tsbeam_otp:to_erlang/1` into pure, self-contained Erlang terms (no local ETS references!) and automatically unmarshal incoming Erlang terms via `tsbeam_otp:from_erlang/1` into JS values before invoking TypeScript callbacks.
