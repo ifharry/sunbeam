@@ -100,6 +100,8 @@ run_timed() {
   local -a elapsed_vals=()
   local -a wall_vals=()
   local -a ops_vals=()
+  local -a p95_vals=()
+  local -a pmax_vals=()
   local checksum=""
   local last_err=""
 
@@ -127,10 +129,12 @@ run_timed() {
       return 0
     fi
 
-    local csum ems ops_sec
+    local csum ems ops_sec p95 pmax
     csum="$(echo "$ok_line" | sed -n 's/.*checksum=\([^ ]*\).*/\1/p')"
     ems="$(echo "$ok_line" | sed -n 's/.*elapsed_ms=\([^ ]*\).*/\1/p')"
     ops_sec="$(echo "$ok_line" | sed -n 's/.*ops_per_sec=\([^ ]*\).*/\1/p')"
+    p95="$(echo "$ok_line" | sed -n 's/.*ping_p95_ms=\([^ ]*\).*/\1/p')"
+    pmax="$(echo "$ok_line" | sed -n 's/.*ping_max_ms=\([^ ]*\).*/\1/p')"
 
     if [[ -z "$checksum" ]]; then
       checksum="$csum"
@@ -142,14 +146,22 @@ run_timed() {
     elapsed_vals+=("$ems")
     wall_vals+=("$wall_ms")
     ops_vals+=("$ops_sec")
+    [[ -n "$p95" ]] && p95_vals+=("$p95")
+    [[ -n "$pmax" ]] && pmax_vals+=("$pmax")
   done
 
-  local med_elapsed med_wall med_ops
+  local med_elapsed med_wall med_ops extra_note=""
   med_elapsed="$(python3 -c 'import statistics,sys; print(f"{statistics.median(float(x) for x in sys.argv[1:]):.2f}")' "${elapsed_vals[@]}")"
   med_wall="$(python3 -c 'import statistics,sys; print(f"{statistics.median(float(x) for x in sys.argv[1:]):.2f}")' "${wall_vals[@]}")"
   med_ops="$(python3 -c 'import statistics,sys; print(int(statistics.median(float(x) for x in sys.argv[1:])))' "${ops_vals[@]}")"
+  if [[ ${#p95_vals[@]} -gt 0 && ${#pmax_vals[@]} -gt 0 ]]; then
+    local med_p95 med_pmax
+    med_p95="$(python3 -c 'import statistics,sys; print(f"{statistics.median(float(x) for x in sys.argv[1:]):.2f}")' "${p95_vals[@]}")"
+    med_pmax="$(python3 -c 'import statistics,sys; print(f"{statistics.median(float(x) for x in sys.argv[1:]):.2f}")' "${pmax_vals[@]}")"
+    extra_note="p95=${med_p95}ms max=${med_pmax}ms"
+  fi
 
-  echo "OK|$checksum|$med_elapsed|$med_wall|$med_ops"
+  echo "OK|$checksum|$med_elapsed|$med_wall|$med_ops|$extra_note"
 }
 
 printf "| %-26s | %10s | %10s | %11s | %14s | %18s | %-18s |\n" \
@@ -160,6 +172,7 @@ printf "|-%-26s-|-%10s-|-%10s-|-%11s-|-%14s-|-%18s-|-%-18s-|\n" \
 FAILURES=0
 declare -a SPEEDUPS=()
 declare -a DETAILS=()
+declare -a EXTRA_NOTES=()
 
 for bench in "${BENCHES[@]}"; do
   name="$(basename "$bench" .mjs)"
@@ -174,9 +187,13 @@ for bench in "${BENCHES[@]}"; do
   erl_extra=( $TSBEAM_ERL_FLAGS )
   tsb_res="$(run_timed tsbeam "$ERL_BIN" -noshell "${erl_extra[@]}" -pa "$out_dir" -pa "$RT_DIR" "${EXTRA_PA[@]}" -eval "tsbeam_rt:run_entry('${mod_atom}')")"
 
-  IFS='|' read -r bun_st bun_cs bun_ms bun_wall bun_ops <<< "$bun_res"
-  IFS='|' read -r node_st node_cs node_ms node_wall node_ops <<< "$node_res"
-  IFS='|' read -r tsb_st tsb_cs tsb_ms tsb_wall tsb_ops <<< "$tsb_res"
+  IFS='|' read -r bun_st bun_cs bun_ms bun_wall bun_ops bun_note <<< "$bun_res"
+  IFS='|' read -r node_st node_cs node_ms node_wall node_ops node_note <<< "$node_res"
+  IFS='|' read -r tsb_st tsb_cs tsb_ms tsb_wall tsb_ops tsb_note <<< "$tsb_res"
+
+  if [[ -n "${bun_note:-}" || -n "${node_note:-}" || -n "${tsb_note:-}" ]]; then
+    EXTRA_NOTES+=("[$name] Bun: ${bun_note:-N/A} | Node: ${node_note:-N/A} | tsbeam: ${tsb_note:-N/A}")
+  fi
 
   speedup="N/A"
   wall_col="N/A"
@@ -205,6 +222,14 @@ echo ""
 if [[ ${#SPEEDUPS[@]} -gt 0 ]]; then
   geomean="$(python3 -c 'import math,sys; vals=[float(x) for x in sys.argv[1:] if float(x)>0]; print(f"{math.exp(sum(math.log(v) for v in vals)/len(vals)):.2f}x")' "${SPEEDUPS[@]}")"
   echo "Geometric mean speedup (tsbeam vs Bun, ${#SPEEDUPS[@]} passing benchmarks): $geomean"
+fi
+
+if [[ ${#EXTRA_NOTES[@]} -gt 0 ]]; then
+  echo ""
+  echo "=== EXTRA LATENCY METRICS ==="
+  for n in "${EXTRA_NOTES[@]}"; do
+    echo "  $n"
+  done
 fi
 
 if [[ ${#DETAILS[@]} -gt 0 ]]; then
