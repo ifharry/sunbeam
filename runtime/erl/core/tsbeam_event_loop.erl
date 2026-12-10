@@ -54,6 +54,7 @@
 -define(IDX_TIMERS, 3).
 -define(IDX_PENDING, 4).
 -define(IDX_ACTIVE_PROCS, 5).
+-define(IDX_WAITERS, 6).
 -define(PT_ATOMICS, tsbeam_el_atomics).
 
 -record(state, {
@@ -304,24 +305,24 @@ drain_loop(A) ->
         empty ->
             %% Register waiter BEFORE double-checking counters to avoid lost wakeups!
             Self = self(),
-            ets:insert(tsbeam_el_waiter, {Self, true}),
+            register_waiter(A, Self),
             case has_pending_work(A) of
                 true ->
-                    ets:delete(tsbeam_el_waiter, Self),
+                    unregister_waiter(A, Self),
                     drain_loop(A);
                 false ->
                     case is_active_atomics(A) of
                         true ->
                             receive
                                 tsbeam_loop_wake ->
-                                    ets:delete(tsbeam_el_waiter, Self),
+                                    unregister_waiter(A, Self),
                                     drain_loop(A)
                             after 50 ->
-                                ets:delete(tsbeam_el_waiter, Self),
+                                unregister_waiter(A, Self),
                                 drain_loop(A)
                             end;
                         false ->
-                            ets:delete(tsbeam_el_waiter, Self),
+                            unregister_waiter(A, Self),
                             %% Final check in case work arrived right before delete
                             case has_pending_work(A) orelse is_active_atomics(A) of
                                 true -> drain_loop(A);
@@ -353,21 +354,21 @@ drain_until_loop(WTag, A) ->
                     drain_until_loop(WTag, A);
                 empty ->
                     Self = self(),
-                    ets:insert(tsbeam_el_waiter, {Self, true}),
+                    register_waiter(A, Self),
                     case has_pending_work(A) of
                         true ->
-                            ets:delete(tsbeam_el_waiter, Self),
+                            unregister_waiter(A, Self),
                             drain_until_loop(WTag, A);
                         false ->
                             receive
                                 {tsbeam_promise_settled, WTag, State, Val} ->
-                                    ets:delete(tsbeam_el_waiter, Self),
+                                    unregister_waiter(A, Self),
                                     {State, Val};
                                 tsbeam_loop_wake ->
-                                    ets:delete(tsbeam_el_waiter, Self),
+                                    unregister_waiter(A, Self),
                                     drain_until_loop(WTag, A)
                             after 25 ->
-                                ets:delete(tsbeam_el_waiter, Self),
+                                unregister_waiter(A, Self),
                                 drain_until_loop(WTag, A)
                             end
                     end
@@ -390,7 +391,7 @@ init([]) ->
     ensure_tab(tsbeam_el_cancelled, SetOpts),
     ensure_tab(tsbeam_el_active_timers, SetOpts),
     ensure_tab(tsbeam_el_waiter, SetOpts),
-    A = atomics:new(5, [{signed, true}]),
+    A = atomics:new(6, [{signed, true}]),
     persistent_term:put(?PT_ATOMICS, A),
     {ok, #state{}}.
 
@@ -424,6 +425,7 @@ handle_call(reset, _From, State) ->
     atomics:put(A, ?IDX_TIMERS, 0),
     atomics:put(A, ?IDX_PENDING, 0),
     atomics:put(A, ?IDX_ACTIVE_PROCS, 0),
+    atomics:put(A, ?IDX_WAITERS, 0),
     {reply, ok, #state{}};
 
 handle_call({set_timer, Id, Kind, Fun, Delay}, _From, State = #state{timers = Timers}) ->
@@ -549,15 +551,31 @@ is_active_atomics(A) ->
 has_pending_work(A) ->
     atomics:get(A, ?IDX_PENDING) > 0.
 
+register_waiter(A, Pid) ->
+    ets:insert(tsbeam_el_waiter, {Pid, true}),
+    atomics:add(A, ?IDX_WAITERS, 1),
+    ok.
+
+unregister_waiter(A, Pid) ->
+    atomics:sub(A, ?IDX_WAITERS, 1),
+    ets:delete(tsbeam_el_waiter, Pid),
+    ok.
+
 wake_waiter() ->
-    ets:foldl(
-        fun({Pid, true}, _) ->
-            Pid ! tsbeam_loop_wake,
-            ok
-        end,
-        ok,
-        tsbeam_el_waiter
-    ).
+    A = get_atomics(),
+    case atomics:get(A, ?IDX_WAITERS) of
+        0 ->
+            ok;
+        _ ->
+            ets:foldl(
+                fun({Pid, true}, _) ->
+                    Pid ! tsbeam_loop_wake,
+                    ok
+                end,
+                ok,
+                tsbeam_el_waiter
+            )
+    end.
 
 pop_ordered(Tab) ->
     case ets:first(Tab) of
