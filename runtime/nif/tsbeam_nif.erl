@@ -49,15 +49,27 @@
     qs_unescape/1,
     qs_unescape/2,
     qs_parse/4,
+    qs_stringify_pairs/3,
     url_parse_fast/1,
 
     %% 4. Native Multi-Core crypto & zlib NIFs
     crypto_pbkdf2/5,
     crypto_sha256/1,
+    crypto_sha256_hex/1,
     crypto_hash/2,
+    crypto_hash_hex/2,
     crypto_hmac/3,
+    crypto_hmac_hex/3,
     crypto_aes_gcm_enc/5,
     crypto_aes_gcm_dec/6,
+    crypto_sha256_mutbuf/3,
+    crypto_sha256_mutbuf_hex/3,
+    crypto_hash_mutbuf/4,
+    crypto_hash_mutbuf_hex/4,
+    crypto_hmac_mutbuf/5,
+    crypto_hmac_mutbuf_hex/5,
+    crypto_aes_gcm_enc_mutbuf/7,
+    crypto_aes_gcm_dec_mutbuf/8,
     zlib_gzip/2,
     zlib_gunzip/1,
     zlib_deflate/2,
@@ -84,10 +96,15 @@
     sqlite_prepare/2,
     sqlite_finalize/1,
     sqlite_run/2,
+    sqlite_run_vals/2,
+    sqlite_exec_batch/2,
+    sqlite_stmt_columns/1,
     sqlite_get/2,
     sqlite_all/2,
     sqlite_get_map/2,
     sqlite_all_maps/2,
+    sqlite_get_vals/2,
+    sqlite_all_vals/2,
     sqlite_expanded_sql/1,
 
     %% 7. Mutable Native Byte Buffer Resource (O(1) zero-copy Buffer backing)
@@ -125,9 +142,10 @@
     mutbuf_hex_encode/3,
     mutbuf_b64_encode/4,
 
-    %% 8. Zero-Copy HTTP/1.1 Head Parsers
+    %% 8. Zero-Copy HTTP/1.1 Head Parsers & Wire Builder
     http_parse_request/1,
-    http_parse_response/1
+    http_parse_response/1,
+    http_build_response/4
 ]).
 
 %%====================================================================
@@ -217,14 +235,26 @@ qs_escape(_Bin) -> erlang:nif_error(nif_not_loaded).
 qs_unescape(_Bin) -> erlang:nif_error(nif_not_loaded).
 qs_unescape(_Bin, _DecodeSpacesBool) -> erlang:nif_error(nif_not_loaded).
 qs_parse(_StrBin, _SepBin, _EqBin, _MaxKeysInt) -> erlang:nif_error(nif_not_loaded).
+qs_stringify_pairs(_PairsList, _SepBin, _EqBin) -> erlang:nif_error(nif_not_loaded).
 url_parse_fast(_UrlBin) -> erlang:nif_error(nif_not_loaded).
 
 crypto_pbkdf2(_AlgAtom, _PassBin, _SaltBin, _Iters, _KeyLen) -> erlang:nif_error(nif_not_loaded).
 crypto_sha256(_Bin) -> erlang:nif_error(nif_not_loaded).
+crypto_sha256_hex(_Bin) -> erlang:nif_error(nif_not_loaded).
 crypto_hash(_AlgAtom, _Bin) -> erlang:nif_error(nif_not_loaded).
+crypto_hash_hex(_AlgAtom, _Bin) -> erlang:nif_error(nif_not_loaded).
 crypto_hmac(_AlgAtom, _KeyBin, _DataBin) -> erlang:nif_error(nif_not_loaded).
+crypto_hmac_hex(_AlgAtom, _KeyBin, _DataBin) -> erlang:nif_error(nif_not_loaded).
 crypto_aes_gcm_enc(_KeyBin, _IvBin, _PlainBin, _AadBin, _TagLen) -> erlang:nif_error(nif_not_loaded).
 crypto_aes_gcm_dec(_KeyBin, _IvBin, _CipherBin, _AadBin, _TagBin, _TagLen) -> erlang:nif_error(nif_not_loaded).
+crypto_sha256_mutbuf(_Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+crypto_sha256_mutbuf_hex(_Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+crypto_hash_mutbuf(_AlgAtom, _Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+crypto_hash_mutbuf_hex(_AlgAtom, _Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+crypto_hmac_mutbuf(_AlgAtom, _KeyBin, _Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+crypto_hmac_mutbuf_hex(_AlgAtom, _KeyBin, _Res, _Off, _Len) -> erlang:nif_error(nif_not_loaded).
+crypto_aes_gcm_enc_mutbuf(_KeyBin, _IvBin, _PlainRes, _Off, _Len, _AadBin, _TagLen) -> erlang:nif_error(nif_not_loaded).
+crypto_aes_gcm_dec_mutbuf(_KeyBin, _IvBin, _CipherRes, _Off, _Len, _AadBin, _TagBin, _TagLen) -> erlang:nif_error(nif_not_loaded).
 zlib_gzip(_Bin, _Level) -> erlang:nif_error(nif_not_loaded).
 zlib_gunzip(_Bin) -> erlang:nif_error(nif_not_loaded).
 zlib_deflate(_Bin, _Level) -> erlang:nif_error(nif_not_loaded).
@@ -249,10 +279,15 @@ sqlite_exec(_DbRef, _SqlBin) -> erlang:nif_error(nif_not_loaded).
 sqlite_prepare(_DbRef, _SqlBin) -> erlang:nif_error(nif_not_loaded).
 sqlite_finalize(_StmtRef) -> erlang:nif_error(nif_not_loaded).
 sqlite_run(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
+sqlite_run_vals(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
+sqlite_exec_batch(_StmtRef, _ParamsList) -> erlang:nif_error(nif_not_loaded).
+sqlite_stmt_columns(_StmtRef) -> erlang:nif_error(nif_not_loaded).
 sqlite_get(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
 sqlite_all(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
 sqlite_get_map(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
 sqlite_all_maps(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
+sqlite_get_vals(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
+sqlite_all_vals(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
 sqlite_expanded_sql(_StmtRef) -> erlang:nif_error(nif_not_loaded).
 
 mutbuf_alloc(_Len) -> erlang:nif_error(nif_not_loaded).
@@ -291,3 +326,4 @@ mutbuf_b64_encode(_Res, _Off, _Len, _UrlSafeBool) -> erlang:nif_error(nif_not_lo
 
 http_parse_request(_RawBin) -> erlang:nif_error(nif_not_loaded).
 http_parse_response(_RawBin) -> erlang:nif_error(nif_not_loaded).
+http_build_response(_StatusCode, _StatusMsg, _HeadersList, _BodyBin) -> erlang:nif_error(nif_not_loaded).

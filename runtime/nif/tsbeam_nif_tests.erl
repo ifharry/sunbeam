@@ -570,6 +570,94 @@ http_parse_test() ->
     ?assertEqual(incomplete, tsbeam_nif:http_parse_response(<<"HTTP/1.1 200 OK\r\n">>)),
     ?assertEqual(error, tsbeam_nif:http_parse_response(<<"NOTHTTP 200\r\n\r\n">>)).
 
+wave10_fused_crypto_http_qs_sqlite_test() ->
+    %% 1. Fused crypto *_hex + direct mutbuf crypto
+    Msg = <<"hello sunbeam crypto wave 10">>,
+    Big = tsbeam_nif:buf_fill(96 * 1024, <<"sunbeam-dirty-crypto!">>),
+    ExpHex = tsbeam_nif:buf_hex_encode(crypto:hash(sha256, Msg)),
+    ExpBigHex = tsbeam_nif:buf_hex_encode(crypto:hash(sha256, Big)),
+    ?assertEqual(ExpHex, tsbeam_nif:crypto_sha256_hex(Msg)),
+    ?assertEqual(ExpBigHex, tsbeam_nif:crypto_sha256_hex(Big)),
+    ?assertEqual({ok, ExpHex}, tsbeam_nif:crypto_hash_hex(sha256, Msg)),
+    ?assertEqual({ok, tsbeam_nif:buf_hex_encode(crypto:hash(sha512, Msg))},
+                 tsbeam_nif:crypto_hash_hex(sha512, Msg)),
+    ?assertEqual({error, unsupported_algorithm}, tsbeam_nif:crypto_hash_hex(bogus, Msg)),
+    ExpHmacHex = tsbeam_nif:buf_hex_encode(crypto:mac(hmac, sha256, <<"secret">>, Msg)),
+    ?assertEqual({ok, ExpHmacHex}, tsbeam_nif:crypto_hmac_hex(sha256, <<"secret">>, Msg)),
+    ?assertEqual({ok, tsbeam_nif:buf_hex_encode(crypto:mac(hmac, sha256, <<"secret">>, Big))},
+                 tsbeam_nif:crypto_hmac_hex(sha256, <<"secret">>, Big)),
+
+    %% Direct mutbuf slice crypto (offset + len)
+    Mb = tsbeam_nif:mutbuf_from_bin(<<"PREFIX", Msg/binary, "SUFFIX">>),
+    ?assertEqual(crypto:hash(sha256, Msg), tsbeam_nif:crypto_sha256_mutbuf(Mb, 6, byte_size(Msg))),
+    ?assertEqual(ExpHex, tsbeam_nif:crypto_sha256_mutbuf_hex(Mb, 6, byte_size(Msg))),
+    ?assertEqual({ok, crypto:hash(sha512, Msg)}, tsbeam_nif:crypto_hash_mutbuf(sha512, Mb, 6, byte_size(Msg))),
+    ?assertEqual({ok, tsbeam_nif:buf_hex_encode(crypto:hash(sha512, Msg))},
+                 tsbeam_nif:crypto_hash_mutbuf_hex(sha512, Mb, 6, byte_size(Msg))),
+    ?assertEqual({ok, crypto:mac(hmac, sha256, <<"secret">>, Msg)},
+                 tsbeam_nif:crypto_hmac_mutbuf(sha256, <<"secret">>, Mb, 6, byte_size(Msg))),
+    ?assertEqual({ok, ExpHmacHex},
+                 tsbeam_nif:crypto_hmac_mutbuf_hex(sha256, <<"secret">>, Mb, 6, byte_size(Msg))),
+
+    Key32 = crypto:strong_rand_bytes(32),
+    Iv12 = crypto:strong_rand_bytes(12),
+    {ok, Ct, Tag} = tsbeam_nif:crypto_aes_gcm_enc_mutbuf(Key32, Iv12, Mb, 6, byte_size(Msg), <<"aad">>, 16),
+    CtMb = tsbeam_nif:mutbuf_from_bin(<<"XX", Ct/binary, "YY">>),
+    ?assertEqual({ok, Msg}, tsbeam_nif:crypto_aes_gcm_dec_mutbuf(Key32, Iv12, CtMb, 2, byte_size(Ct), <<"aad">>, Tag, 16)),
+    <<B0, RestTag/binary>> = Tag,
+    ?assertEqual({error, auth_failed},
+                 tsbeam_nif:crypto_aes_gcm_dec_mutbuf(Key32, Iv12, CtMb, 2, byte_size(Ct), <<"aad">>, <<(B0 bxor 1), RestTag/binary>>, 16)),
+
+    %% 2. Zero-copy HTTP/1.1 response wire builder
+    Wire200 = tsbeam_nif:http_build_response(
+        200, <<"OK">>,
+        [{<<"Content-Type">>, <<"application/json">>}, {<<"Connection">>, <<"keep-alive">>}],
+        <<"{\"ok\":true}">>
+    ),
+    ?assertEqual(
+        <<"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: 11\r\n\r\n{\"ok\":true}">>,
+        Wire200
+    ),
+    %% Respects explicit Content-Length & multi-value header lists & integer header values
+    WireCustom = tsbeam_nif:http_build_response(
+        200, <<>>,
+        [{<<"Set-Cookie">>, [<<"a=1">>, <<"b=2">>]}, {<<"X-Count">>, 42}, {<<"Content-Length">>, 2}],
+        <<"hi">>
+    ),
+    ?assertEqual(
+        <<"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\nX-Count: 42\r\nContent-Length: 2\r\n\r\nhi">>,
+        WireCustom
+    ),
+    %% 204 No Content omits Content-Length and body
+    Wire204 = tsbeam_nif:http_build_response(204, <<"No Content">>, [{<<"Content-Length">>, 5}], <<"ignored">>),
+    ?assertEqual(<<"HTTP/1.1 204 No Content\r\n\r\n">>, Wire204),
+
+    %% 3. qs_stringify_pairs
+    ?assertEqual(<<>>, tsbeam_nif:qs_stringify_pairs([], <<"&">>, <<"=">>)),
+    ?assertEqual(
+        <<"id=42&name=user%201&ok=true">>,
+        tsbeam_nif:qs_stringify_pairs([{<<"id">>, <<"42">>}, {<<"name">>, <<"user 1">>}, {<<"ok">>, <<"true">>}], <<"&">>, <<"=">>)
+    ),
+    ?assertEqual(
+        <<"a::1;;b::x%2Fy">>,
+        tsbeam_nif:qs_stringify_pairs([{<<"a">>, <<"1">>}, {<<"b">>, <<"x/y">>}], <<";;">>, <<"::">>)
+    ),
+    %% Lone surrogate returns error
+    ?assertEqual(error, tsbeam_nif:qs_stringify_pairs([{<<"k">>, <<16#ED, 16#A0, 16#80>>}], <<"&">>, <<"=">>)),
+
+    %% 4. SQLite stmt_columns / run_vals / get_vals / all_vals / exec_batch
+    {ok, Db} = tsbeam_nif:sqlite_open(<<":memory:">>),
+    ok = tsbeam_nif:sqlite_exec(Db, <<"CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, k TEXT, v INTEGER);">>),
+    {ok, Ins} = tsbeam_nif:sqlite_prepare(Db, <<"INSERT INTO t (k, v) VALUES (?, ?)">>),
+    ?assertEqual({ok, 1, 1}, tsbeam_nif:sqlite_run_vals(Ins, [<<"a">>, 10])),
+    ?assertEqual({ok, 2, 3}, tsbeam_nif:sqlite_exec_batch(Ins, [[<<"b">>, 20], [<<"c">>, 30]])),
+    {ok, Sel} = tsbeam_nif:sqlite_prepare(Db, <<"SELECT id, k, v FROM t ORDER BY id ASC">>),
+    ?assertEqual([<<"id">>, <<"k">>, <<"v">>], tsbeam_nif:sqlite_stmt_columns(Sel)),
+    ?assertEqual({ok, [1, <<"a">>, 10]}, tsbeam_nif:sqlite_get_vals(Sel, [])),
+    ?assertEqual({ok, [[1, <<"a">>, 10], [2, <<"b">>, 20], [3, <<"c">>, 30]]},
+                 tsbeam_nif:sqlite_all_vals(Sel, [])),
+    ok = tsbeam_nif:sqlite_close(Db).
+
 %%====================================================================
 %% 6. 16-Core Parallel Concurrency Stress Test
 %%====================================================================
@@ -708,6 +796,23 @@ bench() ->
     SampleReq = <<"GET /api/v1/items/42 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: keep-alive\r\nAccept: application/json\r\n\r\n">>,
     T_hp = time_loop(100000, fun() -> tsbeam_nif:http_parse_request(SampleReq) end),
     io:format("http_parse_request (100k):           ~.2fms (~.1f ns/op)~n", [T_hp, T_hp * 10.0]),
+
+    T_hb = time_loop(100000, fun() ->
+        tsbeam_nif:http_build_response(
+            200, <<"OK">>,
+            [{<<"Content-Type">>, <<"application/json">>}, {<<"Connection">>, <<"keep-alive">>}],
+            <<"{\"id\":42,\"ok\":true}">>
+        )
+    end),
+    io:format("http_build_response (100k):          ~.2fms (~.1f ns/op)~n", [T_hb, T_hb * 10.0]),
+
+    T_qss = time_loop(100000, fun() ->
+        tsbeam_nif:qs_stringify_pairs([{<<"id">>, <<"123">>}, {<<"name">>, <<"user 7">>}, {<<"ok">>, <<"true">>}], <<"&">>, <<"=">>)
+    end),
+    io:format("qs_stringify_pairs (100k):           ~.2fms (~.1f ns/op)~n", [T_qss, T_qss * 10.0]),
+
+    T_shx = time_loop(100000, fun() -> tsbeam_nif:crypto_sha256_hex(<<"payload-benchmark-message-123456">>) end),
+    io:format("crypto_sha256_hex (100k):            ~.2fms (~.1f ns/op)~n", [T_shx, T_shx * 10.0]),
 
     _ = file:delete(TmpStr),
     ok.

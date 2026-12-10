@@ -981,21 +981,8 @@ static const int8_t HEX_DEC_LUT[256] = {
     -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
 };
 
-static ERL_NIF_TERM nif_buf_hex_encode(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
-    (void)argc;
-    ErlNifBinary in;
-    if (!enif_inspect_binary(env, argv[0], &in)) {
-        return enif_make_badarg(env);
-    }
-    if (in.size == 0) {
-        return make_empty_bin(env);
-    }
-    ERL_NIF_TERM res;
-    unsigned char *out = enif_make_new_binary(env, in.size * 2, &res);
-    const unsigned char *src = in.data;
+static void hex_encode_bytes(unsigned char *out, const unsigned char *src, size_t n) {
     size_t i = 0;
-    size_t n = in.size;
-
 #ifdef __AVX2__
     if (n >= 16) {
         const __m256i hex_lut = _mm256_broadcastsi128_si256(
@@ -1014,7 +1001,6 @@ static ERL_NIF_TERM nif_buf_hex_encode(ErlNifEnv *env, int argc, const ERL_NIF_T
         }
     }
 #endif
-
     for (; i + 4 <= n; i += 4) {
         memcpy(out + i * 2 + 0, HEX_LOWER + ((size_t)src[i + 0] << 1), 2);
         memcpy(out + i * 2 + 2, HEX_LOWER + ((size_t)src[i + 1] << 1), 2);
@@ -1024,6 +1010,20 @@ static ERL_NIF_TERM nif_buf_hex_encode(ErlNifEnv *env, int argc, const ERL_NIF_T
     for (; i < n; i++) {
         memcpy(out + i * 2, HEX_LOWER + ((size_t)src[i] << 1), 2);
     }
+}
+
+static ERL_NIF_TERM nif_buf_hex_encode(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[0], &in)) {
+        return enif_make_badarg(env);
+    }
+    if (in.size == 0) {
+        return make_empty_bin(env);
+    }
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, in.size * 2, &res);
+    hex_encode_bytes(out, in.data, in.size);
     return res;
 }
 
@@ -1931,6 +1931,166 @@ static ERL_NIF_TERM nif_qs_unescape2(ErlNifEnv *env, int argc, const ERL_NIF_TER
     return qs_unescape_slice(env, argv[0], in.data, 0, in.size, decode_spaces);
 }
 
+/*
+ * Single-pass RFC 3986 percent-encoding + join for [{KeyBin, ValBin}].
+ * Returns Bin on success, or atom `error` on malformed WTF-8 lone surrogate.
+ */
+static bool qs_escape_append_surrogate(
+    const unsigned char *s,
+    size_t n,
+    unsigned char **dst_io
+) {
+    unsigned char *d = *dst_io;
+    size_t i = 0;
+    while (i < n) {
+        unsigned char c = s[i];
+        if (QS_SAFE_LUT[c]) {
+            *d++ = c;
+            i++;
+            continue;
+        }
+        if (c == 0xED && i + 2 < n &&
+            s[i + 1] >= 0xA0 && s[i + 1] <= 0xBF &&
+            s[i + 2] >= 0x80 && s[i + 2] <= 0xBF) {
+            uint32_t u = 0xD800u + (((uint32_t)(s[i + 1] - 0xA0)) << 6) + (uint32_t)(s[i + 2] - 0x80);
+            if (u >= 0xDC00u) return false;
+            size_t j = i + 3;
+            if (j >= n) return false;
+            uint32_t c2 = 0;
+            size_t next_i = j;
+            if (s[j] == 0xED && j + 2 < n &&
+                s[j + 1] >= 0xA0 && s[j + 1] <= 0xBF &&
+                s[j + 2] >= 0x80 && s[j + 2] <= 0xBF) {
+                c2 = 0xD800u + (((uint32_t)(s[j + 1] - 0xA0)) << 6) + (uint32_t)(s[j + 2] - 0x80);
+                next_i = j + 3;
+            } else if (s[j] < 0x80) {
+                c2 = s[j];
+                next_i = j + 1;
+            } else if ((s[j] & 0xE0) == 0xC0 && j + 1 < n && (s[j + 1] & 0xC0) == 0x80) {
+                c2 = (((uint32_t)(s[j] & 0x1F)) << 6) | (uint32_t)(s[j + 1] & 0x3F);
+                next_i = j + 2;
+            } else if ((s[j] & 0xF0) == 0xE0 && j + 2 < n &&
+                       (s[j + 1] & 0xC0) == 0x80 && (s[j + 2] & 0xC0) == 0x80) {
+                c2 = (((uint32_t)(s[j] & 0x0F)) << 12) |
+                     (((uint32_t)(s[j + 1] & 0x3F)) << 6) |
+                     (uint32_t)(s[j + 2] & 0x3F);
+                next_i = j + 3;
+            } else {
+                return false;
+            }
+            uint32_t cp = 0x10000u + ((u & 0x3FFu) << 10) + (c2 & 0x3FFu);
+            emit_pct(&d, (unsigned char)(0xF0u | (cp >> 18)));
+            emit_pct(&d, (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu)));
+            emit_pct(&d, (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu)));
+            emit_pct(&d, (unsigned char)(0x80u | (cp & 0x3Fu)));
+            i = next_i;
+            continue;
+        }
+        emit_pct(&d, c);
+        i++;
+    }
+    *dst_io = d;
+    return true;
+}
+
+static ERL_NIF_TERM nif_qs_stringify_pairs(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ERL_NIF_TERM list = argv[0];
+    ErlNifBinary sep, eq;
+    if (!enif_is_list(env, list) ||
+        !enif_inspect_binary(env, argv[1], &sep) ||
+        !enif_inspect_binary(env, argv[2], &eq)) {
+        return enif_make_badarg(env);
+    }
+    if (enif_is_empty_list(env, list)) {
+        return make_empty_bin(env);
+    }
+
+    /* Pass 1: validate list, compute exact output size (or upper bound if 0xED present) */
+    size_t total = 0;
+    size_t count = 0;
+    bool has_ed = false;
+    ERL_NIF_TERM cur = list, head, tail;
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        int arity = 0;
+        const ERL_NIF_TERM *pe = NULL;
+        ErlNifBinary kb, vb;
+        if (!enif_get_tuple(env, head, &arity, &pe) || arity != 2 ||
+            !enif_inspect_binary(env, pe[0], &kb) ||
+            !enif_inspect_binary(env, pe[1], &vb)) {
+            return enif_make_badarg(env);
+        }
+        if (count > 0) total += sep.size;
+        total += eq.size;
+        for (size_t i = 0; i < kb.size; i++) {
+            unsigned char c = kb.data[i];
+            total += QS_SAFE_LUT[c] ? 1 : 3;
+            if (c == 0xED) has_ed = true;
+        }
+        for (size_t i = 0; i < vb.size; i++) {
+            unsigned char c = vb.data[i];
+            total += QS_SAFE_LUT[c] ? 1 : 3;
+            if (c == 0xED) has_ed = true;
+        }
+        count++;
+        cur = tail;
+    }
+    if (!enif_is_empty_list(env, cur)) {
+        return enif_make_badarg(env);
+    }
+
+    size_t alloc_len = has_ed ? (total + count * 12) : total;
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, alloc_len, &res);
+    unsigned char *d = out;
+
+    cur = list;
+    bool first = true;
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        int arity = 0;
+        const ERL_NIF_TERM *pe = NULL;
+        ErlNifBinary kb, vb;
+        enif_get_tuple(env, head, &arity, &pe);
+        enif_inspect_binary(env, pe[0], &kb);
+        enif_inspect_binary(env, pe[1], &vb);
+        if (!first && sep.size > 0) {
+            memcpy(d, sep.data, sep.size);
+            d += sep.size;
+        }
+        first = false;
+        if (!has_ed) {
+            for (size_t i = 0; i < kb.size; i++) {
+                unsigned char c = kb.data[i];
+                if (QS_SAFE_LUT[c]) *d++ = c;
+                else emit_pct(&d, c);
+            }
+            if (eq.size > 0) {
+                memcpy(d, eq.data, eq.size);
+                d += eq.size;
+            }
+            for (size_t i = 0; i < vb.size; i++) {
+                unsigned char c = vb.data[i];
+                if (QS_SAFE_LUT[c]) *d++ = c;
+                else emit_pct(&d, c);
+            }
+        } else {
+            if (!qs_escape_append_surrogate(kb.data, kb.size, &d)) return A.error;
+            if (eq.size > 0) {
+                memcpy(d, eq.data, eq.size);
+                d += eq.size;
+            }
+            if (!qs_escape_append_surrogate(vb.data, vb.size, &d)) return A.error;
+        }
+        cur = tail;
+    }
+
+    size_t out_len = (size_t)(d - out);
+    if (out_len < alloc_len) {
+        return enif_make_sub_binary(env, res, 0, out_len);
+    }
+    return res;
+}
+
 static ERL_NIF_TERM nif_qs_parse(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     ErlNifBinary str, sep, eq;
@@ -2505,6 +2665,117 @@ static ERL_NIF_TERM nif_crypto_pbkdf2(ErlNifEnv *env, int argc, const ERL_NIF_TE
         }
     }
     return crypto_pbkdf2_exec(env, argc, argv);
+}
+
+static ERL_NIF_TERM crypto_sha256_hex_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[0], &in)) {
+        return enif_make_badarg(env);
+    }
+    unsigned char digest[32];
+    unsigned int out_len = 0;
+    if (EVP_Digest(in.data, in.size, digest, &out_len, EVP_sha256(), NULL) != 1) {
+        return enif_make_badarg(env);
+    }
+    ERL_NIF_TERM res;
+    unsigned char *hex = enif_make_new_binary(env, 64, &res);
+    hex_encode_bytes(hex, digest, 32);
+    if (in.size >= 8192) {
+        int pct = (int)(in.size >> 12);
+        if (pct < 1) pct = 1;
+        if (pct > 100) pct = 100;
+        enif_consume_timeslice(env, pct);
+    }
+    return res;
+}
+
+static ERL_NIF_TERM nif_crypto_sha256_hex(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[0], &in)) {
+        return enif_make_badarg(env);
+    }
+    if (in.size >= CRYPTO_DIRTY_BYTES) {
+        return enif_schedule_nif(
+            env, "crypto_sha256_hex", ERL_NIF_DIRTY_JOB_CPU_BOUND,
+            crypto_sha256_hex_exec, argc, argv
+        );
+    }
+    return crypto_sha256_hex_exec(env, argc, argv);
+}
+
+static ERL_NIF_TERM crypto_hash_hex_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    const EVP_MD *md = atom_to_evp_md(argv[0]);
+    if (!md) return make_err(env, A.unsupported_algorithm);
+    ErlNifBinary in;
+    if (!enif_inspect_binary(env, argv[1], &in)) {
+        return enif_make_badarg(env);
+    }
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int out_len = 0;
+    if (EVP_Digest(in.data, in.size, digest, &out_len, md, NULL) != 1) {
+        return make_err(env, A.crypto_error);
+    }
+    ERL_NIF_TERM hex_term;
+    unsigned char *hex = enif_make_new_binary(env, (size_t)out_len * 2, &hex_term);
+    hex_encode_bytes(hex, digest, (size_t)out_len);
+    if (in.size >= 8192) {
+        int pct = (int)(in.size >> 12);
+        if (pct < 1) pct = 1;
+        if (pct > 100) pct = 100;
+        enif_consume_timeslice(env, pct);
+    }
+    return make_ok(env, hex_term);
+}
+
+static ERL_NIF_TERM nif_crypto_hash_hex(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifBinary in;
+    if (enif_inspect_binary(env, argv[1], &in) && in.size >= CRYPTO_DIRTY_BYTES) {
+        return enif_schedule_nif(
+            env, "crypto_hash_hex", ERL_NIF_DIRTY_JOB_CPU_BOUND,
+            crypto_hash_hex_exec, argc, argv
+        );
+    }
+    return crypto_hash_hex_exec(env, argc, argv);
+}
+
+static ERL_NIF_TERM crypto_hmac_hex_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    const EVP_MD *md = atom_to_evp_md(argv[0]);
+    if (!md) return make_err(env, A.unsupported_algorithm);
+    ErlNifBinary key, data;
+    if (!enif_inspect_binary(env, argv[1], &key) ||
+        !enif_inspect_binary(env, argv[2], &data) ||
+        key.size > (size_t)INT_MAX) {
+        return enif_make_badarg(env);
+    }
+    unsigned char mac[EVP_MAX_MD_SIZE];
+    unsigned int mac_len = 0;
+    if (!HMAC(md, key.data, (int)key.size, data.data, data.size, mac, &mac_len)) {
+        return make_err(env, A.crypto_error);
+    }
+    ERL_NIF_TERM hex_term;
+    unsigned char *hex = enif_make_new_binary(env, (size_t)mac_len * 2, &hex_term);
+    hex_encode_bytes(hex, mac, (size_t)mac_len);
+    if (data.size >= 8192) {
+        int pct = (int)(data.size >> 12);
+        if (pct < 1) pct = 1;
+        if (pct > 100) pct = 100;
+        enif_consume_timeslice(env, pct);
+    }
+    return make_ok(env, hex_term);
+}
+
+static ERL_NIF_TERM nif_crypto_hmac_hex(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifBinary data;
+    if (enif_inspect_binary(env, argv[2], &data) && data.size >= CRYPTO_DIRTY_BYTES) {
+        return enif_schedule_nif(
+            env, "crypto_hmac_hex", ERL_NIF_DIRTY_JOB_CPU_BOUND,
+            crypto_hmac_hex_exec, argc, argv
+        );
+    }
+    return crypto_hmac_hex_exec(env, argc, argv);
 }
 
 static ERL_NIF_TERM crypto_sha256_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -3806,6 +4077,7 @@ static struct {
     int (*bind_text)(sqlite3_stmt *, int, const char *, int, void (*)(void *));
     int (*bind_blob)(sqlite3_stmt *, int, const void *, int, void (*)(void *));
     int (*bind_parameter_index)(sqlite3_stmt *, const char *);
+    int (*bind_parameter_count)(sqlite3_stmt *);
     char *(*expanded_sql)(sqlite3_stmt *);
 } S3;
 
@@ -3823,7 +4095,50 @@ typedef struct {
     SqliteDbRes *db_res;
     sqlite3_stmt *stmt;
     bool finalized;
+    bool needs_clear;
+    int param_count;
+    int ncols;
+    char **col_names;
+    size_t *col_lens;
 } SqliteStmtRes;
+
+static void sqlite_stmt_free_cols(SqliteStmtRes *r) {
+    if (r->col_names) {
+        for (int i = 0; i < r->ncols; i++) {
+            if (r->col_names[i]) free(r->col_names[i]);
+        }
+        free(r->col_names);
+        r->col_names = NULL;
+    }
+    if (r->col_lens) {
+        free(r->col_lens);
+        r->col_lens = NULL;
+    }
+    r->ncols = 0;
+}
+
+static void sqlite_stmt_cache_cols(SqliteStmtRes *r) {
+    sqlite_stmt_free_cols(r);
+    int ncols = S3.column_count(r->stmt);
+    if (ncols <= 0) return;
+    r->col_names = (char **)calloc((size_t)ncols, sizeof(char *));
+    r->col_lens = (size_t *)calloc((size_t)ncols, sizeof(size_t));
+    if (!r->col_names || !r->col_lens) {
+        sqlite_stmt_free_cols(r);
+        return;
+    }
+    r->ncols = ncols;
+    for (int i = 0; i < ncols; i++) {
+        const char *cn = S3.column_name(r->stmt, i);
+        size_t cl = cn ? strlen(cn) : 0;
+        r->col_names[i] = (char *)malloc(cl + 1);
+        if (r->col_names[i]) {
+            if (cl > 0) memcpy(r->col_names[i], cn, cl);
+            r->col_names[i][cl] = '\0';
+            r->col_lens[i] = cl;
+        }
+    }
+}
 
 static void sqlite_db_dtor(ErlNifEnv *env, void *obj) {
     (void)env;
@@ -3841,6 +4156,7 @@ static void sqlite_db_dtor(ErlNifEnv *env, void *obj) {
 static void sqlite_stmt_dtor(ErlNifEnv *env, void *obj) {
     (void)env;
     SqliteStmtRes *r = (SqliteStmtRes *)obj;
+    sqlite_stmt_free_cols(r);
     if (r->db_res) {
         pthread_mutex_lock(&r->db_res->mu);
         if (r->stmt && !r->finalized) {
@@ -3893,6 +4209,7 @@ static void init_sqlite3_dl(void) {
     LOAD_SYM(bind_text, "sqlite3_bind_text");
     LOAD_SYM(bind_blob, "sqlite3_bind_blob");
     LOAD_SYM(bind_parameter_index, "sqlite3_bind_parameter_index");
+    LOAD_SYM(bind_parameter_count, "sqlite3_bind_parameter_count");
 #undef LOAD_SYM
 
     {
@@ -4049,6 +4366,16 @@ static ERL_NIF_TERM nif_sqlite_prepare(ErlNifEnv *env, int argc, const ERL_NIF_T
     sres->db_res = db_res;
     sres->stmt = stmt;
     sres->finalized = false;
+    sres->needs_clear = false;
+    sres->ncols = 0;
+    sres->col_names = NULL;
+    sres->col_lens = NULL;
+
+    pthread_mutex_lock(&db_res->mu);
+    sres->param_count = S3.bind_parameter_count(stmt);
+    sqlite_stmt_cache_cols(sres);
+    pthread_mutex_unlock(&db_res->mu);
+
     ERL_NIF_TERM term = enif_make_resource(env, sres);
     enif_release_resource(sres);
     return make_ok(env, term);
@@ -4070,7 +4397,20 @@ static ERL_NIF_TERM nif_sqlite_finalize(ErlNifEnv *env, int argc, const ERL_NIF_
     return A.ok;
 }
 
-static int sqlite_bind_one(ErlNifEnv *env, sqlite3_stmt *stmt, int idx, ERL_NIF_TERM val) {
+static int sqlite_bind_one(ErlNifEnv *env, sqlite3_stmt *stmt, int idx, ERL_NIF_TERM val, bool *bound_static) {
+    ErlNifSInt64 iv = 0;
+    if (enif_get_int64(env, val, &iv)) {
+        return S3.bind_int64(stmt, idx, (int64_t)iv);
+    }
+    ErlNifBinary bin;
+    if (enif_inspect_binary(env, val, &bin)) {
+        *bound_static = true;
+        return S3.bind_text(stmt, idx, (const char *)bin.data, (int)bin.size, SQLITE_STATIC);
+    }
+    double dv = 0.0;
+    if (enif_get_double(env, val, &dv)) {
+        return S3.bind_double(stmt, idx, dv);
+    }
     if (enif_is_identical(val, A.null_atom) || enif_is_identical(val, A.undefined)) {
         return S3.bind_null(stmt, idx);
     }
@@ -4080,23 +4420,12 @@ static int sqlite_bind_one(ErlNifEnv *env, sqlite3_stmt *stmt, int idx, ERL_NIF_
     if (enif_is_identical(val, A.a_false)) {
         return S3.bind_int64(stmt, idx, 0);
     }
-    ErlNifSInt64 iv = 0;
-    if (enif_get_int64(env, val, &iv)) {
-        return S3.bind_int64(stmt, idx, (int64_t)iv);
-    }
-    double dv = 0.0;
-    if (enif_get_double(env, val, &dv)) {
-        return S3.bind_double(stmt, idx, dv);
-    }
-    ErlNifBinary bin;
-    if (enif_inspect_binary(env, val, &bin)) {
-        return S3.bind_text(stmt, idx, (const char *)bin.data, (int)bin.size, SQLITE_STATIC);
-    }
     int arity = 0;
     const ERL_NIF_TERM *elems = NULL;
     if (enif_get_tuple(env, val, &arity, &elems) && arity == 2 &&
         enif_is_identical(elems[0], A.blob) &&
         enif_inspect_binary(env, elems[1], &bin)) {
+        *bound_static = true;
         return S3.bind_blob(stmt, idx, bin.data, (int)bin.size, SQLITE_STATIC);
     }
     return -1;
@@ -4124,31 +4453,45 @@ static int sqlite_find_named_idx(sqlite3_stmt *stmt, const unsigned char *key, s
 }
 
 /*
- * Bind params onto a locked, reset statement.
- * Supports:
- *   - list of positional values: [V1, V2, ...]
- *   - map of named parameters: #{<<"k">> => V, ...}
- *   - tagged tuple {named, [{<<"k">>, V}, ...]}
- * Returns SQLITE_OK on success, -1 on badarg, or SQLite error code.
+ * Bind params onto a locked statement with smart clear_bindings elision.
+ * When positional list binds all param_count slots, skips clear_bindings unless needed.
+ * Sets *bound_static = true if any SQLITE_STATIC text/blob was bound (must clear after step).
  */
-static int sqlite_bind_params(ErlNifEnv *env, sqlite3_stmt *stmt, ERL_NIF_TERM params) {
-    S3.reset(stmt);
-    S3.clear_bindings(stmt);
+static int sqlite_bind_params(ErlNifEnv *env, SqliteStmtRes *sr, ERL_NIF_TERM params, bool *bound_static) {
+    sqlite3_stmt *stmt = sr->stmt;
+    *bound_static = false;
 
     if (enif_is_empty_list(env, params)) {
+        if (sr->needs_clear) {
+            S3.clear_bindings(stmt);
+            sr->needs_clear = false;
+        }
         return SQLITE_OK;
     }
     if (enif_is_list(env, params)) {
         ERL_NIF_TERM cur = params, head, tail;
         int idx = 1;
         while (enif_get_list_cell(env, cur, &head, &tail)) {
-            int rc = sqlite_bind_one(env, stmt, idx, head);
+            int rc = sqlite_bind_one(env, stmt, idx, head, bound_static);
             if (rc != SQLITE_OK) return rc;
             idx++;
             cur = tail;
         }
-        return enif_is_empty_list(env, cur) ? SQLITE_OK : -1;
+        if (!enif_is_empty_list(env, cur)) return -1;
+        int bound_cnt = idx - 1;
+        if (bound_cnt < sr->param_count && sr->needs_clear) {
+            /* Null out unbound trailing slots */
+            for (int k = bound_cnt + 1; k <= sr->param_count; k++) {
+                S3.bind_null(stmt, k);
+            }
+        }
+        sr->needs_clear = true;
+        return SQLITE_OK;
     }
+    if (sr->needs_clear) {
+        S3.clear_bindings(stmt);
+    }
+    sr->needs_clear = true;
     if (enif_is_map(env, params)) {
         ErlNifMapIterator iter;
         if (!enif_map_iterator_create(env, params, &iter, ERL_NIF_MAP_ITERATOR_FIRST)) {
@@ -4164,7 +4507,7 @@ static int sqlite_bind_params(ErlNifEnv *env, sqlite3_stmt *stmt, ERL_NIF_TERM p
             }
             int idx = sqlite_find_named_idx(stmt, kb.data, kb.size);
             if (idx > 0) {
-                rc = sqlite_bind_one(env, stmt, idx, v);
+                rc = sqlite_bind_one(env, stmt, idx, v, bound_static);
                 if (rc != SQLITE_OK) break;
             }
             enif_map_iterator_next(env, &iter);
@@ -4187,7 +4530,7 @@ static int sqlite_bind_params(ErlNifEnv *env, sqlite3_stmt *stmt, ERL_NIF_TERM p
             }
             int idx = sqlite_find_named_idx(stmt, kb.data, kb.size);
             if (idx > 0) {
-                int rc = sqlite_bind_one(env, stmt, idx, pe[1]);
+                int rc = sqlite_bind_one(env, stmt, idx, pe[1], bound_static);
                 if (rc != SQLITE_OK) return rc;
             }
             cur = tail;
@@ -4195,6 +4538,14 @@ static int sqlite_bind_params(ErlNifEnv *env, sqlite3_stmt *stmt, ERL_NIF_TERM p
         return enif_is_empty_list(env, cur) ? SQLITE_OK : -1;
     }
     return -1;
+}
+
+static inline void sqlite_stmt_finish_call(SqliteStmtRes *sr, bool bound_static) {
+    S3.reset(sr->stmt);
+    if (bound_static) {
+        S3.clear_bindings(sr->stmt);
+        sr->needs_clear = false;
+    }
 }
 
 static ERL_NIF_TERM sqlite_read_col_val(ErlNifEnv *env, sqlite3_stmt *stmt, int col) {
@@ -4218,6 +4569,14 @@ static ERL_NIF_TERM sqlite_read_col_val(ErlNifEnv *env, sqlite3_stmt *stmt, int 
         default:
             return A.null_atom;
     }
+}
+
+static ERL_NIF_TERM sqlite_row_vals(ErlNifEnv *env, sqlite3_stmt *stmt, int ncols) {
+    ERL_NIF_TERM list = enif_make_list(env, 0);
+    for (int i = ncols - 1; i >= 0; i--) {
+        list = enif_make_list_cell(env, sqlite_read_col_val(env, stmt, i), list);
+    }
+    return list;
 }
 
 static ERL_NIF_TERM sqlite_row_pairs(ErlNifEnv *env, sqlite3_stmt *stmt, int ncols, const ERL_NIF_TERM *col_names) {
@@ -4247,6 +4606,47 @@ static ERL_NIF_TERM sqlite_row_map(ErlNifEnv *env, sqlite3_stmt *stmt, int ncols
     return map;
 }
 
+static void sqlite_build_col_name_terms(ErlNifEnv *env, SqliteStmtRes *sr, int ncols, ERL_NIF_TERM *out) {
+    if (sr->ncols == ncols && sr->col_names && sr->col_lens) {
+        for (int i = 0; i < ncols; i++) {
+            out[i] = make_bin_copy(env, sr->col_names[i] ? sr->col_names[i] : "", sr->col_lens[i]);
+        }
+    } else {
+        sqlite_stmt_cache_cols(sr);
+        for (int i = 0; i < ncols; i++) {
+            const char *cname = S3.column_name(sr->stmt, i);
+            out[i] = make_bin_copy(env, cname ? cname : "", cname ? strlen(cname) : 0);
+        }
+    }
+}
+
+static ERL_NIF_TERM nif_sqlite_stmt_columns(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    SqliteStmtRes *sr = NULL;
+    if (!enif_get_resource(env, argv[0], g_sqlite_stmt_rt, (void **)&sr)) {
+        return enif_make_badarg(env);
+    }
+    SqliteDbRes *db_res = sr->db_res;
+    pthread_mutex_lock(&db_res->mu);
+    if (!db_res->open || !db_res->db || sr->finalized || !sr->stmt) {
+        pthread_mutex_unlock(&db_res->mu);
+        return enif_make_list(env, 0);
+    }
+    int ncols = S3.column_count(sr->stmt);
+    ERL_NIF_TERM list = enif_make_list(env, 0);
+    if (ncols > 0) {
+        ERL_NIF_TERM stack_names[32];
+        ERL_NIF_TERM *names = (ncols <= 32) ? stack_names : (ERL_NIF_TERM *)enif_alloc((size_t)ncols * sizeof(ERL_NIF_TERM));
+        sqlite_build_col_name_terms(env, sr, ncols, names);
+        for (int i = ncols - 1; i >= 0; i--) {
+            list = enif_make_list_cell(env, names[i], list);
+        }
+        if (names != stack_names) enif_free(names);
+    }
+    pthread_mutex_unlock(&db_res->mu);
+    return list;
+}
+
 static ERL_NIF_TERM nif_sqlite_run(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
     SqliteStmtRes *sr = NULL;
@@ -4260,11 +4660,11 @@ static ERL_NIF_TERM nif_sqlite_run(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
         return sqlite_make_err_str(env, "database or statement is closed");
     }
 
-    int brc = sqlite_bind_params(env, sr->stmt, argv[1]);
+    bool bound_static = false;
+    int brc = sqlite_bind_params(env, sr, argv[1], &bound_static);
     if (brc != SQLITE_OK) {
         ERL_NIF_TERM err = (brc < 0) ? enif_make_badarg(env) : sqlite_make_err_str(env, S3.errmsg(db_res->db));
-        S3.reset(sr->stmt);
-        S3.clear_bindings(sr->stmt);
+        sqlite_stmt_finish_call(sr, true);
         pthread_mutex_unlock(&db_res->mu);
         return err;
     }
@@ -4276,16 +4676,14 @@ static ERL_NIF_TERM nif_sqlite_run(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
 
     if (rc != SQLITE_DONE) {
         ERL_NIF_TERM err = sqlite_make_err_str(env, S3.errmsg(db_res->db));
-        S3.reset(sr->stmt);
-        S3.clear_bindings(sr->stmt);
+        sqlite_stmt_finish_call(sr, true);
         pthread_mutex_unlock(&db_res->mu);
         return err;
     }
 
     int changes = S3.changes(db_res->db);
     int64_t last_id = S3.last_insert_rowid(db_res->db);
-    S3.reset(sr->stmt);
-    S3.clear_bindings(sr->stmt);
+    sqlite_stmt_finish_call(sr, bound_static);
     pthread_mutex_unlock(&db_res->mu);
 
     return enif_make_tuple3(
@@ -4295,7 +4693,69 @@ static ERL_NIF_TERM nif_sqlite_run(ErlNifEnv *env, int argc, const ERL_NIF_TERM 
     );
 }
 
-static ERL_NIF_TERM sqlite_query_impl(ErlNifEnv *env, ERL_NIF_TERM stmt_term, ERL_NIF_TERM params, bool single, bool as_map) {
+static ERL_NIF_TERM nif_sqlite_exec_batch(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    SqliteStmtRes *sr = NULL;
+    if (!enif_get_resource(env, argv[0], g_sqlite_stmt_rt, (void **)&sr) ||
+        !enif_is_list(env, argv[1])) {
+        return enif_make_badarg(env);
+    }
+    SqliteDbRes *db_res = sr->db_res;
+    pthread_mutex_lock(&db_res->mu);
+    if (!db_res->open || !db_res->db || sr->finalized || !sr->stmt) {
+        pthread_mutex_unlock(&db_res->mu);
+        return sqlite_make_err_str(env, "database or statement is closed");
+    }
+
+    int64_t total_changes = 0;
+    int64_t last_id = 0;
+    bool any_static = false;
+    ERL_NIF_TERM cur = argv[1], head, tail;
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        bool bound_static = false;
+        int brc = sqlite_bind_params(env, sr, head, &bound_static);
+        if (bound_static) any_static = true;
+        if (brc != SQLITE_OK) {
+            ERL_NIF_TERM err = (brc < 0) ? enif_make_badarg(env) : sqlite_make_err_str(env, S3.errmsg(db_res->db));
+            sqlite_stmt_finish_call(sr, true);
+            pthread_mutex_unlock(&db_res->mu);
+            return err;
+        }
+        int rc;
+        do {
+            rc = S3.step(sr->stmt);
+        } while (rc == SQLITE_ROW);
+        if (rc != SQLITE_DONE) {
+            ERL_NIF_TERM err = sqlite_make_err_str(env, S3.errmsg(db_res->db));
+            sqlite_stmt_finish_call(sr, true);
+            pthread_mutex_unlock(&db_res->mu);
+            return err;
+        }
+        total_changes += S3.changes(db_res->db);
+        last_id = S3.last_insert_rowid(db_res->db);
+        S3.reset(sr->stmt);
+        cur = tail;
+    }
+    if (!enif_is_empty_list(env, cur)) {
+        sqlite_stmt_finish_call(sr, true);
+        pthread_mutex_unlock(&db_res->mu);
+        return enif_make_badarg(env);
+    }
+    if (any_static) {
+        S3.clear_bindings(sr->stmt);
+        sr->needs_clear = false;
+    }
+    pthread_mutex_unlock(&db_res->mu);
+    return enif_make_tuple3(
+        env, A.ok,
+        enif_make_int64(env, (ErlNifSInt64)total_changes),
+        enif_make_int64(env, (ErlNifSInt64)last_id)
+    );
+}
+
+enum { SQLITE_ROW_PAIRS = 0, SQLITE_ROW_MAP = 1, SQLITE_ROW_VALS = 2 };
+
+static ERL_NIF_TERM sqlite_query_impl(ErlNifEnv *env, ERL_NIF_TERM stmt_term, ERL_NIF_TERM params, bool single, int mode) {
     SqliteStmtRes *sr = NULL;
     if (!enif_get_resource(env, stmt_term, g_sqlite_stmt_rt, (void **)&sr)) {
         return enif_make_badarg(env);
@@ -4307,16 +4767,16 @@ static ERL_NIF_TERM sqlite_query_impl(ErlNifEnv *env, ERL_NIF_TERM stmt_term, ER
         return sqlite_make_err_str(env, "database or statement is closed");
     }
 
-    int brc = sqlite_bind_params(env, sr->stmt, params);
+    bool bound_static = false;
+    int brc = sqlite_bind_params(env, sr, params, &bound_static);
     if (brc != SQLITE_OK) {
         ERL_NIF_TERM err = (brc < 0) ? enif_make_badarg(env) : sqlite_make_err_str(env, S3.errmsg(db_res->db));
-        S3.reset(sr->stmt);
-        S3.clear_bindings(sr->stmt);
+        sqlite_stmt_finish_call(sr, true);
         pthread_mutex_unlock(&db_res->mu);
         return err;
     }
 
-    int ncols = S3.column_count(sr->stmt);
+    int ncols = (sr->ncols > 0) ? sr->ncols : S3.column_count(sr->stmt);
     ERL_NIF_TERM stack_names[32];
     ERL_NIF_TERM *col_names = NULL;
     bool names_built = false;
@@ -4324,28 +4784,28 @@ static ERL_NIF_TERM sqlite_query_impl(ErlNifEnv *env, ERL_NIF_TERM stmt_term, ER
     if (single) {
         int rc = S3.step(sr->stmt);
         if (rc == SQLITE_DONE) {
-            S3.reset(sr->stmt);
-            S3.clear_bindings(sr->stmt);
+            sqlite_stmt_finish_call(sr, bound_static);
             pthread_mutex_unlock(&db_res->mu);
             return make_ok(env, A.undefined);
         }
         if (rc != SQLITE_ROW) {
             ERL_NIF_TERM err = sqlite_make_err_str(env, S3.errmsg(db_res->db));
-            S3.reset(sr->stmt);
-            S3.clear_bindings(sr->stmt);
+            sqlite_stmt_finish_call(sr, true);
             pthread_mutex_unlock(&db_res->mu);
             return err;
         }
-        col_names = (ncols <= 32) ? stack_names : (ERL_NIF_TERM *)enif_alloc((size_t)ncols * sizeof(ERL_NIF_TERM));
-        for (int i = 0; i < ncols; i++) {
-            const char *cname = S3.column_name(sr->stmt, i);
-            col_names[i] = make_bin_copy(env, cname ? cname : "", cname ? strlen(cname) : 0);
+        ERL_NIF_TERM row;
+        if (mode == SQLITE_ROW_VALS) {
+            row = sqlite_row_vals(env, sr->stmt, ncols);
+        } else {
+            col_names = (ncols <= 32) ? stack_names : (ERL_NIF_TERM *)enif_alloc((size_t)ncols * sizeof(ERL_NIF_TERM));
+            sqlite_build_col_name_terms(env, sr, ncols, col_names);
+            row = (mode == SQLITE_ROW_MAP)
+                ? sqlite_row_map(env, sr->stmt, ncols, col_names)
+                : sqlite_row_pairs(env, sr->stmt, ncols, col_names);
+            if (col_names != stack_names) enif_free(col_names);
         }
-        ERL_NIF_TERM row = as_map ? sqlite_row_map(env, sr->stmt, ncols, col_names)
-                                  : sqlite_row_pairs(env, sr->stmt, ncols, col_names);
-        if (col_names != stack_names) enif_free(col_names);
-        S3.reset(sr->stmt);
-        S3.clear_bindings(sr->stmt);
+        sqlite_stmt_finish_call(sr, bound_static);
         pthread_mutex_unlock(&db_res->mu);
         return make_ok(env, row);
     }
@@ -4353,30 +4813,31 @@ static ERL_NIF_TERM sqlite_query_impl(ErlNifEnv *env, ERL_NIF_TERM stmt_term, ER
     ERL_NIF_TERM rows_rev = enif_make_list(env, 0);
     int rc;
     while ((rc = S3.step(sr->stmt)) == SQLITE_ROW) {
-        if (!names_built) {
-            col_names = (ncols <= 32) ? stack_names : (ERL_NIF_TERM *)enif_alloc((size_t)ncols * sizeof(ERL_NIF_TERM));
-            for (int i = 0; i < ncols; i++) {
-                const char *cname = S3.column_name(sr->stmt, i);
-                col_names[i] = make_bin_copy(env, cname ? cname : "", cname ? strlen(cname) : 0);
+        ERL_NIF_TERM row;
+        if (mode == SQLITE_ROW_VALS) {
+            row = sqlite_row_vals(env, sr->stmt, ncols);
+        } else {
+            if (!names_built) {
+                col_names = (ncols <= 32) ? stack_names : (ERL_NIF_TERM *)enif_alloc((size_t)ncols * sizeof(ERL_NIF_TERM));
+                sqlite_build_col_name_terms(env, sr, ncols, col_names);
+                names_built = true;
             }
-            names_built = true;
+            row = (mode == SQLITE_ROW_MAP)
+                ? sqlite_row_map(env, sr->stmt, ncols, col_names)
+                : sqlite_row_pairs(env, sr->stmt, ncols, col_names);
         }
-        ERL_NIF_TERM row = as_map ? sqlite_row_map(env, sr->stmt, ncols, col_names)
-                                  : sqlite_row_pairs(env, sr->stmt, ncols, col_names);
         rows_rev = enif_make_list_cell(env, row, rows_rev);
     }
     if (names_built && col_names != stack_names) enif_free(col_names);
 
     if (rc != SQLITE_DONE) {
         ERL_NIF_TERM err = sqlite_make_err_str(env, S3.errmsg(db_res->db));
-        S3.reset(sr->stmt);
-        S3.clear_bindings(sr->stmt);
+        sqlite_stmt_finish_call(sr, true);
         pthread_mutex_unlock(&db_res->mu);
         return err;
     }
 
-    S3.reset(sr->stmt);
-    S3.clear_bindings(sr->stmt);
+    sqlite_stmt_finish_call(sr, bound_static);
     pthread_mutex_unlock(&db_res->mu);
 
     ERL_NIF_TERM rows;
@@ -4386,22 +4847,32 @@ static ERL_NIF_TERM sqlite_query_impl(ErlNifEnv *env, ERL_NIF_TERM stmt_term, ER
 
 static ERL_NIF_TERM nif_sqlite_get(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
-    return sqlite_query_impl(env, argv[0], argv[1], true, false);
+    return sqlite_query_impl(env, argv[0], argv[1], true, SQLITE_ROW_PAIRS);
 }
 
 static ERL_NIF_TERM nif_sqlite_all(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
-    return sqlite_query_impl(env, argv[0], argv[1], false, false);
+    return sqlite_query_impl(env, argv[0], argv[1], false, SQLITE_ROW_PAIRS);
 }
 
 static ERL_NIF_TERM nif_sqlite_get_map(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
-    return sqlite_query_impl(env, argv[0], argv[1], true, true);
+    return sqlite_query_impl(env, argv[0], argv[1], true, SQLITE_ROW_MAP);
 }
 
 static ERL_NIF_TERM nif_sqlite_all_maps(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     (void)argc;
-    return sqlite_query_impl(env, argv[0], argv[1], false, true);
+    return sqlite_query_impl(env, argv[0], argv[1], false, SQLITE_ROW_MAP);
+}
+
+static ERL_NIF_TERM nif_sqlite_get_vals(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return sqlite_query_impl(env, argv[0], argv[1], true, SQLITE_ROW_VALS);
+}
+
+static ERL_NIF_TERM nif_sqlite_all_vals(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return sqlite_query_impl(env, argv[0], argv[1], false, SQLITE_ROW_VALS);
 }
 
 static ERL_NIF_TERM nif_sqlite_expanded_sql(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
@@ -5031,8 +5502,378 @@ static ERL_NIF_TERM nif_mutbuf_b64_encode(ErlNifEnv *env, int argc, const ERL_NI
     return res;
 }
 
+/* ---- Direct mutbuf zero-copy crypto NIFs ---- */
+
+static bool inspect_mutbuf_slice(
+    ErlNifEnv *env,
+    ERL_NIF_TERM res_term,
+    ERL_NIF_TERM off_term,
+    ERL_NIF_TERM len_term,
+    const unsigned char **ptr_out,
+    size_t *len_out
+) {
+    MutBufRes *r = NULL;
+    ErlNifSInt64 off = 0, len = 0;
+    if (!enif_get_resource(env, res_term, g_mutbuf_rt, (void **)&r) ||
+        !enif_get_int64(env, off_term, &off) ||
+        !enif_get_int64(env, len_term, &len) ||
+        off < 0 || len < 0 || (size_t)off > r->len || (size_t)len > r->len - (size_t)off) {
+        return false;
+    }
+    *ptr_out = r->data + (size_t)off;
+    *len_out = (size_t)len;
+    return true;
+}
+
+static ERL_NIF_TERM crypto_sha256_mutbuf_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    const unsigned char *data = NULL;
+    size_t len = 0;
+    if (!inspect_mutbuf_slice(env, argv[0], argv[1], argv[2], &data, &len)) {
+        return enif_make_badarg(env);
+    }
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, 32, &res);
+    unsigned int out_len = 0;
+    if (EVP_Digest(data, len, out, &out_len, EVP_sha256(), NULL) != 1) {
+        return enif_make_badarg(env);
+    }
+    if (len >= 8192) {
+        int pct = (int)(len >> 12);
+        if (pct < 1) pct = 1;
+        if (pct > 100) pct = 100;
+        enif_consume_timeslice(env, pct);
+    }
+    return res;
+}
+
+static ERL_NIF_TERM nif_crypto_sha256_mutbuf(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifSInt64 len = 0;
+    if (enif_get_int64(env, argv[2], &len) && len >= CRYPTO_DIRTY_BYTES) {
+        return enif_schedule_nif(
+            env, "crypto_sha256_mutbuf", ERL_NIF_DIRTY_JOB_CPU_BOUND,
+            crypto_sha256_mutbuf_exec, argc, argv
+        );
+    }
+    return crypto_sha256_mutbuf_exec(env, argc, argv);
+}
+
+static ERL_NIF_TERM crypto_sha256_mutbuf_hex_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    const unsigned char *data = NULL;
+    size_t len = 0;
+    if (!inspect_mutbuf_slice(env, argv[0], argv[1], argv[2], &data, &len)) {
+        return enif_make_badarg(env);
+    }
+    unsigned char digest[32];
+    unsigned int out_len = 0;
+    if (EVP_Digest(data, len, digest, &out_len, EVP_sha256(), NULL) != 1) {
+        return enif_make_badarg(env);
+    }
+    ERL_NIF_TERM res;
+    unsigned char *hex = enif_make_new_binary(env, 64, &res);
+    hex_encode_bytes(hex, digest, 32);
+    if (len >= 8192) {
+        int pct = (int)(len >> 12);
+        if (pct < 1) pct = 1;
+        if (pct > 100) pct = 100;
+        enif_consume_timeslice(env, pct);
+    }
+    return res;
+}
+
+static ERL_NIF_TERM nif_crypto_sha256_mutbuf_hex(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifSInt64 len = 0;
+    if (enif_get_int64(env, argv[2], &len) && len >= CRYPTO_DIRTY_BYTES) {
+        return enif_schedule_nif(
+            env, "crypto_sha256_mutbuf_hex", ERL_NIF_DIRTY_JOB_CPU_BOUND,
+            crypto_sha256_mutbuf_hex_exec, argc, argv
+        );
+    }
+    return crypto_sha256_mutbuf_hex_exec(env, argc, argv);
+}
+
+static ERL_NIF_TERM crypto_hash_mutbuf_common(ErlNifEnv *env, const ERL_NIF_TERM argv[], bool as_hex) {
+    const EVP_MD *md = atom_to_evp_md(argv[0]);
+    if (!md) return make_err(env, A.unsupported_algorithm);
+    const unsigned char *data = NULL;
+    size_t len = 0;
+    if (!inspect_mutbuf_slice(env, argv[1], argv[2], argv[3], &data, &len)) {
+        return enif_make_badarg(env);
+    }
+    unsigned char digest[EVP_MAX_MD_SIZE];
+    unsigned int out_len = 0;
+    if (EVP_Digest(data, len, digest, &out_len, md, NULL) != 1) {
+        return make_err(env, A.crypto_error);
+    }
+    if (len >= 8192) {
+        int pct = (int)(len >> 12);
+        if (pct < 1) pct = 1;
+        if (pct > 100) pct = 100;
+        enif_consume_timeslice(env, pct);
+    }
+    if (as_hex) {
+        ERL_NIF_TERM hex_t;
+        unsigned char *hex = enif_make_new_binary(env, (size_t)out_len * 2, &hex_t);
+        hex_encode_bytes(hex, digest, (size_t)out_len);
+        return make_ok(env, hex_t);
+    }
+    return make_ok(env, make_bin_copy(env, digest, out_len));
+}
+
+static ERL_NIF_TERM crypto_hash_mutbuf_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return crypto_hash_mutbuf_common(env, argv, false);
+}
+static ERL_NIF_TERM nif_crypto_hash_mutbuf(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifSInt64 len = 0;
+    if (enif_get_int64(env, argv[3], &len) && len >= CRYPTO_DIRTY_BYTES) {
+        return enif_schedule_nif(env, "crypto_hash_mutbuf", ERL_NIF_DIRTY_JOB_CPU_BOUND, crypto_hash_mutbuf_exec, argc, argv);
+    }
+    return crypto_hash_mutbuf_exec(env, argc, argv);
+}
+
+static ERL_NIF_TERM crypto_hash_mutbuf_hex_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return crypto_hash_mutbuf_common(env, argv, true);
+}
+static ERL_NIF_TERM nif_crypto_hash_mutbuf_hex(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifSInt64 len = 0;
+    if (enif_get_int64(env, argv[3], &len) && len >= CRYPTO_DIRTY_BYTES) {
+        return enif_schedule_nif(env, "crypto_hash_mutbuf_hex", ERL_NIF_DIRTY_JOB_CPU_BOUND, crypto_hash_mutbuf_hex_exec, argc, argv);
+    }
+    return crypto_hash_mutbuf_hex_exec(env, argc, argv);
+}
+
+static ERL_NIF_TERM crypto_hmac_mutbuf_common(ErlNifEnv *env, const ERL_NIF_TERM argv[], bool as_hex) {
+    const EVP_MD *md = atom_to_evp_md(argv[0]);
+    if (!md) return make_err(env, A.unsupported_algorithm);
+    ErlNifBinary key;
+    const unsigned char *data = NULL;
+    size_t len = 0;
+    if (!enif_inspect_binary(env, argv[1], &key) ||
+        key.size > (size_t)INT_MAX ||
+        !inspect_mutbuf_slice(env, argv[2], argv[3], argv[4], &data, &len)) {
+        return enif_make_badarg(env);
+    }
+    unsigned char mac[EVP_MAX_MD_SIZE];
+    unsigned int mac_len = 0;
+    if (!HMAC(md, key.data, (int)key.size, data, len, mac, &mac_len)) {
+        return make_err(env, A.crypto_error);
+    }
+    if (len >= 8192) {
+        int pct = (int)(len >> 12);
+        if (pct < 1) pct = 1;
+        if (pct > 100) pct = 100;
+        enif_consume_timeslice(env, pct);
+    }
+    if (as_hex) {
+        ERL_NIF_TERM hex_t;
+        unsigned char *hex = enif_make_new_binary(env, (size_t)mac_len * 2, &hex_t);
+        hex_encode_bytes(hex, mac, (size_t)mac_len);
+        return make_ok(env, hex_t);
+    }
+    return make_ok(env, make_bin_copy(env, mac, mac_len));
+}
+
+static ERL_NIF_TERM crypto_hmac_mutbuf_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return crypto_hmac_mutbuf_common(env, argv, false);
+}
+static ERL_NIF_TERM nif_crypto_hmac_mutbuf(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifSInt64 len = 0;
+    if (enif_get_int64(env, argv[4], &len) && len >= CRYPTO_DIRTY_BYTES) {
+        return enif_schedule_nif(env, "crypto_hmac_mutbuf", ERL_NIF_DIRTY_JOB_CPU_BOUND, crypto_hmac_mutbuf_exec, argc, argv);
+    }
+    return crypto_hmac_mutbuf_exec(env, argc, argv);
+}
+
+static ERL_NIF_TERM crypto_hmac_mutbuf_hex_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    return crypto_hmac_mutbuf_common(env, argv, true);
+}
+static ERL_NIF_TERM nif_crypto_hmac_mutbuf_hex(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifSInt64 len = 0;
+    if (enif_get_int64(env, argv[4], &len) && len >= CRYPTO_DIRTY_BYTES) {
+        return enif_schedule_nif(env, "crypto_hmac_mutbuf_hex", ERL_NIF_DIRTY_JOB_CPU_BOUND, crypto_hmac_mutbuf_hex_exec, argc, argv);
+    }
+    return crypto_hmac_mutbuf_hex_exec(env, argc, argv);
+}
+
+/*
+ * crypto_aes_gcm_enc_mutbuf(KeyBin, IvBin, PlainRes, Off, Len, AadBin, TagLen) ->
+ *   {ok, CipherBin, TagBin} | {error, Reason}
+ */
+static ERL_NIF_TERM crypto_aes_gcm_enc_mutbuf_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary key, iv, aad;
+    const unsigned char *plain = NULL;
+    size_t plain_len = 0;
+    int tag_len = 16;
+    if (!enif_inspect_binary(env, argv[0], &key) ||
+        !enif_inspect_binary(env, argv[1], &iv) ||
+        !inspect_mutbuf_slice(env, argv[2], argv[3], argv[4], &plain, &plain_len) ||
+        !enif_inspect_binary(env, argv[5], &aad) ||
+        !enif_get_int(env, argv[6], &tag_len)) {
+        return enif_make_badarg(env);
+    }
+    const EVP_CIPHER *cipher = aes_gcm_cipher_for_key(key.size);
+    if (!cipher) return make_err(env, A.invalid_key_length);
+    if (iv.size == 0 || iv.size > (size_t)INT_MAX) return make_err(env, A.invalid_iv_length);
+    if (tag_len < 1 || tag_len > 16) return make_err(env, A.invalid_tag_length);
+    if (plain_len > (size_t)INT_MAX || aad.size > (size_t)INT_MAX) return enif_make_badarg(env);
+
+    TlsCache *tls = get_tls_cache();
+    EVP_CIPHER_CTX *ctx = NULL;
+    bool owned_ctx = false;
+    if (tls) {
+        if (!tls->cipher_ctx) tls->cipher_ctx = EVP_CIPHER_CTX_new();
+        ctx = tls->cipher_ctx;
+    }
+    if (!ctx) {
+        ctx = EVP_CIPHER_CTX_new();
+        owned_ctx = true;
+    } else {
+        EVP_CIPHER_CTX_reset(ctx);
+    }
+    if (!ctx) return make_err(env, A.enomem);
+
+    ERL_NIF_TERM ct_term, tag_term;
+    unsigned char *ct_out = enif_make_new_binary(env, plain_len, &ct_term);
+    unsigned char *tag_out = enif_make_new_binary(env, (size_t)tag_len, &tag_term);
+
+    int ok = 1;
+    int len = 0, total = 0;
+    ok = ok && EVP_EncryptInit_ex(ctx, cipher, NULL, NULL, NULL);
+    ok = ok && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)iv.size, NULL);
+    ok = ok && EVP_EncryptInit_ex(ctx, NULL, NULL, key.data, iv.data);
+    if (ok && aad.size > 0) {
+        ok = ok && EVP_EncryptUpdate(ctx, NULL, &len, aad.data, (int)aad.size);
+    }
+    if (ok && plain_len > 0) {
+        ok = ok && EVP_EncryptUpdate(ctx, ct_out, &len, plain, (int)plain_len);
+        total += len;
+    }
+    if (ok) {
+        ok = ok && EVP_EncryptFinal_ex(ctx, ct_out + total, &len);
+        total += len;
+    }
+    if (ok) {
+        ok = ok && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, tag_len, tag_out);
+    }
+    if (owned_ctx) EVP_CIPHER_CTX_free(ctx);
+
+    if (!ok) return make_err(env, A.crypto_error);
+    if ((size_t)total < plain_len) {
+        ct_term = enif_make_sub_binary(env, ct_term, 0, (size_t)total);
+    }
+    return enif_make_tuple3(env, A.ok, ct_term, tag_term);
+}
+
+static ERL_NIF_TERM nif_crypto_aes_gcm_enc_mutbuf(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifSInt64 plain_len = 0;
+    ErlNifBinary aad;
+    if (enif_get_int64(env, argv[4], &plain_len) && enif_inspect_binary(env, argv[5], &aad)) {
+        if (plain_len > 0 && (size_t)plain_len + aad.size >= CRYPTO_DIRTY_BYTES) {
+            return enif_schedule_nif(
+                env, "crypto_aes_gcm_enc_mutbuf", ERL_NIF_DIRTY_JOB_CPU_BOUND,
+                crypto_aes_gcm_enc_mutbuf_exec, argc, argv
+            );
+        }
+    }
+    return crypto_aes_gcm_enc_mutbuf_exec(env, argc, argv);
+}
+
+/*
+ * crypto_aes_gcm_dec_mutbuf(KeyBin, IvBin, CipherRes, Off, Len, AadBin, TagBin, TagLen) ->
+ *   {ok, PlainBin} | {error, auth_failed | Reason}
+ */
+static ERL_NIF_TERM crypto_aes_gcm_dec_mutbuf_exec(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    ErlNifBinary key, iv, aad, tag;
+    const unsigned char *ct = NULL;
+    size_t ct_len = 0;
+    int tag_len = 16;
+    if (!enif_inspect_binary(env, argv[0], &key) ||
+        !enif_inspect_binary(env, argv[1], &iv) ||
+        !inspect_mutbuf_slice(env, argv[2], argv[3], argv[4], &ct, &ct_len) ||
+        !enif_inspect_binary(env, argv[5], &aad) ||
+        !enif_inspect_binary(env, argv[6], &tag) ||
+        !enif_get_int(env, argv[7], &tag_len)) {
+        return enif_make_badarg(env);
+    }
+    const EVP_CIPHER *cipher = aes_gcm_cipher_for_key(key.size);
+    if (!cipher) return make_err(env, A.invalid_key_length);
+    if (iv.size == 0 || iv.size > (size_t)INT_MAX) return make_err(env, A.invalid_iv_length);
+    if (tag_len < 1 || tag_len > 16 || (size_t)tag_len != tag.size) return make_err(env, A.invalid_tag_length);
+    if (ct_len > (size_t)INT_MAX || aad.size > (size_t)INT_MAX) return enif_make_badarg(env);
+
+    TlsCache *tls = get_tls_cache();
+    EVP_CIPHER_CTX *ctx = NULL;
+    bool owned_ctx = false;
+    if (tls) {
+        if (!tls->cipher_ctx) tls->cipher_ctx = EVP_CIPHER_CTX_new();
+        ctx = tls->cipher_ctx;
+    }
+    if (!ctx) {
+        ctx = EVP_CIPHER_CTX_new();
+        owned_ctx = true;
+    } else {
+        EVP_CIPHER_CTX_reset(ctx);
+    }
+    if (!ctx) return make_err(env, A.enomem);
+
+    ERL_NIF_TERM pt_term;
+    unsigned char *pt_out = enif_make_new_binary(env, ct_len, &pt_term);
+
+    int ok = 1;
+    int len = 0, total = 0;
+    ok = ok && EVP_DecryptInit_ex(ctx, cipher, NULL, NULL, NULL);
+    ok = ok && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, (int)iv.size, NULL);
+    ok = ok && EVP_DecryptInit_ex(ctx, NULL, NULL, key.data, iv.data);
+    if (ok && aad.size > 0) {
+        ok = ok && EVP_DecryptUpdate(ctx, NULL, &len, aad.data, (int)aad.size);
+    }
+    if (ok && ct_len > 0) {
+        ok = ok && EVP_DecryptUpdate(ctx, pt_out, &len, ct, (int)ct_len);
+        total += len;
+    }
+    if (ok) {
+        unsigned char tag_copy[16];
+        memcpy(tag_copy, tag.data, (size_t)tag_len);
+        ok = ok && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, tag_len, tag_copy);
+    }
+    int fin = 0;
+    if (ok) {
+        fin = EVP_DecryptFinal_ex(ctx, pt_out + total, &len);
+        if (fin > 0) total += len;
+    }
+    if (owned_ctx) EVP_CIPHER_CTX_free(ctx);
+
+    if (!ok) return make_err(env, A.crypto_error);
+    if (fin <= 0) return make_err(env, A.auth_failed);
+    if ((size_t)total < ct_len) {
+        pt_term = enif_make_sub_binary(env, pt_term, 0, (size_t)total);
+    }
+    return make_ok(env, pt_term);
+}
+
+static ERL_NIF_TERM nif_crypto_aes_gcm_dec_mutbuf(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    ErlNifSInt64 ct_len = 0;
+    ErlNifBinary aad;
+    if (enif_get_int64(env, argv[4], &ct_len) && enif_inspect_binary(env, argv[5], &aad)) {
+        if (ct_len > 0 && (size_t)ct_len + aad.size >= CRYPTO_DIRTY_BYTES) {
+            return enif_schedule_nif(
+                env, "crypto_aes_gcm_dec_mutbuf", ERL_NIF_DIRTY_JOB_CPU_BOUND,
+                crypto_aes_gcm_dec_mutbuf_exec, argc, argv
+            );
+        }
+    }
+    return crypto_aes_gcm_dec_mutbuf_exec(env, argc, argv);
+}
+
 /* =========================================================================
- * 9. Zero-Copy HTTP/1.1 Request & Response Head Parsers
+ * 9. Zero-Copy HTTP/1.1 Request & Response Head Parsers + Wire Builder
  * ========================================================================= */
 
 static ERL_NIF_TERM http_parse_headers_slice(
@@ -5171,6 +6012,195 @@ static ERL_NIF_TERM nif_http_parse_response(ErlNifEnv *env, int argc, const ERL_
     return enif_make_tuple6(env, A.ok, ver_t, enif_make_int(env, code), reason_t, hdrs_t, rest_t);
 }
 
+static inline size_t u64_to_dec(uint64_t v, char *buf) {
+    char tmp[24];
+    size_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    } while (v > 0);
+    for (size_t i = 0; i < n; i++) {
+        buf[i] = tmp[n - 1 - i];
+    }
+    return n;
+}
+
+static bool ascii_ieq(const unsigned char *s, size_t n, const char *lit, size_t lit_len) {
+    if (n != lit_len) return false;
+    for (size_t i = 0; i < n; i++) {
+        if (ascii_lower(s[i]) != (unsigned char)lit[i]) return false;
+    }
+    return true;
+}
+
+static const char *http_default_reason(int code, size_t *len_out) {
+    switch (code) {
+        case 200: *len_out = 2;  return "OK";
+        case 201: *len_out = 7;  return "Created";
+        case 204: *len_out = 10; return "No Content";
+        case 301: *len_out = 17; return "Moved Permanently";
+        case 302: *len_out = 5;  return "Found";
+        case 304: *len_out = 12; return "Not Modified";
+        case 400: *len_out = 11; return "Bad Request";
+        case 401: *len_out = 12; return "Unauthorized";
+        case 403: *len_out = 9;  return "Forbidden";
+        case 404: *len_out = 9;  return "Not Found";
+        case 405: *len_out = 18; return "Method Not Allowed";
+        case 500: *len_out = 21; return "Internal Server Error";
+        case 502: *len_out = 11; return "Bad Gateway";
+        case 503: *len_out = 19; return "Service Unavailable";
+        default:  *len_out = 2;  return "OK";
+    }
+}
+
+/*
+ * http_build_response(StatusCodeInt, StatusMsgBin, HeadersList, BodyBin) -> WireBin
+ *
+ * Builds the entire HTTP/1.1 response wire buffer in ONE single enif_make_new_binary + memcpy pass:
+ *   - HeadersList = [{NameBin, ValBin | ValInt | [ValBin]}]
+ *   - Automatically appends "Content-Length: <body_size>\r\n" unless status is 1xx/204/304
+ *     or Content-Length / Transfer-Encoding is already present in HeadersList.
+ *   - Omits body bytes for 1xx/204/304 responses.
+ */
+static ERL_NIF_TERM nif_http_build_response(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    int status_code = 200;
+    ErlNifBinary status_msg, body;
+    if (!enif_get_int(env, argv[0], &status_code) || status_code < 100 || status_code > 999 ||
+        !enif_inspect_binary(env, argv[1], &status_msg) ||
+        !enif_is_list(env, argv[2]) ||
+        !enif_inspect_iolist_as_binary(env, argv[3], &body)) {
+        return enif_make_badarg(env);
+    }
+
+    bool no_body = (status_code == 204 || status_code == 304 || (status_code >= 100 && status_code < 200));
+    const unsigned char *msg_p = status_msg.data;
+    size_t msg_len = status_msg.size;
+    if (msg_len == 0) {
+        msg_p = (const unsigned char *)http_default_reason(status_code, &msg_len);
+    }
+
+    char code_buf[24];
+    size_t code_len = u64_to_dec((uint64_t)status_code, code_buf);
+
+    /* Pass 1: compute exact output byte length and check for Content-Length / Transfer-Encoding */
+    size_t total = 9 + code_len + 1 + msg_len + 2; /* "HTTP/1.1 " + code + " " + msg + "\r\n" */
+    bool has_cl = false;
+    bool has_te = false;
+
+    ERL_NIF_TERM cur = argv[2], head, tail;
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        int arity = 0;
+        const ERL_NIF_TERM *pe = NULL;
+        ErlNifBinary nb, vb;
+        if (!enif_get_tuple(env, head, &arity, &pe) || arity != 2 ||
+            !enif_inspect_binary(env, pe[0], &nb)) {
+            return enif_make_badarg(env);
+        }
+        bool is_cl = ascii_ieq(nb.data, nb.size, "content-length", 14);
+        if (is_cl) has_cl = true;
+        if (!has_te && ascii_ieq(nb.data, nb.size, "transfer-encoding", 17)) has_te = true;
+        if (no_body && is_cl) {
+            cur = tail;
+            continue;
+        }
+        if (enif_inspect_binary(env, pe[1], &vb)) {
+            total += nb.size + 2 + vb.size + 2;
+        } else {
+            ErlNifSInt64 iv = 0;
+            if (enif_get_int64(env, pe[1], &iv)) {
+                char num_tmp[24];
+                size_t nlen = (iv < 0) ? (1 + u64_to_dec((uint64_t)(-iv), num_tmp)) : u64_to_dec((uint64_t)iv, num_tmp);
+                total += nb.size + 2 + nlen + 2;
+            } else if (enif_is_list(env, pe[1])) {
+                ERL_NIF_TERM vc = pe[1], vh, vt;
+                while (enif_get_list_cell(env, vc, &vh, &vt)) {
+                    if (!enif_inspect_binary(env, vh, &vb)) return enif_make_badarg(env);
+                    total += nb.size + 2 + vb.size + 2;
+                    vc = vt;
+                }
+                if (!enif_is_empty_list(env, vc)) return enif_make_badarg(env);
+            } else {
+                return enif_make_badarg(env);
+            }
+        }
+        cur = tail;
+    }
+    if (!enif_is_empty_list(env, cur)) return enif_make_badarg(env);
+
+    bool add_cl = !no_body && !has_cl && !has_te;
+    char cl_buf[24];
+    size_t cl_len = 0;
+    if (add_cl) {
+        cl_len = u64_to_dec((uint64_t)body.size, cl_buf);
+        total += 16 + cl_len + 2; /* "Content-Length: " + len + "\r\n" */
+    }
+    size_t wire_body_len = no_body ? 0 : body.size;
+    total += 2 + wire_body_len; /* "\r\n" + body */
+
+    /* Pass 2: single allocation + linear memcpy */
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, total, &res);
+    unsigned char *p = out;
+
+    memcpy(p, "HTTP/1.1 ", 9); p += 9;
+    memcpy(p, code_buf, code_len); p += code_len;
+    *p++ = ' ';
+    memcpy(p, msg_p, msg_len); p += msg_len;
+    *p++ = '\r'; *p++ = '\n';
+
+    cur = argv[2];
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        int arity = 0;
+        const ERL_NIF_TERM *pe = NULL;
+        ErlNifBinary nb, vb;
+        enif_get_tuple(env, head, &arity, &pe);
+        enif_inspect_binary(env, pe[0], &nb);
+        if (no_body && ascii_ieq(nb.data, nb.size, "content-length", 14)) {
+            cur = tail;
+            continue;
+        }
+        if (enif_inspect_binary(env, pe[1], &vb)) {
+            memcpy(p, nb.data, nb.size); p += nb.size;
+            *p++ = ':'; *p++ = ' ';
+            if (vb.size > 0) { memcpy(p, vb.data, vb.size); p += vb.size; }
+            *p++ = '\r'; *p++ = '\n';
+        } else {
+            ErlNifSInt64 iv = 0;
+            if (enif_get_int64(env, pe[1], &iv)) {
+                memcpy(p, nb.data, nb.size); p += nb.size;
+                *p++ = ':'; *p++ = ' ';
+                if (iv < 0) { *p++ = '-'; iv = -iv; }
+                size_t nlen = u64_to_dec((uint64_t)iv, (char *)p);
+                p += nlen;
+                *p++ = '\r'; *p++ = '\n';
+            } else {
+                ERL_NIF_TERM vc = pe[1], vh, vt;
+                while (enif_get_list_cell(env, vc, &vh, &vt)) {
+                    enif_inspect_binary(env, vh, &vb);
+                    memcpy(p, nb.data, nb.size); p += nb.size;
+                    *p++ = ':'; *p++ = ' ';
+                    if (vb.size > 0) { memcpy(p, vb.data, vb.size); p += vb.size; }
+                    *p++ = '\r'; *p++ = '\n';
+                    vc = vt;
+                }
+            }
+        }
+        cur = tail;
+    }
+
+    if (add_cl) {
+        memcpy(p, "Content-Length: ", 16); p += 16;
+        memcpy(p, cl_buf, cl_len); p += cl_len;
+        *p++ = '\r'; *p++ = '\n';
+    }
+    *p++ = '\r'; *p++ = '\n';
+    if (wire_body_len > 0) {
+        memcpy(p, body.data, wire_body_len);
+    }
+    return res;
+}
+
 /* =========================================================================
  * NIF Module Registration
  * ========================================================================= */
@@ -5249,15 +6279,27 @@ static ErlNifFunc nif_funcs[] = {
     {"qs_unescape",          1, nif_qs_unescape1,         0},
     {"qs_unescape",          2, nif_qs_unescape2,         0},
     {"qs_parse",             4, nif_qs_parse,             0},
+    {"qs_stringify_pairs",   3, nif_qs_stringify_pairs,   0},
     {"url_parse_fast",       1, nif_url_parse_fast,       0},
 
     /* Native Multi-Core crypto & zlib */
     {"crypto_pbkdf2",        5, nif_crypto_pbkdf2,        0},
     {"crypto_sha256",        1, nif_crypto_sha256,        0},
+    {"crypto_sha256_hex",    1, nif_crypto_sha256_hex,    0},
     {"crypto_hash",          2, nif_crypto_hash,          0},
+    {"crypto_hash_hex",      2, nif_crypto_hash_hex,      0},
     {"crypto_hmac",          3, nif_crypto_hmac,          0},
+    {"crypto_hmac_hex",      3, nif_crypto_hmac_hex,      0},
     {"crypto_aes_gcm_enc",   5, nif_crypto_aes_gcm_enc,   0},
     {"crypto_aes_gcm_dec",   6, nif_crypto_aes_gcm_dec,   0},
+    {"crypto_sha256_mutbuf",     3, nif_crypto_sha256_mutbuf,     0},
+    {"crypto_sha256_mutbuf_hex", 3, nif_crypto_sha256_mutbuf_hex, 0},
+    {"crypto_hash_mutbuf",       4, nif_crypto_hash_mutbuf,       0},
+    {"crypto_hash_mutbuf_hex",   4, nif_crypto_hash_mutbuf_hex,   0},
+    {"crypto_hmac_mutbuf",       5, nif_crypto_hmac_mutbuf,       0},
+    {"crypto_hmac_mutbuf_hex",   5, nif_crypto_hmac_mutbuf_hex,   0},
+    {"crypto_aes_gcm_enc_mutbuf",7, nif_crypto_aes_gcm_enc_mutbuf,0},
+    {"crypto_aes_gcm_dec_mutbuf",8, nif_crypto_aes_gcm_dec_mutbuf,0},
     {"zlib_gzip",            2, nif_zlib_gzip,            0},
     {"zlib_gunzip",          1, nif_zlib_gunzip,          0},
     {"zlib_deflate",         2, nif_zlib_deflate,         0},
@@ -5284,10 +6326,15 @@ static ErlNifFunc nif_funcs[] = {
     {"sqlite_prepare",       2, nif_sqlite_prepare,       0},
     {"sqlite_finalize",      1, nif_sqlite_finalize,      0},
     {"sqlite_run",           2, nif_sqlite_run,           0},
+    {"sqlite_run_vals",      2, nif_sqlite_run,           0},
+    {"sqlite_exec_batch",    2, nif_sqlite_exec_batch,    0},
+    {"sqlite_stmt_columns",  1, nif_sqlite_stmt_columns,  0},
     {"sqlite_get",           2, nif_sqlite_get,           0},
     {"sqlite_all",           2, nif_sqlite_all,           0},
     {"sqlite_get_map",       2, nif_sqlite_get_map,       0},
     {"sqlite_all_maps",      2, nif_sqlite_all_maps,      0},
+    {"sqlite_get_vals",      2, nif_sqlite_get_vals,      0},
+    {"sqlite_all_vals",      2, nif_sqlite_all_vals,      0},
     {"sqlite_expanded_sql",  1, nif_sqlite_expanded_sql,  0},
 
     /* Mutable Native Byte Buffer Resource */
@@ -5325,9 +6372,10 @@ static ErlNifFunc nif_funcs[] = {
     {"mutbuf_hex_encode",    3, nif_mutbuf_hex_encode,    0},
     {"mutbuf_b64_encode",    4, nif_mutbuf_b64_encode,    0},
 
-    /* Zero-Copy HTTP/1.1 Head Parsers */
+    /* Zero-Copy HTTP/1.1 Head Parsers & Wire Builder */
     {"http_parse_request",   1, nif_http_parse_request,   0},
-    {"http_parse_response",  1, nif_http_parse_response,  0}
+    {"http_parse_response",  1, nif_http_parse_response,  0},
+    {"http_build_response",  4, nif_http_build_response,  0}
 };
 
 ERL_NIF_INIT(tsbeam_nif, nif_funcs, nif_load, NULL, nif_upgrade, NULL)
