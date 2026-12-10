@@ -1260,3 +1260,20 @@ application_cluster_task_and_broadcast_call_test() ->
         make_fn(0, fun(_, _) -> timer:sleep(10), <<"fast">> end)
     ])]),
     ?assertEqual(<<"fast">>, RaceRes).
+
+local_epmd_host_fallback_test() ->
+    %% Ensure epmd is running so local_epmd_names/1 can query both 127.0.0.1 and fallback.
+    _ = os:cmd("epmd -daemon"),
+    case net_adm:names("127.0.0.1") of
+        {ok, DirectNames} ->
+            ?assertMatch({ok, _}, sunbeam_std_cluster:local_epmd_names(<<"127.0.0.1">>)),
+            ?assertEqual({ok, DirectNames}, sunbeam_std_cluster:local_epmd_names(<<"127.0.0.1">>));
+        {error, _} ->
+            ok
+    end,
+    %% Empty/unresolvable host part falls back cleanly to 0-arity net_adm:names/0 without crashing.
+    ExpectedFallback = net_adm:names(),
+    ?assertEqual(
+        ExpectedFallback,
+        sunbeam_std_cluster:local_epmd_names(<<"">>)
+    ).
