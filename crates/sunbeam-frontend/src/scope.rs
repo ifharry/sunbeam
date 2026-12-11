@@ -260,10 +260,14 @@ impl FuncBuilder {
     }
 
     /// Record that `lid` is captured by an inner closure. Returns `true` iff `lid` requires
-    /// a mutable ETS heap cell (i.e. it is mutated or has not yet been initialized).
+    /// a mutable heap cell (i.e. it has not yet been initialized, or we are inside a loop
+    /// that mutated `lid`; any subsequent mutation after capture flips `is_cell = true` via
+    /// `mark_mutated` + `reconcile_module_cell_captures`).
     pub fn mark_captured(&mut self, lid: LocalId) -> bool {
         self.captured_locals.insert(lid);
-        if !self.initialized_locals.contains(&lid) || self.mutated_locals.contains(&lid) {
+        if !self.initialized_locals.contains(&lid)
+            || (self.loop_depth > 0 && self.mutated_locals.contains(&lid))
+        {
             self.locals[lid.0 as usize].is_cell = true;
         }
         self.locals[lid.0 as usize].is_cell
@@ -525,8 +529,10 @@ pub fn resolve_name_for_write(stack: &mut [FuncBuilder], name: &str) -> BindingR
         if let Some(entry) = stack[owner].lookup_local(name).cloned() {
             return match entry {
                 ScopeEntry::Local(owner_local) => {
-                    stack[owner].mark_mutated(owner_local);
+                    // Mark captured BEFORE mutated so `mark_mutated` unconditionally promotes
+                    // `owner_local.is_cell = true` even when `loop_depth == 0`.
                     stack[owner].mark_captured(owner_local);
+                    stack[owner].mark_mutated(owner_local);
                     let cap_id = capture_local_from(stack, owner, owner_local, name, true);
                     BindingResolution::Capture {
                         id: cap_id,

@@ -2117,8 +2117,8 @@ fn test_named_function_expression_shadowing() {
     assert_eq!(validate_module(&module), Ok(()));
 
     // 1. Express `function route(path)` must allocate TWO distinct `route` locals:
-    //    one for the NFE self-binding (index 0, non-cell) and one for `const route`
-    //    (captured before initialization by hoisted `handle`, so `is_cell == true`).
+    //    one for the NFE self-binding (index 0, unused -> no self-closure emitted!) and one
+    //    for `const route` (initialized before hoisted `handle` is referenced -> Wave 18 unboxed!).
     let route_fn = find_fn(&module, "route");
     let route_locals: Vec<_> = route_fn
         .locals
@@ -2135,7 +2135,17 @@ fn test_named_function_expression_shadowing() {
     let const_route_lid = route_locals[1].id;
     assert_ne!(nfe_route_lid, const_route_lid);
     assert!(!route_locals[0].is_cell, "unused NFE self-binding should not be a cell");
-    assert!(route_locals[1].is_cell, "`const route` captured by hoisted `handle` must be a cell");
+    assert!(
+        !route_locals[1].is_cell,
+        "Wave 18: `const route` initialized before hoisted `handle` is used should be unboxed!"
+    );
+    assert!(
+        !contains_expr(&route_fn.body, &|k| matches!(
+            k,
+            IrExprKind::MakeClosure { func_id, .. } if *func_id == route_fn.id
+        )),
+        "Wave 18: unused NFE self-binding must not emit a dead self-closure!"
+    );
 
     let handle_fn = find_fn(&module, "handle");
     assert_eq!(handle_fn.captures.len(), 1);
@@ -2144,7 +2154,7 @@ fn test_named_function_expression_shadowing() {
         sunbeam_ir::CaptureSource::ParentLocal(const_route_lid),
         "`handle` must capture `const route`, NOT the NFE self-binding!"
     );
-    assert!(handle_fn.captures[0].is_cell);
+    assert!(!handle_fn.captures[0].is_cell);
 
     // 2. NFE `function foo()` shadowed by `var foo`: `get` must capture `var foo`, not NFE `foo`.
     let foo_fn = find_fn(&module, "foo");
@@ -2155,7 +2165,7 @@ fn test_named_function_expression_shadowing() {
         get_fn.captures[0].source,
         sunbeam_ir::CaptureSource::ParentLocal(foo_locals[1].id)
     );
-    assert!(get_fn.captures[0].is_cell);
+    assert!(!get_fn.captures[0].is_cell);
 
     // 3. NFE `function bar(bar)` shadowed by parameter: `return bar` must read the param local.
     let bar_fn = find_fn(&module, "bar");

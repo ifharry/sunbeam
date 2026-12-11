@@ -602,16 +602,40 @@ impl<'a> FuncCompiler<'a> {
 
         // 3. Initialize all non-parameter locals:
         //    - non-cell locals -> `undefined`
-        //    - cell locals -> `sunbeam_rt:cell_new(undefined)` (safe even if read before VarDecl)
-        let param_locals: std::collections::HashSet<LocalId> =
-            self.func.params.iter().map(|p| p.local).collect();
+        //    - cell locals -> `sunbeam_rt:cell_new(undefined)` (deferred past leading guard
+        //      statements like `if (!keys || keys.length === 0) return done();` whenever none of
+        //      those leading statements reference or capture any non-parameter cell local!).
+        let param_locals: HashSet<LocalId> = self.func.params.iter().map(|p| p.local).collect();
+        let non_param_cells: Vec<(LocalId, u32)> = self
+            .func
+            .locals
+            .iter()
+            .filter(|l| l.is_cell && !param_locals.contains(&l.id))
+            .map(|l| (l.id, self.local_base + l.id.0))
+            .collect();
+        let non_param_cell_set: HashSet<LocalId> =
+            non_param_cells.iter().map(|(id, _)| *id).collect();
+        let defer_cell_idx = if non_param_cell_set.is_empty()
+            || self.func.params.iter().any(|p| {
+                p.default
+                    .as_ref()
+                    .is_some_and(|e| expr_mentions_any_local(e, &non_param_cell_set))
+            }) {
+            0
+        } else {
+            self.func
+                .body
+                .iter()
+                .take_while(|stmt| !stmt_mentions_any_local(stmt, &non_param_cell_set))
+                .count()
+        };
 
         for local in &self.func.locals {
             let y = self.local_base + local.id.0;
             if param_locals.contains(&local.id) {
                 continue;
             }
-            if local.is_cell {
+            if local.is_cell && defer_cell_idx == 0 {
                 self.emit_move(Operand::atom("undefined"), Reg::X(0));
                 self.emit_call_ext("sunbeam_rt", "cell_new", 1);
                 self.emit_move(Operand::X(0), Reg::Y(y));
@@ -751,8 +775,21 @@ impl<'a> FuncCompiler<'a> {
         }
         }
 
-        // 5. Compile function body statements
-        self.emit_stmts(&self.func.body)?;
+        // 5. Compile function body statements (allocating deferred non-param cells right
+        //    after any leading cell-free early-return guard statements!).
+        if defer_cell_idx > 0 {
+            self.emit_stmts(&self.func.body[..defer_cell_idx])?;
+            if !self.terminated {
+                for &(_lid, y) in &non_param_cells {
+                    self.emit_move(Operand::atom("undefined"), Reg::X(0));
+                    self.emit_call_ext("sunbeam_rt", "cell_new", 1);
+                    self.emit_move(Operand::X(0), Reg::Y(y));
+                }
+            }
+            self.emit_stmts(&self.func.body[defer_cell_idx..])?;
+        } else {
+            self.emit_stmts(&self.func.body)?;
+        }
 
         // 6. Implicit trailing `return undefined` if control can fall off the end
         if !self.terminated {
@@ -1170,5 +1207,279 @@ fn target_max_try_depth(target: &sunbeam_ir::IrAssignTarget) -> u32 {
         } => expr_max_try_depth(object).max(expr_max_try_depth(property)),
         IrAssignTarget::PrivateMember { object, .. } => expr_max_try_depth(object),
         _ => 0,
+    }
+}
+
+fn stmts_mention_any_local(stmts: &[sunbeam_ir::IrStmt], set: &HashSet<LocalId>) -> bool {
+    stmts.iter().any(|s| stmt_mentions_any_local(s, set))
+}
+
+fn stmt_mentions_any_local(stmt: &sunbeam_ir::IrStmt, set: &HashSet<LocalId>) -> bool {
+    use sunbeam_ir::IrStmtKind;
+    match &stmt.kind {
+        IrStmtKind::Empty
+        | IrStmtKind::Debugger
+        | IrStmtKind::Break(_)
+        | IrStmtKind::Continue(_)
+        | IrStmtKind::ExportAll { .. } => false,
+        IrStmtKind::Expr(e)
+        | IrStmtKind::Throw(e)
+        | IrStmtKind::ExportNamed { value: e, .. }
+        | IrStmtKind::ExportDefault { value: e } => expr_mentions_any_local(e, set),
+        IrStmtKind::Return(opt) => opt.as_ref().is_some_and(|e| expr_mentions_any_local(e, set)),
+        IrStmtKind::VarDecl { local, init, .. } => {
+            set.contains(local) || init.as_ref().is_some_and(|e| expr_mentions_any_local(e, set))
+        }
+        IrStmtKind::Block(s) => stmts_mention_any_local(s, set),
+        IrStmtKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_mentions_any_local(cond, set)
+                || stmts_mention_any_local(then_branch, set)
+                || stmts_mention_any_local(else_branch, set)
+        }
+        IrStmtKind::While { cond, body, .. } | IrStmtKind::DoWhile { body, cond, .. } => {
+            expr_mentions_any_local(cond, set) || stmts_mention_any_local(body, set)
+        }
+        IrStmtKind::For {
+            init,
+            cond,
+            update,
+            body,
+            ..
+        } => {
+            stmts_mention_any_local(init, set)
+                || cond.as_ref().is_some_and(|e| expr_mentions_any_local(e, set))
+                || update
+                    .as_ref()
+                    .is_some_and(|e| expr_mentions_any_local(e, set))
+                || stmts_mention_any_local(body, set)
+        }
+        IrStmtKind::ForIn {
+            target,
+            object,
+            body,
+            ..
+        } => {
+            target_mentions_any_local(target, set)
+                || expr_mentions_any_local(object, set)
+                || stmts_mention_any_local(body, set)
+        }
+        IrStmtKind::ForOf {
+            target,
+            iterable,
+            body,
+            ..
+        } => {
+            target_mentions_any_local(target, set)
+                || expr_mentions_any_local(iterable, set)
+                || stmts_mention_any_local(body, set)
+        }
+        IrStmtKind::Switch {
+            discriminant,
+            cases,
+            ..
+        } => {
+            expr_mentions_any_local(discriminant, set)
+                || cases.iter().any(|c| {
+                    c.test
+                        .as_ref()
+                        .is_some_and(|t| expr_mentions_any_local(t, set))
+                        || stmts_mention_any_local(&c.consequent, set)
+                })
+        }
+        IrStmtKind::Try {
+            body,
+            catch,
+            finally,
+        } => {
+            stmts_mention_any_local(body, set)
+                || catch.as_ref().is_some_and(|c| {
+                    c.binding.is_some_and(|p| set.contains(&p))
+                        || stmts_mention_any_local(&c.body, set)
+                })
+                || finally
+                    .as_ref()
+                    .is_some_and(|f| stmts_mention_any_local(f, set))
+        }
+        IrStmtKind::Labeled { body, .. } => stmt_mentions_any_local(body, set),
+    }
+}
+
+fn target_mentions_any_local(target: &sunbeam_ir::IrAssignTarget, set: &HashSet<LocalId>) -> bool {
+    use sunbeam_ir::IrAssignTarget;
+    match target {
+        IrAssignTarget::Local(l) | IrAssignTarget::CellLocal(l) => set.contains(l),
+        IrAssignTarget::Member { object, property } => {
+            expr_mentions_any_local(object, set) || expr_mentions_any_local(property, set)
+        }
+        IrAssignTarget::PrivateMember { object, .. } => expr_mentions_any_local(object, set),
+        IrAssignTarget::SuperMember {
+            super_class,
+            property,
+        } => expr_mentions_any_local(super_class, set) || expr_mentions_any_local(property, set),
+        _ => false,
+    }
+}
+
+fn expr_mentions_any_local(expr: &sunbeam_ir::IrExpr, set: &HashSet<LocalId>) -> bool {
+    use sunbeam_ir::{CaptureSource, IrArrayElem, IrCallArg, IrExprKind, IrObjProp, IrOptionalOp};
+    match &expr.kind {
+        IrExprKind::Local(l) | IrExprKind::CellLocal(l) => set.contains(l),
+        IrExprKind::MakeClosure { captures, .. } => captures
+            .iter()
+            .any(|c| matches!(c, CaptureSource::ParentLocal(l) if set.contains(l))),
+        IrExprKind::Class {
+            super_class,
+            ctor_captures,
+            members,
+            static_init_captures,
+            ..
+        } => {
+            ctor_captures
+                .iter()
+                .any(|c| matches!(c, CaptureSource::ParentLocal(l) if set.contains(l)))
+                || static_init_captures
+                    .iter()
+                    .any(|c| matches!(c, CaptureSource::ParentLocal(l) if set.contains(l)))
+                || super_class
+                    .as_deref()
+                    .is_some_and(|sc| expr_mentions_any_local(sc, set))
+                || members.iter().any(|m| {
+                    expr_mentions_any_local(&m.key, set) || expr_mentions_any_local(&m.func, set)
+                })
+        }
+        IrExprKind::Array(elems) => elems.iter().any(|el| match el {
+            IrArrayElem::Expr(e) | IrArrayElem::Spread(e) => expr_mentions_any_local(e, set),
+            IrArrayElem::Hole => false,
+        }),
+        IrExprKind::Object(props) => props.iter().any(|p| match p {
+            IrObjProp::KeyValue { key, value } => {
+                expr_mentions_any_local(key, set) || expr_mentions_any_local(value, set)
+            }
+            IrObjProp::Getter { key, func } | IrObjProp::Setter { key, func } => {
+                expr_mentions_any_local(key, set) || expr_mentions_any_local(func, set)
+            }
+            IrObjProp::Spread(e) => expr_mentions_any_local(e, set),
+        }),
+        IrExprKind::TemplateLiteral { exprs, .. } => {
+            exprs.iter().any(|e| expr_mentions_any_local(e, set))
+        }
+        IrExprKind::TaggedTemplate {
+            tag,
+            this_expr,
+            exprs,
+            ..
+        } => {
+            expr_mentions_any_local(tag, set)
+                || this_expr
+                    .as_deref()
+                    .is_some_and(|t| expr_mentions_any_local(t, set))
+                || exprs.iter().any(|e| expr_mentions_any_local(e, set))
+        }
+        IrExprKind::Member { object, property } | IrExprKind::Delete { object, property } => {
+            expr_mentions_any_local(object, set) || expr_mentions_any_local(property, set)
+        }
+        IrExprKind::PrivateMember { object, .. } => expr_mentions_any_local(object, set),
+        IrExprKind::InitPrivate { object, value, .. } => {
+            expr_mentions_any_local(object, set) || expr_mentions_any_local(value, set)
+        }
+        IrExprKind::SuperMember {
+            super_class,
+            property,
+        } => expr_mentions_any_local(super_class, set) || expr_mentions_any_local(property, set),
+        IrExprKind::SuperCall { super_class, args } => {
+            expr_mentions_any_local(super_class, set)
+                || args.iter().any(|a| {
+                    let (IrCallArg::Expr(e) | IrCallArg::Spread(e)) = a;
+                    expr_mentions_any_local(e, set)
+                })
+        }
+        IrExprKind::SuperMethodCall {
+            super_class,
+            property,
+            args,
+        } => {
+            expr_mentions_any_local(super_class, set)
+                || expr_mentions_any_local(property, set)
+                || args.iter().any(|a| {
+                    let (IrCallArg::Expr(e) | IrCallArg::Spread(e)) = a;
+                    expr_mentions_any_local(e, set)
+                })
+        }
+        IrExprKind::Call { callee, args } | IrExprKind::New { callee, args } => {
+            expr_mentions_any_local(callee, set)
+                || args.iter().any(|a| {
+                    let (IrCallArg::Expr(e) | IrCallArg::Spread(e)) = a;
+                    expr_mentions_any_local(e, set)
+                })
+        }
+        IrExprKind::MethodCall {
+            object,
+            property,
+            args,
+        } => {
+            expr_mentions_any_local(object, set)
+                || expr_mentions_any_local(property, set)
+                || args.iter().any(|a| {
+                    let (IrCallArg::Expr(e) | IrCallArg::Spread(e)) = a;
+                    expr_mentions_any_local(e, set)
+                })
+        }
+        IrExprKind::OptionalChain { base, chain } => {
+            expr_mentions_any_local(base, set)
+                || chain.iter().any(|step| match step {
+                    IrOptionalOp::Member { property, .. } => expr_mentions_any_local(property, set),
+                    IrOptionalOp::Call { args, .. } => args.iter().any(|a| {
+                        let (IrCallArg::Expr(e) | IrCallArg::Spread(e)) = a;
+                        expr_mentions_any_local(e, set)
+                    }),
+                })
+        }
+        IrExprKind::Unary { operand, .. }
+        | IrExprKind::Await(operand)
+        | IrExprKind::DynamicImport(operand)
+        | IrExprKind::Require(operand)
+        | IrExprKind::RequireResolve(operand)
+        | IrExprKind::ArrayRest {
+            iterable: operand, ..
+        } => expr_mentions_any_local(operand, set),
+        IrExprKind::Binary { left, right, .. } | IrExprKind::Logical { left, right, .. } => {
+            expr_mentions_any_local(left, set) || expr_mentions_any_local(right, set)
+        }
+        IrExprKind::Conditional {
+            cond,
+            consequent,
+            alternate,
+        } => {
+            expr_mentions_any_local(cond, set)
+                || expr_mentions_any_local(consequent, set)
+                || expr_mentions_any_local(alternate, set)
+        }
+        IrExprKind::Assign { target, value }
+        | IrExprKind::CompoundAssign { target, value, .. }
+        | IrExprKind::LogicalAssign { target, value, .. } => {
+            target_mentions_any_local(target, set) || expr_mentions_any_local(value, set)
+        }
+        IrExprKind::Update { target, .. } => target_mentions_any_local(target, set),
+        IrExprKind::Sequence(exprs) => exprs.iter().any(|e| expr_mentions_any_local(e, set)),
+        IrExprKind::Yield { value, .. } => value
+            .as_deref()
+            .is_some_and(|e| expr_mentions_any_local(e, set)),
+        IrExprKind::ObjectRest {
+            source,
+            excluded_keys,
+        } => {
+            expr_mentions_any_local(source, set)
+                || excluded_keys
+                    .iter()
+                    .any(|k| expr_mentions_any_local(k, set))
+        }
+        IrExprKind::BlockExpr { stmts, result } => {
+            stmts_mention_any_local(stmts, set) || expr_mentions_any_local(result, set)
+        }
+        _ => false,
     }
 }
