@@ -2543,6 +2543,21 @@ impl<'a> ModuleLowerer<'a> {
             );
             self.func_stack.push(sbuilder);
             let mut sbody = Vec::new();
+            // Bind the class's own identifier inside static field initializers & static blocks
+            // to `this` so `class C { static a = 1; static b = C.a; }` never hits an uninitialized outer binding.
+            if let Some(id) = &cls.id {
+                let self_cls_lid = self.cur_fn_mut().declare_block(id.name.as_str());
+                self.cur_fn_mut().mark_initialized(self_cls_lid);
+                let this_expr = IrExpr::new(resolve_this(&mut self.func_stack), span);
+                sbody.push(IrStmt::new(
+                    IrStmtKind::VarDecl {
+                        local: self_cls_lid,
+                        init: Some(this_expr),
+                        is_cell: false,
+                    },
+                    span,
+                ));
+            }
 
             for elem in &static_elements {
                 match elem {
@@ -3400,7 +3415,46 @@ impl<'a> ModuleLowerer<'a> {
                 self.lower_function(f, &name, None, true)
             }
             Expression::ArrowFunctionExpression(a) => self.lower_arrow_function(a, ""),
-            Expression::ClassExpression(cls) => self.lower_class(cls, ""),
+            Expression::ClassExpression(cls) => {
+                if let Some(id) = &cls.id {
+                    let cls_name = id.name.as_str();
+                    self.cur_fn_mut().push_scope();
+                    let self_lid = self.cur_fn_mut().declare_block(cls_name);
+                    let cls_expr = self.lower_class(cls, cls_name)?;
+                    self.cur_fn_mut().mark_initialized(self_lid);
+                    self.cur_fn_mut().pop_scope();
+                    // Initialize cell to undefined first, then assign after class construction so
+                    // closures inside methods capture the live cell rather than pre-init `undefined`.
+                    Ok(IrExpr::new(
+                        IrExprKind::BlockExpr {
+                            stmts: vec![
+                                IrStmt::new(
+                                    IrStmtKind::VarDecl {
+                                        local: self_lid,
+                                        init: None,
+                                        is_cell: false,
+                                    },
+                                    span,
+                                ),
+                                IrStmt::new(
+                                    IrStmtKind::Expr(IrExpr::new(
+                                        IrExprKind::Assign {
+                                            target: IrAssignTarget::Local(self_lid),
+                                            value: Box::new(cls_expr),
+                                        },
+                                        span,
+                                    )),
+                                    span,
+                                ),
+                            ],
+                            result: Box::new(IrExpr::new(IrExprKind::Local(self_lid), span)),
+                        },
+                        span,
+                    ))
+                } else {
+                    self.lower_class(cls, "")
+                }
+            }
             Expression::AwaitExpression(aw) => {
                 let arg = self.lower_expr(&aw.argument)?;
                 Ok(IrExpr::new(IrExprKind::Await(Box::new(arg)), span))
@@ -5411,11 +5465,98 @@ fn collect_hoisted_vars_stmt(stmt: &Statement<'_>, out: &mut Vec<String>) {
     }
 }
 
-/// Insert `inits` immediately after any `SuperCall` statement inside a derived class constructor.
+/// Insert `inits` immediately after any `SuperCall` inside a derived class constructor,
+/// including minified esbuild comma sequences `(super(), this.x = 1)` and `return (super(), this.x = 1)`.
 fn inject_after_super_call(stmts: &mut Vec<IrStmt>, inits: &[IrStmt]) -> bool {
     let mut inserted = false;
     let mut i = 0;
     while i < stmts.len() {
+        let span = stmts[i].span;
+        // Handle `super(), e2, ...` and `return (super(), e2, ...)` by splitting immediately after super()
+        let split_seq = match &stmts[i].kind {
+            IrStmtKind::Expr(IrExpr {
+                kind: IrExprKind::Sequence(list),
+                ..
+            }) => list
+                .iter()
+                .position(expr_contains_super_call)
+                .map(|pos| (false, pos)),
+            IrStmtKind::Return(Some(IrExpr {
+                kind: IrExprKind::Sequence(list),
+                ..
+            })) => list
+                .iter()
+                .position(expr_contains_super_call)
+                .map(|pos| (true, pos)),
+            _ => None,
+        };
+        if let Some((is_return, super_pos)) = split_seq {
+            let old = stmts.remove(i);
+            let list = match old.kind {
+                IrStmtKind::Expr(IrExpr {
+                    kind: IrExprKind::Sequence(list),
+                    ..
+                })
+                | IrStmtKind::Return(Some(IrExpr {
+                    kind: IrExprKind::Sequence(list),
+                    ..
+                })) => list,
+                _ => unreachable!(),
+            };
+            let mut replacement: Vec<IrStmt> = Vec::with_capacity(list.len() + inits.len());
+            let mut iter = list.into_iter().enumerate().peekable();
+            while let Some((idx, expr)) = iter.next() {
+                let is_last = iter.peek().is_none();
+                if is_return && is_last && idx > super_pos {
+                    replacement.push(IrStmt::new(IrStmtKind::Return(Some(expr)), span));
+                } else if is_return && is_last && idx == super_pos {
+                    // `return (..., super())` -> execute super(), run field inits, then return `this`
+                    replacement.push(IrStmt::new(IrStmtKind::Expr(expr), span));
+                    replacement.extend(inits.iter().cloned());
+                    replacement.push(IrStmt::new(
+                        IrStmtKind::Return(Some(IrExpr::new(IrExprKind::This, span))),
+                        span,
+                    ));
+                    continue;
+                } else {
+                    replacement.push(IrStmt::new(IrStmtKind::Expr(expr), span));
+                }
+                if idx == super_pos {
+                    replacement.extend(inits.iter().cloned());
+                }
+            }
+            let added = replacement.len();
+            for (offset, st) in replacement.into_iter().enumerate() {
+                stmts.insert(i + offset, st);
+            }
+            i += added;
+            inserted = true;
+            continue;
+        }
+
+        // Handle `return super(...)` directly
+        if let IrStmtKind::Return(Some(e)) = &stmts[i].kind
+            && expr_contains_super_call(e)
+        {
+            let old = stmts.remove(i);
+            if let IrStmtKind::Return(Some(super_e)) = old.kind {
+                let mut replacement = Vec::with_capacity(inits.len() + 2);
+                replacement.push(IrStmt::new(IrStmtKind::Expr(super_e), span));
+                replacement.extend(inits.iter().cloned());
+                replacement.push(IrStmt::new(
+                    IrStmtKind::Return(Some(IrExpr::new(IrExprKind::This, span))),
+                    span,
+                ));
+                let added = replacement.len();
+                for (offset, st) in replacement.into_iter().enumerate() {
+                    stmts.insert(i + offset, st);
+                }
+                i += added;
+                inserted = true;
+                continue;
+            }
+        }
+
         let is_super = match &stmts[i].kind {
             IrStmtKind::Expr(e) => expr_contains_super_call(e),
             IrStmtKind::VarDecl { init: Some(e), .. } => expr_contains_super_call(e),
