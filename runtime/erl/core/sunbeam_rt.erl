@@ -3316,29 +3316,36 @@ call_method_obj_split_or_heap(Obj, Ref, Key, Args) ->
         '$sunbeam_prop_miss' ->
             case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
                 '$sunbeam_prop_miss' ->
-                    case ets:lookup(sunbeam_heap, Ref) of
-                        [{Ref, #{props := Props, proto := Proto} = Entry}] ->
-                            case Entry of
-                                #{mutable := true} -> ok;
-                                #{ro_promoted := true} -> ok;
-                                _ -> promote_ro_obj(Ref, Entry)
-                            end,
-                            case maps:find(Key, Props) of
-                                {ok, {v, FnVal}} ->
-                                    call(FnVal, Obj, Args);
-                                {ok, _Desc} ->
-                                    call(sunbeam_js:get_prop(Obj, Key), Obj, Args);
-                                error ->
-                                    call_proto_method(Proto, Key, Obj, Args)
-                            end;
-                        _ ->
-                            call(undefined, Obj, Args)
-                    end;
+                    call_method_obj_from_heap(Obj, Ref, Key, Args);
                 Proto ->
                     call_proto_method(Proto, Key, Obj, Args)
             end;
+        '$sunbeam_desc' ->
+            call_method_obj_from_heap(Obj, Ref, Key, Args);
         FnVal ->
             call(FnVal, Obj, Args)
+    end.
+
+call_method_obj_from_heap(Obj, Ref, Key, Args) ->
+    case ets:lookup(sunbeam_heap, Ref) of
+        [{Ref, #{props := Props, proto := Proto} = Entry}] ->
+            case Entry of
+                #{split_props := true} -> ok;
+                _ when Ref >= ?POST_INIT_REF_BASE -> sunbeam_js:promote_split_props_on_read(Ref, Entry);
+                #{mutable := true} -> ok;
+                #{ro_promoted := true} -> ok;
+                _ -> promote_ro_obj(Ref, Entry)
+            end,
+            case maps:find(Key, Props) of
+                {ok, {v, FnVal}} ->
+                    call(FnVal, Obj, Args);
+                {ok, _Desc} ->
+                    call(sunbeam_js:get_prop(Obj, Key), Obj, Args);
+                error ->
+                    call_proto_method(Proto, Key, Obj, Args)
+            end;
+        _ ->
+            call(undefined, Obj, Args)
     end.
 
 %%====================================================================
@@ -3767,13 +3774,16 @@ lookup_obj_method(Ref, Key, Obj) ->
 call_method_fn_ets(FnObj, Ref, Key, Args) ->
     case ets:lookup(sunbeam_heap, Ref) of
         [{Ref, fn_lite, K, CS, N, A}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
-            promote_ro_fn_lite(Ref, K, CS, N, A),
+            if Ref < ?POST_INIT_REF_BASE -> promote_ro_fn_lite(Ref, K, CS, N, A); true -> ok end,
             call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
         [{Ref, #{props := Props, proto := Proto} = Entry}] ->
-            case Entry of
-                #{mutable := true} -> ok;
-                #{ro_promoted := true} -> ok;
-                _ -> promote_ro_obj(Ref, Entry)
+            if Ref < ?POST_INIT_REF_BASE ->
+                   case Entry of
+                       #{mutable := true} -> ok;
+                       #{ro_promoted := true} -> ok;
+                       _ -> promote_ro_obj(Ref, Entry)
+                   end;
+               true -> ok
             end,
             case maps:find(Key, Props) of
                 {ok, {v, FnVal}} -> call(FnVal, FnObj, Args);
@@ -3789,26 +3799,33 @@ lookup_obj_method_split_or_heap(Ref, Key, Obj) ->
         '$sunbeam_prop_miss' ->
             case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
                 '$sunbeam_prop_miss' ->
-                    case ets:lookup(sunbeam_heap, Ref) of
-                        [{Ref, #{props := Props, proto := Proto} = Entry}] ->
-                            case Entry of
-                                #{mutable := true} -> ok;
-                                #{ro_promoted := true} -> ok;
-                                _ -> promote_ro_obj(Ref, Entry)
-                            end,
-                            case maps:find(Key, Props) of
-                                {ok, {v, FnVal}} -> {val, FnVal};
-                                {ok, _Desc} -> {val, sunbeam_js:get_prop(Obj, Key)};
-                                error -> lookup_proto_method(Proto, Key, Obj)
-                            end;
-                        _ ->
-                            {val, undefined}
-                    end;
+                    lookup_obj_method_from_heap(Ref, Key, Obj);
                 Proto ->
                     lookup_proto_method(Proto, Key, Obj)
             end;
+        '$sunbeam_desc' ->
+            lookup_obj_method_from_heap(Ref, Key, Obj);
         FnVal ->
             {val, FnVal}
+    end.
+
+lookup_obj_method_from_heap(Ref, Key, Obj) ->
+    case ets:lookup(sunbeam_heap, Ref) of
+        [{Ref, #{props := Props, proto := Proto} = Entry}] ->
+            case Entry of
+                #{split_props := true} -> ok;
+                _ when Ref >= ?POST_INIT_REF_BASE -> sunbeam_js:promote_split_props_on_read(Ref, Entry);
+                #{mutable := true} -> ok;
+                #{ro_promoted := true} -> ok;
+                _ -> promote_ro_obj(Ref, Entry)
+            end,
+            case maps:find(Key, Props) of
+                {ok, {v, FnVal}} -> {val, FnVal};
+                {ok, _Desc} -> {val, sunbeam_js:get_prop(Obj, Key)};
+                error -> lookup_proto_method(Proto, Key, Obj)
+            end;
+        _ ->
+            {val, undefined}
     end.
 
 lookup_fn_lref_method(Tab, Id, Key, FnObj) ->
@@ -3861,13 +3878,16 @@ lookup_fn_method(Ref, Key, FnObj) ->
 lookup_fn_method_ets(Ref, Key, FnObj) ->
     case ets:lookup(sunbeam_heap, Ref) of
         [{Ref, fn_lite, K, CS, N, A}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
-            promote_ro_fn_lite(Ref, K, CS, N, A),
+            if Ref < ?POST_INIT_REF_BASE -> promote_ro_fn_lite(Ref, K, CS, N, A); true -> ok end,
             lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj);
         [{Ref, #{props := Props, proto := Proto} = Entry}] ->
-            case Entry of
-                #{mutable := true} -> ok;
-                #{ro_promoted := true} -> ok;
-                _ -> promote_ro_obj(Ref, Entry)
+            if Ref < ?POST_INIT_REF_BASE ->
+                   case Entry of
+                       #{mutable := true} -> ok;
+                       #{ro_promoted := true} -> ok;
+                       _ -> promote_ro_obj(Ref, Entry)
+                   end;
+               true -> ok
             end,
             case maps:find(Key, Props) of
                 {ok, {v, FnVal}} -> {val, FnVal};

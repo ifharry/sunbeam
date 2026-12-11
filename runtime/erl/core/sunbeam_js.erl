@@ -156,7 +156,8 @@
     set_regexp_last_index/2,
     arr_len_lookup/1,
     arr_elems_lookup/2,
-    entry_order/1
+    entry_order/1,
+    promote_split_props_on_read/2
 ]).
 
 %%====================================================================
@@ -185,7 +186,19 @@ get_heap(Ref) ->
             Entry
     end.
 
-get_heap_raw({lref, Tab, Id}) ->
+%% External fast heap lookup (keeps `rorder`, zero list reversal).
+%% Strips `split_props` -> `resync_split` after hydration so external read-modify-write
+%% callers (e.g. sunbeam_node_helpers:set_props) never fall back to prototype setters,
+%% and put_heap/2 automatically resyncs updated values back into sunbeam_props.
+get_heap_raw(Ref) ->
+    case get_heap_internal(Ref) of
+        #{split_props := true} = Entry ->
+            maps:remove(split_props, Entry#{resync_split => true});
+        Entry ->
+            Entry
+    end.
+
+get_heap_internal({lref, Tab, Id}) ->
     case erlang:get(sunbeam_arena_pdict) of
         Tab ->
             case erlang:get(-Id) of
@@ -226,7 +239,7 @@ get_heap_raw({lref, Tab, Id}) ->
                     end
             end
     end;
-get_heap_raw(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+get_heap_internal(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
     case persistent_term:get({sunbeam_ro, Ref}, undefined) of
         {ro, Entry} ->
             Entry;
@@ -238,7 +251,7 @@ get_heap_raw(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
         undefined ->
             get_heap_ets(Ref)
     end;
-get_heap_raw(Ref) ->
+get_heap_internal(Ref) ->
     get_heap_ets(Ref).
 
 get_heap_ets(Ref) ->
@@ -280,6 +293,7 @@ hydrate_split_props(Ref, #{props := Props} = Entry) ->
             (K, {v, _} = Old) ->
                 case ets:lookup_element(sunbeam_props, {Ref, K}, 2, '$sunbeam_prop_miss') of
                     '$sunbeam_prop_miss' -> Old;
+                    '$sunbeam_desc' -> Old;
                     Latest -> {v, Latest}
                 end;
             (_K, Desc) ->
@@ -298,26 +312,67 @@ promote_split_props(Ref, #{type := obj, props := Props, proto := Proto} = Entry)
         true ->
             Entry;
         false ->
-            {Rows, HasDesc} = maps:fold(
+            Rows = maps:fold(
                 fun
-                    (K, {v, V}, {Acc, HD}) -> {[{{Ref, K}, V} | Acc], HD};
-                    (_K, _Desc, {Acc, _HD}) -> {Acc, true}
+                    (K, {v, V}, Acc) -> [{{Ref, K}, V} | Acc];
+                    (K, _Desc, Acc) -> [{{Ref, K}, '$sunbeam_desc'} | Acc]
                 end,
-                {[], false},
+                [{{Ref, '$proto'}, Proto}],
                 Props
             ),
-            AllRows = case HasDesc of
-                false -> [{{Ref, '$proto'}, Proto} | Rows];
-                true -> Rows
-            end,
-            case AllRows of
-                [] -> ok;
-                _ -> ets:insert(sunbeam_props, AllRows)
-            end,
+            ets:insert(sunbeam_props, Rows),
             Entry#{mutable => true, split_props => true}
     end;
 promote_split_props(_Ref, Entry) ->
     Entry.
+
+%% Linearizable read-triggered split into sunbeam_props for post-init objects (Ref >= ?POST_INIT_REF_BASE).
+%% Atomically claims split_props via ets:select_replace, inserts keys with insert_new so concurrent
+%% writers can never be overwritten, and publishes '$proto' only after a Dekker post-check.
+promote_split_props_on_read(Ref, #{type := obj, props := Props, proto := Proto} = Entry)
+  when is_integer(Ref), Ref >= ?POST_INIT_REF_BASE,
+       not is_map_key(split_props, Entry),
+       not is_map_key(watched, Entry) ->
+    case maps:get(frozen, Entry, false) orelse maps:get(sealed, Entry, false) of
+        true ->
+            ok;
+        false ->
+            Claimed = Entry#{mutable => true, split_props => true},
+            case ets:select_replace(sunbeam_heap, [{{Ref, Entry}, [], [{{Ref, {const, Claimed}}}]}]) of
+                1 ->
+                    maps:foreach(
+                        fun
+                            (K, {v, V}) -> ets:insert_new(sunbeam_props, {{Ref, K}, V});
+                            (K, _Desc) -> ets:insert_new(sunbeam_props, {{Ref, K}, '$sunbeam_desc'})
+                        end,
+                        Props
+                    ),
+                    case ets:lookup(sunbeam_heap, Ref) of
+                        [{Ref, #{split_props := true, props := CurProps}}]
+                          when map_size(CurProps) =:= map_size(Props) ->
+                            ets:insert_new(sunbeam_props, {{Ref, '$proto'}, Proto}),
+                            ok;
+                        [{Ref, #{split_props := true, props := CurProps}}] ->
+                            maps:foreach(
+                                fun(K, _) ->
+                                    case maps:is_key(K, CurProps) of
+                                        true -> ok;
+                                        false -> ets:delete(sunbeam_props, {Ref, K})
+                                    end
+                                end,
+                                Props
+                            ),
+                            ets:insert_new(sunbeam_props, {{Ref, '$proto'}, Proto}),
+                            ok;
+                        _ ->
+                            evict_split_props(Ref, Props)
+                    end;
+                0 ->
+                    ok
+            end
+    end;
+promote_split_props_on_read(_, _) ->
+    ok.
 
 evict_split_props(Ref, Props) when is_integer(Ref) ->
     ets:delete(sunbeam_props, {Ref, '$proto'}),
@@ -364,6 +419,26 @@ put_heap({lref, Tab, Id}, Entry) ->
         _ ->
             sunbeam_rt:maybe_escape_val(Entry),
             ets:insert(Tab, {Id, Entry}),
+            ok
+    end;
+put_heap(Ref, #{resync_split := true, props := Props, proto := Proto} = Entry) when is_integer(Ref) ->
+    sunbeam_rt:maybe_escape_val(Entry),
+    Cleaned = maps:remove(resync_split, Entry),
+    case maps:get(frozen, Cleaned, false) orelse maps:get(sealed, Cleaned, false) orelse maps:is_key(watched, Cleaned) of
+        true ->
+            evict_split_props(Ref, Props),
+            put_heap_noscan(Ref, Cleaned);
+        false ->
+            Rows = maps:fold(
+                fun
+                    (K, {v, V}, Acc) -> [{{Ref, K}, V} | Acc];
+                    (K, _Desc, Acc) -> [{{Ref, K}, '$sunbeam_desc'} | Acc]
+                end,
+                [{{Ref, '$proto'}, Proto}],
+                Props
+            ),
+            ets:insert(sunbeam_props, Rows),
+            ets:insert(sunbeam_heap, {Ref, Cleaned#{mutable => true, split_props => true}}),
             ok
     end;
 put_heap(Ref, Entry) ->
@@ -1149,7 +1224,7 @@ entry_del_key(Entry, _Key) ->
 define_getter(Obj, Key, Fn) ->
     PropKey = to_prop_key(Key),
     Ref = heap_ref(Obj),
-    Entry = #{props := Props} = get_heap_raw(Ref),
+    Entry = #{props := Props} = get_heap_internal(Ref),
     ExistingSet = case maps:find(PropKey, Props) of
         {ok, {desc, #{set := S}}} -> S;
         _ -> undefined
@@ -1162,8 +1237,7 @@ define_getter(Obj, Key, Fn) ->
     end,
     case Entry of
         #{split_props := true} when is_integer(Ref) ->
-            ets:delete(sunbeam_props, {Ref, PropKey}),
-            ets:delete(sunbeam_props, {Ref, '$proto'});
+            ets:insert(sunbeam_props, {{Ref, PropKey}, '$sunbeam_desc'});
         _ -> ok
     end,
     sunbeam_rt:maybe_escape_for_target(Ref, Fn),
@@ -1173,7 +1247,7 @@ define_getter(Obj, Key, Fn) ->
 define_setter(Obj, Key, Fn) ->
     PropKey = to_prop_key(Key),
     Ref = heap_ref(Obj),
-    Entry = #{props := Props} = get_heap_raw(Ref),
+    Entry = #{props := Props} = get_heap_internal(Ref),
     ExistingGet = case maps:find(PropKey, Props) of
         {ok, {desc, #{get := G}}} -> G;
         _ -> undefined
@@ -1186,8 +1260,7 @@ define_setter(Obj, Key, Fn) ->
     end,
     case Entry of
         #{split_props := true} when is_integer(Ref) ->
-            ets:delete(sunbeam_props, {Ref, PropKey}),
-            ets:delete(sunbeam_props, {Ref, '$proto'});
+            ets:insert(sunbeam_props, {{Ref, PropKey}, '$sunbeam_desc'});
         _ -> ok
     end,
     sunbeam_rt:maybe_escape_for_target(Ref, Fn),
@@ -1195,7 +1268,7 @@ define_setter(Obj, Key, Fn) ->
     Obj.
 
 define_property({ts_proxy, PRef}, Key, DescMap) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{revoked := true} ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'defineProperty' on a revoked proxy">>));
         #{target := Target, handler := Handler} ->
@@ -1217,7 +1290,7 @@ define_property({ts_regexp, Ref} = ReObj, <<"lastIndex">>, DescMap) when is_map(
 define_property(Obj, Key, DescMap) when is_map(DescMap) ->
     PropKey = to_prop_key(Key),
     Ref = heap_ref(Obj),
-    Entry = #{props := Props, extensible := Ext} = get_heap_raw(Ref),
+    Entry = #{props := Props, extensible := Ext} = get_heap_internal(Ref),
     Exists = maps:is_key(PropKey, Props),
     case (not Exists) andalso (not Ext) of
         true ->
@@ -1287,8 +1360,7 @@ define_property(Obj, Key, DescMap) when is_map(DescMap) ->
         _ ->
             case Entry of
                 #{split_props := true} when is_integer(Ref) ->
-                    ets:delete(sunbeam_props, {Ref, PropKey}),
-                    ets:delete(sunbeam_props, {Ref, '$proto'});
+                    ets:insert(sunbeam_props, {{Ref, PropKey}, '$sunbeam_desc'});
                 _ -> ok
             end,
             Entry1 = Entry#{props => Props#{PropKey => FinalDesc}},
@@ -1329,7 +1401,7 @@ desc_map_to_js(M) ->
     new_object(Pairs).
 
 get_own_property_descriptor({ts_proxy, PRef}, Key) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{revoked := true} ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Proxy revoked">>));
         #{target := Target, handler := Handler} ->
@@ -1354,7 +1426,7 @@ get_own_property_descriptor(Obj, Key) ->
         true ->
             PropKey = to_prop_key(Key),
             Ref = heap_ref(Obj),
-            Entry = get_heap_raw(Ref),
+            Entry = get_heap_internal(Ref),
             case Obj of
                 {ts_arr, _} ->
                     case PropKey of
@@ -1709,7 +1781,7 @@ get_prop({ts_arr, Ref} = Arr, Idx) when is_integer(Ref), Ref < ?POST_INIT_REF_BA
                         [{_, _Len, 0}] ->
                             lookup_on_proto(default_proto(array), integer_to_binary(Idx), Arr);
                         _ ->
-                            case get_heap_raw(Ref) of
+                            case get_heap_internal(Ref) of
                                 undefined -> undefined;
                                 Entry -> lookup_props_then_proto(Entry, integer_to_binary(Idx), Arr)
                             end
@@ -1725,7 +1797,7 @@ get_prop({ts_arr, Ref} = Arr, Idx) when is_integer(Idx), Idx >= 0 ->
                 [{_, _Len, 0}] ->
                     lookup_on_proto(default_proto(array), integer_to_binary(Idx), Arr);
                 _ ->
-                    case get_heap_raw(Ref) of
+                    case get_heap_internal(Ref) of
                         undefined -> undefined;
                         Entry -> lookup_props_then_proto(Entry, integer_to_binary(Idx), Arr)
                     end
@@ -1799,26 +1871,33 @@ get_obj_prop_split_or_heap(Obj, Ref, Key) ->
         '$sunbeam_prop_miss' ->
             case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
                 '$sunbeam_prop_miss' ->
-                    case ets:lookup(sunbeam_heap, Ref) of
-                        [{Ref, #{props := Props} = Entry}] ->
-                            case Entry of
-                                #{mutable := true} -> ok;
-                                #{ro_promoted := true} -> ok;
-                                _ -> sunbeam_rt:promote_ro_obj(Ref, Entry)
-                            end,
-                            case maps:find(Key, Props) of
-                                {ok, {v, Val}} -> Val;
-                                {ok, Desc} -> eval_desc_get(Desc, Obj);
-                                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
-                            end;
-                        [] ->
-                            undefined
-                    end;
+                    get_obj_prop_from_heap(Obj, Ref, Key);
                 Proto ->
                     lookup_on_proto(Proto, Key, Obj)
             end;
+        '$sunbeam_desc' ->
+            get_obj_prop_from_heap(Obj, Ref, Key);
         Val ->
             Val
+    end.
+
+get_obj_prop_from_heap(Obj, Ref, Key) ->
+    case ets:lookup(sunbeam_heap, Ref) of
+        [{Ref, #{props := Props} = Entry}] ->
+            case Entry of
+                #{split_props := true} -> ok;
+                _ when Ref >= ?POST_INIT_REF_BASE -> promote_split_props_on_read(Ref, Entry);
+                #{mutable := true} -> ok;
+                #{ro_promoted := true} -> ok;
+                _ -> sunbeam_rt:promote_ro_obj(Ref, Entry)
+            end,
+            case maps:find(Key, Props) of
+                {ok, {v, Val}} -> Val;
+                {ok, Desc} -> eval_desc_get(Desc, Obj);
+                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+            end;
+        [] ->
+            undefined
     end.
 
 get_fn_prop_ets(Fn, {lref, Tab, Id} = Ref, Key) ->
@@ -1902,20 +1981,29 @@ get_fn_prop_tab(Fn, Tab, KeyId, Ref, Key) ->
         [{_, fn_lite, Kind, CallSpec, Name, Arity}] ->
             case Key of
                 <<"length">> ->
-                    if Tab =:= sunbeam_heap -> sunbeam_rt:promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity); true -> ok end,
+                    if Tab =:= sunbeam_heap, is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+                           sunbeam_rt:promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity);
+                       true -> ok
+                    end,
                     Arity;
                 <<"name">> ->
-                    if Tab =:= sunbeam_heap -> sunbeam_rt:promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity); true -> ok end,
+                    if Tab =:= sunbeam_heap, is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+                           sunbeam_rt:promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity);
+                       true -> ok
+                    end,
                     Name;
                 <<"prototype">> when Kind =:= regular ->
                     Entry = materialize_fn_entry(Kind, CallSpec, Name, Arity),
                     get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
                 _ ->
-                    if Tab =:= sunbeam_heap -> sunbeam_rt:promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity); true -> ok end,
+                    if Tab =:= sunbeam_heap, is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+                           sunbeam_rt:promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity);
+                       true -> ok
+                    end,
                     lookup_on_proto(default_proto(function), Key, Fn)
             end;
         [{_, #{props := Props} = Entry}] ->
-            case Tab =:= sunbeam_heap of
+            case Tab =:= sunbeam_heap andalso is_integer(Ref) andalso Ref < ?POST_INIT_REF_BASE of
                 true ->
                     case Entry of
                         #{mutable := true} -> ok;
@@ -1946,7 +2034,7 @@ get_prop_with_receiver(null, Key, _Recv) ->
     KStr = key_to_err_str(Key),
     sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot read properties of null (reading '", KStr/binary, "')">>));
 get_prop_with_receiver({ts_proxy, PRef}, Key, Recv) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{revoked := true} ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'get' on a proxy that has been revoked">>));
         #{target := Target, handler := Handler} ->
@@ -2046,7 +2134,7 @@ get_prop_with_receiver({Tag, Ref} = Obj, Key, Recv) when
     Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
     Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     PropKey = to_prop_key(Key),
-    case get_heap_raw(Ref) of
+    case get_heap_internal(Ref) of
         undefined ->
             undefined;
         Entry ->
@@ -2425,7 +2513,7 @@ set_prop_with_receiver(null, Key, _Val, _Recv) ->
     KStr = key_to_err_str(Key),
     sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot set properties of null (setting '", KStr/binary, "')">>));
 set_prop_with_receiver({ts_proxy, PRef}, Key, Val, Recv) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{revoked := true} ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'set' on a proxy that has been revoked">>));
         #{target := Target, handler := Handler} ->
@@ -2441,7 +2529,7 @@ set_prop_with_receiver({ts_proxy, PRef}, Key, Val, Recv) ->
 set_prop_with_receiver({ts_arr, Ref} = Arr, Key, Val, Recv) ->
     PropKey = to_prop_key(Key),
     Len = arr_get_len(Ref),
-    Entry = get_heap_raw(Ref),
+    Entry = get_heap_internal(Ref),
     case PropKey of
         <<"length">> ->
             case maps:get(frozen, Entry, false) of
@@ -2490,11 +2578,11 @@ set_prop_with_receiver({ts_typed_arr, _} = TAObj, Key, Val, Recv) ->
             Val;
         false ->
             Ref = heap_ref(TAObj),
-            set_heap_prop(TAObj, Ref, get_heap_raw(Ref), PropKey, Val, Recv)
+            set_heap_prop(TAObj, Ref, get_heap_internal(Ref), PropKey, Val, Recv)
     end;
 set_prop_with_receiver({ts_buf, Ref} = BufObj, Key, Val, Recv) ->
     PropKey = to_prop_key(Key),
-    Entry = #{byte_offset := Off, byte_length := BLen} = get_heap_raw(Ref),
+    Entry = #{byte_offset := Off, byte_length := BLen} = get_heap_internal(Ref),
     case is_array_index(PropKey) of
         {ok, Idx} when Idx < BLen ->
             ByteVal = (if is_integer(Val) -> Val; true -> to_int32(Val) end) band 16#FF,
@@ -2510,7 +2598,7 @@ set_prop_with_receiver({ts_buf, Ref} = BufObj, Key, Val, Recv) ->
                     case maps:get(underlying, Entry, undefined) of
                         undefined -> ok;
                         URef ->
-                            UEntry = get_heap_raw(URef),
+                            UEntry = get_heap_internal(URef),
                             sunbeam_rt:heap_insert(URef, UEntry#{bin => NewBin})
                     end,
                     Val
@@ -2524,14 +2612,14 @@ set_prop_with_receiver({ts_regexp, Ref} = ReObj, Key, Val, Recv) ->
         <<"lastIndex">> ->
             set_regexp_last_index(Ref, Val);
         _ ->
-            Entry = get_heap_raw(Ref),
+            Entry = get_heap_internal(Ref),
             set_heap_prop(ReObj, Ref, Entry, PropKey, Val, Recv)
     end;
 set_prop_with_receiver({Tag, Ref} = Obj, Key, Val, Recv) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_map;
     Tag =:= ts_set; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     PropKey = to_prop_key(Key),
-    case get_heap_raw(Ref) of
+    case get_heap_internal(Ref) of
         undefined -> Val;
         Entry -> set_heap_prop(Obj, Ref, Entry, PropKey, Val, Recv)
     end;
@@ -2709,7 +2797,7 @@ set_props_slow(Obj, PropsMap) ->
     ok.
 
 set_own_on_receiver({ts_proxy, PRef}, PropKey, Val) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{revoked := true} ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'defineProperty' on a proxy that has been revoked">>));
         #{target := Target, handler := Handler} ->
@@ -2727,7 +2815,7 @@ set_own_on_receiver(Recv, PropKey, Val) ->
         false -> Val;
         true ->
             RRef = heap_ref(Recv),
-            case get_heap_raw(RRef) of
+            case get_heap_internal(RRef) of
                 #{props := RProps, extensible := RExt} = REntry ->
                     case maps:find(PropKey, RProps) of
                         {ok, {v, _}} ->
@@ -2797,7 +2885,7 @@ find_proto_desc_in_chain(ChainMap, PropKey) ->
     end.
 
 find_proto_desc_ets(Ref, PropKey) ->
-    case get_heap_raw(Ref) of
+    case get_heap_internal(Ref) of
         undefined -> not_found;
         #{props := Props, proto := NextProto} ->
             case maps:find(PropKey, Props) of
@@ -2811,7 +2899,7 @@ find_proto_desc_ets(Ref, PropKey) ->
 %%--------------------------------------------------------------------
 
 del_prop({ts_proxy, PRef}, Key) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{revoked := true} ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'deleteProperty' on a revoked proxy">>));
         #{target := Target, handler := Handler} ->
@@ -2834,7 +2922,7 @@ del_prop({ts_arr, Ref}, Key) ->
                             arr_elems_del(Ref, Idx),
                             true;
                         _ ->
-                            Entry = get_heap_raw(Ref),
+                            Entry = get_heap_internal(Ref),
                             case maps:get(sealed, Entry, false) orelse maps:get(frozen, Entry, false) of
                                 true ->
                                     case arr_elems_member(Ref, Idx) of
@@ -2847,7 +2935,7 @@ del_prop({ts_arr, Ref}, Key) ->
                             end
                     end;
                 false ->
-                    del_heap_prop(Ref, get_heap_raw(Ref), PropKey)
+                    del_heap_prop(Ref, get_heap_internal(Ref), PropKey)
             end
     end;
 del_prop({Tag, Ref}, Key) when
@@ -2855,7 +2943,7 @@ del_prop({Tag, Ref}, Key) when
     Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set; Tag =:= ts_regexp;
     Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     PropKey = to_prop_key(Key),
-    case get_heap_raw(Ref) of
+    case get_heap_internal(Ref) of
         undefined -> true;
         Entry -> del_heap_prop(Ref, Entry, PropKey)
     end;
@@ -2887,7 +2975,7 @@ is_collection_entry(_) -> false.
 
 %% Note ABI.md §7.2: has_prop(Key :: JsVal, Obj :: JsVal) -> boolean()
 has_prop(Key, {ts_proxy, PRef}) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{revoked := true} ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot perform 'has' on a revoked proxy">>));
         #{target := Target, handler := Handler} ->
@@ -2915,7 +3003,7 @@ has_prop_chain(PropKey, {ts_obj, Ref} = Obj) when is_integer(Ref) ->
         false ->
             case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
                 '$sunbeam_prop_miss' ->
-                    case get_heap_raw(Ref) of
+                    case get_heap_internal(Ref) of
                         #{props := Props, proto := Proto} ->
                             case maps:is_key(PropKey, Props) of
                                 true -> true;
@@ -2929,7 +3017,7 @@ has_prop_chain(PropKey, {ts_obj, Ref} = Obj) when is_integer(Ref) ->
             end
     end;
 has_prop_chain(PropKey, {ts_obj, Ref} = Obj) ->
-    case get_heap_raw(Ref) of
+    case get_heap_internal(Ref) of
         #{props := Props, proto := Proto} ->
             case maps:is_key(PropKey, Props) of
                 true -> true;
@@ -2966,24 +3054,24 @@ has_own_prop({ts_arr, Ref}, Key) ->
                     case arr_elems_member(Ref, Idx) of
                         true -> true;
                         false ->
-                            #{props := Props} = get_heap_raw(Ref),
+                            #{props := Props} = get_heap_internal(Ref),
                             maps:is_key(PropKey, Props)
                     end;
                 false ->
-                    #{props := Props} = get_heap_raw(Ref),
+                    #{props := Props} = get_heap_internal(Ref),
                     maps:is_key(PropKey, Props)
             end
     end;
 has_own_prop({ts_typed_arr, Ref}, Key) ->
     PropKey = to_prop_key(Key),
-    #{length := Len, props := Props} = get_heap_raw(Ref),
+    #{length := Len, props := Props} = get_heap_internal(Ref),
     case is_array_index(PropKey) of
         {ok, Idx} when Idx < Len -> true;
         _ -> maps:is_key(PropKey, Props)
     end;
 has_own_prop({ts_buf, Ref}, Key) ->
     PropKey = to_prop_key(Key),
-    #{byte_length := BLen, props := Props} = get_heap_raw(Ref),
+    #{byte_length := BLen, props := Props} = get_heap_internal(Ref),
     case is_array_index(PropKey) of
         {ok, Idx} when Idx < BLen -> true;
         _ -> maps:is_key(PropKey, Props)
@@ -2993,7 +3081,7 @@ has_own_prop({ts_fast_fn, _, _, _, _}, Key) ->
     PropKey =:= <<"length">> orelse PropKey =:= <<"name">>;
 has_own_prop({ts_fn, Ref}, Key) ->
     PropKey = to_prop_key(Key),
-    #{kind := Kind, props := Props} = get_heap_raw(Ref),
+    #{kind := Kind, props := Props} = get_heap_internal(Ref),
     case PropKey of
         <<"prototype">> when Kind =:= regular; Kind =:= class -> true;
         _ -> maps:is_key(PropKey, Props)
@@ -3003,7 +3091,7 @@ has_own_prop({ts_regexp, Ref}, Key) ->
     case PropKey of
         <<"lastIndex">> -> true;
         _ ->
-            case get_heap_raw(Ref) of
+            case get_heap_internal(Ref) of
                 #{props := Props} -> maps:is_key(PropKey, Props);
                 _ -> false
             end
@@ -3012,7 +3100,7 @@ has_own_prop({Tag, Ref}, Key) when
     Tag =:= ts_obj; Tag =:= ts_promise; Tag =:= ts_map; Tag =:= ts_set;
     Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     PropKey = to_prop_key(Key),
-    case get_heap_raw(Ref) of
+    case get_heap_internal(Ref) of
         #{props := Props} -> maps:is_key(PropKey, Props);
         _ -> false
     end;
@@ -3034,7 +3122,7 @@ has_own_prop(_, _) ->
 %%--------------------------------------------------------------------
 
 get_proto({ts_proxy, PRef}) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{revoked := true} ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Proxy revoked">>));
         #{target := Target, handler := Handler} ->
@@ -3052,7 +3140,7 @@ get_proto({ts_arr, Ref}) ->
                 P -> P
             end;
         _ ->
-            case get_heap_raw(Ref) of
+            case get_heap_internal(Ref) of
                 #{proto := undefined} -> null;
                 #{proto := P} -> P;
                 _ -> null
@@ -3067,7 +3155,7 @@ get_proto({Tag, Ref}) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise;
     Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
     Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
-    case get_heap_raw(Ref) of
+    case get_heap_internal(Ref) of
         #{proto := undefined} -> null;
         #{proto := P} -> P;
         _ -> null
@@ -3081,7 +3169,7 @@ get_proto({ts_bigint, _}) -> default_proto(bigint);
 get_proto(_) -> null.
 
 set_proto({ts_proxy, PRef}, Proto) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{revoked := true} ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Proxy revoked">>));
         #{target := Target, handler := Handler} ->
@@ -3098,7 +3186,7 @@ set_proto({Tag, Ref} = Obj, Proto) when
     Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
     Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     if Tag =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
-    Entry = get_heap_raw(Ref),
+    Entry = get_heap_internal(Ref),
     sunbeam_rt:maybe_escape_for_target(Ref, Proto),
     case Entry of
         #{split_props := true} when is_integer(Ref) ->
@@ -3114,7 +3202,7 @@ set_proto(Other, _Proto) ->
     Other.
 
 own_keys({ts_proxy, PRef}) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{revoked := true} ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Proxy revoked">>));
         #{target := Target, handler := Handler} ->
@@ -3132,12 +3220,12 @@ own_keys({ts_arr, Ref}) ->
         [{_, _Len, 0}] ->
             IdxKeys ++ [<<"length">>];
         _ ->
-            Order = entry_order(get_heap_raw(Ref)),
+            Order = entry_order(get_heap_internal(Ref)),
             {StrKeys, SymKeys} = split_str_sym_keys(Order),
             IdxKeys ++ [<<"length">>] ++ StrKeys ++ SymKeys
     end;
 own_keys({ts_typed_arr, Ref}) ->
-    #{length := Len} = Entry = get_heap_raw(Ref),
+    #{length := Len} = Entry = get_heap_internal(Ref),
     Order = entry_order(Entry),
     IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, Len - 1)],
     {StrKeys, SymKeys} = split_str_sym_keys(Order),
@@ -3145,12 +3233,12 @@ own_keys({ts_typed_arr, Ref}) ->
 own_keys({ts_fast_fn, _, _, _, _}) ->
     [<<"length">>, <<"name">>];
 own_keys({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
-    #{props := Props} = get_heap_raw(Ref),
+    #{props := Props} = get_heap_internal(Ref),
     sort_js_own_keys(maps:keys(Props));
 own_keys({Tag, Ref}) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_buf;
     Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
-    Order = entry_order(get_heap_raw(Ref)),
+    Order = entry_order(get_heap_internal(Ref)),
     sort_js_own_keys(Order);
 own_keys(Str) when is_binary(Str) ->
     Len = string_utf16_len(Str),
@@ -3165,15 +3253,15 @@ own_symbol_keys({ts_arr, Ref}) ->
     case arr_len_lookup(Ref) of
         [{_, _Len, 0}] -> [];
         _ ->
-            filter_sym_keys(entry_order(get_heap_raw(Ref)))
+            filter_sym_keys(entry_order(get_heap_internal(Ref)))
     end;
 own_symbol_keys({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
-    #{props := Props} = get_heap_raw(Ref),
+    #{props := Props} = get_heap_internal(Ref),
     filter_sym_keys(maps:keys(Props));
 own_symbol_keys({Tag, Ref}) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_buf;
     Tag =:= ts_typed_arr; Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
-    filter_sym_keys(entry_order(get_heap_raw(Ref)));
+    filter_sym_keys(entry_order(get_heap_internal(Ref)));
 own_symbol_keys({ts_proxy, _} = Proxy) ->
     filter_sym_keys(own_keys(Proxy));
 own_symbol_keys(_) ->
@@ -3217,37 +3305,37 @@ own_enumerable_keys({ts_arr, Ref}) ->
         [{_, _Len, 0}] ->
             IdxKeys;
         _ ->
-            #{props := Props} = Entry = get_heap_raw(Ref),
+            #{props := Props} = Entry = get_heap_internal(Ref),
             Order = entry_order(Entry),
             Extra = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
             IdxKeys ++ Extra
     end;
 own_enumerable_keys({ts_typed_arr, Ref}) ->
-    #{length := Len, props := Props} = Entry = get_heap_raw(Ref),
+    #{length := Len, props := Props} = Entry = get_heap_internal(Ref),
     Order = entry_order(Entry),
     IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, Len - 1)],
     Extra = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
     IdxKeys ++ Extra;
 own_enumerable_keys({ts_buf, Ref}) ->
-    #{byte_length := BLen, props := Props} = Entry = get_heap_raw(Ref),
+    #{byte_length := BLen, props := Props} = Entry = get_heap_internal(Ref),
     Order = entry_order(Entry),
     IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, BLen - 1)],
     Extra = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
     IdxKeys ++ Extra;
 own_enumerable_keys({ts_proxy, PRef}) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{target := Target} -> own_enumerable_keys(Target);
         _ -> []
     end;
 own_enumerable_keys({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
-    #{props := Props} = get_heap_raw(Ref),
+    #{props := Props} = get_heap_internal(Ref),
     Keys = [K || {K, D} <- maps:to_list(Props), is_binary(K), is_desc_enumerable(D)],
     sort_js_own_keys(Keys);
 own_enumerable_keys({Tag, Ref}) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise;
     Tag =:= ts_regexp; Tag =:= ts_date;
     Tag =:= ts_gen; Tag =:= ts_err ->
-    #{props := Props} = Entry = get_heap_raw(Ref),
+    #{props := Props} = Entry = get_heap_internal(Ref),
     Order = entry_order(Entry),
     Keys = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
     sort_js_own_keys(Keys);
@@ -3258,18 +3346,18 @@ own_enumerable_keys(_) ->
     [].
 
 own_enumerable_symbols({ts_proxy, PRef}) ->
-    case get_heap_raw(PRef) of
+    case get_heap_internal(PRef) of
         #{target := Target} -> own_enumerable_symbols(Target);
         _ -> []
     end;
 own_enumerable_symbols({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
-    #{props := Props} = get_heap_raw(Ref),
+    #{props := Props} = get_heap_internal(Ref),
     [K || {K, D} <- maps:to_list(Props), is_tuple(K), element(1, K) =:= ts_sym, is_desc_enumerable(D)];
 own_enumerable_symbols({ts_arr, Ref}) ->
     case arr_len_lookup(Ref) of
         [{_, _Len, 0}] -> [];
         _ ->
-            #{props := Props} = Entry = get_heap_raw(Ref),
+            #{props := Props} = Entry = get_heap_internal(Ref),
             Order = entry_order(Entry),
             [K || K <- Order, is_tuple(K), element(1, K) =:= ts_sym, is_desc_enumerable(maps:get(K, Props))]
     end;
@@ -3277,7 +3365,7 @@ own_enumerable_symbols({Tag, Ref}) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise;
     Tag =:= ts_typed_arr; Tag =:= ts_buf; Tag =:= ts_regexp; Tag =:= ts_date;
     Tag =:= ts_gen; Tag =:= ts_err ->
-    #{props := Props} = Entry = get_heap_raw(Ref),
+    #{props := Props} = Entry = get_heap_internal(Ref),
     Order = entry_order(Entry),
     [K || K <- Order, is_tuple(K), element(1, K) =:= ts_sym, is_desc_enumerable(maps:get(K, Props))];
 own_enumerable_symbols(_) ->
@@ -3327,7 +3415,7 @@ prevent_extensions(Obj) ->
         true ->
             Ref = heap_ref(Obj),
             if element(1, Obj) =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
-            Entry = get_heap_raw(Ref),
+            Entry = get_heap_internal(Ref),
             put_heap_noscan(Ref, Entry#{extensible => false}),
             Obj
     end.
@@ -3338,7 +3426,7 @@ seal(Obj) ->
         true ->
             Ref = heap_ref(Obj),
             if element(1, Obj) =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
-            Entry = #{props := Props} = get_heap_raw(Ref),
+            Entry = #{props := Props} = get_heap_internal(Ref),
             case Entry of
                 #{split_props := true} -> evict_split_props(Ref, Props);
                 _ -> ok
@@ -3361,7 +3449,7 @@ freeze(Obj) ->
         true ->
             Ref = heap_ref(Obj),
             if element(1, Obj) =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
-            Entry = #{props := Props} = get_heap_raw(Ref),
+            Entry = #{props := Props} = get_heap_internal(Ref),
             case Entry of
                 #{split_props := true} -> evict_split_props(Ref, Props);
                 _ -> ok
@@ -3387,7 +3475,7 @@ is_extensible(Obj) ->
     case is_object_like(Obj) of
         false -> false;
         true ->
-            #{extensible := Ext} = get_heap_raw(heap_ref(Obj)),
+            #{extensible := Ext} = get_heap_internal(heap_ref(Obj)),
             Ext
     end.
 
@@ -3395,7 +3483,7 @@ is_sealed(Obj) ->
     case is_object_like(Obj) of
         false -> true;
         true ->
-            #{extensible := Ext, props := Props} = get_heap_raw(heap_ref(Obj)),
+            #{extensible := Ext, props := Props} = get_heap_internal(heap_ref(Obj)),
             (not Ext) andalso lists:all(
                 fun(D) -> not maps:get(configurable, normalize_desc(D), true) end,
                 maps:values(Props)
@@ -3406,7 +3494,7 @@ is_frozen(Obj) ->
     case is_object_like(Obj) of
         false -> true;
         true ->
-            #{extensible := Ext, props := Props} = get_heap_raw(heap_ref(Obj)),
+            #{extensible := Ext, props := Props} = get_heap_internal(heap_ref(Obj)),
             (not Ext) andalso lists:all(
                 fun(D) ->
                     M = normalize_desc(D),
@@ -3423,7 +3511,7 @@ is_frozen(Obj) ->
 
 init_private(Obj, BrandBin, FieldBin, Val) ->
     Ref = heap_ref(Obj),
-    Entry = get_heap_raw(Ref),
+    Entry = get_heap_internal(Ref),
     Priv = maps:get(private, Entry, #{}),
     sunbeam_rt:maybe_escape_for_target(Ref, Val),
     put_heap_noscan(Ref, Entry#{private => Priv#{{BrandBin, FieldBin} => Val}}),
@@ -3434,7 +3522,7 @@ get_private(Obj, BrandBin, FieldBin) ->
         false ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot read private member from non-object">>));
         true ->
-            Entry = get_heap_raw(heap_ref(Obj)),
+            Entry = get_heap_internal(heap_ref(Obj)),
             Priv = maps:get(private, Entry, #{}),
             case maps:find({BrandBin, FieldBin}, Priv) of
                 {ok, Val} -> Val;
@@ -3449,7 +3537,7 @@ set_private(Obj, BrandBin, FieldBin, Val) ->
             sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot write private member to non-object">>));
         true ->
             Ref = heap_ref(Obj),
-            Entry = get_heap_raw(Ref),
+            Entry = get_heap_internal(Ref),
             Priv = maps:get(private, Entry, #{}),
             case maps:is_key({BrandBin, FieldBin}, Priv) of
                 true ->
@@ -3488,7 +3576,7 @@ create_class_internal(NameBin, CtorFn, SuperClass, Kind) ->
     end,
     Arity = case CtorFn of
         {ts_fn, CRef} ->
-            case get_heap_raw(CRef) of
+            case get_heap_internal(CRef) of
                 #{arity := A} -> A;
                 _ -> 0
             end;
@@ -3903,7 +3991,7 @@ typeof({ts_sym, _, _}) -> <<"symbol">>;
 typeof({ts_fn, _}) -> <<"function">>;
 typeof({ts_fast_fn, _, _, _, _}) -> <<"function">>;
 typeof({ts_proxy, Ref}) ->
-    case get_heap_raw(Ref) of
+    case get_heap_internal(Ref) of
         #{target := Target} -> typeof(Target);
         _ -> <<"object">>
     end;

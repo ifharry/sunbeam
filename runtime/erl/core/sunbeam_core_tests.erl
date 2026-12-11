@@ -1698,8 +1698,8 @@ wave15_split_props_and_packed_arena_test() ->
     %% Generic Object.defineProperty({enumerable: false}) preserves latest split value!
     sunbeam_js:set_prop(Ws, <<"count">>, 77),
     sunbeam_js:define_property(Ws, <<"count">>, #{enumerable => false}),
-    ?assertEqual(miss, ets:lookup_element(sunbeam_props, {WsRef, <<"count">>}, 2, miss)),
-    ?assertEqual(miss, ets:lookup_element(sunbeam_props, {WsRef, '$proto'}, 2, miss)),
+    ?assertEqual('$sunbeam_desc', ets:lookup_element(sunbeam_props, {WsRef, <<"count">>}, 2, miss)),
+    ?assertNotEqual(miss, ets:lookup_element(sunbeam_props, {WsRef, '$proto'}, 2, miss)),
     ?assertEqual(77, sunbeam_js:get_prop(Ws, <<"count">>)),
     ?assertEqual([<<"name">>], sunbeam_js:array_to_list(sunbeam_rt:call_method1(ObjCtor, <<"keys">>, Ws))),
 
@@ -2019,6 +2019,9 @@ wave18_post_init_rorder_set_props_fast_test() ->
 
     %% All post-init global allocations get Ref >= POST_INIT_REF_BASE and skip PT promotion
     {ts_obj, PostObjRef} = PostObj = sunbeam_js:new_object([{<<"a">>, 1}]),
+    {ts_obj, PostDescRef} = PostDescObj = sunbeam_js:new_object([{<<"plain">>, <<"ok">>}]),
+    GetterCnt = sunbeam_rt:cell_new(0),
+    sunbeam_js:define_getter(PostDescObj, <<"dyn">>, sunbeam_rt:make_native_fn(fun(_, _) -> sunbeam_rt:cell_pre_incr(GetterCnt, 1) end, <<"get">>, 0)),
     {ts_arr, PostArrRef} = PostArr = sunbeam_js:new_array([1, 2, 3]),
     {ts_fn, PostFnRef} = PostFn = sunbeam_rt:make_fn_direct(fun(X) -> X * 2 end, direct1, <<"postFn">>, 1, regular),
     {ts_cell, PostCellRef} = PostCell = sunbeam_rt:cell_new(5),
@@ -2040,10 +2043,24 @@ wave18_post_init_rorder_set_props_fast_test() ->
     ?assertEqual(0, sunbeam_rt:cell_post_incr(PreCell, 1)),
     ?assertNotEqual(undefined, persistent_term:get({sunbeam_ac, PreCellRef}, undefined)),
     ?assertEqual(42, sunbeam_rt:call1(PreFn, undefined, 41)),
-    %% Post-init objects work identically WITHOUT creating any PT entries!
+    %% Post-init objects work identically WITHOUT creating any PT entries, AND auto-seed sunbeam_props on first read!
     ?assertEqual(1, sunbeam_js:get_prop(PostObj, <<"a">>)),
+    ?assertEqual(1, ets:lookup_element(sunbeam_props, {PostObjRef, <<"a">>}, 2)),
+    ?assertNotEqual(miss, ets:lookup_element(sunbeam_props, {PostObjRef, '$proto'}, 2, miss)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, PostObjRef}, undefined)),
+    %% Post-init object with own getter descriptor seeds '$sunbeam_desc' AND '$proto'
+    ?assert(PostDescRef >= PostBase),
+    ?assertEqual(<<"ok">>, sunbeam_js:get_prop(PostDescObj, <<"plain">>)),
+    ?assertEqual(<<"ok">>, ets:lookup_element(sunbeam_props, {PostDescRef, <<"plain">>}, 2)),
+    ?assertEqual('$sunbeam_desc', ets:lookup_element(sunbeam_props, {PostDescRef, <<"dyn">>}, 2)),
+    ?assertNotEqual(miss, ets:lookup_element(sunbeam_props, {PostDescRef, '$proto'}, 2, miss)),
+    ?assertEqual(1, sunbeam_js:get_prop(PostDescObj, <<"dyn">>)),
+    ?assertEqual(2, sunbeam_js:get_prop(PostDescObj, <<"dyn">>)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, PostDescRef}, undefined)),
+    %% Subsequent write updates sunbeam_props in place
     sunbeam_js:set_prop(PostObj, <<"b">>, 2),
     ?assertEqual(2, sunbeam_js:get_prop(PostObj, <<"b">>)),
+    ?assertEqual(2, ets:lookup_element(sunbeam_props, {PostObjRef, <<"b">>}, 2)),
     ?assertEqual(undefined, persistent_term:get({sunbeam_ro, PostObjRef}, undefined)),
     ?assertEqual(3, sunbeam_js:get_prop(PostArr, <<"length">>)),
     ?assertEqual(2, sunbeam_js:get_prop(PostArr, 1)),
