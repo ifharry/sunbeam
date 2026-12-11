@@ -72,7 +72,7 @@ console.log(counter.inc(5)); // 5
 - **Automatic BEAM Concurrency & Supervision** — Standard `node:http`, `express()`, and `node:net` apps automatically get 16-core parallel per-connection BEAM processes, OTP supervision (`sunbeam_node_sup`) with "Let It Crash" fault isolation (no `sunbeam` imports required), and atomic concurrent closure counters (`count++`) and arrays.
 - **First-Class OTP Stdlib (`"sunbeam"`)** — `defineServer`, `GenServer` (`handleContinue`, `timeout`, `hibernate`), `Supervisor`, `DynamicSupervisor`, `Application`, `PubSub`, `Cache`, `Agent`, `Task` (`asyncStream`, `parallel`, `race`), `ETS`, `Registry`, `Process`, `Cluster` (`LocalEpmd`, `Epmd`, `Gossip`, `Dns`, `pg`, `broadcastCall`), and `HotReload`.
 - **Node.js v24.22.3 Compatibility** — 122/122 unmodified official `nodejs/node` tests passing, 20/20 differential compat suites passing, and real `npm install express` REST APIs running live on BEAM.
-- **Multi-Core & Native NIF Performance** — On a 96-vCPU AMD EPYC 9V45 Zen 5 VM (`Standard_D96as_v7`, Erlang/OTP 29.2), sweeps all **5/5** official Bun HTTP/HTTPS/Express/WebSocket benchmarks against both Bun 1.4.4 and Node.js v24.22.3: `ws@8.21.3` 32-client broadcast **680,177 msgs/s (4.14x Bun, 4.58x Node)**, `raw-https` TLS 1.3 **201,156 req/s (2.09x Bun)**, `raw-http` **202,752 req/s (1.91x Bun)**, `express@5.2.1` TLS 1.3 **145,227 req/s (1.94x Bun, `p99 0.56ms`)**, and `express@5.2.1` HTTP **154,787 req/s (1.90x Bun, `p99 0.54ms`)**, plus **5.40x geomean faster** on the BEAM concurrency suite (up to **50.07x faster** on 1,024 `node:worker_threads`). See [Compatibility and Benchmarks](https://ifharry.github.io/sunbeam/nodejs-compatibility.html) for full numbers and trade-offs.
+- **Multi-Core & Native NIF Performance** — On a 96-vCPU AMD EPYC 9V45 Zen 5 VM (`Standard_D96as_v7`, Erlang/OTP 29.2), sweeps all **5/5** official Bun HTTP/HTTPS/Express/WebSocket benchmarks by **>2x** against both Bun 1.4.4 and Node.js v24.22.3: `ws@8.21.3` 32-client broadcast **552,130 msgs/s (3.39x Bun, 3.87x Node)**, `express@5.2.1` TLS 1.3 **176,526 req/s (2.39x Bun, `p99 0.47ms`)**, `express@5.2.1` HTTP **189,162 req/s (2.33x Bun, `p99 0.44ms`)**, `raw-https` TLS 1.3 **212,295 req/s (2.20x Bun)**, and `raw-http` **213,098 req/s (2.04x Bun, scaling to 402,676 req/s / 454.7k peak at `-c 200`)**, plus **5.40x geomean faster** on the BEAM concurrency suite (up to **50.07x faster** on 1,024 `node:worker_threads`). See [Compatibility and Benchmarks](https://ifharry.github.io/sunbeam/nodejs-compatibility.html) for full numbers and trade-offs.
 - **Seamless Erlang FFI** — Import any of the 1,321+ installed OTP libraries via `"otp:<module>"` or custom `.erl` files directly (`import * as math from "./math.erl"`).
 
 ---
@@ -85,11 +85,13 @@ Measured on Azure `Standard_D96as_v7` (Ubuntu 24.04, Erlang/OTP 29.2, Bun `1.4.4
 
 | Benchmark | Bun 1.4.4 | Node.js 24.22 | `sunbeam` (`sb`) | vs Bun 1.4.4 | vs Node 24.22 | `p99` (sb / Bun / Node) |
 |---|---:|---:|---:|---:|---:|---|
-| `ws@8.21.3` (32c broadcast) | 164,477 msgs/s | 148,667 msgs/s | **680,177 msgs/s** | **4.14x faster** | **4.58x faster** | — |
-| `raw-https` (TLS 1.3 NIF) | 96,349 req/s | 81,708 req/s | **201,156 req/s** | **2.09x faster** | **2.46x faster** | **1.03** / 1.11 / 0.98 ms |
-| `express@5.2.1` TLS 1.3 | 74,702 req/s | 47,597 req/s | **145,227 req/s** | **1.94x faster** | **3.05x faster** | **0.56** / 1.49 / 2.45 ms |
-| `raw-http` | 106,392 req/s | 104,834 req/s | **202,752 req/s** | **1.91x faster** | **1.93x faster** | 1.08 / 1.05 / 0.70 ms |
-| `express@5.2.1` HTTP | 81,401 req/s | 56,625 req/s | **154,787 req/s** | **1.90x faster** | **2.73x faster** | **0.54** / 1.49 / 1.68 ms |
+| `ws@8.21.3` (32c broadcast) | 163,049 msgs/s | 142,826 msgs/s | **552,130 msgs/s** | **3.39x faster** | **3.87x faster** | — |
+| `express@5.2.1` TLS 1.3 | 73,779 req/s | 47,431 req/s | **176,526 req/s** | **2.39x faster** | **3.72x faster** | **0.47** / 1.52 / 2.34 ms |
+| `express@5.2.1` HTTP | 81,151 req/s | 56,590 req/s | **189,162 req/s** | **2.33x faster** | **3.34x faster** | **0.44** / 1.41 / 1.68 ms |
+| `raw-https` (TLS 1.3 NIF) | 96,586 req/s | 81,016 req/s | **212,295 req/s** | **2.20x faster** | **2.62x faster** | **0.89** / 1.19 / 0.93 ms |
+| `raw-http` | 104,358 req/s | 103,114 req/s | **213,098 req/s** | **2.04x faster** | **2.07x faster** | **0.90** / 1.05 / 0.75 ms |
+
+*(At `-c 200`, `raw-http` scales to **402,676 req/s** avg / **454,714 req/s** peak with `0` errors.)*
 
 ### BEAM Concurrency Suite (100% Checksum Match — 5.40x Geomean Faster than Bun)
 

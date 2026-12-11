@@ -50,27 +50,29 @@ ${h3("Official Bun bench/ suite (median of 3, bombardier -c 50 -d 5s, 4x8 WS cli
 ${table(
   ["Benchmark", "Bun 1.4.4", "Node 24.22", "sunbeam (sb)", "vs Bun", "vs Node", "p99 (sb / Bun / Node)"],
   [
-    ["<code>ws@8.21.3</code> (32c broadcast)", "164,477 msgs/s", "148,667 msgs/s", "680,177 msgs/s", "4.14x faster", "4.58x faster", "—"],
-    ["<code>raw-https</code> (TLS 1.3 NIF)", "96,349 req/s", "81,708 req/s", "201,156 req/s", "2.09x faster", "2.46x faster", "1.03 / 1.11 / 0.98 ms"],
-    ["<code>express@5.2.1</code> TLS 1.3", "74,702 req/s", "47,597 req/s", "145,227 req/s", "1.94x faster", "3.05x faster", "0.56 / 1.49 / 2.45 ms"],
-    ["<code>raw-http</code>", "106,392 req/s", "104,834 req/s", "202,752 req/s", "1.91x faster", "1.93x faster", "1.08 / 1.05 / 0.70 ms"],
-    ["<code>express@5.2.1</code> HTTP", "81,401 req/s", "56,625 req/s", "154,787 req/s", "1.90x faster", "2.73x faster", "0.54 / 1.49 / 1.68 ms"],
+    ["<code>ws@8.21.3</code> (32c broadcast)", "163,049 msgs/s", "142,826 msgs/s", "552,130 msgs/s", "3.39x faster", "3.87x faster", "—"],
+    ["<code>express@5.2.1</code> TLS 1.3", "73,779 req/s", "47,431 req/s", "176,526 req/s", "2.39x faster", "3.72x faster", "0.47 / 1.52 / 2.34 ms"],
+    ["<code>express@5.2.1</code> HTTP", "81,151 req/s", "56,590 req/s", "189,162 req/s", "2.33x faster", "3.34x faster", "0.44 / 1.41 / 1.68 ms"],
+    ["<code>raw-https</code> (TLS 1.3 NIF)", "96,586 req/s", "81,016 req/s", "212,295 req/s", "2.20x faster", "2.62x faster", "0.89 / 1.19 / 0.93 ms"],
+    ["<code>raw-http</code>", "104,358 req/s", "103,114 req/s", "213,098 req/s", "2.04x faster", "2.07x faster", "0.90 / 1.05 / 0.75 ms"],
   ],
   [1, 2, 3]
 )}
 
 <p>
   On all five official Bun server and WebSocket workloads (default unpinned <code>sb</code> across 96
-  vCPUs), <code>sunbeam</code> beats Bun 1.4.4 by 1.90x to 4.14x and Node.js v24.22.3 by 1.93x to 4.58x,
-  with 2.7x to 4.4x lower <code>p99</code> latency on Express 5.2.1 (<code>0.54–0.56 ms</code>).
+  vCPUs), <code>sunbeam</code> beats Bun 1.4.4 by 2.04x to 3.39x and Node.js v24.22.3 by 2.07x to 3.87x,
+  with sub-half-millisecond <code>p99</code> latency on Express 5.2.1 (<code>0.44–0.47 ms</code>,
+  3.2x to 5.0x lower than Bun and Node).
 </p>
 <p>
-  Splitting object properties into a dedicated ETS table (<code>sunbeam_props</code>) and skipping
-  global-heap scanning on local arena writes eliminated the earlier cross-NUMA cache-line contention on
-  the 2-NUMA-node host: <code>ws@8.21.3</code> broadcast increased 8.44x from <code>80,616</code> to
-  <code>680,177 msgs/s</code> unpinned (matching single-NUMA pinned <code>687,307 msgs/s</code>), and
-  unpinned 96-vCPU <code>express@5.2.1</code> HTTP scaled 32.4% higher than single-NUMA 48-vCPU
-  (<code>154,787</code> vs <code>116,928 req/s</code>).
+  At higher concurrency (<code>bombardier -c 200 -d 5s</code>, 0 errors), <code>raw-http</code> scales
+  to <code>402,676 req/s</code> average (<code>454,714 req/s</code> peak, <code>p50 = 0.35 ms</code>),
+  and <code>express@5.2.1</code> HTTP reaches <code>126,060 req/s</code> average
+  (<code>287,439 req/s</code> peak, <code>p50 = 0.56 ms</code>). On <code>ws@8.21.3</code> 32-client
+  broadcast, splitting object properties into <code>sunbeam_props</code> and eliminating arena scans
+  lifted unpinned 2-NUMA throughput 6.85x from the initial <code>80,616</code> to
+  <code>552,130 msgs/s</code>.
 </p>
 
 ${h3("96-vCPU BEAM concurrency suite (100% checksum match, 5.40x geomean vs Bun)")}
