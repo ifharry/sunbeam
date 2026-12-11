@@ -24,6 +24,7 @@
     init_writable_state/2,
     readable_push/3,
     new_push_readable_stream/1,
+    new_bytes_readable_stream/1,
     new_readable/1,
     new_writable/1,
     new_transform/1
@@ -1526,6 +1527,12 @@ readable_stream_ctor() ->
                 _ = ?H:call_method(This, <<"pipeTo">>, [W]),
                 R
             end),
+            ?H:method(Ctor, <<"tee">>, fun(This, _Args) ->
+                tee_readable_stream(This)
+            end),
+            ?H:static_method(Ctor, <<"from">>, fun(_Self, Args) ->
+                readable_stream_from(?H:arg(Args, 0))
+            end),
             AsyncIterSym = sunbeam_builtins:well_known_symbol(async_iterator),
             ?H:method(Ctor, AsyncIterSym, fun(This, _Args) ->
                 Reader = ?H:call_method(This, <<"getReader">>, []),
@@ -1693,36 +1700,153 @@ rs_close(StRef) ->
 rs_pull_and_read(StRef, Ctrl) ->
     St0 = ?H:state_get(StRef),
     case maps:get(queue, St0) of
-        [] ->
-            case maps:get(closed, St0) orelse maps:get(errored, St0) of
-                false ->
-                    Src = maps:get(source, St0),
-                    case not ?H:is_nullish(Src) andalso ?H:is_callable(?H:get(Src, <<"pull">>)) of
-                        true -> ?H:call(?H:get(Src, <<"pull">>), Src, [Ctrl]);
-                        false -> ok
-                    end;
-                true -> ok
-            end;
-        _ -> ok
-    end,
-    St = ?H:state_get(StRef),
-    case maps:get(queue, St) of
         [H | T] ->
-            ?H:state_put(StRef, St#{queue => T}),
+            ?H:state_put(StRef, St0#{queue => T}),
             ?H:resolved_promise(?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]));
         [] ->
-            case maps:get(errored, St) of
-                true -> ?H:rejected_promise(maps:get(error, St));
+            case maps:get(errored, St0) of
+                true -> ?H:rejected_promise(maps:get(error, St0));
                 false ->
-                    case maps:get(closed, St) of
+                    case maps:get(closed, St0) of
                         true ->
                             ?H:resolved_promise(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]));
                         false ->
-                            {P, Res, Rej} = ?H:make_deferred(),
-                            ?H:state_put(StRef, St#{waiters => maps:get(waiters, St) ++ [{Res, Rej}]}),
-                            P
+                            Src = maps:get(source, St0),
+                            case not ?H:is_nullish(Src) andalso ?H:is_callable(?H:get(Src, <<"pull">>)) of
+                                true ->
+                                    %% Schedule pull() on the event-loop turn so Fizz/Flight pull() and
+                                    %% setImmediate() flushes never race across BEAM schedulers.
+                                    {P, Res, Rej} = ?H:make_deferred(),
+                                    ?H:state_put(StRef, St0#{waiters => maps:get(waiters, St0) ++ [{Res, Rej}]}),
+                                    PullFn = ?H:get(Src, <<"pull">>),
+                                    sunbeam_event_loop:set_immediate(fun() ->
+                                        try
+                                            _ = ?H:call(PullFn, Src, [Ctrl]),
+                                            ok
+                                        catch
+                                            throw:{ts_throw, Err} ->
+                                                ?H:call_method(Ctrl, <<"error">>, [Err]);
+                                            _:Reason ->
+                                                ?H:call_method(Ctrl, <<"error">>, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+                                        end
+                                    end),
+                                    P;
+                                false ->
+                                    {P, Res, Rej} = ?H:make_deferred(),
+                                    ?H:state_put(StRef, St0#{waiters => maps:get(waiters, St0) ++ [{Res, Rej}]}),
+                                    P
+                            end
                     end
             end
+    end.
+
+new_bytes_readable_stream(Bin) when is_binary(Bin) ->
+    ?H:construct(readable_stream_ctor(), [?H:new_obj([
+        {<<"start">>, ?H:fn(fun(_, A) ->
+            Ctrl = ?H:arg(A, 0),
+            case byte_size(Bin) > 0 of
+                true -> ?H:call_method(Ctrl, <<"enqueue">>, [?H:from_bytes(Bin)]);
+                false -> ok
+            end,
+            ?H:call_method(Ctrl, <<"close">>, []),
+            undefined
+        end, <<"start">>, 1)}
+    ])]).
+
+tee_readable_stream(Stream) ->
+    Reader = ?H:call_method(Stream, <<"getReader">>, []),
+    {B1, Push1, Close1, Err1} = new_push_readable_stream(fun() -> ok end),
+    {B2, Push2, Close2, Err2} = new_push_readable_stream(fun() -> ok end),
+    _ = sunbeam_rt:async_spawn(fun() ->
+        try
+            tee_pump_loop(Reader, Push1, Push2),
+            Close1(),
+            Close2(),
+            undefined
+        catch
+            throw:{ts_throw, Err} ->
+                Err1(Err),
+                Err2(Err),
+                undefined;
+            _:Reason ->
+                E = ?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason]))),
+                Err1(E),
+                Err2(E),
+                undefined
+        end
+    end),
+    ?H:list_to_arr([B1, B2]).
+
+tee_pump_loop(Reader, Push1, Push2) ->
+    Step = sunbeam_rt:await(?H:call_method(Reader, <<"read">>, [])),
+    case ?H:get(Step, <<"done">>) of
+        true -> ok;
+        _ ->
+            Val = ?H:get(Step, <<"value">>),
+            Push1(Val),
+            Push2(Val),
+            tee_pump_loop(Reader, Push1, Push2)
+    end.
+
+readable_stream_from(Source) ->
+    case not ?H:is_nullish(Source) andalso ?H:is_callable(?H:get(Source, <<"getReader">>)) of
+        true ->
+            Source;
+        false ->
+            {Stream, Push, Close, ErrFn} = new_push_readable_stream(fun() -> ok end),
+            _ = sunbeam_rt:async_spawn(fun() ->
+                try
+                    AsyncSym = sunbeam_builtins:well_known_symbol(async_iterator),
+                    SyncSym = sunbeam_builtins:well_known_symbol(iterator),
+                    case not ?H:is_nullish(Source) andalso ?H:is_callable(?H:get(Source, AsyncSym)) of
+                        true ->
+                            Iter = ?H:call(?H:get(Source, AsyncSym), Source, []),
+                            rs_from_async_iter(Iter, Push),
+                            Close();
+                        false ->
+                            case not ?H:is_nullish(Source) andalso ?H:is_callable(?H:get(Source, SyncSym)) of
+                                true ->
+                                    Iter = ?H:call(?H:get(Source, SyncSym), Source, []),
+                                    rs_from_sync_iter(Iter, Push),
+                                    Close();
+                                false ->
+                                    case ?H:is_nullish(Source) of
+                                        true -> Close();
+                                        false ->
+                                            Push(Source),
+                                            Close()
+                                    end
+                            end
+                    end,
+                    undefined
+                catch
+                    throw:{ts_throw, Err} ->
+                        ErrFn(Err),
+                        undefined;
+                    _:Reason ->
+                        ErrFn(?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))),
+                        undefined
+                end
+            end),
+            Stream
+    end.
+
+rs_from_async_iter(Iter, Push) ->
+    Step = sunbeam_rt:await(?H:call_method(Iter, <<"next">>, [])),
+    case ?H:get(Step, <<"done">>) of
+        true -> ok;
+        _ ->
+            Push(?H:get(Step, <<"value">>)),
+            rs_from_async_iter(Iter, Push)
+    end.
+
+rs_from_sync_iter(Iter, Push) ->
+    Step = ?H:call_method(Iter, <<"next">>, []),
+    case ?H:get(Step, <<"done">>) of
+        true -> ok;
+        _ ->
+            Push(?H:get(Step, <<"value">>)),
+            rs_from_sync_iter(Iter, Push)
     end.
 
 writable_stream_ctor() ->

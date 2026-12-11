@@ -136,6 +136,32 @@ install_object(GlobalObj, ObjProto) ->
         Key = sunbeam_js:to_prop_key(arg(Args, 0)),
         lists:member(Key, sunbeam_js:own_enumerable_keys(This))
     end),
+    def_fn(ObjProto, <<"__defineGetter__">>, 2, fun(This, Args) ->
+        Key = sunbeam_js:to_prop_key(arg(Args, 0)),
+        Fn = arg(Args, 1),
+        case is_tuple(Fn) andalso element(1, Fn) =:= ts_fn of
+            false -> sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Getter must be a function">>));
+            true ->
+                sunbeam_js:define_property(This, Key, #{get => Fn, enumerable => true, configurable => true}),
+                undefined
+        end
+    end),
+    def_fn(ObjProto, <<"__defineSetter__">>, 2, fun(This, Args) ->
+        Key = sunbeam_js:to_prop_key(arg(Args, 0)),
+        Fn = arg(Args, 1),
+        case is_tuple(Fn) andalso element(1, Fn) =:= ts_fn of
+            false -> sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Setter must be a function">>));
+            true ->
+                sunbeam_js:define_property(This, Key, #{set => Fn, enumerable => true, configurable => true}),
+                undefined
+        end
+    end),
+    def_fn(ObjProto, <<"__lookupGetter__">>, 1, fun(This, Args) ->
+        lookup_accessor(This, sunbeam_js:to_prop_key(arg(Args, 0)), get)
+    end),
+    def_fn(ObjProto, <<"__lookupSetter__">>, 1, fun(This, Args) ->
+        lookup_accessor(This, sunbeam_js:to_prop_key(arg(Args, 0)), set)
+    end),
     sunbeam_js:define_property(ObjProto, <<"__proto__">>, #{
         get => sunbeam_rt:make_native_fn(fun(This, _) -> sunbeam_js:get_proto(This) end, <<"get __proto__">>, 0),
         set => sunbeam_rt:make_native_fn(fun(This, Args) ->
@@ -1981,6 +2007,7 @@ install_symbol(GlobalObj, SymProto) ->
         {<<"species">>, species},
         {<<"isConcatSpreadable">>, is_concat_spreadable},
         {<<"match">>, match},
+        {<<"matchAll">>, match_all},
         {<<"replace">>, replace},
         {<<"search">>, search},
         {<<"split">>, split},
@@ -2302,4 +2329,25 @@ clz32_loop(N, Bit, C) ->
     case (N bsr Bit) band 1 of
         1 -> C;
         0 -> clz32_loop(N, Bit - 1, C + 1)
+    end.
+
+lookup_accessor(null, _Key, _Which) ->
+    undefined;
+lookup_accessor(undefined, _Key, _Which) ->
+    undefined;
+lookup_accessor(Obj, Key, Which) ->
+    case sunbeam_js:is_object_like(Obj) of
+        false ->
+            undefined;
+        true ->
+            WhichKey = case Which of get -> <<"get">>; set -> <<"set">> end,
+            case sunbeam_js:get_own_property_descriptor(Obj, Key) of
+                undefined ->
+                    lookup_accessor(sunbeam_js:get_proto(Obj), Key, Which);
+                DescObj ->
+                    case sunbeam_js:get_prop(DescObj, WhichKey) of
+                        undefined -> undefined;
+                        Fn -> Fn
+                    end
+            end
     end.

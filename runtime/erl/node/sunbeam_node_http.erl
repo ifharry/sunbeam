@@ -3327,7 +3327,11 @@ request_ctor() ->
                             B -> B
                         end
                 end,
-                {BodyBin, AutoCT} = encode_fetch_body(BodyVal),
+                IsStreamBody = not ?H:is_nullish(BodyVal) andalso ?H:is_callable(?H:get(BodyVal, <<"getReader">>)),
+                {BodyBin, AutoCT} = case IsStreamBody of
+                    true -> {<<>>, undefined};
+                    false -> encode_fetch_body(BodyVal)
+                end,
                 case AutoCT of
                     undefined -> ok;
                     CT ->
@@ -3347,20 +3351,38 @@ request_ctor() ->
                 ?H:set(This, <<"url">>, BaseUrl),
                 ?H:set(This, <<"method">>, Method),
                 ?H:set(This, <<"headers">>, HdrsObj),
-                ?H:set(This, <<"body">>, case BodyBin of <<>> -> null; _ -> ?H:from_bytes(BodyBin) end),
+                case IsStreamBody of
+                    true ->
+                        ?H:set(This, <<"body">>, BodyVal),
+                        ?H:obj_state_put(web_body, This, {streaming_body, BodyVal, []});
+                    false ->
+                        ?H:set(This, <<"body">>, case BodyBin of <<>> -> null; _ -> sunbeam_node_stream:new_bytes_readable_stream(BodyBin) end),
+                        ?H:obj_state_put(web_body, This, BodyBin)
+                end,
                 ?H:set(This, <<"bodyUsed">>, false),
                 ?H:set(This, <<"redirect">>, Redirect),
                 ?H:set(This, <<"signal">>, Signal),
-                ?H:obj_state_put(web_body, This, BodyBin),
                 This
             end, undefined),
             attach_body_mixin_methods(Ctor),
             ?H:method(Ctor, <<"clone">>, fun(This, _Args) ->
-                BodyBin = ?H:obj_state_get(web_body, This, <<>>),
+                CloneBody = case ?H:obj_state_get(web_body, This, <<>>) of
+                    {streaming_body, StreamObj, HdrPairs} ->
+                        TeeArr = ?H:call_method(StreamObj, <<"tee">>, []),
+                        S1 = ?H:get(TeeArr, 0),
+                        S2 = ?H:get(TeeArr, 1),
+                        ?H:set(This, <<"body">>, S1),
+                        ?H:obj_state_put(web_body, This, {streaming_body, S1, HdrPairs}),
+                        S2;
+                    <<>> ->
+                        undefined;
+                    BodyBin ->
+                        ?H:from_bytes(BodyBin)
+                end,
                 CloneInit = ?H:new_obj([
                     {<<"method">>, ?H:get(This, <<"method">>)},
                     {<<"headers">>, ?H:get(This, <<"headers">>)},
-                    {<<"body">>, case BodyBin of <<>> -> undefined; _ -> ?H:from_bytes(BodyBin) end},
+                    {<<"body">>, CloneBody},
                     {<<"redirect">>, ?H:get(This, <<"redirect">>)},
                     {<<"signal">>, ?H:get(This, <<"signal">>)}
                 ]),
@@ -3427,7 +3449,11 @@ response_ctor() ->
                     false -> ?H:get(Init, <<"headers">>)
                 end,
                 HdrsObj = ?H:construct(headers_ctor(), [HdrsInit]),
-                {BodyBin, AutoCT} = encode_fetch_body(BodyArg),
+                IsStreamBody = not ?H:is_nullish(BodyArg) andalso ?H:is_callable(?H:get(BodyArg, <<"getReader">>)),
+                {BodyBin, AutoCT} = case IsStreamBody of
+                    true -> {<<>>, undefined};
+                    false -> encode_fetch_body(BodyArg)
+                end,
                 case AutoCT of
                     undefined -> ok;
                     CT ->
@@ -3443,20 +3469,39 @@ response_ctor() ->
                 ?H:set(This, <<"url">>, <<>>),
                 ?H:set(This, <<"redirected">>, false),
                 ?H:set(This, <<"type">>, <<"default">>),
-                ?H:set(This, <<"body">>, case ?H:is_nullish(BodyArg) of true -> null; false -> ?H:from_bytes(BodyBin) end),
+                case IsStreamBody of
+                    true ->
+                        ?H:set(This, <<"body">>, BodyArg),
+                        ?H:obj_state_put(web_body, This, {streaming_body, BodyArg, []});
+                    false ->
+                        ?H:set(This, <<"body">>, case ?H:is_nullish(BodyArg) of true -> null; false -> sunbeam_node_stream:new_bytes_readable_stream(BodyBin) end),
+                        ?H:obj_state_put(web_body, This, BodyBin)
+                end,
                 ?H:set(This, <<"bodyUsed">>, false),
-                ?H:obj_state_put(web_body, This, BodyBin),
                 This
             end, undefined),
             attach_body_mixin_methods(Ctor),
             ?H:method(Ctor, <<"clone">>, fun(This, _Args) ->
-                BodyBin = ?H:obj_state_get(web_body, This, <<>>),
+                CloneBody = case ?H:obj_state_get(web_body, This, <<>>) of
+                    {streaming_body, StreamObj, HdrPairs} ->
+                        TeeArr = ?H:call_method(StreamObj, <<"tee">>, []),
+                        S1 = ?H:get(TeeArr, 0),
+                        S2 = ?H:get(TeeArr, 1),
+                        ?H:set(This, <<"body">>, S1),
+                        ?H:obj_state_put(web_body, This, {streaming_body, S1, HdrPairs}),
+                        S2;
+                    BodyBin ->
+                        case ?H:get(This, <<"body">>) of
+                            null -> null;
+                            _ -> ?H:from_bytes(BodyBin)
+                        end
+                end,
                 Init = ?H:new_obj([
                     {<<"status">>, ?H:get(This, <<"status">>)},
                     {<<"statusText">>, ?H:get(This, <<"statusText">>)},
                     {<<"headers">>, ?H:get(This, <<"headers">>)}
                 ]),
-                Cloned = ?H:construct(Ctor, [?H:from_bytes(BodyBin), Init]),
+                Cloned = ?H:construct(Ctor, [CloneBody, Init]),
                 ?H:set(Cloned, <<"url">>, ?H:get(This, <<"url">>)),
                 ?H:set(Cloned, <<"redirected">>, ?H:get(This, <<"redirected">>)),
                 Cloned
