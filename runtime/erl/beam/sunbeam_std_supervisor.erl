@@ -299,7 +299,7 @@ start_dynamic_child(SpecKey) ->
 
 start_js_child(FnKey) ->
     case ?H:get_meta({js_child_start, FnKey}) of
-        {ts_fn, _} = StartFn ->
+        StartFn when is_tuple(StartFn), (element(1, StartFn) =:= ts_fn orelse element(1, StartFn) =:= ts_fast_fn) ->
             try
                 Res = sunbeam_rt:call(StartFn, undefined, []),
                 case ?H:extract_pid(Res) of
@@ -391,7 +391,7 @@ to_otp_child_spec(ChildObj, EnsureUniqueId) ->
 
 wrap_js_start_fn(ChildObj) ->
     case sunbeam_js:get_prop(ChildObj, <<"start">>) of
-        {ts_fn, _} = StartFn ->
+        StartFn when is_tuple(StartFn), (element(1, StartFn) =:= ts_fn orelse element(1, StartFn) =:= ts_fast_fn) ->
             FnKey = erlang:unique_integer([positive]),
             ?H:put_meta({js_child_start, FnKey}, StartFn),
             {?MODULE, start_js_child, [FnKey]};

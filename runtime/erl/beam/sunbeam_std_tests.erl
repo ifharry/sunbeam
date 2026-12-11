@@ -1314,3 +1314,97 @@ direct_fn_extract_handler_mod_test() ->
     ?assertEqual(42, js_call(Ref, <<"get">>, [])),
     ?assertMatch([{Pid, #{mod := ?MODULE}}], ets:lookup(sunbeam_gs_registry, Pid)),
     js_call(Ref, <<"stop">>, []).
+
+ts_fast_fn_beam_stdlib_test() ->
+    setup(),
+    Sun = sunbeam_rt:import_sunbeam(<<"sunbeam">>),
+    GS = sunbeam_js:get_prop(Sun, <<"GenServer">>),
+    DefineServer = sunbeam_js:get_prop(Sun, <<"defineServer">>),
+    Agent = sunbeam_js:get_prop(Sun, <<"Agent">>),
+    Task = sunbeam_js:get_prop(Sun, <<"Task">>),
+    Sup = sunbeam_js:get_prop(Sun, <<"Supervisor">>),
+    Cluster = sunbeam_js:get_prop(Sun, <<"Cluster">>),
+    App = sunbeam_js:get_prop(Sun, <<"Application">>),
+
+    %% 1. defineServer with {ts_fast_fn, ...} init/calls/casts + module detection
+    FastInit = {ts_fast_fn, direct1, fun(N) -> N end, <<"init">>, 1},
+    FastGet = {ts_fast_fn, direct1, fun(S) -> sunbeam_js:new_array([S, S]) end, <<"get">>, 1},
+    FastInc = {ts_fast_fn, direct2, fun(S, By) -> sunbeam_js:new_array([S + By, S + By]) end, <<"inc">>, 2},
+    FastReset = {ts_fast_fn, direct0, fun() -> 0 end, <<"reset">>, 0},
+    DefObj = sunbeam_rt:call(DefineServer, undefined, [sunbeam_js:new_object([
+        {<<"init">>, FastInit},
+        {<<"calls">>, sunbeam_js:new_object([{<<"get">>, FastGet}, {<<"inc">>, FastInc}])},
+        {<<"casts">>, sunbeam_js:new_object([{<<"reset">>, FastReset}])}
+    ])]),
+    CRef = js_call(DefObj, <<"startLink">>, [10]),
+    CPid = sunbeam_js:get_prop(CRef, <<"pid">>),
+    ?assertEqual(15, js_call(CRef, <<"inc">>, [5])),
+    js_call(CRef, <<"reset">>, []),
+    ?assertEqual(0, js_call(CRef, <<"get">>, [])),
+    ?assertMatch([{CPid, #{mod := ?MODULE}}], ets:lookup(sunbeam_gs_registry, CPid)),
+    js_call(CRef, <<"stop">>, []),
+
+    %% 2. GenServer factory function as {ts_fast_fn, ...}
+    FastFactory = {ts_fast_fn, direct0, fun() ->
+        sunbeam_js:new_object([
+            {<<"init">>, {ts_fast_fn, direct1, fun(X) -> X end, <<"init">>, 1}},
+            {<<"handleCall">>, {ts_fast_fn, direct3, fun(Msg, _From, S) ->
+                sunbeam_js:new_array([S + Msg, S + Msg])
+            end, <<"handleCall">>, 3}}
+        ])
+    end, <<"factory">>, 0},
+    FRef = js_call(GS, <<"start">>, [FastFactory, 100]),
+    ?assertEqual(107, js_call(FRef, <<"call">>, [7])),
+    js_call(FRef, <<"stop">>, []),
+
+    %% 3. Agent with {ts_fast_fn, ...} callbacks
+    Ag = js_call(Agent, <<"startLink">>, [{ts_fast_fn, direct0, fun() -> 5 end, <<"init">>, 0}]),
+    ?assertEqual(5, js_call(Ag, <<"get">>, [{ts_fast_fn, direct1, fun(S) -> S end, <<"get">>, 1}])),
+    js_call(Ag, <<"update">>, [{ts_fast_fn, direct1, fun(S) -> S + 3 end, <<"upd">>, 1}]),
+    ?assertEqual(8, js_call(Ag, <<"getAndUpdate">>, [
+        {ts_fast_fn, direct1, fun(S) -> sunbeam_js:new_array([S, S * 2]) end, <<"gau">>, 1}
+    ])),
+    js_call(Ag, <<"cast">>, [{ts_fast_fn, direct1, fun(S) -> S + 1 end, <<"cast">>, 1}]),
+    ?assertEqual(17, js_call(Ag, <<"get">>, [{ts_fast_fn, direct1, fun(S) -> S end, <<"get">>, 1}])),
+    js_call(Ag, <<"stop">>, []),
+
+    %% 4. Task (async, asyncStream, parallel, race) with {ts_fast_fn, ...}
+    T = js_call(Task, <<"async">>, [{ts_fast_fn, direct0, fun() -> 99 end, <<"t">>, 0}]),
+    ?assertEqual(99, js_call(T, <<"await">>, [])),
+    StreamRes = sunbeam_js:array_to_list(js_call(Task, <<"asyncStream">>, [
+        sunbeam_js:new_array([1, 2, 3]),
+        {ts_fast_fn, direct1, fun(X) -> X * 10 end, <<"m">>, 1}
+    ])),
+    ?assertEqual([10, 20, 30], StreamRes),
+    ParRes = sunbeam_js:array_to_list(js_call(Task, <<"parallel">>, [sunbeam_js:new_array([
+        {ts_fast_fn, direct0, fun() -> <<"x">> end, <<"p1">>, 0},
+        {ts_fast_fn, direct0, fun() -> <<"y">> end, <<"p2">>, 0}
+    ])])),
+    ?assertEqual([<<"x">>, <<"y">>], ParRes),
+    RaceRes = js_call(Task, <<"race">>, [sunbeam_js:new_array([
+        {ts_fast_fn, direct0, fun() -> <<"win">> end, <<"r1">>, 0}
+    ])]),
+    ?assertEqual(<<"win">>, RaceRes),
+
+    %% 5. Supervisor custom childSpec with {ts_fast_fn, ...} start callback
+    CustomSpec = sunbeam_js:new_object([
+        {<<"id">>, <<"fast_custom_child">>},
+        {<<"start">>, {ts_fast_fn, direct0, fun() ->
+            js_call(GS, <<"startLink">>, [FastFactory, 200])
+        end, <<"start">>, 0}}
+    ]),
+    SupRef = js_call(Sup, <<"startLink">>, [sunbeam_js:new_object([
+        {<<"children">>, sunbeam_js:new_array([CustomSpec])}
+    ])]),
+    ?assertEqual(1, sunbeam_js:get_prop(js_call(SupRef, <<"countChildren">>, []), <<"active">>)),
+    js_call(SupRef, <<"stop">>, []),
+
+    %% 6. Cluster.onNodeUp / onNodeDown & Application.stop with {ts_fast_fn, ...}
+    Unsub = js_call(Cluster, <<"onNodeUp">>, [{ts_fast_fn, direct1, fun(_N) -> undefined end, <<"cb">>, 1}]),
+    sunbeam_rt:call(Unsub, undefined, []),
+    StopFlag = sunbeam_rt:cell_new(false),
+    FakeApp = sunbeam_js:new_object([
+        {<<"stop">>, {ts_fast_fn, direct0, fun() -> sunbeam_rt:cell_set(StopFlag, true) end, <<"stop">>, 0}}
+    ]),
+    js_call(App, <<"stop">>, [FakeApp]),
+    ?assertEqual(true, sunbeam_rt:cell_get(StopFlag)).

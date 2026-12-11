@@ -245,7 +245,7 @@ agent_call(ErlTarget, Req, Timeout) ->
 %% OTP gen_server Callbacks for Agent
 %%====================================================================
 
-init({agent_init, {ts_fn, _} = InitFn}) ->
+init({agent_init, InitFn}) when is_tuple(InitFn), (element(1, InitFn) =:= ts_fn orelse element(1, InitFn) =:= ts_fast_fn) ->
     try
         State = sunbeam_rt:call(InitFn, undefined, []),
         {ok, State}
@@ -256,7 +256,7 @@ init({agent_init, {ts_fn, _} = InitFn}) ->
 init({agent_init, InitVal}) ->
     {ok, InitVal}.
 
-handle_call({agent_get, {ts_fn, _} = Fn}, _From, State) ->
+handle_call({agent_get, Fn}, _From, State) when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
     try
         Res = sunbeam_rt:call(Fn, undefined, [State]),
         {reply, {ok, Res}, State}
@@ -266,7 +266,7 @@ handle_call({agent_get, {ts_fn, _} = Fn}, _From, State) ->
     end;
 handle_call({agent_get, undefined}, _From, State) ->
     {reply, {ok, State}, State};
-handle_call({agent_update, {ts_fn, _} = Fn}, _From, State) ->
+handle_call({agent_update, Fn}, _From, State) when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
     try
         NewState = sunbeam_rt:call(Fn, undefined, [State]),
         {reply, {ok, undefined}, NewState}
@@ -274,7 +274,7 @@ handle_call({agent_update, {ts_fn, _} = Fn}, _From, State) ->
         throw:{ts_throw, ErrVal} ->
             {reply, {js_error, ErrVal}, State}
     end;
-handle_call({agent_get_and_update, {ts_fn, _} = Fn}, _From, State) ->
+handle_call({agent_get_and_update, Fn}, _From, State) when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
     try
         Res = sunbeam_rt:call(Fn, undefined, [State]),
         case interpret_get_and_update(Res) of
@@ -292,7 +292,7 @@ handle_call({agent_get_and_update, {ts_fn, _} = Fn}, _From, State) ->
 handle_call(_Other, _From, State) ->
     {reply, {ok, State}, State}.
 
-handle_cast({agent_cast, {ts_fn, _} = Fn}, State) ->
+handle_cast({agent_cast, Fn}, State) when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
     try
         NewState = sunbeam_rt:call(Fn, undefined, [State]),
         {noreply, NewState}
@@ -408,6 +408,7 @@ task_exports() ->
     Obj.
 
 validate_fn({ts_fn, _}, _Name) -> ok;
+validate_fn({ts_fast_fn, _, _, _, _}, _Name) -> ok;
 validate_fn(_, Name) ->
     ?H:throw_error(<<"TypeError">>, <<Name/binary, " requires a function">>).
 
@@ -610,7 +611,7 @@ js_task_child_spec(Args) ->
 
 start_link_task_child(SpecKey) ->
     case ?H:get_meta({task_child_spec, SpecKey}) of
-        {ts_fn, _} = Fn ->
+        Fn when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
             Pid = spawn_link(fun() ->
                 sunbeam_rt:call(Fn, undefined, [])
             end),

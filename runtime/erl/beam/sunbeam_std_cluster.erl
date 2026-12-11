@@ -730,7 +730,7 @@ decode_gossip_packet(_, _) ->
 %% Node Up / Down Event Subscriber Daemon
 %%====================================================================
 
-subscribe_node_event(Kind, {ts_fn, _} = CbFn) ->
+subscribe_node_event(Kind, CbFn) when is_tuple(CbFn), (element(1, CbFn) =:= ts_fn orelse element(1, CbFn) =:= ts_fast_fn) ->
     Pid = ensure_node_event_daemon(),
     SubId = erlang:unique_integer([positive]),
     Pid ! {subscribe, SubId, Kind, CbFn},

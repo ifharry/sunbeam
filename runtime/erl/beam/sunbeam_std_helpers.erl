@@ -28,6 +28,7 @@
     opt_bool/3,
     to_wire/1,
     from_wire/1,
+    is_fn/1,
     is_remote_target/1,
     resolve_pid/1,
     extract_pid/1,
@@ -257,9 +258,14 @@ opt_bool(Opts, Key, Default) ->
 to_wire(Val) ->
     sunbeam_otp:to_erlang_disterl(Val).
 
+is_fn({ts_fn, _}) -> true;
+is_fn({ts_fast_fn, _, _, _, _}) -> true;
+is_fn(_) -> false.
+
 from_wire({ts_obj, _} = Obj) -> Obj;
 from_wire({ts_arr, _} = Arr) -> Arr;
 from_wire({ts_fn, _} = Fn) -> Fn;
+from_wire({ts_fast_fn, _, _, _, _} = Fn) -> Fn;
 from_wire({ts_buf, _} = Buf) -> Buf;
 from_wire({ts_typed_arr, _} = TA) -> TA;
 from_wire({ts_map, _} = M) -> M;

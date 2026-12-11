@@ -140,7 +140,7 @@ js_app_stop(Target, ReasonArg) ->
     case sunbeam_js:is_object_like(Target) of
         true ->
             case sunbeam_js:get_prop(Target, <<"stop">>) of
-                {ts_fn, _} = StopFn ->
+                StopFn when is_tuple(StopFn), (element(1, StopFn) =:= ts_fn orelse element(1, StopFn) =:= ts_fast_fn) ->
                     Args = case ReasonArg of
                         undefined -> [];
                         _ -> [ReasonArg]

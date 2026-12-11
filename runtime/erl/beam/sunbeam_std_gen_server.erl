@@ -876,6 +876,14 @@ make_from_handle({CallerPid, Tag} = From, EnvKind) ->
 %% Handler Instantiation & Hot-Reload Module Introspection
 %%====================================================================
 
+instantiate_handler({ts_fast_fn, _, _, _, _} = Fn) ->
+    Res = sunbeam_rt:call(Fn, undefined, []),
+    case sunbeam_js:is_object_like(Res) of
+        true -> Res;
+        false ->
+            ?H:throw_error(<<"TypeError">>,
+                <<"GenServer handler factory must return a handler object">>)
+    end;
 instantiate_handler({ts_fn, Ref} = Fn) ->
     case sunbeam_js:get_heap(Ref) of
         #{kind := class} ->
@@ -930,7 +938,7 @@ find_method(_Obj, []) ->
     undefined;
 find_method(Obj, [Key | Rest]) ->
     case sunbeam_js:get_prop(Obj, Key) of
-        {ts_fn, _} = Fn -> Fn;
+        Fn when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) -> Fn;
         _ -> find_method(Obj, Rest)
     end.
 
@@ -954,6 +962,10 @@ extract_handler_info(RawHandler) ->
     end,
     {ModAtom, ExportKey, HintName}.
 
+extract_hint_name({ts_fast_fn, _, _, Name, _}) when is_binary(Name), byte_size(Name) > 0 ->
+    Name;
+extract_hint_name({ts_fast_fn, _, _, _, _}) ->
+    undefined;
 extract_hint_name({ts_fn, Ref}) ->
     case sunbeam_js:get_heap(Ref) of
         #{name := Name} when is_binary(Name), byte_size(Name) > 0 -> Name;
@@ -967,12 +979,18 @@ extract_hint_name({ts_obj, _} = Obj) ->
                 #{name := Name} when is_binary(Name), byte_size(Name) > 0 -> Name;
                 _ -> undefined
             end;
+        {ts_fast_fn, _, _, <<"Object">>, _} ->
+            undefined;
+        {ts_fast_fn, _, _, Name, _} when is_binary(Name), byte_size(Name) > 0 ->
+            Name;
         _ ->
             undefined
     end;
 extract_hint_name(_) ->
     undefined.
 
+extract_mod_from_handler({ts_fast_fn, _, DirectFun, _, _}) when is_function(DirectFun) ->
+    mod_if_sunbeam(erlang:fun_info(DirectFun, module));
 extract_mod_from_handler({ts_fn, Ref} = Fn) ->
     case extract_mod_from_fn_ref(Ref) of
         undefined ->
@@ -988,6 +1006,8 @@ extract_mod_from_handler({ts_obj, _} = Obj) ->
         undefined ->
             case sunbeam_js:get_prop(Obj, <<"constructor">>) of
                 {ts_fn, CRef} -> extract_mod_from_fn_ref(CRef);
+                {ts_fast_fn, _, DirectFun, _, _} when is_function(DirectFun) ->
+                    mod_if_sunbeam(erlang:fun_info(DirectFun, module));
                 _ -> undefined
             end;
         Mod ->
@@ -1013,6 +1033,11 @@ extract_mod_from_method_list(Obj, [K | Rest]) ->
     case sunbeam_js:get_prop(Obj, K) of
         {ts_fn, Ref} ->
             case extract_mod_from_fn_ref(Ref) of
+                undefined -> extract_mod_from_method_list(Obj, Rest);
+                Mod -> Mod
+            end;
+        {ts_fast_fn, _, DirectFun, _, _} when is_function(DirectFun) ->
+            case mod_if_sunbeam(erlang:fun_info(DirectFun, module)) of
                 undefined -> extract_mod_from_method_list(Obj, Rest);
                 Mod -> Mod
             end;
@@ -1244,7 +1269,8 @@ js_define_server(Spec) ->
 build_defined_handler(Spec, CallsObj, CastsObj) ->
     H = sunbeam_js:new_object(),
     case sunbeam_js:get_prop(Spec, <<"init">>) of
-        {ts_fn, _} = InitFn -> sunbeam_js:set_prop(H, <<"init">>, InitFn);
+        InitFn when is_tuple(InitFn), (element(1, InitFn) =:= ts_fn orelse element(1, InitFn) =:= ts_fast_fn) ->
+            sunbeam_js:set_prop(H, <<"init">>, InitFn);
         _ -> ok
     end,
     ?H:add_fn(H, <<"handleCall">>, 3, fun(_, [Msg, From, State]) ->
@@ -1256,14 +1282,14 @@ build_defined_handler(Spec, CallsObj, CastsObj) ->
                     _ -> []
                 end,
                 case sunbeam_js:get_prop(CallsObj, MethodName) of
-                    {ts_fn, _} = MethodFn ->
+                    MethodFn when is_tuple(MethodFn), (element(1, MethodFn) =:= ts_fn orelse element(1, MethodFn) =:= ts_fast_fn) ->
                         sunbeam_rt:call(MethodFn, CallsObj, [State | ArgsList]);
                     _ ->
                         ?H:throw_error(<<"TypeError">>, <<"Unknown server call method: ", MethodName/binary>>)
                 end;
             false ->
                 case sunbeam_js:get_prop(Spec, <<"handleCall">>) of
-                    {ts_fn, _} = RawCallFn ->
+                    RawCallFn when is_tuple(RawCallFn), (element(1, RawCallFn) =:= ts_fn orelse element(1, RawCallFn) =:= ts_fast_fn) ->
                         sunbeam_rt:call(RawCallFn, Spec, [Msg, From, State]);
                     _ ->
                         sunbeam_js:new_object([{<<"reply">>, sunbeam_js:new_object([{<<"error">>, <<"unhandled_call">>}])}, {<<"state">>, State}])
@@ -1279,14 +1305,14 @@ build_defined_handler(Spec, CallsObj, CastsObj) ->
                     _ -> []
                 end,
                 case sunbeam_js:get_prop(CastsObj, MethodName) of
-                    {ts_fn, _} = MethodFn ->
+                    MethodFn when is_tuple(MethodFn), (element(1, MethodFn) =:= ts_fn orelse element(1, MethodFn) =:= ts_fast_fn) ->
                         sunbeam_rt:call(MethodFn, CastsObj, [State | ArgsList]);
                     _ ->
                         State
                 end;
             false ->
                 case sunbeam_js:get_prop(Spec, <<"handleCast">>) of
-                    {ts_fn, _} = RawCastFn ->
+                    RawCastFn when is_tuple(RawCastFn), (element(1, RawCastFn) =:= ts_fn orelse element(1, RawCastFn) =:= ts_fast_fn) ->
                         sunbeam_rt:call(RawCastFn, Spec, [Msg, State]);
                     _ ->
                         State
@@ -1303,7 +1329,7 @@ copy_optional_cb(_Spec, _Target, [], _DestKey) ->
     ok;
 copy_optional_cb(Spec, Target, [SrcKey | Rest], DestKey) ->
     case sunbeam_js:get_prop(Spec, SrcKey) of
-        {ts_fn, _} = Fn ->
+        Fn when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
             sunbeam_js:set_prop(Target, DestKey, Fn),
             ok;
         _ ->
@@ -1408,6 +1434,11 @@ find_first_mod([]) ->
     undefined;
 find_first_mod([{ts_fn, Ref} | Rest]) ->
     case extract_mod_from_fn_ref(Ref) of
+        undefined -> find_first_mod(Rest);
+        Mod -> Mod
+    end;
+find_first_mod([{ts_fast_fn, _, DirectFun, _, _} | Rest]) when is_function(DirectFun) ->
+    case mod_if_sunbeam(erlang:fun_info(DirectFun, module)) of
         undefined -> find_first_mod(Rest);
         Mod -> Mod
     end;
