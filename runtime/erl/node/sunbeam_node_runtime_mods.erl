@@ -1907,14 +1907,14 @@ test_reporters_exports() ->
 
 parse_test_args(Args) ->
     case Args of
-        [Fn] when element(1, Fn) =:= ts_fn ->
+        [Fn] when element(1, Fn) =:= ts_fn; element(1, Fn) =:= ts_fast_fn ->
             RawName = ?H:to_bin(?H:get(Fn, <<"name">>, <<>>)),
             Name = case RawName of
                 <<>> -> <<"<anonymous>">>;
                 _ -> RawName
             end,
             {Name, ?H:new_obj(), Fn};
-        [NameVal, Fn] when element(1, Fn) =:= ts_fn ->
+        [NameVal, Fn] when element(1, Fn) =:= ts_fn; element(1, Fn) =:= ts_fast_fn ->
             {?H:to_bin(NameVal), ?H:new_obj(), Fn};
         [NameVal, Opts, Fn | _] ->
             {?H:to_bin(NameVal), Opts, Fn};

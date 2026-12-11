@@ -1206,7 +1206,7 @@ event_target_ctor() ->
                 %% Invoke on<type> handler if present
                 OnProp = <<"on", Type/binary>>,
                 case ?H:get(This, OnProp) of
-                    OnFn when element(1, OnFn) =:= ts_fn ->
+                    OnFn when element(1, OnFn) =:= ts_fn; element(1, OnFn) =:= ts_fast_fn ->
                         ?H:call(OnFn, This, [Ev]);
                     _ -> ok
                 end,
@@ -1228,7 +1228,7 @@ dispatch_et_entries(This, Ev, [{Listener, _Once} | Rest]) ->
                 true -> ?H:call(Listener, This, [Ev]);
                 false ->
                     case ?H:get(Listener, <<"handleEvent">>) of
-                        HF when element(1, HF) =:= ts_fn ->
+                        HF when element(1, HF) =:= ts_fn; element(1, HF) =:= ts_fast_fn ->
                             ?H:call(HF, Listener, [Ev]);
                         _ -> ok
                     end

@@ -510,8 +510,8 @@ dispatch_port_batch_with_onmsg(Port, OnMsgFn, [Msg | Rest]) ->
     dispatch_port_batch_with_onmsg(Port, OnMsgFn, Rest).
 
 get_own_onmessage({ts_obj, Ref}) ->
-    case sunbeam_js:get_heap(Ref) of
-        #{props := #{<<"onmessage">> := {v, Fn}}} when element(1, Fn) =:= ts_fn ->
+    case sunbeam_js:get_heap_raw(Ref) of
+        #{props := #{<<"onmessage">> := {v, Fn}}} when element(1, Fn) =:= ts_fn; element(1, Fn) =:= ts_fast_fn ->
             Fn;
         _ ->
             undefined
@@ -1172,7 +1172,7 @@ make_broadcast_channel_ctor() ->
                     loop_post_callback(fun() ->
                         Evt = ?H:new_obj([{<<"data">>, Msg}]),
                         case ?H:get(T, <<"onmessage">>) of
-                            Fn when element(1, Fn) =:= ts_fn -> ?H:call(Fn, T, [Evt]);
+                            Fn when element(1, Fn) =:= ts_fn; element(1, Fn) =:= ts_fast_fn -> ?H:call(Fn, T, [Evt]);
                             _ -> ok
                         end,
                         sunbeam_node_events:emit(T, <<"message">>, [Evt])

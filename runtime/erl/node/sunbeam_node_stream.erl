@@ -307,7 +307,7 @@ init_readable_state(Obj, Opts) ->
     case ?H:is_nullish(Opts) of
         false ->
             case ?H:get(Opts, <<"read">>) of
-                ReadFn when element(1, ReadFn) =:= ts_fn ->
+                ReadFn when element(1, ReadFn) =:= ts_fn; element(1, ReadFn) =:= ts_fast_fn ->
                     ?H:set(Obj, <<"_read">>, ReadFn);
                 _ -> ok
             end;
@@ -620,7 +620,7 @@ maybe_trigger_read(Obj) ->
         true -> ok;
         false ->
             case ?H:get(Obj, <<"_read">>) of
-                ReadFn when element(1, ReadFn) =:= ts_fn ->
+                ReadFn when element(1, ReadFn) =:= ts_fn; element(1, ReadFn) =:= ts_fast_fn ->
                     ?H:obj_state_put(readable_state, Obj, St#{reading => true}),
                     try
                         sunbeam_rt:call1(ReadFn, Obj, 16384)
@@ -752,11 +752,11 @@ init_writable_state(Obj, Opts) ->
     case ?H:is_nullish(Opts) of
         false ->
             case ?H:get(Opts, <<"write">>) of
-                WFn when element(1, WFn) =:= ts_fn -> ?H:set(Obj, <<"_write">>, WFn);
+                WFn when element(1, WFn) =:= ts_fn; element(1, WFn) =:= ts_fast_fn -> ?H:set(Obj, <<"_write">>, WFn);
                 _ -> ok
             end,
             case ?H:get(Opts, <<"final">>) of
-                FFn when element(1, FFn) =:= ts_fn -> ?H:set(Obj, <<"_final">>, FFn);
+                FFn when element(1, FFn) =:= ts_fn; element(1, FFn) =:= ts_fast_fn -> ?H:set(Obj, <<"_final">>, FFn);
                 _ -> ok
             end;
         true -> ok
@@ -850,7 +850,7 @@ writable_write(Obj, Args) ->
             end, <<"writeDone">>)
     end,
     case ?H:get(Obj, <<"_write">>) of
-        WFn when element(1, WFn) =:= ts_fn ->
+        WFn when element(1, WFn) =:= ts_fn; element(1, WFn) =:= ts_fast_fn ->
             sunbeam_rt:call3(WFn, Obj, Chunk, Enc, DoneCb);
         _ ->
             sunbeam_rt:call1(DoneCb, Obj, null)
@@ -971,7 +971,7 @@ writable_end(Obj, Args) ->
         ?EV:emit(Obj, <<"close">>, [])
     end,
     case ?H:get(Obj, <<"_final">>) of
-        FFn when element(1, FFn) =:= ts_fn ->
+        FFn when element(1, FFn) =:= ts_fn; element(1, FFn) =:= ts_fast_fn ->
             ?H:call(FFn, Obj, [?H:fn(fun(_, A) ->
                 Err = ?H:arg(A, 0),
                 case ?H:is_nullish(Err) of
@@ -1017,11 +1017,11 @@ transform_ctor() ->
                 case ?H:is_nullish(Opts) of
                     false ->
                         case ?H:get(Opts, <<"transform">>) of
-                            TFn when element(1, TFn) =:= ts_fn -> ?H:set(This, <<"_transform">>, TFn);
+                            TFn when element(1, TFn) =:= ts_fn; element(1, TFn) =:= ts_fast_fn -> ?H:set(This, <<"_transform">>, TFn);
                             _ -> ok
                         end,
                         case ?H:get(Opts, <<"flush">>) of
-                            FlFn when element(1, FlFn) =:= ts_fn -> ?H:set(This, <<"_flush">>, FlFn);
+                            FlFn when element(1, FlFn) =:= ts_fn; element(1, FlFn) =:= ts_fast_fn -> ?H:set(This, <<"_flush">>, FlFn);
                             _ -> ok
                         end;
                     true -> ok
@@ -1052,7 +1052,7 @@ transform_ctor() ->
                         end, <<"transformDone">>)
                 end,
                 case ?H:get(Self, <<"_transform">>) of
-                    TFn2 when element(1, TFn2) =:= ts_fn ->
+                    TFn2 when element(1, TFn2) =:= ts_fn; element(1, TFn2) =:= ts_fast_fn ->
                         sunbeam_rt:call3(TFn2, Self, Chunk, Enc, Done);
                     _ ->
                         sunbeam_rt:call2(Done, Self, null, Chunk)
@@ -1076,7 +1076,7 @@ transform_ctor() ->
                     undefined
                 end, <<"flushDone">>),
                 case ?H:get(Self, <<"_flush">>) of
-                    FlFn2 when element(1, FlFn2) =:= ts_fn ->
+                    FlFn2 when element(1, FlFn2) =:= ts_fn; element(1, FlFn2) =:= ts_fast_fn ->
                         ?H:call(FlFn2, Self, [FlushDone]);
                     _ ->
                         ?H:call(FlushDone, Self, [null])
@@ -1197,7 +1197,7 @@ new_transform(OptsMap) when is_map(OptsMap) ->
 pipeline_cb_fn() ->
     ?H:fn(fun(_This, Args) ->
         case lists:reverse(Args) of
-            [Cb | RevStreams] when element(1, Cb) =:= ts_fn ->
+            [Cb | RevStreams] when element(1, Cb) =:= ts_fn; element(1, Cb) =:= ts_fast_fn ->
                 Streams = flatten_stream_args(lists:reverse(RevStreams)),
                 run_pipeline(Streams, fun(Err) ->
                     ?H:call(Cb, undefined, [Err])
@@ -1477,7 +1477,7 @@ readable_stream_ctor() ->
                 case ?H:is_nullish(Src) of
                     false ->
                         case ?H:get(Src, <<"start">>) of
-                            StartFn when element(1, StartFn) =:= ts_fn ->
+                            StartFn when element(1, StartFn) =:= ts_fn; element(1, StartFn) =:= ts_fast_fn ->
                                 ?H:call(StartFn, Src, [Controller]);
                             _ -> ok
                         end;
