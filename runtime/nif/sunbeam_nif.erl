@@ -162,6 +162,8 @@
     tls_write/2,
     tls_shutdown/1,
     tls_version/1,
+    tls_recv_and_parse_http/2,
+    http_build_and_tls_write/5,
 
     %% 10. AVX2 WebSocket RFC 6455 Unmasking & Framing NIFs
     ws_unmask/2,
@@ -365,6 +367,8 @@ tls_feed_and_read(_SslRes, _CiphertextInBin) -> erlang:nif_error(nif_not_loaded)
 tls_write(_SslRes, _PlaintextIolist) -> erlang:nif_error(nif_not_loaded).
 tls_shutdown(_SslRes) -> erlang:nif_error(nif_not_loaded).
 tls_version(_SslRes) -> erlang:nif_error(nif_not_loaded).
+tls_recv_and_parse_http(_SslRes, _CipherBin) -> erlang:nif_error(nif_not_loaded).
+http_build_and_tls_write(_SslRes, _StatusCode, _StatusMsg, _HeadersList, _BodyBin) -> erlang:nif_error(nif_not_loaded).
 
 ws_unmask(_PayloadBin, _MaskKey4Bin) -> erlang:nif_error(nif_not_loaded).
 ws_unmask_mutbuf(_Res, _Off, _Len, _MaskKey4Bin) -> erlang:nif_error(nif_not_loaded).

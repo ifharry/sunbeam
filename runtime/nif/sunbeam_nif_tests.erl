@@ -853,6 +853,103 @@ wave13_http_ex_and_zerocopy_test() ->
         sunbeam_nif:http_build_response_iolist(200, <<"OK">>, [], <<>>)
     ).
 
+wave17_fused_tls_http_and_inline_mutbuf_test() ->
+    %% 1. Fused TLS 1.3 + HTTP/1.1 roundtrip (tls_recv_and_parse_http + http_build_and_tls_write)
+    Uid = integer_to_list(erlang:unique_integer([positive])),
+    CertPath = "/tmp/sunbeam_nif_w17_cert_" ++ Uid ++ ".pem",
+    KeyPath = "/tmp/sunbeam_nif_w17_key_" ++ Uid ++ ".pem",
+    _ = os:cmd("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=localhost -keyout "
+               ++ KeyPath ++ " -out " ++ CertPath ++ " 2>/dev/null"),
+    try
+        {ok, CertPem} = file:read_file(CertPath),
+        {ok, KeyPem} = file:read_file(KeyPath),
+        {ok, SrvCtx} = sunbeam_nif:tls_ctx_new(CertPem, KeyPem),
+        {ok, CliCtx} = sunbeam_nif:tls_client_ctx_new(),
+        {ok, SrvSsl} = sunbeam_nif:tls_new(SrvCtx),
+        {ok, CliSsl} = sunbeam_nif:tls_new_client(CliCtx),
+
+        tls_handshake_loop(CliSsl, SrvSsl, <<>>, false, false, 16),
+        ?assertEqual(<<"TLSv1.3">>, sunbeam_nif:tls_version(SrvSsl)),
+
+        %% Complete POST request with Content-Length + body in ONE fused C call
+        Req1 = <<"POST /hello HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nworld">>,
+        {ok, CReq1} = sunbeam_nif:tls_write(CliSsl, Req1),
+        {ok, <<"POST">>, <<"/hello">>, <<"1.1">>,
+         [{<<"Host">>, <<"localhost">>}, {<<"Content-Length">>, <<"5">>}, {<<"Connection">>, <<"keep-alive">>}],
+         {undefined, 5, false, keep_alive},
+         <<"world">>,
+         HsOut1} = sunbeam_nif:tls_recv_and_parse_http(SrvSsl, CReq1),
+        case HsOut1 of
+            <<>> -> ok;
+            _ -> {ok, _, _, true} = sunbeam_nif:tls_feed_and_read(CliSsl, HsOut1)
+        end,
+
+        %% Fused HTTP build + TLS 1.3 write (small stack path <= 8KB)
+        Hdrs = [{<<"Content-Type">>, <<"text/plain">>}, {<<"Connection">>, <<"keep-alive">>}],
+        {ok, CResp1} = sunbeam_nif:http_build_and_tls_write(SrvSsl, 200, <<"OK">>, Hdrs, <<"Hello World!">>),
+        {ok, Resp1Pt, _, true} = sunbeam_nif:tls_feed_and_read(CliSsl, CResp1),
+        ?assertEqual(
+            <<"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: 12\r\n\r\nHello World!">>,
+            Resp1Pt
+        ),
+
+        %% Fused HTTP build + TLS 1.3 write (204 No Content)
+        {ok, CResp204} = sunbeam_nif:http_build_and_tls_write(SrvSsl, 204, <<"No Content">>, [{<<"Content-Length">>, 99}], <<"ignored">>),
+        {ok, Resp204Pt, _, true} = sunbeam_nif:tls_feed_and_read(CliSsl, CResp204),
+        ?assertEqual(<<"HTTP/1.1 204 No Content\r\n\r\n">>, Resp204Pt),
+
+        %% Fused HTTP build + TLS 1.3 write (large 16KB heap path > 8KB)
+        BigBody = sunbeam_nif:buf_fill(16384, <<"SUNBEAM-TLS13-BIG!">>),
+        {ok, CRespBig} = sunbeam_nif:http_build_and_tls_write(SrvSsl, 200, <<"OK">>, Hdrs, BigBody),
+        {ok, RespBigPt, _, true} = sunbeam_nif:tls_feed_and_read(CliSsl, CRespBig),
+        ?assertEqual(
+            sunbeam_nif:http_build_response(200, <<"OK">>, Hdrs, BigBody),
+            RespBigPt
+        ),
+
+        %% Incomplete HTTP request returns {raw, Partial, _}
+        PartialReq = <<"GET /part HTTP/1.1\r\nHost: x\r\n">>,
+        {ok, CPart} = sunbeam_nif:tls_write(CliSsl, PartialReq),
+        ?assertMatch({raw, PartialReq, _}, sunbeam_nif:tls_recv_and_parse_http(SrvSsl, CPart)),
+
+        %% >8KB decrypted payload returns {raw, Full16K, _}
+        {ok, CBigIn} = sunbeam_nif:tls_write(CliSsl, BigBody),
+        ?assertMatch({raw, BigBody, _}, sunbeam_nif:tls_recv_and_parse_http(SrvSsl, CBigIn)),
+
+        %% Peer close_notify returns {eof, <<>>, _}
+        {ok, CClose} = sunbeam_nif:tls_shutdown(CliSsl),
+        ?assertMatch({eof, <<>>, _}, sunbeam_nif:tls_recv_and_parse_http(SrvSsl, CClose))
+    after
+        _ = file:delete(CertPath),
+        _ = file:delete(KeyPath)
+    end,
+
+    %% 2. Inline small MutBuf storage (<= 64 bytes, zero secondary malloc/free) + boundary 65B heap + GC stress
+    lists:foreach(fun(Len) ->
+        R = sunbeam_nif:mutbuf_alloc(Len),
+        ?assertEqual(Len, sunbeam_nif:mutbuf_len(R)),
+        ?assertEqual(binary:copy(<<0>>, Len), sunbeam_nif:mutbuf_to_bin(R)),
+        case Len >= 4 of
+            true ->
+                ok = sunbeam_nif:mutbuf_write_u32_be(R, 0, 16#CAFEBABE),
+                ?assertEqual(16#CAFEBABE, sunbeam_nif:mutbuf_read_u32_be(R, 0)),
+                ok = sunbeam_nif:mutbuf_set_u8(R, Len - 1, 16#7F),
+                ?assertEqual(16#7F, sunbeam_nif:mutbuf_get_u8(R, Len - 1));
+            false -> ok
+        end,
+        SrcBin = sunbeam_nif:buf_fill(Len, <<"AbCd">>),
+        R2 = sunbeam_nif:mutbuf_from_bin(SrcBin),
+        ?assertEqual(SrcBin, sunbeam_nif:mutbuf_to_bin(R2))
+    end, [0, 1, 2, 14, 32, 64, 65, 128]),
+
+    %% Allocate & GC 10,000 small inline MutBufs (e.g. ws frame headers)
+    lists:foreach(fun(I) ->
+        B = sunbeam_nif:mutbuf_alloc_unsafe(14),
+        ok = sunbeam_nif:mutbuf_write_u32_be(B, 0, I),
+        I = sunbeam_nif:mutbuf_read_u32_be(B, 0)
+    end, lists:seq(1, 10000)),
+    erlang:garbage_collect().
+
 %%====================================================================
 %% 6. 16-Core Parallel Concurrency Stress Test
 %%====================================================================
@@ -1031,6 +1128,9 @@ bench() ->
         _ = sunbeam_nif:ws_parse_frames(WsFrm)
     end),
     io:format("ws_frame_encode+parse (100k):        ~.2fms (~.1f ns/op)~n", [T_wsf, T_wsf * 10.0]),
+
+    T_mbs = time_loop(100000, fun() -> sunbeam_nif:mutbuf_alloc_unsafe(14) end),
+    io:format("mutbuf_alloc_unsafe(14B inline,100k):~.2fms (~.1f ns/op)~n", [T_mbs, T_mbs * 10.0]),
 
     _ = file:delete(TmpStr),
     ok.
