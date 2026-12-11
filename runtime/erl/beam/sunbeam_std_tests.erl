@@ -1277,3 +1277,40 @@ local_epmd_host_fallback_test() ->
         ExpectedFallback,
         sunbeam_std_cluster:local_epmd_names(<<"">>)
     ).
+
+direct_fn_extract_handler_mod_test() ->
+    setup(),
+    DirectInit = sunbeam_rt:make_fn_direct(fun(Start) -> Start end, direct1, <<"init">>, 1, regular),
+    DirectCall = sunbeam_rt:make_fn_direct(
+        fun(_This, Msg, _From, State) -> sunbeam_js:new_array([Msg, State]) end,
+        direct_this3,
+        <<"handleCall">>,
+        3,
+        method
+    ),
+    Handler = sunbeam_js:new_object([
+        {<<"init">>, DirectInit},
+        {<<"handleCall">>, DirectCall}
+    ]),
+    {Mod, _Key, _Hint} = sunbeam_std_gen_server:extract_handler_info(Handler),
+    ?assertEqual(?MODULE, Mod),
+    %% Also verify defineServer detects Mod from make_fn_direct handlers!
+    Sun = sunbeam_rt:import_sunbeam(<<"sunbeam">>),
+    DefineServer = sunbeam_js:get_prop(Sun, <<"defineServer">>),
+    DefObj = sunbeam_rt:call(DefineServer, undefined, [sunbeam_js:new_object([
+        {<<"init">>, DirectInit},
+        {<<"calls">>, sunbeam_js:new_object([
+            {<<"get">>, sunbeam_rt:make_fn_direct(
+                fun(S) -> sunbeam_js:new_array([S, S]) end,
+                direct1,
+                <<"get">>,
+                1,
+                arrow
+            )}
+        ])}
+    ])]),
+    Ref = js_call(DefObj, <<"startLink">>, [42]),
+    Pid = sunbeam_js:get_prop(Ref, <<"pid">>),
+    ?assertEqual(42, js_call(Ref, <<"get">>, [])),
+    ?assertMatch([{Pid, #{mod := ?MODULE}}], ets:lookup(sunbeam_gs_registry, Pid)),
+    js_call(Ref, <<"stop">>, []).

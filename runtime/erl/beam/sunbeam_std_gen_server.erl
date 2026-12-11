@@ -1021,16 +1021,10 @@ extract_mod_from_method_list(Obj, [K | Rest]) ->
     end.
 
 extract_mod_from_fn_ref(Ref) ->
-    case sunbeam_js:get_heap(Ref) of
-        #{call := {fun2, BeamFun}} when is_function(BeamFun) ->
-            mod_if_sunbeam(erlang:fun_info(BeamFun, module));
-        #{call := {mfa, Mod, _Fun, _Env}} ->
+    case sunbeam_rt:get_mod_atom_for_fn({ts_fn, Ref}) of
+        {ok, Mod} ->
             mod_if_sunbeam({module, Mod});
-        #{call := {class, {ts_fn, CtorRef}, _Super}} ->
-            extract_mod_from_fn_ref(CtorRef);
-        #{call := {bound, {ts_fn, TargetRef}, _, _}} ->
-            extract_mod_from_fn_ref(TargetRef);
-        _ ->
+        undefined ->
             undefined
     end.
 
