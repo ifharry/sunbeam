@@ -46,31 +46,31 @@ ${h2("Benchmarks: Azure 96-vCPU AMD EPYC 9V45 Zen 5")}
   unmodified standard Node.js / Express / <code>ws</code> code.
 </p>
 
-${h3("Official Bun bench/ suite (median of 3, bombardier -c 50 -d 5s, 0% errors)")}
+${h3("Official Bun bench/ suite (median of 3, bombardier -c 50 -d 5s, 4x8 WS clients, 0% errors)")}
 ${table(
   ["Benchmark", "Bun 1.4.4", "Node 24.22", "sunbeam (sb)", "vs Bun", "vs Node", "p99 (sb / Bun / Node)"],
   [
-    ["<code>raw-https</code> (TLS 1.3 NIF)", "95,657 req/s", "81,532 req/s", "200,870 req/s", "2.10x faster", "2.46x faster", "1.00 / 1.18 / 0.93 ms"],
-    ["<code>raw-http</code>", "105,292 req/s", "104,400 req/s", "199,127 req/s", "1.89x faster", "1.91x faster", "1.04 / 1.08 / 0.76 ms"],
-    ["<code>express@5.2.1</code> TLS 1.3", "74,849 req/s", "46,870 req/s", "134,932 req/s", "1.80x faster", "2.88x faster", "0.60 / 1.42 / 2.79 ms"],
-    ["<code>express@5.2.1</code> HTTP", "79,969 req/s", "56,383 req/s", "140,121 req/s", "1.75x faster", "2.49x faster", "0.58 / 1.52 / 1.69 ms"],
-    ["<code>ws@8.21.3</code> (32c broadcast)", "164,167 msgs/s", "140,105 msgs/s", "80,616 msgs/s", "0.49x", "0.58x", "—"],
+    ["<code>ws@8.21.3</code> (32c broadcast)", "164,477 msgs/s", "148,667 msgs/s", "680,177 msgs/s", "4.14x faster", "4.58x faster", "—"],
+    ["<code>raw-https</code> (TLS 1.3 NIF)", "96,349 req/s", "81,708 req/s", "201,156 req/s", "2.09x faster", "2.46x faster", "1.03 / 1.11 / 0.98 ms"],
+    ["<code>express@5.2.1</code> TLS 1.3", "74,702 req/s", "47,597 req/s", "145,227 req/s", "1.94x faster", "3.05x faster", "0.56 / 1.49 / 2.45 ms"],
+    ["<code>raw-http</code>", "106,392 req/s", "104,834 req/s", "202,752 req/s", "1.91x faster", "1.93x faster", "1.08 / 1.05 / 0.70 ms"],
+    ["<code>express@5.2.1</code> HTTP", "81,401 req/s", "56,625 req/s", "154,787 req/s", "1.90x faster", "2.73x faster", "0.54 / 1.49 / 1.68 ms"],
   ],
   [1, 2, 3]
 )}
 
 <p>
-  On all four HTTP, HTTPS, and Express 5.2.1 workloads at 50 concurrent connections, <code>sunbeam</code>
-  delivers 1.75x to 2.10x the throughput of Bun 1.4.4 and 1.91x to 2.88x the throughput of Node.js
-  v24.22.3, with 2.4x to 4.6x lower <code>p99</code> latency on Express (<code>0.58–0.60 ms</code>).
+  On all five official Bun server and WebSocket workloads (default unpinned <code>sb</code> across 96
+  vCPUs), <code>sunbeam</code> beats Bun 1.4.4 by 1.90x to 4.14x and Node.js v24.22.3 by 1.93x to 4.58x,
+  with 2.7x to 4.4x lower <code>p99</code> latency on Express 5.2.1 (<code>0.54–0.56 ms</code>).
 </p>
 <p>
-  Two multi-NUMA trade-offs were observed on the 2-NUMA-node 96-vCPU host: at <code>-c 200</code>,
-  <code>express-tls</code> throughput dipped to <code>58,097 req/s</code> (<code>1.26x</code> Node,
-  <code>0.80x</code> Bun; <code>raw-https</code> stayed at <code>143,849 req/s = 1.51x</code> Bun) due to
-  cross-NUMA cache-line contention on the shared atomic <code>i++</code> counter cell; and on
-  <code>ws@8.21.3</code> 32-client broadcast, cross-NUMA socket dispatch ran at <code>80,616 msgs/s</code>
-  compared to <code>141,692 msgs/s</code> on a single-NUMA 16-core host.
+  Splitting object properties into a dedicated ETS table (<code>sunbeam_props</code>) and skipping
+  global-heap scanning on local arena writes eliminated the earlier cross-NUMA cache-line contention on
+  the 2-NUMA-node host: <code>ws@8.21.3</code> broadcast increased 8.44x from <code>80,616</code> to
+  <code>680,177 msgs/s</code> unpinned (matching single-NUMA pinned <code>687,307 msgs/s</code>), and
+  unpinned 96-vCPU <code>express@5.2.1</code> HTTP scaled 32.4% higher than single-NUMA 48-vCPU
+  (<code>154,787</code> vs <code>116,928 req/s</code>).
 </p>
 
 ${h3("96-vCPU BEAM concurrency suite (100% checksum match, 5.40x geomean vs Bun)")}
