@@ -3535,7 +3535,10 @@ call_method({ts_fast_fn, Tag, F, _, _}, <<"call">>, Args) when is_list(Args) ->
 call_method({ts_fast_fn, _, _, _, _} = FnObj, <<"apply">>, Args) when is_list(Args) ->
     apply_fn(FnObj, arg_at(Args, 0), arg_at(Args, 1));
 call_method({ts_fast_fn, _, _, _, _} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
-    call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
+    case persistent_term:get({sunbeam_pt, has_fast_fn_side}, false) of
+        true -> call(sunbeam_js:get_prop(FnObj, Key), FnObj, Args);
+        false -> call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args)
+    end;
 call_method({ts_fn, {lref, Tab, Id}} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
     case erlang:get(sunbeam_arena_pdict) of
         Tab ->
@@ -3738,9 +3741,13 @@ call_method0({ts_fn, Ref} = FnObj, Key) when is_binary(Key) ->
 call_method0({ts_fast_fn, Tag, F, _, _}, <<"call">>) ->
     dispatch_fn_call0(regular, {Tag, F}, undefined);
 call_method0({ts_fast_fn, _, _, _, _} = FnObj, Key) when is_binary(Key) ->
-    case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
-        {slot, Kind, CallSpec} -> dispatch_fn_call0(Kind, CallSpec, FnObj);
-        {val, FnVal} -> call0(FnVal, FnObj)
+    case persistent_term:get({sunbeam_pt, has_fast_fn_side}, false) of
+        true -> call0(sunbeam_js:get_prop(FnObj, Key), FnObj);
+        false ->
+            case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
+                {slot, Kind, CallSpec} -> dispatch_fn_call0(Kind, CallSpec, FnObj);
+                {val, FnVal} -> call0(FnVal, FnObj)
+            end
     end;
 call_method0(Obj, Key) ->
     call_method(Obj, Key, []).
@@ -3899,9 +3906,13 @@ call_method1({ts_fn, Ref} = FnObj, Key, A1) when is_binary(Key) ->
 call_method1({ts_fast_fn, Tag, F, _, _}, <<"call">>, ThisArg) ->
     dispatch_fn_call0(regular, {Tag, F}, ThisArg);
 call_method1({ts_fast_fn, _, _, _, _} = FnObj, Key, A1) when is_binary(Key) ->
-    case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
-        {slot, Kind, CallSpec} -> dispatch_fn_call1(Kind, CallSpec, FnObj, A1);
-        {val, FnVal} -> call1(FnVal, FnObj, A1)
+    case persistent_term:get({sunbeam_pt, has_fast_fn_side}, false) of
+        true -> call1(sunbeam_js:get_prop(FnObj, Key), FnObj, A1);
+        false ->
+            case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
+                {slot, Kind, CallSpec} -> dispatch_fn_call1(Kind, CallSpec, FnObj, A1);
+                {val, FnVal} -> call1(FnVal, FnObj, A1)
+            end
     end;
 call_method1(Obj, Key, A1) ->
     call_method(Obj, Key, [A1]).
@@ -3974,9 +3985,13 @@ call_method2({ts_fast_fn, Tag, F, _, _}, <<"call">>, ThisArg, A1) ->
 call_method2({ts_fast_fn, _, _, _, _} = FnObj, <<"apply">>, ThisArg, ArgsArg) ->
     apply_fn(FnObj, ThisArg, ArgsArg);
 call_method2({ts_fast_fn, _, _, _, _} = FnObj, Key, A1, A2) when is_binary(Key) ->
-    case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
-        {slot, Kind, CallSpec} -> dispatch_fn_call2(Kind, CallSpec, FnObj, A1, A2);
-        {val, FnVal} -> call2(FnVal, FnObj, A1, A2)
+    case persistent_term:get({sunbeam_pt, has_fast_fn_side}, false) of
+        true -> call2(sunbeam_js:get_prop(FnObj, Key), FnObj, A1, A2);
+        false ->
+            case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
+                {slot, Kind, CallSpec} -> dispatch_fn_call2(Kind, CallSpec, FnObj, A1, A2);
+                {val, FnVal} -> call2(FnVal, FnObj, A1, A2)
+            end
     end;
 call_method2(Obj, Key, A1, A2) ->
     call_method(Obj, Key, [A1, A2]).
@@ -4023,9 +4038,13 @@ call_method3({ts_fn, Ref} = FnObj, Key, A1, A2, A3) when is_binary(Key) ->
 call_method3({ts_fast_fn, Tag, F, _, _}, <<"call">>, ThisArg, A1, A2) ->
     dispatch_fn_call2(regular, {Tag, F}, ThisArg, A1, A2);
 call_method3({ts_fast_fn, _, _, _, _} = FnObj, Key, A1, A2, A3) when is_binary(Key) ->
-    case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
-        {slot, Kind, CallSpec} -> dispatch_fn_call3(Kind, CallSpec, FnObj, A1, A2, A3);
-        {val, FnVal} -> call3(FnVal, FnObj, A1, A2, A3)
+    case persistent_term:get({sunbeam_pt, has_fast_fn_side}, false) of
+        true -> call3(sunbeam_js:get_prop(FnObj, Key), FnObj, A1, A2, A3);
+        false ->
+            case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
+                {slot, Kind, CallSpec} -> dispatch_fn_call3(Kind, CallSpec, FnObj, A1, A2, A3);
+                {val, FnVal} -> call3(FnVal, FnObj, A1, A2, A3)
+            end
     end;
 call_method3(Obj, Key, A1, A2, A3) ->
     call_method(Obj, Key, [A1, A2, A3]).
