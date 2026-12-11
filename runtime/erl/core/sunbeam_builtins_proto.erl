@@ -1741,7 +1741,7 @@ str_split(S, SepVal, Limit) ->
         <<>> ->
             [<<C/utf8>> || <<C/utf8>> <= S];
         _ ->
-            Pat = case persistent_term:get({sunbeam_pt, {split_pat, Sep}}, undefined) of
+            Pat = case persistent_term:get({sunbeam_sp, Sep}, undefined) of
                 undefined -> Sep;
                 Compiled -> Compiled
             end,
