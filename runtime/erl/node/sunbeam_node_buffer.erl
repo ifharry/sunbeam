@@ -132,14 +132,14 @@ make_mutbuf_array_buffer(Res) ->
     {ts_buf, Ref}.
 
 get_mutbuf_view({ts_buf, Ref}) ->
-    case sunbeam_js:get_heap(Ref) of
+    case sunbeam_js:get_heap_raw(Ref) of
         #{mutbuf := Res, byte_offset := Off, byte_length := Len} -> {ok, Res, Off, Len};
         _ -> none
     end;
 get_mutbuf_view({ts_typed_arr, Ref}) ->
-    case sunbeam_js:get_heap(Ref) of
+    case sunbeam_js:get_heap_raw(Ref) of
         #{kind := uint8, buf_ref := BRef, byte_offset := Off, length := Len} ->
-            case sunbeam_js:get_heap(BRef) of
+            case sunbeam_js:get_heap_raw(BRef) of
                 #{mutbuf := Res, byte_offset := BOff} -> {ok, Res, BOff + Off, Len};
                 _ -> none
             end;
@@ -151,7 +151,7 @@ get_mutbuf_view(_) ->
 %% Copy-on-write promotion: lazily materialize a C MutBufRes on first mutation
 %% or shared ArrayBuffer/FastBuffer view while preserving 100% shared backing!
 ensure_mutbuf_view({ts_buf, Ref}) ->
-    case sunbeam_js:get_heap(Ref) of
+    case sunbeam_js:get_heap_raw(Ref) of
         #{mutbuf := Res, byte_offset := Off, byte_length := Len} ->
             {ok, Res, Off, Len};
         #{bin := Bin, byte_offset := Off, byte_length := Len} = Entry ->
@@ -168,9 +168,9 @@ ensure_mutbuf_view({ts_buf, Ref}) ->
             none
     end;
 ensure_mutbuf_view({ts_typed_arr, Ref}) ->
-    case sunbeam_js:get_heap(Ref) of
+    case sunbeam_js:get_heap_raw(Ref) of
         #{kind := uint8, buf_ref := BRef, byte_offset := Off, length := Len} ->
-            case sunbeam_js:get_heap(BRef) of
+            case sunbeam_js:get_heap_raw(BRef) of
                 #{mutbuf := Res, byte_offset := BOff} ->
                     {ok, Res, BOff + Off, Len};
                 #{bin := Bin, byte_offset := BOff} = BEntry ->
@@ -292,7 +292,7 @@ set_bytes(_, _) ->
     ok.
 
 is_buffer({ts_buf, Ref} = Buf) ->
-    case sunbeam_js:get_heap(Ref) of
+    case sunbeam_js:get_heap_raw(Ref) of
         #{kind := node_buffer} -> true;
         _ ->
             case ?H:obj_state_get(is_node_buffer, Buf, false) of
@@ -301,7 +301,7 @@ is_buffer({ts_buf, Ref} = Buf) ->
             end
     end;
 is_buffer({ts_typed_arr, Ref} = TA) ->
-    case sunbeam_js:get_heap(Ref) of
+    case sunbeam_js:get_heap_raw(Ref) of
         #{is_node_buffer := true} -> true;
         _ -> ?H:obj_state_get(is_node_buffer, TA, false) =:= true
     end;
@@ -465,7 +465,7 @@ install_buffer_statics(Ctor) ->
         (B, <<"utf-8">>) when is_binary(B) -> byte_size(B);
         (B, Enc) when is_binary(B) -> byte_size(?H:encode_bytes(B, Enc));
         ({ts_buf, Ref} = Val, _Enc) ->
-            case sunbeam_js:get_heap(Ref) of
+            case sunbeam_js:get_heap_raw(Ref) of
                 #{byte_length := BL} -> BL;
                 _ -> byte_size(get_bytes(Val))
             end;
@@ -604,7 +604,7 @@ do_buffer_from3(Val, Arg1, Arg2) ->
 %%====================================================================
 
 get_clean_buf({ts_buf, Ref}) ->
-    case sunbeam_js:get_heap(Ref) of
+    case sunbeam_js:get_heap_raw(Ref) of
         #{kind := node_buffer, mutbuf := Res, byte_offset := Off, byte_length := Len, props := Props} when map_size(Props) =:= 0 ->
             {mut, Res, Off, Len};
         #{kind := node_buffer, bin := Bin, byte_offset := Off, byte_length := Len, props := Props} when map_size(Props) =:= 0 ->
@@ -616,7 +616,7 @@ get_clean_buf(_) ->
     none.
 
 ensure_clean_mutbuf({ts_buf, Ref}) ->
-    case sunbeam_js:get_heap(Ref) of
+    case sunbeam_js:get_heap_raw(Ref) of
         #{kind := node_buffer, mutbuf := Res, byte_offset := Off, byte_length := Len, props := Props} when map_size(Props) =:= 0 ->
             {ok, Res, Off, Len};
         #{kind := node_buffer, bin := Bin, byte_offset := Off, byte_length := Len, props := Props} = Entry when map_size(Props) =:= 0 ->

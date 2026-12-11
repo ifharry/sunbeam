@@ -239,6 +239,9 @@ net_server_listen(This, Args) ->
         {ok, LSock} ->
             {ok, {BoundIp, BoundPort}} = inet:sockname(LSock),
             AddrObj = make_address_obj(BoundIp, BoundPort),
+            _ = net_socket_ctor(),
+            _ = sunbeam_node_buffer:buffer_ctor(),
+            sunbeam_rt:mark_server_started(),
             {ok, HolderChildId, HolderPid} = sunbeam_node_sup:start_lsock_holder(fun() -> gen_tcp:close(LSock) end),
             _ = gen_tcp:controlling_process(LSock, HolderPid),
             AcceptorChildren = sunbeam_node_sup:start_acceptor_pool(
@@ -744,9 +747,17 @@ upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingByt
         false -> infinity
     end,
     receive
-        {ws_send_fast, OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin} ->
-            process_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin,
-                                 Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes);
+        {ws_send_fast, Data, FlagsInt} ->
+            case erlang:get(sunbeam_ws_sender) of
+                {OrigInv, SenderObj} ->
+                    process_ws_send_fast(OrigInv, SenderObj, Data, FlagsInt,
+                                         Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes);
+                _ ->
+                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes)
+            end;
+        {ws_bind_sender, OrigInv, SenderObj} ->
+            erlang:put(sunbeam_ws_sender, {OrigInv, SenderObj}),
+            upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes);
         {sock_send, IoData} ->
             Sz0 = PendingBytes + fast_chunks_size(IoData),
             {Rev1, Bytes1, NextCtrl} = drain_raw_sock_fifo([IoData | PendingRev], Sz0, ?WS_COALESCE_MAX_MSGS - 1),
@@ -768,15 +779,15 @@ upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingByt
         upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0)
     end.
 
-process_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin,
+process_ws_send_fast(OrigInv, SenderObj, Data, FlagsInt,
                      Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes) ->
-    OptsObj = get_cached_ws_opts(Bin, Mask, Comp, Fin),
+    OptsObj = get_cached_ws_opts_flags(FlagsInt),
     sunbeam_rt:begin_req_arena(),
     erlang:put(sunbeam_ws_writer_buf, PendingRev),
     erlang:put(sunbeam_ws_writer_bytes, PendingBytes),
     NextCtrl = try
-        ?EV:invoke_fast(OrigInv, SenderObj, [Data, OptsObj, undefined]),
-        drain_writer_fifo(?WS_COALESCE_MAX_MSGS - 1)
+        ?EV:invoke_fast3(OrigInv, SenderObj, Data, OptsObj, undefined),
+        drain_writer_fifo(OrigInv, SenderObj, ?WS_COALESCE_MAX_MSGS - 1)
     catch
         _:_ -> none
     after
@@ -798,9 +809,17 @@ process_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin,
 
 handle_writer_next(none, Sock, Transport, SockObj, ReaderPid) ->
     upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
-handle_writer_next({msg, {ws_send_fast, OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin}}, Sock, Transport, SockObj, ReaderPid) ->
-    process_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin,
-                         Sock, Transport, SockObj, ReaderPid, [], 0);
+handle_writer_next({msg, {ws_send_fast, Data, FlagsInt}}, Sock, Transport, SockObj, ReaderPid) ->
+    case erlang:get(sunbeam_ws_sender) of
+        {OrigInv, SenderObj} ->
+            process_ws_send_fast(OrigInv, SenderObj, Data, FlagsInt,
+                                 Sock, Transport, SockObj, ReaderPid, [], 0);
+        _ ->
+            upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0)
+    end;
+handle_writer_next({msg, {ws_bind_sender, OrigInv, SenderObj}}, Sock, Transport, SockObj, ReaderPid) ->
+    erlang:put(sunbeam_ws_sender, {OrigInv, SenderObj}),
+    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
 handle_writer_next({msg, {ws_call_sync, From, Ref, OrigInv, SenderObj, Args}}, Sock, Transport, SockObj, ReaderPid) ->
     erlang:put(sunbeam_ws_writer_buf, []),
     erlang:put(sunbeam_ws_writer_bytes, 0),
@@ -825,13 +844,16 @@ handle_writer_next({msg, stop}, _Sock, _Transport, _SockObj, _ReaderPid) ->
 handle_writer_next({msg, _Unknown}, Sock, Transport, SockObj, ReaderPid) ->
     upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0).
 
-get_cached_ws_opts(Bin, Mask, Comp, Fin) ->
-    Key = {ws_opts_cache, Bin, Mask, Comp, Fin},
-    case erlang:get(Key) of
+get_cached_ws_opts_flags(FlagsInt) ->
+    case erlang:get({ws_opts_f, FlagsInt}) of
         undefined ->
-            SharedKey = {ws_opts_shared, Bin, Mask, Comp, Fin},
+            SharedKey = {ws_opts_shared_f, FlagsInt},
             OptsObj = case ?H:pt_get(SharedKey) of
                 undefined ->
+                    Bin = (FlagsInt band 8) =/= 0,
+                    Mask = (FlagsInt band 4) =/= 0,
+                    Comp = (FlagsInt band 2) =/= 0,
+                    Fin = (FlagsInt band 1) =/= 0,
                     O = sunbeam_js:new_object_from_map(
                         #{
                             <<"binary">> => {v, Bin},
@@ -846,7 +868,7 @@ get_cached_ws_opts(Bin, Mask, Comp, Fin) ->
                 Shared ->
                     Shared
             end,
-            erlang:put(Key, OptsObj),
+            erlang:put({ws_opts_f, FlagsInt}, OptsObj),
             OptsObj;
         Cached ->
             Cached
@@ -854,31 +876,31 @@ get_cached_ws_opts(Bin, Mask, Comp, Fin) ->
 
 %% Strictly FIFO greedy drain inside an active arena batch:
 %% never skips past control/sync/stop messages!
-drain_writer_fifo(0) ->
+drain_writer_fifo(_OrigInv, _SenderObj, 0) ->
     none;
-drain_writer_fifo(Left) ->
+drain_writer_fifo(OrigInv, SenderObj, Left) ->
     case erlang:get(sunbeam_ws_writer_bytes) >= ?WS_COALESCE_BYTES of
         true ->
             none;
         false ->
             receive
-                {ws_send_fast, OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin} ->
-                    OptsObj = case erlang:get({ws_opts_cache, Bin, Mask, Comp, Fin}) of
+                {ws_send_fast, Data, FlagsInt} ->
+                    OptsObj = case erlang:get({ws_opts_f, FlagsInt}) of
                         undefined ->
                             sunbeam_rt:end_req_arena(false),
-                            O = get_cached_ws_opts(Bin, Mask, Comp, Fin),
+                            O = get_cached_ws_opts_flags(FlagsInt),
                             sunbeam_rt:begin_req_arena(),
                             O;
                         Cached ->
                             Cached
                     end,
-                    ?EV:invoke_fast(OrigInv, SenderObj, [Data, OptsObj, undefined]),
-                    drain_writer_fifo(Left - 1);
+                    ?EV:invoke_fast3(OrigInv, SenderObj, Data, OptsObj, undefined),
+                    drain_writer_fifo(OrigInv, SenderObj, Left - 1);
                 {sock_send, IoData} ->
                     Sz = fast_chunks_size(IoData),
                     erlang:put(sunbeam_ws_writer_buf, [IoData | erlang:get(sunbeam_ws_writer_buf)]),
                     erlang:put(sunbeam_ws_writer_bytes, erlang:get(sunbeam_ws_writer_bytes) + Sz),
-                    drain_writer_fifo(Left - 1);
+                    drain_writer_fifo(OrigInv, SenderObj, Left - 1);
                 CtrlMsg ->
                     {msg, CtrlMsg}
             after 0 ->
@@ -934,7 +956,7 @@ wrap_upgraded_send_lock({ts_obj, Ref} = SockObj) ->
         #{writer := WP} when is_pid(WP) -> WP;
         _ -> undefined
     end,
-    case {WriterPid, sunbeam_js:get_heap(Ref)} of
+    case {WriterPid, sunbeam_js:get_heap_raw(Ref)} of
         {WPid, #{props := Props}} when is_pid(WPid) ->
             Bound = maps:fold(fun(_K, Entry, Acc) ->
                 Val = case Entry of
@@ -1008,20 +1030,31 @@ bind_sender_send_actor(SenderObj, WriterPid) ->
         false -> ok;
         true ->
             OrigInv = ?EV:resolve_invoker(Orig),
-            Wrapped = ?H:fn(fun(This, Args) ->
+            WriterPid ! {ws_bind_sender, OrigInv, SenderObj},
+            Wrapped = sunbeam_rt:make_fn_direct(fun(This, Data, Opts, Cb) ->
                 case self() =:= WriterPid of
                     true ->
-                        ?EV:invoke_fast(OrigInv, This, Args);
+                        ?EV:invoke_fast3(OrigInv, This, Data, Opts, Cb);
                     false ->
-                        case extract_fast_send_args(Args) of
-                            {ok, Data, Bin, Mask, Comp, Fin} ->
-                                WriterPid ! {ws_send_fast, OrigInv, This, Data, Bin, Mask, Comp, Fin},
-                                undefined;
-                            slow ->
-                                call_writer_sync(WriterPid, OrigInv, This, Args)
+                        case This =:= SenderObj andalso Cb =:= undefined andalso is_binary(Data) of
+                            true ->
+                                case Opts of
+                                    {ts_obj, OptsRef} ->
+                                        case extract_fast_send_flags(OptsRef) of
+                                            FlagsInt when is_integer(FlagsInt) ->
+                                                WriterPid ! {ws_send_fast, Data, FlagsInt},
+                                                undefined;
+                                            slow ->
+                                                call_writer_sync(WriterPid, OrigInv, This, [Data, Opts, Cb])
+                                        end;
+                                    _ ->
+                                        call_writer_sync(WriterPid, OrigInv, This, [Data, Opts, Cb])
+                                end;
+                            false ->
+                                call_writer_sync(WriterPid, OrigInv, This, [Data, Opts, Cb])
                         end
                 end
-            end, <<"send">>, 3),
+            end, direct_this3, <<"send">>, 3, method),
             ?H:set(SenderObj, <<"send">>, Wrapped),
             ok
     end.
@@ -1044,26 +1077,29 @@ bind_sender_sync_actor(SenderObj, MName, WriterPid) ->
             ok
     end.
 
-extract_fast_send_args([Data, {ts_obj, OptsRef}]) when is_binary(Data) ->
-    extract_fast_send_opts(Data, OptsRef);
-extract_fast_send_args([Data, {ts_obj, OptsRef}, undefined]) when is_binary(Data) ->
-    extract_fast_send_opts(Data, OptsRef);
-extract_fast_send_args(_) ->
-    slow.
+extract_fast_send_flags({lref, Tab, Id} = OptsRef) ->
+    Entry = case erlang:get(sunbeam_arena_pdict) of
+        Tab -> erlang:get(-Id);
+        _ -> sunbeam_js:get_heap_raw(OptsRef)
+    end,
+    extract_fast_send_flags_entry(Entry);
+extract_fast_send_flags(OptsRef) ->
+    extract_fast_send_flags_entry(sunbeam_js:get_heap_raw(OptsRef)).
 
-extract_fast_send_opts(Data, OptsRef) ->
-    case sunbeam_js:get_heap(OptsRef) of
-        #{props := #{
-            <<"binary">> := {v, Bin},
-            <<"mask">> := {v, Mask},
-            <<"compress">> := {v, Comp},
-            <<"fin">> := {v, Fin}
-        } = Props} when map_size(Props) =:= 4,
-                        is_boolean(Bin), is_boolean(Mask), is_boolean(Comp), is_boolean(Fin) ->
-            {ok, Data, Bin, Mask, Comp, Fin};
-        _ ->
-            slow
-    end.
+extract_fast_send_flags_entry(#{props := #{
+        <<"binary">> := {v, Bin},
+        <<"mask">> := {v, Mask},
+        <<"compress">> := {v, Comp},
+        <<"fin">> := {v, Fin}
+    } = Props}) when map_size(Props) =:= 4,
+                     is_boolean(Bin), is_boolean(Mask), is_boolean(Comp), is_boolean(Fin) ->
+    B3 = if Bin -> 8; true -> 0 end,
+    B2 = if Mask -> 4; true -> 0 end,
+    B1 = if Comp -> 2; true -> 0 end,
+    B0 = if Fin -> 1; true -> 0 end,
+    B3 bor B2 bor B1 bor B0;
+extract_fast_send_flags_entry(_) ->
+    slow.
 
 call_writer_sync(WriterPid, OrigInv, This, Args) ->
     %% Escape any arena-local refs in Args/This before crossing into WriterPid!
@@ -3160,6 +3196,9 @@ tls_server_listen(This, Args) ->
         {ok, LSock} ->
             {ok, {BoundIp, BoundPort}} = ssl:sockname(LSock),
             AddrObj = make_address_obj(BoundIp, BoundPort),
+            _ = tls_socket_ctor(),
+            _ = sunbeam_node_buffer:buffer_ctor(),
+            sunbeam_rt:mark_server_started(),
             {ok, HolderChildId, HolderPid} = sunbeam_node_sup:start_lsock_holder(fun() -> ssl:close(LSock) end),
             _ = ssl:controlling_process(LSock, HolderPid),
             AcceptorChildren = sunbeam_node_sup:start_acceptor_pool(

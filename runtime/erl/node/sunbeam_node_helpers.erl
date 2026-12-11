@@ -63,6 +63,7 @@
     new_obj/1,
     new_obj_proto/2,
     new_obj_proto_map/3,
+    new_obj_proto_rmap/3,
     set_props/2,
     get/2,
     get/3,
@@ -588,7 +589,19 @@ new_obj_proto_map(Proto, PropsMap, Order) ->
     Entry = #{
         type => obj,
         props => PropsMap,
-        order => Order,
+        rorder => lists:reverse(Order),
+        proto => Proto,
+        extensible => true
+    },
+    sunbeam_js:put_heap_new(Ref, Entry),
+    {ts_obj, Ref}.
+
+new_obj_proto_rmap(Proto, PropsMap, RevOrder) ->
+    Ref = sunbeam_js:alloc_ref(),
+    Entry = #{
+        type => obj,
+        props => PropsMap,
+        rorder => RevOrder,
         proto => Proto,
         extensible => true
     },
@@ -596,7 +609,11 @@ new_obj_proto_map(Proto, PropsMap, Order) ->
     {ts_obj, Ref}.
 
 set_props({ts_obj, Ref}, Pairs) when is_list(Pairs) ->
-    case sunbeam_js:get_heap(Ref) of
+    case sunbeam_js:get_heap_raw(Ref) of
+        #{props := Props0, rorder := RevOrder0} = Entry when not is_map_key(split_props, Entry) ->
+            {Props1, RevOrder1} = set_props_loop_rev(Pairs, Props0, RevOrder0),
+            sunbeam_js:put_heap(Ref, Entry#{props => Props1, rorder => RevOrder1}),
+            ok;
         #{props := Props0, order := Order0} = Entry when not is_map_key(split_props, Entry) ->
             {Props1, RevNew} = set_props_loop(Pairs, Props0, []),
             Order1 = case RevNew of
@@ -612,6 +629,14 @@ set_props({ts_obj, Ref}, Pairs) when is_list(Pairs) ->
 set_props(Obj, Pairs) when is_list(Pairs) ->
     lists:foreach(fun({K, V}) -> set(Obj, K, V) end, Pairs),
     ok.
+
+set_props_loop_rev([], Props, RevOrder) ->
+    {Props, RevOrder};
+set_props_loop_rev([{K, V} | Rest], Props, RevOrder) ->
+    case maps:is_key(K, Props) of
+        true -> set_props_loop_rev(Rest, Props#{K => {v, V}}, RevOrder);
+        false -> set_props_loop_rev(Rest, Props#{K => {v, V}}, [K | RevOrder])
+    end.
 
 set_props_loop([], Props, RevNew) ->
     {Props, RevNew};
