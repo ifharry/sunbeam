@@ -309,7 +309,7 @@ is_js_fn({ts_fast_fn, _, _, _, _}) -> true;
 is_js_fn(_) -> false.
 
 promise_new() ->
-    Ref = erlang:unique_integer([positive, monotonic]),
+    Ref = sunbeam_rt:alloc_global_ref(),
     Proto = sunbeam_rt:get_state({proto, promise}, undefined),
     Entry = #{
         type => promise,
@@ -318,7 +318,7 @@ promise_new() ->
         reactions => [],
         handled => false,
         props => #{},
-        order => [],
+        rorder => [],
         proto => Proto,
         extensible => true
     },
@@ -531,7 +531,7 @@ promise_new_settled(State, Val) ->
         reactions => [],
         handled => false,
         props => #{},
-        order => [],
+        rorder => [],
         proto => Proto,
         extensible => true
     },
@@ -550,7 +550,7 @@ promise_resolve_val(Val) ->
     end.
 
 alloc_sized_array(Len) ->
-    Ref = erlang:unique_integer([positive, monotonic]),
+    Ref = sunbeam_rt:alloc_global_ref(),
     ets:insert(sunbeam_arr_len, {Ref, Len, 0, mutable}),
     {ts_arr, Ref}.
 
@@ -965,7 +965,7 @@ new_error(TypeBin, MsgBin, StackBin) ->
         message => MsgBin,
         stack => FullStack,
         props => Props,
-        order => [<<"name">>, <<"message">>, <<"stack">>],
+        rorder => [<<"stack">>, <<"message">>, <<"name">>],
         proto => Proto,
         extensible => true
     },
@@ -1013,7 +1013,7 @@ json_parse(TextVal, Reviver) ->
             sunbeam_js:put_heap_new(Ref, #{
                 type => obj,
                 props => P,
-                order => lists:reverse(O),
+                rorder => O,
                 proto => ObjProto,
                 extensible => true
             }),
@@ -1157,7 +1157,8 @@ fast_json_val(Key, {ts_arr, Ref} = Arr, Seen, {_ObjProto, ArrProto, _ObjHas, Arr
             <<"[]">>
     end;
 fast_json_val(Key, {ts_obj, Ref} = Obj, Seen, {ObjProto, _ArrProto, ObjHas, _ArrHas} = Ctx) ->
-    Entry = #{props := Props, order := Order, proto := Proto} = sunbeam_js:get_heap(Ref),
+    Entry = #{props := Props, proto := Proto} = sunbeam_js:get_heap_raw(Ref),
+    Order = sunbeam_js:entry_order(Entry),
     case maps:is_key(primitive_value, Entry) of
         true ->
             json_str_prop_direct(key_to_bin(Key), Obj, Seen);
@@ -1429,7 +1430,7 @@ make_regexp(PatternBin, FlagsBin) ->
         {error, {ErrStr, _Pos}} ->
             sunbeam_rt:throw_js(new_error(<<"SyntaxError">>, iolist_to_binary(["Invalid regular expression: ", ErrStr, " in /", Pat, "/"])))
     end,
-    Ref = erlang:unique_integer([positive, monotonic]),
+    Ref = sunbeam_rt:alloc_global_ref(),
     Proto = sunbeam_rt:get_state({proto, regexp}, undefined),
     IsGlobal = binary:match(FlagsBin, <<"g">>) =/= nomatch,
     IsSticky = binary:match(FlagsBin, <<"y">>) =/= nomatch,
@@ -1446,7 +1447,7 @@ make_regexp(PatternBin, FlagsBin) ->
         is_sticky => IsSticky,
         namelist => Names,
         props => #{},
-        order => [],
+        rorder => [],
         proto => Proto,
         extensible => true
     },
@@ -2672,7 +2673,7 @@ install_binary_data(GlobalObj) ->
         BaseEntry = #{
             type => buf, kind => data_view,
             byte_offset => Off, byte_length => Len, underlying => BRef,
-            props => #{}, order => [], proto => DVProto, extensible => true
+            props => #{}, rorder => [], proto => DVProto, extensible => true
         },
         Entry = case BEntry of
             #{mutbuf := Res} -> BaseEntry#{mutbuf => Res};

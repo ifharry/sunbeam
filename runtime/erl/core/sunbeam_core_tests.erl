@@ -1915,21 +1915,15 @@ wave17_atomics_maxro_fastfn_test() ->
     ?assert(is_float(Rolled)),
     ?assertEqual(undefined, persistent_term:get({sunbeam_ac, OvRef}, undefined)),
 
-    %% 2. Win 2: sunbeam_max_ro_ref fast skip & monotonic bump on dynamic promotion
-    MaxBefore = persistent_term:get(sunbeam_max_ro_ref, 0),
-    ?assert(MaxBefore > 0),
+    %% 2. Win 2: Pre-server-start global RO objects promote; mutable objects stay out of PT
     {ts_obj, PostMutRef} = PostMut = sunbeam_js:new_object([{<<"x">>, 1}]),
-    ?assert(PostMutRef > MaxBefore),
     {ts_obj, PostRoRef} = PostRo = sunbeam_js:new_object([{<<"y">>, 99}]),
     ?assert(PostRoRef > PostMutRef),
     ok = sunbeam_rt:begin_req_arena(),
-    %% Post-startup mutable object goes to sunbeam_props without bumping sunbeam_max_ro_ref
     sunbeam_js:set_prop(PostMut, <<"x">>, 2),
     ?assertEqual(2, sunbeam_js:get_prop(PostMut, <<"x">>)),
-    ?assertEqual(MaxBefore, persistent_term:get(sunbeam_max_ro_ref, 0)),
-    %% Post-startup read-only object still promotes AND bumps sunbeam_max_ro_ref >= PostRoRef!
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, PostMutRef}, undefined)),
     ?assertEqual(99, sunbeam_js:get_prop(PostRo, <<"y">>)),
-    ?assert(persistent_term:get(sunbeam_max_ro_ref, 0) >= PostRoRef),
     ?assertNotEqual(undefined, persistent_term:get({sunbeam_ro, PostRoRef}, undefined)),
     ok = sunbeam_rt:destroy_req_arena(),
 
@@ -2004,3 +1998,163 @@ wave17_atomics_maxro_fastfn_test() ->
     ?assertEqual(true, EscapedNow),
     ?assertEqual(123, sunbeam_rt:call0(sunbeam_js:get_prop(GlobalSink, <<"zc">>), undefined)),
     ?assertEqual(<<"ok42">>, sunbeam_rt:call0(sunbeam_js:get_prop(GlobalSink, <<"cap">>), undefined)).
+
+wave18_post_init_rorder_set_props_fast_test() ->
+    sunbeam_rt:reset(),
+    PostBase = 1099511627776,
+
+    %% 1. Win 1: Compile-time ?POST_INIT_REF_BASE guard via mark_server_started/0
+    {ts_obj, PreObjRef} = PreObj = sunbeam_js:new_object([{<<"k">>, <<"pre">>}]),
+    {ts_arr, PreArrRef} = PreArr = sunbeam_js:new_array([10, 20]),
+    {ts_fn, PreFnRef} = PreFn = sunbeam_rt:make_fn_direct(fun(X) -> X + 1 end, direct1, <<"preFn">>, 1, regular),
+    {ts_cell, PreCellRef} = PreCell = sunbeam_rt:cell_new(0),
+    ?assert(PreObjRef < PostBase),
+    ?assert(PreArrRef < PostBase),
+    ?assert(PreFnRef < PostBase),
+    ?assert(PreCellRef < PostBase),
+
+    ok = sunbeam_rt:mark_server_started(),
+    %% Idempotent second call
+    ok = sunbeam_rt:mark_server_started(),
+
+    %% All post-init global allocations get Ref >= POST_INIT_REF_BASE and skip PT promotion
+    {ts_obj, PostObjRef} = PostObj = sunbeam_js:new_object([{<<"a">>, 1}]),
+    {ts_arr, PostArrRef} = PostArr = sunbeam_js:new_array([1, 2, 3]),
+    {ts_fn, PostFnRef} = PostFn = sunbeam_rt:make_fn_direct(fun(X) -> X * 2 end, direct1, <<"postFn">>, 1, regular),
+    {ts_cell, PostCellRef} = PostCell = sunbeam_rt:cell_new(5),
+    {ts_promise, PostPromRef} = sunbeam_builtins:promise_new(),
+    {ts_regexp, PostReRef} = sunbeam_js:new_regexp(<<"abc">>, <<"">>),
+    ?assert(PostObjRef >= PostBase),
+    ?assert(PostArrRef >= PostBase),
+    ?assert(PostFnRef >= PostBase),
+    ?assert(PostCellRef >= PostBase),
+    ?assert(PostPromRef >= PostBase),
+    ?assert(PostReRef >= PostBase),
+
+    ok = sunbeam_rt:begin_req_arena(),
+    %% Pre-init objects STILL promote to PT
+    ?assertEqual(<<"pre">>, sunbeam_js:get_prop(PreObj, <<"k">>)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ro, PreObjRef}, undefined)),
+    ?assertEqual(2, sunbeam_js:get_prop(PreArr, <<"length">>)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ra, PreArrRef}, undefined)),
+    ?assertEqual(0, sunbeam_rt:cell_post_incr(PreCell, 1)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ac, PreCellRef}, undefined)),
+    ?assertEqual(42, sunbeam_rt:call1(PreFn, undefined, 41)),
+    %% Post-init objects work identically WITHOUT creating any PT entries!
+    ?assertEqual(1, sunbeam_js:get_prop(PostObj, <<"a">>)),
+    sunbeam_js:set_prop(PostObj, <<"b">>, 2),
+    ?assertEqual(2, sunbeam_js:get_prop(PostObj, <<"b">>)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, PostObjRef}, undefined)),
+    ?assertEqual(3, sunbeam_js:get_prop(PostArr, <<"length">>)),
+    ?assertEqual(2, sunbeam_js:get_prop(PostArr, 1)),
+    ?assertEqual([1, 2, 3], sunbeam_js:array_to_list(PostArr)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ra, PostArrRef}, undefined)),
+    ?assertEqual(14, sunbeam_rt:call1(PostFn, undefined, 7)),
+    ?assertEqual(<<"postFn">>, sunbeam_js:get_prop(PostFn, <<"name">>)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, PostFnRef}, undefined)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_fc, PostFnRef}, undefined)),
+    ?assertEqual(5, sunbeam_rt:cell_get(PostCell)),
+    ?assertEqual(5, sunbeam_rt:cell_post_incr(PostCell, 1)),
+    ?assertEqual(7, sunbeam_rt:cell_pre_incr(PostCell, 1)),
+    ?assertEqual(17, sunbeam_rt:cell_add_assign(PostCell, 10)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_rc, PostCellRef}, undefined)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ac, PostCellRef}, undefined)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% 2. Win 2: Reversed rorder preserves exact ECMAScript key insertion order
+    SymCtor = sunbeam_rt:get_global(<<"Symbol">>),
+    Sym1 = sunbeam_rt:call1(SymCtor, undefined, <<"s1">>),
+    Sym2 = sunbeam_rt:call1(SymCtor, undefined, <<"s2">>),
+    OrdObj = sunbeam_js:new_object([{<<"first">>, 1}, {<<"second">>, 2}]),
+    sunbeam_js:set_prop(OrdObj, <<"third">>, 3),
+    sunbeam_js:set_prop(OrdObj, <<"2">>, <<"idx2">>),
+    sunbeam_js:set_prop(OrdObj, <<"0">>, <<"idx0">>),
+    sunbeam_js:set_prop(OrdObj, Sym1, <<"sym1">>),
+    sunbeam_js:define_property(OrdObj, <<"fourth">>, #{value => 4, writable => true, enumerable => true, configurable => true}),
+    sunbeam_js:define_getter(OrdObj, <<"fifth">>, sunbeam_rt:make_native_fn(fun(_, _) -> 5 end, <<"get">>, 0)),
+    sunbeam_js:set_prop(OrdObj, Sym2, <<"sym2">>),
+    %% Updating an existing property does NOT change its insertion order
+    sunbeam_js:set_prop(OrdObj, <<"first">>, 100),
+    ?assertEqual(
+        [<<"0">>, <<"2">>, <<"first">>, <<"second">>, <<"third">>, <<"fourth">>, <<"fifth">>, Sym1, Sym2],
+        sunbeam_js:own_keys(OrdObj)
+    ),
+    %% Delete + re-add moves the re-added key to the END of string keys!
+    ?assertEqual(true, sunbeam_js:del_prop(OrdObj, <<"second">>)),
+    sunbeam_js:set_prop(OrdObj, <<"second">>, 200),
+    ?assertEqual(
+        [<<"0">>, <<"2">>, <<"first">>, <<"third">>, <<"fourth">>, <<"fifth">>, <<"second">>],
+        sunbeam_js:own_enumerable_keys(OrdObj)
+    ),
+    ?assertEqual(<<"{\"0\":\"idx0\",\"2\":\"idx2\",\"first\":100,\"third\":3,\"fourth\":4,\"fifth\":5,\"second\":200}">>,
+                 sunbeam_builtins:json_stringify(OrdObj, undefined, undefined)),
+    %% JSON.parse -> JSON.stringify round-trip preserves exact key order
+    Parsed = sunbeam_builtins:json_parse(<<"{\"z\":1,\"a\":2,\"m\":3}">>, undefined),
+    ?assertEqual([<<"z">>, <<"a">>, <<"m">>], sunbeam_js:own_keys(Parsed)),
+    ?assertEqual(<<"{\"z\":1,\"a\":2,\"m\":3}">>, sunbeam_builtins:json_stringify(Parsed, undefined, undefined)),
+    %% Legacy forward-order object (like sunbeam_node_helpers/querystring) works identically
+    LegacyObj = sunbeam_js:new_object_from_map(
+        #{<<"alpha">> => {v, 1}, <<"beta">> => {v, 2}},
+        [<<"alpha">>, <<"beta">>]
+    ),
+    ?assertEqual([<<"alpha">>, <<"beta">>], sunbeam_js:own_keys(LegacyObj)),
+    sunbeam_js:set_prop(LegacyObj, <<"gamma">>, 3),
+    ?assertEqual([<<"alpha">>, <<"beta">>, <<"gamma">>], sunbeam_js:own_keys(LegacyObj)),
+    ?assertEqual(<<"{\"alpha\":1,\"beta\":2,\"gamma\":3}">>,
+                 sunbeam_builtins:json_stringify(LegacyObj, undefined, undefined)),
+
+    %% 3. Win 3: sunbeam_js:set_props_fast/2 (arena rorder, arena legacy order, global, frozen, setter fallback)
+    ok = sunbeam_rt:begin_req_arena(),
+    ArenaRes = sunbeam_js:new_object([{<<"statusCode">>, 200}, {<<"headersSent">>, false}]),
+    ok = sunbeam_js:set_props_fast(ArenaRes, #{
+        <<"statusCode">> => 201,
+        <<"headersSent">> => true,
+        <<"writableEnded">> => true,
+        <<"writableFinished">> => true
+    }),
+    ?assertEqual(201, sunbeam_js:get_prop(ArenaRes, <<"statusCode">>)),
+    ?assertEqual(true, sunbeam_js:get_prop(ArenaRes, <<"headersSent">>)),
+    ?assertEqual(true, sunbeam_js:get_prop(ArenaRes, <<"writableEnded">>)),
+    ?assertEqual(true, sunbeam_js:get_prop(ArenaRes, <<"writableFinished">>)),
+    ArenaKeys = sunbeam_js:own_keys(ArenaRes),
+    ?assertEqual([<<"statusCode">>, <<"headersSent">>], lists:sublist(ArenaKeys, 2)),
+    ?assertEqual(4, length(ArenaKeys)),
+
+    %% Arena object with legacy forward `order` (updating existing keys only keeps order intact)
+    ArenaLegacy = sunbeam_js:new_object_from_map(
+        #{<<"statusCode">> => {v, 200}, <<"headersSent">> => {v, false}},
+        [<<"statusCode">>, <<"headersSent">>]
+    ),
+    ok = sunbeam_js:set_props_fast(ArenaLegacy, #{<<"statusCode">> => 404, <<"headersSent">> => true}),
+    ?assertEqual(404, sunbeam_js:get_prop(ArenaLegacy, <<"statusCode">>)),
+    ?assertEqual(true, sunbeam_js:get_prop(ArenaLegacy, <<"headersSent">>)),
+    ?assertEqual([<<"statusCode">>, <<"headersSent">>], sunbeam_js:own_keys(ArenaLegacy)),
+    %% Adding new key onto legacy arena object migrates cleanly to rorder
+    ok = sunbeam_js:set_props_fast(ArenaLegacy, #{<<"extra">> => <<"ok">>}),
+    ?assertEqual([<<"statusCode">>, <<"headersSent">>, <<"extra">>], sunbeam_js:own_keys(ArenaLegacy)),
+
+    %% Fallback on own setter descriptor & frozen object
+    SetterHit = sunbeam_rt:cell_new(0),
+    SetObj = sunbeam_js:new_object([{<<"a">>, 1}]),
+    sunbeam_js:define_setter(SetObj, <<"x">>, sunbeam_rt:make_native_fn(fun(_, [V]) -> sunbeam_rt:cell_set(SetterHit, V) end, <<"set">>, 1)),
+    ok = sunbeam_js:set_props_fast(SetObj, #{<<"a">> => 2, <<"x">> => 77}),
+    ?assertEqual(2, sunbeam_js:get_prop(SetObj, <<"a">>)),
+    ?assertEqual(77, sunbeam_rt:cell_get(SetterHit)),
+
+    FrozenObj = sunbeam_js:new_object([{<<"locked">>, 1}]),
+    sunbeam_js:freeze(FrozenObj),
+    ok = sunbeam_js:set_props_fast(FrozenObj, #{<<"locked">> => 999, <<"newKey">> => 1}),
+    ?assertEqual(1, sunbeam_js:get_prop(FrozenObj, <<"locked">>)),
+    ?assertEqual(undefined, sunbeam_js:get_prop(FrozenObj, <<"newKey">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% Global object fallback
+    GlobObj = sunbeam_js:new_object([{<<"g">>, 1}]),
+    ok = sunbeam_js:set_props_fast(GlobObj, #{<<"g">> => 2, <<"h">> => 3}),
+    ?assertEqual(2, sunbeam_js:get_prop(GlobObj, <<"g">>)),
+    ?assertEqual(3, sunbeam_js:get_prop(GlobObj, <<"h">>)),
+
+    %% reset/0 resets sunbeam_ref_base back to 0 so startup refs are < POST_INIT_REF_BASE again!
+    sunbeam_rt:reset(),
+    {ts_obj, ResetRef} = sunbeam_js:new_object(),
+    ?assert(ResetRef < PostBase).
