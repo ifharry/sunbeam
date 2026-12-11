@@ -456,6 +456,25 @@ matches_expected_error(Err, {ts_regexp, _} = Re) ->
         (?H:is_nullish(?H:get(Err, <<"message">>)) =:= false andalso
          ?H:to_bool(?H:call_method(Re, <<"test">>, [?H:to_bin(?H:get(Err, <<"message">>))])));
 matches_expected_error(Err, {ts_fn, _} = Fn) ->
+    matches_expected_error_fn(Err, Fn);
+matches_expected_error(Err, {ts_fast_fn, _, _, _, _} = Fn) ->
+    matches_expected_error_fn(Err, Fn);
+matches_expected_error(Err, {ts_obj, _} = ExpectedObj) ->
+    Keys = ?H:obj_keys(ExpectedObj),
+    lists:all(fun(K) ->
+        ExpVal = ?H:get(ExpectedObj, K),
+        ActVal = ?H:get(Err, K),
+        case ExpVal of
+            {ts_regexp, _} = Re ->
+                ?H:to_bool(?H:call_method(Re, <<"test">>, [?H:to_bin(ActVal)]));
+            _ ->
+                sunbeam_node_util:is_deep_strict_equal(ActVal, ExpVal)
+        end
+    end, Keys);
+matches_expected_error(Err, Expected) ->
+    sunbeam_node_util:is_deep_strict_equal(Err, Expected).
+
+matches_expected_error_fn(Err, Fn) ->
     %% Could be a constructor (instanceof) or a validator function
     IsInst = try sunbeam_js:instanceof(Err, Fn) catch _:_ -> false end,
     case IsInst of
@@ -472,21 +491,7 @@ matches_expected_error(Err, {ts_fn, _} = Fn) ->
                         _:_ -> false
                     end
             end
-    end;
-matches_expected_error(Err, {ts_obj, _} = ExpectedObj) ->
-    Keys = ?H:obj_keys(ExpectedObj),
-    lists:all(fun(K) ->
-        ExpVal = ?H:get(ExpectedObj, K),
-        ActVal = ?H:get(Err, K),
-        case ExpVal of
-            {ts_regexp, _} = Re ->
-                ?H:to_bool(?H:call_method(Re, <<"test">>, [?H:to_bin(ActVal)]));
-            _ ->
-                sunbeam_node_util:is_deep_strict_equal(ActVal, ExpVal)
-        end
-    end, Keys);
-matches_expected_error(Err, Expected) ->
-    sunbeam_node_util:is_deep_strict_equal(Err, Expected).
+    end.
 
 %%====================================================================
 %% match / doesNotMatch

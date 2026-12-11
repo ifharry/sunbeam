@@ -67,6 +67,7 @@ set_timeout_fn() ->
             false -> ?H:throw_type_error(<<"Callback must be a function">>);
             true -> ok
         end,
+        ?H:flush_arena_node_state(),
         sunbeam_event_loop:ensure_started(),
         Thunk = fun() -> ?H:call(Cb, undefined, ExtraArgs) end,
         TimerId = sunbeam_event_loop:set_timeout(Thunk, Ms),
@@ -91,6 +92,7 @@ set_interval_fn() ->
             false -> ?H:throw_type_error(<<"Callback must be a function">>);
             true -> ok
         end,
+        ?H:flush_arena_node_state(),
         sunbeam_event_loop:ensure_started(),
         Thunk = fun() -> ?H:call(Cb, undefined, ExtraArgs) end,
         TimerId = sunbeam_event_loop:set_interval(Thunk, Ms),
@@ -114,6 +116,7 @@ set_immediate_fn() ->
             false -> ?H:throw_type_error(<<"Callback must be a function">>);
             true -> ok
         end,
+        ?H:flush_arena_node_state(),
         sunbeam_event_loop:ensure_started(),
         Thunk = fun() -> ?H:call(Cb, undefined, ExtraArgs) end,
         TimerId = sunbeam_event_loop:set_immediate(Thunk),

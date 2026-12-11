@@ -93,7 +93,24 @@ make_mutbuf_node_buffer(Res, Off, Len) ->
         proto => Proto,
         extensible => true
     },
-    sunbeam_js:put_heap(Ref, Entry),
+    sunbeam_js:put_heap_new(Ref, Entry),
+    {ts_buf, Ref}.
+
+make_bin_node_buffer(Bin, Off, Len) ->
+    Ref = sunbeam_js:alloc_ref(),
+    Proto = buffer_proto(),
+    Entry = #{
+        type => buf,
+        kind => node_buffer,
+        bin => Bin,
+        byte_offset => Off,
+        byte_length => Len,
+        props => #{},
+        order => [],
+        proto => Proto,
+        extensible => true
+    },
+    sunbeam_js:put_heap_new(Ref, Entry),
     {ts_buf, Ref}.
 
 make_mutbuf_array_buffer(Res) ->
@@ -111,7 +128,7 @@ make_mutbuf_array_buffer(Res) ->
         proto => Proto,
         extensible => true
     },
-    sunbeam_js:put_heap(Ref, Entry),
+    sunbeam_js:put_heap_new(Ref, Entry),
     {ts_buf, Ref}.
 
 get_mutbuf_view({ts_buf, Ref}) ->
@@ -131,6 +148,65 @@ get_mutbuf_view({ts_typed_arr, Ref}) ->
 get_mutbuf_view(_) ->
     none.
 
+%% Copy-on-write promotion: lazily materialize a C MutBufRes on first mutation
+%% or shared ArrayBuffer/FastBuffer view while preserving 100% shared backing!
+ensure_mutbuf_view({ts_buf, Ref}) ->
+    case sunbeam_js:get_heap(Ref) of
+        #{mutbuf := Res, byte_offset := Off, byte_length := Len} ->
+            {ok, Res, Off, Len};
+        #{bin := Bin, byte_offset := Off, byte_length := Len} = Entry ->
+            case ?H:nif_loaded() of
+                true ->
+                    Res = sunbeam_nif:mutbuf_from_bin(Bin),
+                    NewEntry = maps:remove(bin, Entry),
+                    sunbeam_js:put_heap(Ref, NewEntry#{mutbuf => Res}),
+                    {ok, Res, Off, Len};
+                false ->
+                    none
+            end;
+        _ ->
+            none
+    end;
+ensure_mutbuf_view({ts_typed_arr, Ref}) ->
+    case sunbeam_js:get_heap(Ref) of
+        #{kind := uint8, buf_ref := BRef, byte_offset := Off, length := Len} ->
+            case sunbeam_js:get_heap(BRef) of
+                #{mutbuf := Res, byte_offset := BOff} ->
+                    {ok, Res, BOff + Off, Len};
+                #{bin := Bin, byte_offset := BOff} = BEntry ->
+                    case ?H:nif_loaded() of
+                        true ->
+                            Res = sunbeam_nif:mutbuf_from_bin(Bin),
+                            NewBEntry = maps:remove(bin, BEntry),
+                            sunbeam_js:put_heap(BRef, NewBEntry#{mutbuf => Res}),
+                            {ok, Res, BOff + Off, Len};
+                        false ->
+                            none
+                    end;
+                _ ->
+                    none
+            end;
+        _ ->
+            none
+    end;
+ensure_mutbuf_view(_) ->
+    none.
+
+promote_ref_to_mutbuf(_Ref, #{mutbuf := Res}) ->
+    {ok, Res};
+promote_ref_to_mutbuf(Ref, #{bin := Bin} = Entry) ->
+    case ?H:nif_loaded() of
+        true ->
+            Res = sunbeam_nif:mutbuf_from_bin(Bin),
+            NewEntry = maps:remove(bin, Entry),
+            sunbeam_js:put_heap(Ref, NewEntry#{mutbuf => Res}),
+            {ok, Res};
+        false ->
+            none
+    end;
+promote_ref_to_mutbuf(_, _) ->
+    none.
+
 empty_mutbuf_res() ->
     case ?H:pt_get(empty_mutbuf_res) of
         undefined ->
@@ -141,25 +217,13 @@ empty_mutbuf_res() ->
             Cached
     end.
 
-from_binary(<<>>) ->
-    case ?H:nif_loaded() of
-        true ->
-            make_mutbuf_node_buffer(empty_mutbuf_res(), 0, 0);
-        false ->
-            _ = buffer_proto(),
-            sunbeam_builtins:buf_new(<<>>, node_buffer)
-    end;
+%% Zero-copy binary-backed Buffer: avoids mutbuf_from_bin (C malloc + memcpy)
+%% on creation from Erlang binaries / UTF-8 strings / socket chunks!
 from_binary(Bin) when is_binary(Bin) ->
-    case ?H:nif_loaded() of
-        true ->
-            Res = sunbeam_nif:mutbuf_from_bin(Bin),
-            make_mutbuf_node_buffer(Res, 0, byte_size(Bin));
-        false ->
-            _ = buffer_proto(),
-            sunbeam_builtins:buf_new(Bin, node_buffer)
-    end;
+    make_bin_node_buffer(Bin, 0, byte_size(Bin));
 from_binary(IoList) ->
-    from_binary(iolist_to_binary(IoList)).
+    Bin = iolist_to_binary(IoList),
+    make_bin_node_buffer(Bin, 0, byte_size(Bin)).
 
 buffer_proto() ->
     case ?H:pt_get(proto_buffer) of
@@ -212,6 +276,9 @@ set_bytes({ts_typed_arr, Ref}, NewBin) when is_binary(NewBin) ->
                 #{mutbuf := Res, byte_offset := BOff} ->
                     _ = sunbeam_nif:mutbuf_write_bytes(Res, BOff + Off, Chunk),
                     ok;
+                #{bin := FullBin, byte_offset := BOff} = BEntry ->
+                    sunbeam_js:put_heap(BRef, BEntry#{bin => patch_bin(FullBin, BOff + Off, Chunk)}),
+                    ok;
                 #{bin := FullBin} = BEntry ->
                     sunbeam_js:put_heap(BRef, BEntry#{bin => patch_bin(FullBin, Off, Chunk)}),
                     ok;
@@ -233,8 +300,11 @@ is_buffer({ts_buf, Ref} = Buf) ->
                 false -> sunbeam_js:get_proto(Buf) =:= buffer_proto()
             end
     end;
-is_buffer({ts_typed_arr, _} = TA) ->
-    ?H:obj_state_get(is_node_buffer, TA, false) =:= true;
+is_buffer({ts_typed_arr, Ref} = TA) ->
+    case sunbeam_js:get_heap(Ref) of
+        #{is_node_buffer := true} -> true;
+        _ -> ?H:obj_state_get(is_node_buffer, TA, false) =:= true
+    end;
 is_buffer(_) ->
     false.
 
@@ -270,21 +340,23 @@ buffer_ctor() ->
     end.
 
 install_buffer_statics(Ctor) ->
-    ?H:static_method(Ctor, <<"from">>, fun(_This, Args) ->
-        do_buffer_from(Args)
+    ?H:direct_static_method(Ctor, <<"from">>, direct3, 3, fun(Val, A1, A2) ->
+        do_buffer_from3(Val, A1, A2)
     end),
     ?H:static_method(Ctor, <<"of">>, fun(_This, Args) ->
         from_binary(<<<<(?H:to_int(E, 0) band 16#ff):8>> || E <- Args>>)
     end),
-    ?H:static_method(Ctor, <<"alloc">>, fun(_This, Args) ->
-        Size = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
-        Fill = ?H:arg(Args, 1),
-        Enc = ?H:arg(Args, 2, <<"utf8">>),
+    ?H:direct_static_method(Ctor, <<"alloc">>, direct3, 3, fun(SizeRaw, Fill, Enc0) ->
+        Size = if is_integer(SizeRaw), SizeRaw >= 0 -> SizeRaw; true -> max(0, ?H:to_int(SizeRaw, 0)) end,
+        Enc = case Enc0 of undefined -> <<"utf8">>; _ -> Enc0 end,
         case ?H:nif_loaded() of
             true ->
                 case Fill of
                     undefined ->
-                        make_mutbuf_node_buffer(sunbeam_nif:mutbuf_alloc(Size), 0, Size);
+                        case Size of
+                            0 -> make_mutbuf_node_buffer(empty_mutbuf_res(), 0, 0);
+                            _ -> make_mutbuf_node_buffer(sunbeam_nif:mutbuf_alloc(Size), 0, Size)
+                        end;
                     _ ->
                         Res = sunbeam_nif:mutbuf_alloc_unsafe(Size),
                         case Size > 0 of
@@ -304,17 +376,25 @@ install_buffer_statics(Ctor) ->
                 from_binary(Bin)
         end
     end),
-    ?H:static_method(Ctor, <<"allocUnsafe">>, fun(_This, Args) ->
-        Size = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
+    ?H:direct_static_method(Ctor, <<"allocUnsafe">>, direct1, 1, fun(SizeRaw) ->
+        Size = if is_integer(SizeRaw), SizeRaw >= 0 -> SizeRaw; true -> max(0, ?H:to_int(SizeRaw, 0)) end,
         case ?H:nif_loaded() of
-            true -> make_mutbuf_node_buffer(sunbeam_nif:mutbuf_alloc_unsafe(Size), 0, Size);
+            true ->
+                case Size of
+                    0 -> make_mutbuf_node_buffer(empty_mutbuf_res(), 0, 0);
+                    _ -> make_mutbuf_node_buffer(sunbeam_nif:mutbuf_alloc_unsafe(Size), 0, Size)
+                end;
             false -> from_binary(<<0:(Size * 8)>>)
         end
     end),
-    ?H:static_method(Ctor, <<"allocUnsafeSlow">>, fun(_This, Args) ->
-        Size = max(0, ?H:to_int(?H:arg(Args, 0), 0)),
+    ?H:direct_static_method(Ctor, <<"allocUnsafeSlow">>, direct1, 1, fun(SizeRaw) ->
+        Size = if is_integer(SizeRaw), SizeRaw >= 0 -> SizeRaw; true -> max(0, ?H:to_int(SizeRaw, 0)) end,
         case ?H:nif_loaded() of
-            true -> make_mutbuf_node_buffer(sunbeam_nif:mutbuf_alloc_unsafe(Size), 0, Size);
+            true ->
+                case Size of
+                    0 -> make_mutbuf_node_buffer(empty_mutbuf_res(), 0, 0);
+                    _ -> make_mutbuf_node_buffer(sunbeam_nif:mutbuf_alloc_unsafe(Size), 0, Size)
+                end;
             false -> from_binary(<<0:(Size * 8)>>)
         end
     end),
@@ -364,11 +444,11 @@ install_buffer_statics(Ctor) ->
                 end
         end
     end),
-    ?H:static_method(Ctor, <<"isBuffer">>, fun(_This, Args) ->
-        is_buffer(?H:arg(Args, 0))
+    ?H:direct_static_method(Ctor, <<"isBuffer">>, direct1, 1, fun(Val) ->
+        is_buffer(Val)
     end),
-    ?H:static_method(Ctor, <<"isEncoding">>, fun(_This, Args) ->
-        case ?H:arg(Args, 0) of
+    ?H:direct_static_method(Ctor, <<"isEncoding">>, direct1, 1, fun(Enc) ->
+        case Enc of
             B when is_binary(B) ->
                 lists:member(string:lowercase(B), [
                     <<"utf8">>, <<"utf-8">>, <<"utf_8">>,
@@ -379,21 +459,21 @@ install_buffer_statics(Ctor) ->
             _ -> false
         end
     end),
-    ?H:static_method(Ctor, <<"byteLength">>, fun(_This, Args) ->
-        Val = ?H:arg(Args, 0, <<>>),
-        Enc = ?H:arg(Args, 1, <<"utf8">>),
-        case Val of
-            B when is_binary(B), (Enc =:= <<"utf8">> orelse Enc =:= <<"utf-8">> orelse Enc =:= undefined) ->
-                byte_size(B);
-            B when is_binary(B) -> byte_size(?H:encode_bytes(B, Enc));
-            {ts_buf, Ref} ->
-                case sunbeam_js:get_heap(Ref) of
-                    #{byte_length := BL} -> BL;
-                    _ -> byte_size(get_bytes(Val))
-                end;
-            {ts_typed_arr, _} -> byte_size(get_bytes(Val));
-            _ -> byte_size(?H:to_bytes(Val, Enc))
-        end
+    ?H:direct_static_method(Ctor, <<"byteLength">>, direct2, 2, fun
+        (B, undefined) when is_binary(B) -> byte_size(B);
+        (B, <<"utf8">>) when is_binary(B) -> byte_size(B);
+        (B, <<"utf-8">>) when is_binary(B) -> byte_size(B);
+        (B, Enc) when is_binary(B) -> byte_size(?H:encode_bytes(B, Enc));
+        ({ts_buf, Ref} = Val, _Enc) ->
+            case sunbeam_js:get_heap(Ref) of
+                #{byte_length := BL} -> BL;
+                _ -> byte_size(get_bytes(Val))
+            end;
+        ({ts_typed_arr, _} = Val, _Enc) -> byte_size(get_bytes(Val));
+        (undefined, _Enc) -> 0;
+        (Val, Enc0) ->
+            Enc = case Enc0 of undefined -> <<"utf8">>; _ -> Enc0 end,
+            byte_size(?H:to_bytes(Val, Enc))
     end),
     ?H:static_method(Ctor, <<"compare">>, fun(_This, Args) ->
         Arg0 = ?H:arg(Args, 0),
@@ -412,31 +492,31 @@ install_buffer_statics(Ctor) ->
     sunbeam_js:define_getter(Ctor, SpeciesSym, ?H:fn(fun(Self, _) -> Self end, <<"get [Symbol.species]">>, 0)),
     ok.
 
-do_buffer_from([B]) when is_binary(B) ->
+do_buffer_from(Args) ->
+    do_buffer_from3(?H:arg(Args, 0), ?H:arg(Args, 1), ?H:arg(Args, 2)).
+
+do_buffer_from3(B, undefined, undefined) when is_binary(B) ->
     from_binary(B);
-do_buffer_from([B, <<"utf8">>]) when is_binary(B) ->
+do_buffer_from3(B, <<"utf8">>, undefined) when is_binary(B) ->
     from_binary(B);
-do_buffer_from([B, <<"utf-8">>]) when is_binary(B) ->
+do_buffer_from3(B, <<"utf-8">>, undefined) when is_binary(B) ->
     from_binary(B);
-do_buffer_from([B, <<"hex">>]) when is_binary(B) ->
+do_buffer_from3(B, <<"hex">>, undefined) when is_binary(B) ->
     case ?H:nif_loaded() of
         true -> from_binary(sunbeam_nif:buf_hex_decode(B));
         false -> from_binary(?H:encode_bytes(B, <<"hex">>))
     end;
-do_buffer_from([B, <<"base64">>]) when is_binary(B) ->
+do_buffer_from3(B, <<"base64">>, undefined) when is_binary(B) ->
     case ?H:nif_loaded() of
         true -> from_binary(sunbeam_nif:buf_b64_decode(B, false));
         false -> from_binary(?H:encode_bytes(B, <<"base64">>))
     end;
-do_buffer_from([B, <<"base64url">>]) when is_binary(B) ->
+do_buffer_from3(B, <<"base64url">>, undefined) when is_binary(B) ->
     case ?H:nif_loaded() of
         true -> from_binary(sunbeam_nif:buf_b64_decode(B, true));
         false -> from_binary(?H:encode_bytes(B, <<"base64url">>))
     end;
-do_buffer_from(Args) ->
-    Val = ?H:arg(Args, 0),
-    Arg1 = ?H:arg(Args, 1),
-    Arg2 = ?H:arg(Args, 2),
+do_buffer_from3(Val, Arg1, Arg2) ->
     case Val of
         B when is_binary(B) ->
             Enc = case ?H:is_nullish(Arg1) of true -> <<"utf8">>; false -> ?H:to_bin(Arg1) end,
@@ -453,7 +533,7 @@ do_buffer_from(Args) ->
                         false -> max(0, BaseLen - Off)
                     end,
                     make_mutbuf_node_buffer(Res, BaseOff + Off, Len);
-                #{kind := array_buffer, bin := RawBin, byte_offset := BaseOff, byte_length := BaseLen} ->
+                #{kind := array_buffer, bin := _, byte_offset := BaseOff, byte_length := BaseLen} = Entry ->
                     Off = case is_integer(Arg1) orelse is_float(Arg1) of
                         true -> max(0, min(BaseLen, ?H:to_int(Arg1, 0)));
                         false -> 0
@@ -462,8 +542,33 @@ do_buffer_from(Args) ->
                         true -> max(0, min(BaseLen - Off, ?H:to_int(Arg2, BaseLen - Off)));
                         false -> max(0, BaseLen - Off)
                     end,
-                    from_binary(slice_bin(RawBin, BaseOff + Off, BaseOff + Off + Len));
+                    case promote_ref_to_mutbuf(Ref, Entry) of
+                        {ok, Res} -> make_mutbuf_node_buffer(Res, BaseOff + Off, Len);
+                        none -> make_buf_view_on_ref(Ref, BaseOff + Off, Len)
+                    end;
+                #{mutbuf := Res} when is_integer(Arg1) orelse is_float(Arg1) ->
+                    %% `new FastBuffer(buf.buffer, off, len)` where buf.buffer returned buf itself:
+                    %% Arg1 is absolute offset into Res (which starts at 0)
+                    FullLen = sunbeam_nif:mutbuf_len(Res),
+                    Off = max(0, min(FullLen, ?H:to_int(Arg1, 0))),
+                    Len = case is_integer(Arg2) orelse is_float(Arg2) of
+                        true -> max(0, min(FullLen - Off, ?H:to_int(Arg2, FullLen - Off)));
+                        false -> max(0, FullLen - Off)
+                    end,
+                    make_mutbuf_node_buffer(Res, Off, Len);
+                #{bin := RawBin} = Entry when is_integer(Arg1) orelse is_float(Arg1) ->
+                    FullLen = byte_size(RawBin),
+                    Off = max(0, min(FullLen, ?H:to_int(Arg1, 0))),
+                    Len = case is_integer(Arg2) orelse is_float(Arg2) of
+                        true -> max(0, min(FullLen - Off, ?H:to_int(Arg2, FullLen - Off)));
+                        false -> max(0, FullLen - Off)
+                    end,
+                    case promote_ref_to_mutbuf(Ref, Entry) of
+                        {ok, Res} -> make_mutbuf_node_buffer(Res, Off, Len);
+                        none -> make_buf_view_on_ref(Ref, Off, Len)
+                    end;
                 _ ->
+                    %% Buffer.from(existingBuf): independent copy (zero-copy immutable bin!)
                     Raw = get_bytes(Val),
                     case is_integer(Arg1) orelse is_float(Arg1) of
                         true ->
@@ -498,24 +603,57 @@ do_buffer_from(Args) ->
 %% Fast Zero-List-Alloc Arity Method Dispatch (for sunbeam_rt:call_method0..3)
 %%====================================================================
 
-get_clean_mutbuf({ts_buf, Ref}) ->
+get_clean_buf({ts_buf, Ref}) ->
     case sunbeam_js:get_heap(Ref) of
         #{kind := node_buffer, mutbuf := Res, byte_offset := Off, byte_length := Len, props := Props} when map_size(Props) =:= 0 ->
-            {ok, Res, Off, Len};
+            {mut, Res, Off, Len};
+        #{kind := node_buffer, bin := Bin, byte_offset := Off, byte_length := Len, props := Props} when map_size(Props) =:= 0 ->
+            {bin, Ref, Bin, Off, Len};
         _ ->
             none
     end;
-get_clean_mutbuf(_) ->
+get_clean_buf(_) ->
     none.
 
+ensure_clean_mutbuf({ts_buf, Ref}) ->
+    case sunbeam_js:get_heap(Ref) of
+        #{kind := node_buffer, mutbuf := Res, byte_offset := Off, byte_length := Len, props := Props} when map_size(Props) =:= 0 ->
+            {ok, Res, Off, Len};
+        #{kind := node_buffer, bin := Bin, byte_offset := Off, byte_length := Len, props := Props} = Entry when map_size(Props) =:= 0 ->
+            case ?H:nif_loaded() of
+                true ->
+                    Res = sunbeam_nif:mutbuf_from_bin(Bin),
+                    NewEntry = maps:remove(bin, Entry),
+                    sunbeam_js:put_heap(Ref, NewEntry#{mutbuf => Res}),
+                    {ok, Res, Off, Len};
+                false ->
+                    none
+            end;
+        _ ->
+            none
+    end;
+ensure_clean_mutbuf(_) ->
+    none.
+
+bin_part_fast(Bin, 0, Len) when Len =:= byte_size(Bin) -> Bin;
+bin_part_fast(Bin, Off, Len) -> binary:part(Bin, Off, Len).
+
+decode_utf8_fast(Bin) ->
+    case ?H:nif_loaded() of
+        true -> sunbeam_nif:utf8_valid_replace(Bin);
+        false -> ?H:decode_bytes(Bin, <<"utf8">>)
+    end.
+
 buf_call0(This, <<"toString">>) ->
-    case get_clean_mutbuf(This) of
-        {ok, _Res, _Off, 0} -> {ok, <<>>};
-        {ok, Res, Off, Len} -> {ok, sunbeam_nif:utf8_valid_replace(sunbeam_nif:mutbuf_to_bin(Res, Off, Len))};
+    case get_clean_buf(This) of
+        {mut, _Res, _Off, 0} -> {ok, <<>>};
+        {mut, Res, Off, Len} -> {ok, sunbeam_nif:utf8_valid_replace(sunbeam_nif:mutbuf_to_bin(Res, Off, Len))};
+        {bin, _Ref, _Bin, _Off, 0} -> {ok, <<>>};
+        {bin, _Ref, Bin, Off, Len} -> {ok, decode_utf8_fast(bin_part_fast(Bin, Off, Len))};
         none -> fallback
     end;
 buf_call0(This, <<"swap32">>) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, Off, Len} when (Len band 3) =:= 0 ->
             _ = sunbeam_nif:mutbuf_swap32(Res, Off, Len),
             {ok, This};
@@ -524,7 +662,7 @@ buf_call0(This, <<"swap32">>) ->
         none -> fallback
     end;
 buf_call0(This, <<"swap16">>) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, Off, Len} when (Len band 1) =:= 0 ->
             _ = sunbeam_nif:mutbuf_swap16(Res, Off, Len),
             {ok, This};
@@ -533,7 +671,7 @@ buf_call0(This, <<"swap16">>) ->
         none -> fallback
     end;
 buf_call0(This, <<"swap64">>) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, Off, Len} when (Len band 7) =:= 0 ->
             _ = sunbeam_nif:mutbuf_swap64(Res, Off, Len),
             {ok, This};
@@ -553,9 +691,9 @@ buf_call0(_, _) ->
     fallback.
 
 buf_call1(This, <<"toString">>, Enc) ->
-    case get_clean_mutbuf(This) of
-        {ok, _Res, _Off, 0} -> {ok, <<>>};
-        {ok, Res, Off, Len} ->
+    case get_clean_buf(This) of
+        {mut, _Res, _Off, 0} -> {ok, <<>>};
+        {mut, Res, Off, Len} ->
             case Enc of
                 <<"hex">> -> {ok, sunbeam_nif:mutbuf_hex_encode(Res, Off, Len)};
                 <<"base64">> -> {ok, sunbeam_nif:mutbuf_b64_encode(Res, Off, Len, false)};
@@ -565,23 +703,45 @@ buf_call1(This, <<"toString">>, Enc) ->
                 undefined -> {ok, sunbeam_nif:utf8_valid_replace(sunbeam_nif:mutbuf_to_bin(Res, Off, Len))};
                 _ -> fallback
             end;
+        {bin, _Ref, _Bin, _Off, 0} -> {ok, <<>>};
+        {bin, _Ref, Bin, Off, Len} ->
+            Sub = bin_part_fast(Bin, Off, Len),
+            case Enc of
+                <<"utf8">> -> {ok, decode_utf8_fast(Sub)};
+                <<"utf-8">> -> {ok, decode_utf8_fast(Sub)};
+                undefined -> {ok, decode_utf8_fast(Sub)};
+                <<"hex">> -> {ok, ?H:decode_bytes(Sub, <<"hex">>)};
+                <<"base64">> -> {ok, ?H:decode_bytes(Sub, <<"base64">>)};
+                <<"base64url">> -> {ok, ?H:decode_bytes(Sub, <<"base64url">>)};
+                _ -> fallback
+            end;
         none -> fallback
     end;
 buf_call1(This, <<"equals">>, Other) ->
-    case {get_clean_mutbuf(This), get_mutbuf_view(Other)} of
-        {{ok, R1, O1, L1}, {ok, R2, O2, L2}} ->
+    case {get_clean_buf(This), get_mutbuf_view(Other)} of
+        {{mut, R1, O1, L1}, {ok, R2, O2, L2}} ->
             {ok, sunbeam_nif:mutbuf_equals(R1, O1, L1, R2, O2, L2)};
+        {{bin, _Ref, Bin1, O1, L1}, none} ->
+            case is_buf_or_u8(Other) of
+                true -> {ok, bin_part_fast(Bin1, O1, L1) =:= get_bytes(Other)};
+                false -> fallback
+            end;
         _ -> fallback
     end;
 buf_call1(This, <<"compare">>, Other) ->
-    case {get_clean_mutbuf(This), get_mutbuf_view(Other)} of
-        {{ok, R1, O1, L1}, {ok, R2, O2, L2}} ->
+    case {get_clean_buf(This), get_mutbuf_view(Other)} of
+        {{mut, R1, O1, L1}, {ok, R2, O2, L2}} ->
             {ok, sunbeam_nif:mutbuf_compare(R1, O1, L1, R2, O2, L2)};
+        {{bin, _Ref, Bin1, O1, L1}, none} ->
+            case is_buf_or_u8(Other) of
+                true -> {ok, compare_bins(bin_part_fast(Bin1, O1, L1), get_bytes(Other))};
+                false -> fallback
+            end;
         _ -> fallback
     end;
 buf_call1(This, <<"indexOf">>, Needle) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, Off, Len} ->
+    case get_clean_buf(This) of
+        {mut, Res, Off, Len} ->
             case get_mutbuf_view(Needle) of
                 {ok, NRes, NOff, NLen} ->
                     NeedleBin = sunbeam_nif:mutbuf_to_bin(NRes, NOff, NLen),
@@ -592,6 +752,24 @@ buf_call1(This, <<"indexOf">>, Needle) ->
                     {ok, sunbeam_nif:mutbuf_index_of(Res, Off, Len, <<(Needle band 255):8>>, 0)};
                 _ -> fallback
             end;
+        {bin, _Ref, Bin, Off, Len} ->
+            Sub = bin_part_fast(Bin, Off, Len),
+            NeedleBin = case Needle of
+                B when is_binary(B) -> B;
+                I when is_integer(I) -> <<(I band 255):8>>;
+                {ts_buf, _} -> get_bytes(Needle);
+                {ts_typed_arr, _} -> get_bytes(Needle);
+                _ -> fallback
+            end,
+            case NeedleBin of
+                fallback -> fallback;
+                <<>> -> {ok, 0};
+                _ ->
+                    case binary:match(Sub, NeedleBin) of
+                        {Pos, _} -> {ok, Pos};
+                        nomatch -> {ok, -1}
+                    end
+            end;
         none -> fallback
     end;
 buf_call1(This, <<"includes">>, Needle) ->
@@ -600,7 +778,7 @@ buf_call1(This, <<"includes">>, Needle) ->
         fallback -> fallback
     end;
 buf_call1(This, <<"fill">>, Val) when is_integer(Val) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, Off, Len} when Len > 0 ->
             _ = sunbeam_nif:mutbuf_fill(Res, Off, Off + Len, <<(Val band 255):8>>),
             {ok, This};
@@ -609,72 +787,95 @@ buf_call1(This, <<"fill">>, Val) when is_integer(Val) ->
         none -> fallback
     end;
 buf_call1(This, <<"readUInt8">>, Off) when is_integer(Off) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, BaseOff, Len} when Off >= 0, Off < Len ->
+    case get_clean_buf(This) of
+        {mut, Res, BaseOff, Len} when Off >= 0, Off < Len ->
             {ok, sunbeam_nif:mutbuf_get_u8(Res, BaseOff + Off)};
-        {ok, _, _, _} ->
-            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
-        none -> fallback
+        {bin, _Ref, Bin, BaseOff, Len} when Off >= 0, Off < Len ->
+            {ok, binary:at(Bin, BaseOff + Off)};
+        none -> fallback;
+        _ ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>)
     end;
 buf_call1(This, <<"readUint8">>, Off) ->
     buf_call1(This, <<"readUInt8">>, Off);
 buf_call1(This, <<"readUInt16BE">>, Off) when is_integer(Off) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
+    case get_clean_buf(This) of
+        {mut, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
             {ok, sunbeam_nif:mutbuf_read_u16_be(Res, BaseOff + Off)};
-        {ok, _, _, _} ->
-            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
-        none -> fallback
+        {bin, _Ref, Bin, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
+            <<Val:16/big-unsigned>> = binary:part(Bin, BaseOff + Off, 2),
+            {ok, Val};
+        none -> fallback;
+        _ ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>)
     end;
 buf_call1(This, <<"readUInt16LE">>, Off) when is_integer(Off) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
+    case get_clean_buf(This) of
+        {mut, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
             {ok, sunbeam_nif:mutbuf_read_u16_le(Res, BaseOff + Off)};
-        {ok, _, _, _} ->
-            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
-        none -> fallback
+        {bin, _Ref, Bin, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
+            <<Val:16/little-unsigned>> = binary:part(Bin, BaseOff + Off, 2),
+            {ok, Val};
+        none -> fallback;
+        _ ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>)
     end;
 buf_call1(This, <<"readUInt32BE">>, Off) when is_integer(Off) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+    case get_clean_buf(This) of
+        {mut, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
             {ok, sunbeam_nif:mutbuf_read_u32_be(Res, BaseOff + Off)};
-        {ok, _, _, _} ->
-            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
-        none -> fallback
+        {bin, _Ref, Bin, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+            <<Val:32/big-unsigned>> = binary:part(Bin, BaseOff + Off, 4),
+            {ok, Val};
+        none -> fallback;
+        _ ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>)
     end;
 buf_call1(This, <<"readUint32BE">>, Off) ->
     buf_call1(This, <<"readUInt32BE">>, Off);
 buf_call1(This, <<"readUInt32LE">>, Off) when is_integer(Off) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+    case get_clean_buf(This) of
+        {mut, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
             {ok, sunbeam_nif:mutbuf_read_u32_le(Res, BaseOff + Off)};
-        {ok, _, _, _} ->
-            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
-        none -> fallback
+        {bin, _Ref, Bin, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+            <<Val:32/little-unsigned>> = binary:part(Bin, BaseOff + Off, 4),
+            {ok, Val};
+        none -> fallback;
+        _ ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>)
     end;
 buf_call1(This, <<"readUint32LE">>, Off) ->
     buf_call1(This, <<"readUInt32LE">>, Off);
 buf_call1(This, <<"readInt32BE">>, Off) when is_integer(Off) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+    case get_clean_buf(This) of
+        {mut, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
             {ok, sunbeam_nif:mutbuf_read_i32_be(Res, BaseOff + Off)};
-        {ok, _, _, _} ->
-            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
-        none -> fallback
+        {bin, _Ref, Bin, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+            <<Val:32/big-signed>> = binary:part(Bin, BaseOff + Off, 4),
+            {ok, Val};
+        none -> fallback;
+        _ ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>)
     end;
 buf_call1(This, <<"readInt32LE">>, Off) when is_integer(Off) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+    case get_clean_buf(This) of
+        {mut, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
             {ok, sunbeam_nif:mutbuf_read_i32_le(Res, BaseOff + Off)};
-        {ok, _, _, _} ->
-            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>);
-        none -> fallback
+        {bin, _Ref, Bin, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
+            <<Val:32/little-signed>> = binary:part(Bin, BaseOff + Off, 4),
+            {ok, Val};
+        none -> fallback;
+        _ ->
+            ?H:throw_range_error(<<"Attempt to access memory outside buffer bounds">>)
     end;
 buf_call1(This, <<"subarray">>, Start) when is_integer(Start) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, BaseOff, Len} ->
+    case get_clean_buf(This) of
+        {mut, Res, BaseOff, Len} ->
             S = normalize_slice_idx(Start, 0, Len),
             {ok, make_mutbuf_node_buffer(Res, BaseOff + S, max(0, Len - S))};
+        {bin, Ref, _Bin, BaseOff, Len} ->
+            S = normalize_slice_idx(Start, 0, Len),
+            {ok, make_buf_view_on_ref(Ref, BaseOff + S, max(0, Len - S))};
         none -> fallback
     end;
 buf_call1(This, <<"slice">>, Start) when is_integer(Start) ->
@@ -683,7 +884,7 @@ buf_call1(_, _, _) ->
     fallback.
 
 buf_call2(This, <<"writeUInt8">>, Val, Off) when is_integer(Val), is_integer(Off) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, BaseOff, Len} when Off >= 0, Off < Len, Val >= 0, Val =< 255 ->
             _ = sunbeam_nif:mutbuf_set_u8(Res, BaseOff + Off, Val),
             {ok, Off + 1};
@@ -693,7 +894,7 @@ buf_call2(This, <<"writeUInt8">>, Val, Off) when is_integer(Val), is_integer(Off
 buf_call2(This, <<"writeUint8">>, Val, Off) ->
     buf_call2(This, <<"writeUInt8">>, Val, Off);
 buf_call2(This, <<"writeUInt16BE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len, Val >= 0, Val =< 65535 ->
             _ = sunbeam_nif:mutbuf_write_u16_be(Res, BaseOff + Off, Val),
             {ok, Off + 2};
@@ -701,7 +902,7 @@ buf_call2(This, <<"writeUInt16BE">>, Val, Off) when is_integer(Val), is_integer(
         none -> fallback
     end;
 buf_call2(This, <<"writeUInt16LE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len, Val >= 0, Val =< 65535 ->
             _ = sunbeam_nif:mutbuf_write_u16_le(Res, BaseOff + Off, Val),
             {ok, Off + 2};
@@ -709,7 +910,7 @@ buf_call2(This, <<"writeUInt16LE">>, Val, Off) when is_integer(Val), is_integer(
         none -> fallback
     end;
 buf_call2(This, <<"writeUInt32BE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len, Val >= 0, Val =< 4294967295 ->
             _ = sunbeam_nif:mutbuf_write_u32_be(Res, BaseOff + Off, Val),
             {ok, Off + 4};
@@ -719,7 +920,7 @@ buf_call2(This, <<"writeUInt32BE">>, Val, Off) when is_integer(Val), is_integer(
 buf_call2(This, <<"writeUint32BE">>, Val, Off) ->
     buf_call2(This, <<"writeUInt32BE">>, Val, Off);
 buf_call2(This, <<"writeUInt32LE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len, Val >= 0, Val =< 4294967295 ->
             _ = sunbeam_nif:mutbuf_write_u32_le(Res, BaseOff + Off, Val),
             {ok, Off + 4};
@@ -729,7 +930,7 @@ buf_call2(This, <<"writeUInt32LE">>, Val, Off) when is_integer(Val), is_integer(
 buf_call2(This, <<"writeUint32LE">>, Val, Off) ->
     buf_call2(This, <<"writeUInt32LE">>, Val, Off);
 buf_call2(This, <<"writeInt32BE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len, Val >= -2147483648, Val =< 2147483647 ->
             _ = sunbeam_nif:mutbuf_write_u32_be(Res, BaseOff + Off, Val band 16#ffffffff),
             {ok, Off + 4};
@@ -737,7 +938,7 @@ buf_call2(This, <<"writeInt32BE">>, Val, Off) when is_integer(Val), is_integer(O
         none -> fallback
     end;
 buf_call2(This, <<"writeInt32LE">>, Val, Off) when is_integer(Val), is_integer(Off) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len, Val >= -2147483648, Val =< 2147483647 ->
             _ = sunbeam_nif:mutbuf_write_u32_le(Res, BaseOff + Off, Val band 16#ffffffff),
             {ok, Off + 4};
@@ -745,19 +946,38 @@ buf_call2(This, <<"writeInt32LE">>, Val, Off) when is_integer(Val), is_integer(O
         none -> fallback
     end;
 buf_call2(This, <<"set">>, Src, Off) when is_integer(Off), Off >= 0 ->
-    case {get_clean_mutbuf(This), get_mutbuf_view(Src)} of
-        {{ok, DstRes, DstBase, DstLen}, {ok, SrcRes, SrcBase, SrcLen}} when Off + SrcLen =< DstLen ->
-            if SrcLen > 0 -> _ = sunbeam_nif:mutbuf_copy(SrcRes, DstRes, DstBase + Off, SrcBase, SrcBase + SrcLen), ok; true -> ok end,
-            {ok, undefined};
-        _ ->
+    case ensure_clean_mutbuf(This) of
+        {ok, DstRes, DstBase, DstLen} ->
+            case get_mutbuf_view(Src) of
+                {ok, SrcRes, SrcBase, SrcLen} when Off + SrcLen =< DstLen ->
+                    if SrcLen > 0 -> _ = sunbeam_nif:mutbuf_copy(SrcRes, DstRes, DstBase + Off, SrcBase, SrcBase + SrcLen), ok; true -> ok end,
+                    {ok, undefined};
+                none when is_tuple(Src) andalso (element(1, Src) =:= ts_buf orelse element(1, Src) =:= ts_typed_arr) ->
+                    SrcBin = get_bytes(Src),
+                    SrcLen = byte_size(SrcBin),
+                    case Off + SrcLen =< DstLen of
+                        true ->
+                            if SrcLen > 0 -> _ = sunbeam_nif:mutbuf_write_bytes(DstRes, DstBase + Off, SrcBin), ok; true -> ok end,
+                            {ok, undefined};
+                        false ->
+                            fallback
+                    end;
+                _ ->
+                    fallback
+            end;
+        none ->
             fallback
     end;
 buf_call2(This, <<"subarray">>, Start, End) when is_integer(Start), is_integer(End) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, BaseOff, Len} ->
+    case get_clean_buf(This) of
+        {mut, Res, BaseOff, Len} ->
             S = normalize_slice_idx(Start, 0, Len),
             E = normalize_slice_idx(End, Len, Len),
             {ok, make_mutbuf_node_buffer(Res, BaseOff + S, max(0, E - S))};
+        {bin, Ref, _Bin, BaseOff, Len} ->
+            S = normalize_slice_idx(Start, 0, Len),
+            E = normalize_slice_idx(End, Len, Len),
+            {ok, make_buf_view_on_ref(Ref, BaseOff + S, max(0, E - S))};
         none -> fallback
     end;
 buf_call2(This, <<"slice">>, Start, End) when is_integer(Start), is_integer(End) ->
@@ -766,8 +986,8 @@ buf_call2(_, _, _, _) ->
     fallback.
 
 buf_call3(This, <<"toString">>, Enc, Start, End) when is_integer(Start), is_integer(End) ->
-    case get_clean_mutbuf(This) of
-        {ok, Res, BaseOff, Len} ->
+    case get_clean_buf(This) of
+        {mut, Res, BaseOff, Len} ->
             S = clamp_index(Start, Len),
             E = clamp_index(End, Len),
             SubLen = max(0, E - S),
@@ -783,10 +1003,27 @@ buf_call3(This, <<"toString">>, Enc, Start, End) when is_integer(Start), is_inte
                         _ -> fallback
                     end
             end;
+        {bin, _Ref, Bin, BaseOff, Len} ->
+            S = clamp_index(Start, Len),
+            E = clamp_index(End, Len),
+            SubLen = max(0, E - S),
+            case SubLen of
+                0 -> {ok, <<>>};
+                _ ->
+                    Sub = binary:part(Bin, BaseOff + S, SubLen),
+                    case Enc of
+                        <<"utf8">> -> {ok, decode_utf8_fast(Sub)};
+                        <<"utf-8">> -> {ok, decode_utf8_fast(Sub)};
+                        <<"hex">> -> {ok, ?H:decode_bytes(Sub, <<"hex">>)};
+                        <<"base64">> -> {ok, ?H:decode_bytes(Sub, <<"base64">>)};
+                        <<"base64url">> -> {ok, ?H:decode_bytes(Sub, <<"base64url">>)};
+                        _ -> fallback
+                    end
+            end;
         none -> fallback
     end;
 buf_call3(This, <<"fill">>, Val, Start, End) when is_integer(Val), is_integer(Start), is_integer(End) ->
-    case get_clean_mutbuf(This) of
+    case ensure_clean_mutbuf(This) of
         {ok, Res, BaseOff, Len} ->
             S = clamp_index(Start, Len),
             E = clamp_index(End, Len),
@@ -858,8 +1095,11 @@ install_buffer_methods(Ctor) ->
                 case sunbeam_js:get_heap(Ref) of
                     #{mutbuf := Res} ->
                         make_mutbuf_array_buffer(Res);
-                    #{bin := Bin} ->
-                        sunbeam_builtins:buf_new(Bin, array_buffer);
+                    #{bin := Bin} = Entry ->
+                        case promote_ref_to_mutbuf(Ref, Entry) of
+                            {ok, Res} -> make_mutbuf_array_buffer(Res);
+                            none -> sunbeam_builtins:buf_new(Bin, array_buffer)
+                        end;
                     _ ->
                         sunbeam_builtins:buf_new(get_bytes(This), array_buffer)
                 end;
@@ -881,7 +1121,7 @@ install_buffer_methods(Ctor) ->
     ?H:method(Ctor, <<"set">>, fun(This, Args) ->
         Src = ?H:arg(Args, 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        case {get_mutbuf_view(This), get_mutbuf_view(Src)} of
+        case {ensure_mutbuf_view(This), get_mutbuf_view(Src)} of
             {{ok, DstRes, DstBase, DstLen}, {ok, SrcRes, SrcBase, SrcLen}} ->
                 if
                     Off < 0 orelse Off + SrcLen > DstLen ->
@@ -900,7 +1140,7 @@ install_buffer_methods(Ctor) ->
                         get_bytes(Src)
                 end,
                 SrcLen = byte_size(SrcBin),
-                case get_mutbuf_view(This) of
+                case ensure_mutbuf_view(This) of
                     {ok, DstRes, DstBase, DstLen} ->
                         if
                             Off < 0 orelse Off + SrcLen > DstLen ->
@@ -931,7 +1171,7 @@ install_buffer_methods(Ctor) ->
     %% copy(target, targetStart?, sourceStart?, sourceEnd?)
     ?H:method(Ctor, <<"copy">>, fun(This, Args) ->
         Target = ?H:arg(Args, 0),
-        case {get_mutbuf_view(This), get_mutbuf_view(Target)} of
+        case {get_mutbuf_view(This), ensure_mutbuf_view(Target)} of
             {{ok, SrcRes, SrcBase, SrcLen}, {ok, DstRes, DstBase, TgtLen}} ->
                 TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), TgtLen),
                 SrcStart = clamp_index(?H:to_int(?H:arg(Args, 2), 0), SrcLen),
@@ -940,6 +1180,19 @@ install_buffer_methods(Ctor) ->
                 case CopyLen of
                     0 -> 0;
                     _ -> sunbeam_nif:mutbuf_copy(SrcRes, DstRes, DstBase + TgtStart, SrcBase + SrcStart, SrcBase + SrcStart + CopyLen)
+                end;
+            {none, {ok, DstRes, DstBase, TgtLen}} ->
+                Src = get_bytes(This),
+                SrcLen = byte_size(Src),
+                TgtStart = clamp_index(?H:to_int(?H:arg(Args, 1), 0), TgtLen),
+                SrcStart = clamp_index(?H:to_int(?H:arg(Args, 2), 0), SrcLen),
+                SrcEnd = clamp_index(?H:to_int(?H:arg(Args, 3), SrcLen), SrcLen),
+                CopyLen = max(0, min(SrcEnd - SrcStart, TgtLen - TgtStart)),
+                case CopyLen of
+                    0 -> 0;
+                    _ ->
+                        Chunk = binary:part(Src, SrcStart, CopyLen),
+                        sunbeam_nif:mutbuf_write_bytes(DstRes, DstBase + TgtStart, Chunk)
                 end;
             _ ->
                 Src = get_bytes(This),
@@ -964,7 +1217,7 @@ install_buffer_methods(Ctor) ->
     %% write(string, offset?, length?, encoding?)
     ?H:method(Ctor, <<"write">>, fun(This, Args) ->
         Str = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-        case get_mutbuf_view(This) of
+        case ensure_mutbuf_view(This) of
             {ok, Res, BaseOff, BinLen} ->
                 {Offset, MaxLen, Enc} = parse_write_args(Args, BinLen),
                 Encoded = ?H:encode_bytes(Str, Enc),
@@ -1041,7 +1294,7 @@ install_buffer_methods(Ctor) ->
     %% fill(value, offset?, end?, encoding?)
     ?H:method(Ctor, <<"fill">>, fun(This, Args) ->
         Val = ?H:arg(Args, 0, 0),
-        case get_mutbuf_view(This) of
+        case ensure_mutbuf_view(This) of
             {ok, Res, BaseOff, Len} ->
                 {Off, End, Enc} = parse_fill_args(Args, Len),
                 if
@@ -1064,7 +1317,7 @@ install_buffer_methods(Ctor) ->
 
     %% swap16 / swap32 / swap64
     ?H:method(Ctor, <<"swap16">>, fun(This, _Args) ->
-        case get_mutbuf_view(This) of
+        case ensure_mutbuf_view(This) of
             {ok, Res, BaseOff, Len} ->
                 case Len rem 2 of
                     0 -> _ = sunbeam_nif:mutbuf_swap16(Res, BaseOff, Len), This;
@@ -1086,7 +1339,7 @@ install_buffer_methods(Ctor) ->
         end
     end),
     ?H:method(Ctor, <<"swap32">>, fun(This, _Args) ->
-        case get_mutbuf_view(This) of
+        case ensure_mutbuf_view(This) of
             {ok, Res, BaseOff, Len} ->
                 case Len rem 4 of
                     0 -> _ = sunbeam_nif:mutbuf_swap32(Res, BaseOff, Len), This;
@@ -1108,7 +1361,7 @@ install_buffer_methods(Ctor) ->
         end
     end),
     ?H:method(Ctor, <<"swap64">>, fun(This, _Args) ->
-        case get_mutbuf_view(This) of
+        case ensure_mutbuf_view(This) of
             {ok, Res, BaseOff, Len} ->
                 case Len rem 8 of
                     0 -> _ = sunbeam_nif:mutbuf_swap64(Res, BaseOff, Len), This;
@@ -1203,15 +1456,14 @@ make_buf_view_on_ref(BRef, ByteOffset, Len) ->
         buf_ref => BRef,
         byte_offset => ByteOffset,
         length => Len,
+        is_node_buffer => true,
         props => #{},
         order => [],
         proto => Proto,
         extensible => true
     },
-    sunbeam_js:put_heap(Ref, Entry),
-    View = {ts_typed_arr, Ref},
-    ?H:obj_state_put(is_node_buffer, View, true),
-    View.
+    sunbeam_js:put_heap_new(Ref, Entry),
+    {ts_typed_arr, Ref}.
 
 install_numeric_readers(Ctor) ->
     ReadU8 = fun(This, Args) ->
@@ -1415,7 +1667,7 @@ install_numeric_writers(Ctor) ->
     WriteU8 = fun(This, Args) ->
         V = ?H:to_int(?H:arg(Args, 0), 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        case get_mutbuf_view(This) of
+        case ensure_mutbuf_view(This) of
             {ok, Res, BaseOff, Len} when Off >= 0, Off < Len ->
                 _ = sunbeam_nif:mutbuf_set_u8(Res, BaseOff + Off, V band 16#ff),
                 Off + 1;
@@ -1437,7 +1689,7 @@ install_numeric_writers(Ctor) ->
     WriteU16BE = fun(This, Args) ->
         V = ?H:to_int(?H:arg(Args, 0), 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        case get_mutbuf_view(This) of
+        case ensure_mutbuf_view(This) of
             {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
                 _ = sunbeam_nif:mutbuf_write_u16_be(Res, BaseOff + Off, V band 16#ffff),
                 Off + 2;
@@ -1453,7 +1705,7 @@ install_numeric_writers(Ctor) ->
     WriteU16LE = fun(This, Args) ->
         V = ?H:to_int(?H:arg(Args, 0), 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        case get_mutbuf_view(This) of
+        case ensure_mutbuf_view(This) of
             {ok, Res, BaseOff, Len} when Off >= 0, Off + 2 =< Len ->
                 _ = sunbeam_nif:mutbuf_write_u16_le(Res, BaseOff + Off, V band 16#ffff),
                 Off + 2;
@@ -1480,7 +1732,7 @@ install_numeric_writers(Ctor) ->
     WriteU32BE = fun(This, Args) ->
         V = ?H:to_int(?H:arg(Args, 0), 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        case get_mutbuf_view(This) of
+        case ensure_mutbuf_view(This) of
             {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
                 _ = sunbeam_nif:mutbuf_write_u32_be(Res, BaseOff + Off, V band 16#ffffffff),
                 Off + 4;
@@ -1496,7 +1748,7 @@ install_numeric_writers(Ctor) ->
     WriteU32LE = fun(This, Args) ->
         V = ?H:to_int(?H:arg(Args, 0), 0),
         Off = ?H:to_int(?H:arg(Args, 1), 0),
-        case get_mutbuf_view(This) of
+        case ensure_mutbuf_view(This) of
             {ok, Res, BaseOff, Len} when Off >= 0, Off + 4 =< Len ->
                 _ = sunbeam_nif:mutbuf_write_u32_le(Res, BaseOff + Off, V band 16#ffffffff),
                 Off + 4;
@@ -1717,7 +1969,7 @@ read_slice(This, Off, Size) ->
 
 write_slice(This, Off, Chunk) ->
     Size = byte_size(Chunk),
-    case get_mutbuf_view(This) of
+    case ensure_mutbuf_view(This) of
         {ok, Res, BaseOff, Len} ->
             if
                 Off < 0; Off + Size > Len ->
@@ -2158,6 +2410,8 @@ validate_concat_items([{ts_buf, Ref} = Item | Rest], Idx, Acc) ->
         #{kind := node_buffer, mutbuf := Res, byte_offset := Off, byte_length := Len} ->
             Bin = sunbeam_nif:mutbuf_to_bin(Res, Off, Len),
             validate_concat_items(Rest, Idx + 1, [Bin | Acc]);
+        #{kind := node_buffer, bin := Bin, byte_offset := Off, byte_length := Len} ->
+            validate_concat_items(Rest, Idx + 1, [bin_part_fast(Bin, Off, Len) | Acc]);
         #{kind := node_buffer, bin := Bin} ->
             case byte_size(Bin) of
                 0 -> validate_concat_items(Rest, Idx + 1, Acc);
@@ -2225,4 +2479,5 @@ format_received_arg(F) when is_float(F) ->
 format_received_arg({ts_buf, _}) -> <<" Received an instance of Buffer">>;
 format_received_arg({ts_arr, _}) -> <<" Received an instance of Array">>;
 format_received_arg({ts_fn, _}) -> <<" Received function">>;
+format_received_arg({ts_fast_fn, _, _, _, _}) -> <<" Received function">>;
 format_received_arg(_) -> <<" Received an instance of Object">>.

@@ -22,6 +22,8 @@
     mut_version/0,
     resolve_invoker/1,
     invoke_fast/3,
+    invoke_fast1/3,
+    invoke_fast2/4,
     add_listener/3,
     add_once_listener/3,
     get_listeners/2,
@@ -290,6 +292,17 @@ do_remove_all_listeners(Obj, EventKey0) ->
     put_ee_state(Obj, St#{listeners => LMap, order => Ord}),
     Obj.
 
+resolve_invoker({ts_fast_fn, Tag, F, _Name, _Arity}) ->
+    case Tag of
+        direct0 -> {rd0, F};
+        direct1 -> {rd1, F};
+        direct2 -> {rd2, F};
+        direct3 -> {rd3, F};
+        direct_this0 -> {rdt0, F};
+        direct_this1 -> {rdt1, F};
+        direct_this2 -> {rdt2, F};
+        direct_this3 -> {rdt3, F}
+    end;
 resolve_invoker({ts_fn, Ref} = Fn) ->
     case sunbeam_rt:resolve_fn_call(Ref) of
         {ok, arrow, {fun2, F}} -> {afun2, F};
@@ -357,13 +370,28 @@ invoke_fast({adt3, F}, Obj, [A0]) -> F(Obj, A0, undefined, undefined);
 invoke_fast({adt3, F}, Obj, [A0, A1]) -> F(Obj, A0, A1, undefined);
 invoke_fast({adt3, F}, Obj, [A0, A1, A2 | _]) -> F(Obj, A0, A1, A2);
 invoke_fast({rd0, F}, _Obj, _ArgsList) ->
-    call_reg_no_nt(fun() -> F() end);
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F();
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F() after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
 invoke_fast({rd1, F}, _Obj, Args) ->
     A0 = case Args of [X0 | _] -> X0; [] -> undefined end,
-    call_reg_no_nt(fun() -> F(A0) end);
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(A0);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(A0) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
 invoke_fast({rd2, F}, _Obj, Args) ->
     {A0, A1} = case Args of [X0, X1 | _] -> {X0, X1}; [X0] -> {X0, undefined}; [] -> {undefined, undefined} end,
-    call_reg_no_nt(fun() -> F(A0, A1) end);
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(A0, A1);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(A0, A1) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
 invoke_fast({rd3, F}, _Obj, Args) ->
     {A0, A1, A2} = case Args of
         [X0, X1, X2 | _] -> {X0, X1, X2};
@@ -371,15 +399,35 @@ invoke_fast({rd3, F}, _Obj, Args) ->
         [X0] -> {X0, undefined, undefined};
         [] -> {undefined, undefined, undefined}
     end,
-    call_reg_no_nt(fun() -> F(A0, A1, A2) end);
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(A0, A1, A2);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(A0, A1, A2) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
 invoke_fast({rdt0, F}, Obj, _ArgsList) ->
-    call_reg_no_nt(fun() -> F(Obj) end);
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(Obj);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(Obj) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
 invoke_fast({rdt1, F}, Obj, Args) ->
     A0 = case Args of [X0 | _] -> X0; [] -> undefined end,
-    call_reg_no_nt(fun() -> F(Obj, A0) end);
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(Obj, A0);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(Obj, A0) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
 invoke_fast({rdt2, F}, Obj, Args) ->
     {A0, A1} = case Args of [X0, X1 | _] -> {X0, X1}; [X0] -> {X0, undefined}; [] -> {undefined, undefined} end,
-    call_reg_no_nt(fun() -> F(Obj, A0, A1) end);
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(Obj, A0, A1);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(Obj, A0, A1) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
 invoke_fast({rdt3, F}, Obj, Args) ->
     {A0, A1, A2} = case Args of
         [X0, X1, X2 | _] -> {X0, X1, X2};
@@ -387,7 +435,12 @@ invoke_fast({rdt3, F}, Obj, Args) ->
         [X0] -> {X0, undefined, undefined};
         [] -> {undefined, undefined, undefined}
     end,
-    call_reg_no_nt(fun() -> F(Obj, A0, A1, A2) end);
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(Obj, A0, A1, A2);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(Obj, A0, A1, A2) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
 invoke_fast({rfun2, F}, Obj, ArgsList) ->
     case erlang:get(sunbeam_new_target) of
         undefined -> F(Obj, ArgsList);
@@ -409,15 +462,69 @@ invoke_fast({rmfa, M, F, Env}, Obj, ArgsList) ->
 invoke_fast({generic, Fn}, Obj, ArgsList) ->
     ?H:call(Fn, Obj, ArgsList).
 
-call_reg_no_nt(Thunk) ->
+invoke_fast1({ad1, F}, _Obj, A0) -> F(A0);
+invoke_fast1({ad0, F}, _Obj, _A0) -> F();
+invoke_fast1({ad2, F}, _Obj, A0) -> F(A0, undefined);
+invoke_fast1({ad3, F}, _Obj, A0) -> F(A0, undefined, undefined);
+invoke_fast1({adt1, F}, Obj, A0) -> F(Obj, A0);
+invoke_fast1({adt0, F}, Obj, _A0) -> F(Obj);
+invoke_fast1({adt2, F}, Obj, A0) -> F(Obj, A0, undefined);
+invoke_fast1({adt3, F}, Obj, A0) -> F(Obj, A0, undefined, undefined);
+invoke_fast1({rd1, F}, _Obj, A0) ->
     case erlang:get(sunbeam_new_target) of
-        undefined -> Thunk();
+        undefined -> F(A0);
         PrevNT ->
             erlang:erase(sunbeam_new_target),
-            try Thunk()
-            after erlang:put(sunbeam_new_target, PrevNT)
-            end
-    end.
+            try F(A0) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
+invoke_fast1({rdt1, F}, Obj, A0) ->
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(Obj, A0);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(Obj, A0) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
+invoke_fast1(Inv, Obj, A0) ->
+    invoke_fast(Inv, Obj, [A0]).
+
+invoke_fast2({ad2, F}, _Obj, A0, A1) -> F(A0, A1);
+invoke_fast2({ad3, F}, _Obj, A0, A1) -> F(A0, A1, undefined);
+invoke_fast2({ad1, F}, _Obj, A0, _A1) -> F(A0);
+invoke_fast2({ad0, F}, _Obj, _A0, _A1) -> F();
+invoke_fast2({adt2, F}, Obj, A0, A1) -> F(Obj, A0, A1);
+invoke_fast2({adt3, F}, Obj, A0, A1) -> F(Obj, A0, A1, undefined);
+invoke_fast2({adt1, F}, Obj, A0, _A1) -> F(Obj, A0);
+invoke_fast2({adt0, F}, Obj, _A0, _A1) -> F(Obj);
+invoke_fast2({rd2, F}, _Obj, A0, A1) ->
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(A0, A1);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(A0, A1) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
+invoke_fast2({rd3, F}, _Obj, A0, A1) ->
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(A0, A1, undefined);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(A0, A1, undefined) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
+invoke_fast2({rdt2, F}, Obj, A0, A1) ->
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(Obj, A0, A1);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(Obj, A0, A1) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
+invoke_fast2({rdt3, F}, Obj, A0, A1) ->
+    case erlang:get(sunbeam_new_target) of
+        undefined -> F(Obj, A0, A1, undefined);
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try F(Obj, A0, A1, undefined) after erlang:put(sunbeam_new_target, PrevNT) end
+    end;
+invoke_fast2(Inv, Obj, A0, A1) ->
+    invoke_fast(Inv, Obj, [A0, A1]).
 
 invoke_fast_list([], _Obj, _ArgsList) -> ok;
 invoke_fast_list([Inv | Rest], Obj, ArgsList) ->
@@ -460,11 +567,59 @@ emit(Obj, EventKey0, ArgsList) ->
 emit0(Obj, EventKey0) ->
     emit(Obj, EventKey0, []).
 
+emit1({_, {lref, _, _}} = Obj, EventKey0, A1) ->
+    emit(Obj, EventKey0, [A1]);
 emit1(Obj, EventKey0, A1) ->
-    emit(Obj, EventKey0, [A1]).
+    Key = norm_event_key(EventKey0),
+    case erlang:get({ee_volatile, Obj}) of
+        untouched ->
+            emit_no_listeners(Key, [A1]);
+        touched ->
+            emit_uncached(Obj, Key, [A1], 0);
+        undefined ->
+            Ver = mut_version(),
+            case erlang:get({ee_fast, Obj, Key}) of
+                {Ver, Inv1} ->
+                    invoke_fast1(Inv1, Obj, A1),
+                    true;
+                {Ver, Inv1, Inv2} ->
+                    invoke_fast1(Inv1, Obj, A1),
+                    invoke_fast1(Inv2, Obj, A1),
+                    true;
+                {Ver, list, InvList} ->
+                    invoke_fast_list(InvList, Obj, [A1]),
+                    true;
+                _ ->
+                    emit_uncached(Obj, Key, [A1], Ver)
+            end
+    end.
 
+emit2({_, {lref, _, _}} = Obj, EventKey0, A1, A2) ->
+    emit(Obj, EventKey0, [A1, A2]);
 emit2(Obj, EventKey0, A1, A2) ->
-    emit(Obj, EventKey0, [A1, A2]).
+    Key = norm_event_key(EventKey0),
+    case erlang:get({ee_volatile, Obj}) of
+        untouched ->
+            emit_no_listeners(Key, [A1, A2]);
+        touched ->
+            emit_uncached(Obj, Key, [A1, A2], 0);
+        undefined ->
+            Ver = mut_version(),
+            case erlang:get({ee_fast, Obj, Key}) of
+                {Ver, Inv1} ->
+                    invoke_fast2(Inv1, Obj, A1, A2),
+                    true;
+                {Ver, Inv1, Inv2} ->
+                    invoke_fast2(Inv1, Obj, A1, A2),
+                    invoke_fast2(Inv2, Obj, A1, A2),
+                    true;
+                {Ver, list, InvList} ->
+                    invoke_fast_list(InvList, Obj, [A1, A2]),
+                    true;
+                _ ->
+                    emit_uncached(Obj, Key, [A1, A2], Ver)
+            end
+    end.
 
 emit_uncached(Obj, Key, ArgsList, Ver) ->
     case ?H:obj_state_get(ee_state, Obj) of

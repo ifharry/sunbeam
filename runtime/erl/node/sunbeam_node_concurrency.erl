@@ -817,6 +817,8 @@ validate_flat_props(Iter, RootRef) ->
 
 validate_cloneable({ts_fn, _}, _Visited) ->
     throw_data_clone_error();
+validate_cloneable({ts_fast_fn, _, _, _, _}, _Visited) ->
+    throw_data_clone_error();
 validate_cloneable({ts_sym, _, _}, _Visited) ->
     throw_data_clone_error();
 validate_cloneable({ts_promise, _}, _Visited) ->
@@ -1049,6 +1051,8 @@ finish_worker_fast(WorkerObj, WorkerPortId, WorkerDrainFlag, RefId, ExitedFlag, 
     end.
 
 execute_worker_entry({ts_fn, _} = Fn, _IsEval, _ParentPort, WorkerData) ->
+    ?H:call(Fn, undefined, [WorkerData]);
+execute_worker_entry({ts_fast_fn, _, _, _, _} = Fn, _IsEval, _ParentPort, WorkerData) ->
     ?H:call(Fn, undefined, [WorkerData]);
 execute_worker_entry(CodeBin, true, ParentPort, WorkerData) when is_binary(CodeBin) ->
     Sandbox = ?H:new_obj([

@@ -26,6 +26,7 @@
     obj_state_put/3,
     obj_state_del/2,
     clear_arena_node_state/0,
+    flush_arena_node_state/0,
 
     %% Function & class helpers
     fn/2,
@@ -35,6 +36,8 @@
     ctor/3,
     method/3,
     static_method/3,
+    direct_method/5,
+    direct_static_method/5,
     getter/3,
     setter/3,
     class_getter/3,
@@ -59,6 +62,7 @@
     new_obj/0,
     new_obj/1,
     new_obj_proto/2,
+    new_obj_proto_map/3,
     set_props/2,
     get/2,
     get/3,
@@ -145,6 +149,7 @@ pt_get(Key, Default) ->
     persistent_term:get({sunbeam_node_pt, Key}, Default).
 
 pt_put(Key, Val) ->
+    flush_arena_node_state(),
     sunbeam_rt:maybe_escape_for_target(global, Val),
     persistent_term:put({sunbeam_node_pt, Key}, Val),
     ok.
@@ -176,6 +181,7 @@ nif_loaded() ->
     end.
 
 state_new(Val) ->
+    flush_arena_node_state(),
     sunbeam_rt:maybe_escape_for_target(global, Val),
     Ref = erlang:unique_integer([positive]),
     try
@@ -201,6 +207,7 @@ state_get(Key, Default) ->
     end.
 
 state_put(Key, Val) ->
+    flush_arena_node_state(),
     sunbeam_rt:maybe_escape_for_target(global, Val),
     state_put_raw(Key, Val).
 
@@ -227,49 +234,138 @@ obj_state_get(Tag, Obj) ->
     obj_state_get(Tag, Obj, undefined).
 
 obj_state_get(Tag, {_, {lref, Tab, Id}}, Default) ->
-    try ets:lookup(Tab, {node_st, Tag, Id}) of
-        [{_, Val}] -> Val;
-        [] -> Default
-    catch
-        error:badarg -> Default
+    case erlang:get(sunbeam_node_pdict_tab) of
+        Tab ->
+            case erlang:get({node_st, Tag, Id}) of
+                undefined ->
+                    case erlang:get(sunbeam_arena_escaped) =:= true orelse erlang:get(sunbeam_node_tab_dirty) =:= Tab of
+                        true ->
+                            try ets:lookup(Tab, {node_st, Tag, Id}) of
+                                [{_, Val}] -> Val;
+                                [] -> Default
+                            catch
+                                error:badarg -> Default
+                            end;
+                        false ->
+                            Default
+                    end;
+                Val ->
+                    Val
+            end;
+        _ ->
+            try ets:lookup(Tab, {node_st, Tag, Id}) of
+                [{_, Val}] -> Val;
+                [] -> Default
+            catch
+                error:badarg -> Default
+            end
     end;
 obj_state_get(Tag, Obj, Default) ->
     state_get({Tag, Obj}, Default).
 
 obj_state_put(Tag, {_, {lref, Tab, Id}}, Val) ->
-    erlang:put(sunbeam_node_tab_dirty, Tab),
-    try
-        ets:insert(Tab, {{node_st, Tag, Id}, Val})
-    catch
-        error:badarg -> ok
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(sunbeam_arena_escaped) =:= true orelse erlang:get(sunbeam_node_tab_dirty) =:= Tab of
+                true ->
+                    flush_arena_node_state(),
+                    try ets:insert(Tab, {{node_st, Tag, Id}, Val}) catch error:badarg -> ok end;
+                false ->
+                    Key = {node_st, Tag, Id},
+                    case erlang:put(Key, Val) of
+                        undefined ->
+                            erlang:put(sunbeam_node_pdict_tab, Tab),
+                            Keys = case erlang:get(sunbeam_node_pdict_keys) of
+                                undefined -> [Key];
+                                Ks -> [Key | Ks]
+                            end,
+                            erlang:put(sunbeam_node_pdict_keys, Keys);
+                        _ ->
+                            ok
+                    end
+            end;
+        _ ->
+            flush_arena_node_state(),
+            erlang:put(sunbeam_node_tab_dirty, Tab),
+            try ets:insert(Tab, {{node_st, Tag, Id}, Val}) catch error:badarg -> ok end
     end,
     ok;
 obj_state_put(Tag, Obj, Val) ->
+    flush_arena_node_state(),
     sunbeam_rt:maybe_escape_for_target(Obj, Val),
     state_put_raw({Tag, Obj}, Val).
 
 obj_state_del(Tag, {_, {lref, Tab, Id}}) ->
-    try
-        ets:delete(Tab, {node_st, Tag, Id})
-    catch
-        error:badarg -> ok
+    case erlang:get(sunbeam_node_pdict_tab) of
+        Tab ->
+            erlang:erase({node_st, Tag, Id}),
+            case erlang:get(sunbeam_arena_escaped) =:= true orelse erlang:get(sunbeam_node_tab_dirty) =:= Tab of
+                true -> try ets:delete(Tab, {node_st, Tag, Id}) catch error:badarg -> ok end;
+                false -> ok
+            end;
+        _ ->
+            try ets:delete(Tab, {node_st, Tag, Id}) catch error:badarg -> ok end
     end,
     ok;
 obj_state_del(Tag, Obj) ->
     state_del({Tag, Obj}).
 
-%% Clear any {node_st, Tag, Id} rows written into the current request arena Tab
-%% before zero-erase reset_req_arena()/end_req_arena(false) reuses IDs 1..Seq.
-%% Skips deletion if the arena escaped (Tab is kept alive by sunbeam_ets_owner).
-clear_arena_node_state() ->
-    case erlang:erase(sunbeam_node_tab_dirty) of
+%% Flush pdict-buffered {node_st, Tag, Id} rows into the arena ETS table before
+%% an arena escapes to another process (timers, async/SSE handlers, global stores).
+flush_arena_node_state() ->
+    Tab = erlang:erase(sunbeam_node_pdict_tab),
+    case erlang:erase(sunbeam_node_pdict_keys) of
         undefined ->
             ok;
-        Tab ->
-            case erlang:get(sunbeam_arena_escaped) of
-                true ->
+        [] ->
+            ok;
+        Keys ->
+            if Tab =/= undefined -> erlang:put(sunbeam_node_tab_dirty, Tab); true -> ok end,
+            flush_node_pdict_keys(Keys, Tab)
+    end.
+
+flush_node_pdict_keys([], _Tab) ->
+    ok;
+flush_node_pdict_keys([Key | Rest], Tab) ->
+    case erlang:erase(Key) of
+        undefined ->
+            ok;
+        Val ->
+            if Tab =/= undefined ->
+                try ets:insert(Tab, {Key, Val}) catch error:badarg -> ok end;
+               true ->
+                ok
+            end
+    end,
+    flush_node_pdict_keys(Rest, Tab).
+
+erase_node_pdict_keys([]) ->
+    ok;
+erase_node_pdict_keys([Key | Rest]) ->
+    erlang:erase(Key),
+    erase_node_pdict_keys(Rest).
+
+%% Clear any {node_st, Tag, Id} rows written in the current request arena
+%% before zero-erase reset_req_arena()/end_req_arena(false) reuses IDs 1..Seq.
+%% If the arena escaped, flush pdict rows to Tab instead of deleting them!
+clear_arena_node_state() ->
+    Escaped = erlang:get(sunbeam_arena_escaped) =:= true,
+    case Escaped of
+        true ->
+            flush_arena_node_state(),
+            erlang:erase(sunbeam_node_tab_dirty),
+            ok;
+        false ->
+            erlang:erase(sunbeam_node_pdict_tab),
+            case erlang:erase(sunbeam_node_pdict_keys) of
+                undefined -> ok;
+                [] -> ok;
+                Keys -> erase_node_pdict_keys(Keys)
+            end,
+            case erlang:erase(sunbeam_node_tab_dirty) of
+                undefined ->
                     ok;
-                _ ->
+                Tab ->
                     try ets:delete_all_objects(Tab) catch error:badarg -> ok end,
                     ok
             end
@@ -305,6 +401,12 @@ method(ClassFn, Key, Fun2) ->
 
 static_method(ClassFn, Key, Fun2) ->
     sunbeam_js:define_method(ClassFn, Key, sunbeam_rt:make_fn(Fun2, key_name_bin(Key), 0, method), true).
+
+direct_method(ClassFn, Key, TagAtom, Arity, DirectFun) ->
+    sunbeam_js:define_method(ClassFn, Key, sunbeam_rt:make_fn_direct(DirectFun, TagAtom, key_name_bin(Key), Arity, method), false).
+
+direct_static_method(ClassFn, Key, TagAtom, Arity, DirectFun) ->
+    sunbeam_js:define_method(ClassFn, Key, sunbeam_rt:make_fn_direct(DirectFun, TagAtom, key_name_bin(Key), Arity, method), true).
 
 getter(Obj, Key, Fun2) ->
     sunbeam_js:define_getter(Obj, Key, sunbeam_rt:make_fn(Fun2, key_name_bin(Key), 0, method)).
@@ -381,6 +483,7 @@ is_nullish(null) -> true;
 is_nullish(_) -> false.
 
 is_callable({ts_fn, _}) -> true;
+is_callable({ts_fast_fn, _, _, _, _}) -> true;
 is_callable(Val) -> sunbeam_js:typeof(Val) =:= <<"function">>.
 
 arr_to_list(Val) when is_list(Val) ->
@@ -480,9 +583,21 @@ new_obj_proto(Proto, []) ->
 new_obj_proto(Proto, Pairs) when is_list(Pairs) ->
     sunbeam_js:new_object([{<<"__proto__">>, Proto} | Pairs]).
 
+new_obj_proto_map(Proto, PropsMap, Order) ->
+    Ref = sunbeam_js:alloc_ref(),
+    Entry = #{
+        type => obj,
+        props => PropsMap,
+        order => Order,
+        proto => Proto,
+        extensible => true
+    },
+    sunbeam_js:put_heap_new(Ref, Entry),
+    {ts_obj, Ref}.
+
 set_props({ts_obj, Ref}, Pairs) when is_list(Pairs) ->
     case sunbeam_js:get_heap(Ref) of
-        #{props := Props0, order := Order0} = Entry ->
+        #{props := Props0, order := Order0} = Entry when not is_map_key(split_props, Entry) ->
             {Props1, RevNew} = set_props_loop(Pairs, Props0, []),
             Order1 = case RevNew of
                 [] -> Order0;
@@ -879,11 +994,13 @@ event_loop_unref(HandleId) ->
     ok.
 
 post_callback(Thunk) when is_function(Thunk, 0) ->
+    flush_arena_node_state(),
     sunbeam_event_loop:ensure_started(),
     sunbeam_event_loop:post_callback(Thunk),
     ok.
 
 next_tick(Thunk) when is_function(Thunk, 0) ->
+    flush_arena_node_state(),
     sunbeam_event_loop:ensure_started(),
     sunbeam_event_loop:next_tick(Thunk),
     ok.

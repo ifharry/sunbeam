@@ -591,7 +591,7 @@ handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, Rec
                             ok
                     end
             end;
-        {ok, #{method := Method, url := Url, version := Ver, headers := HdrPairs, body := BodyBin, trailing := Trailing, conn_mode := ConnMode}} ->
+        {ok, Method, Url, Ver, HdrPairs, BodyBin, Trailing, ConnMode} ->
             case ArenaWarm of true -> ok; false -> sunbeam_rt:begin_req_arena() end,
             ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
             dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, Trailing);
@@ -634,6 +634,35 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
     end,
     MustLeave = erlang:erase(sunbeam_need_leave_active) =:= true,
     case erlang:erase(sunbeam_http_inline_resp) of
+        {send_raw_tcp, CipherBin, true} when ReqKeepAlive =:= true ->
+            cleanup_http_req_res(ReqObj, ResObj),
+            sunbeam_rt:reset_req_arena(),
+            SendRes = case CipherBin of
+                <<>> -> ok;
+                _ -> try gen_tcp:send(Sock, CipherBin) catch _:_ -> {error, closed} end
+            end,
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
+            case SendRes of
+                ok ->
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, true);
+                {error, _} ->
+                    sunbeam_rt:destroy_req_arena(),
+                    transport_close(Transport, Sock)
+            end;
+        {send_raw_tcp, CipherBin, _} ->
+            cleanup_http_req_res(ReqObj, ResObj),
+            sunbeam_rt:destroy_req_arena(),
+            case CipherBin of
+                <<>> -> ok;
+                _ -> _ = (try gen_tcp:send(Sock, CipherBin) catch _:_ -> ok end)
+            end,
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
+            transport_close(Transport, Sock);
+        {send_raw_tcp_err, _} ->
+            cleanup_http_req_res(ReqObj, ResObj),
+            sunbeam_rt:destroy_req_arena(),
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
+            transport_close(Transport, Sock);
         {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
             cleanup_http_req_res(ReqObj, ResObj),
             sunbeam_rt:reset_req_arena(),
@@ -683,8 +712,9 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             transport_close(Transport, Sock);
         undefined ->
-            %% Async or streaming SSE handler: hand arena to sunbeam_ets_owner
+            %% Async or streaming SSE handler: flush pdict node state & hand arena to sunbeam_ets_owner
             %% so async/SSE req/res/closures remain alive safely!
+            ?H:flush_arena_node_state(),
             erlang:erase(sunbeam_node_tab_dirty),
             erlang:erase({ee_volatile, ReqObj}),
             erlang:erase({ee_volatile, ResObj}),
@@ -722,6 +752,31 @@ http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj,
             case iolist_size(FinalBytes) of
                 0 -> ok;
                 _ -> _ = (try transport_send(Transport, Sock, FinalBytes) catch _:_ -> ok end)
+            end,
+            transport_close(Transport, Sock);
+        {send_tls_fused, StatusCode, StatusMsg, HdrList2, WireBody, true} when ReqKeepAlive =:= true ->
+            set_http_sock_active(Transport, Sock, false),
+            cleanup_http_req_res_ets(ReqObj, ResObj),
+            {nif_tls, SslRes} = Transport,
+            SendRes = case sunbeam_nif:http_build_and_tls_write(SslRes, StatusCode, StatusMsg, HdrList2, WireBody) of
+                {ok, <<>>} -> ok;
+                {ok, CipherBin} -> try gen_tcp:send(Sock, CipherBin) catch _:_ -> {error, closed} end;
+                {error, Reason} -> {error, Reason}
+            end,
+            case SendRes of
+                ok ->
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, false);
+                {error, _} ->
+                    transport_close(Transport, Sock)
+            end;
+        {send_tls_fused, StatusCode, StatusMsg, HdrList2, WireBody, _} ->
+            set_http_sock_active(Transport, Sock, false),
+            cleanup_http_req_res_ets(ReqObj, ResObj),
+            {nif_tls, SslRes} = Transport,
+            case sunbeam_nif:http_build_and_tls_write(SslRes, StatusCode, StatusMsg, HdrList2, WireBody) of
+                {ok, <<>>} -> ok;
+                {ok, CipherBin} -> _ = (try gen_tcp:send(Sock, CipherBin) catch _:_ -> ok end);
+                _ -> ok
             end,
             transport_close(Transport, Sock);
         {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
@@ -815,21 +870,22 @@ emit_http_request_fast(ServerObj, ReqObj, ResObj) ->
     Ver = ?EV:mut_version(),
     case erlang:get({http_req_inv, ServerObj}) of
         {Ver, Inv} ->
-            Res = ?EV:invoke_fast(Inv, ServerObj, [ReqObj, ResObj]),
+            Res = ?EV:invoke_fast2(Inv, ServerObj, ReqObj, ResObj),
             maybe_attach_async_crash_guard(Res, ResObj);
         _ ->
             case ?EV:get_listeners(ServerObj, <<"request">>) of
                 [{Fn, false}] ->
                     Inv = ?EV:resolve_invoker(Fn),
                     erlang:put({http_req_inv, ServerObj}, {Ver, Inv}),
-                    Res = ?EV:invoke_fast(Inv, ServerObj, [ReqObj, ResObj]),
+                    Res = ?EV:invoke_fast2(Inv, ServerObj, ReqObj, ResObj),
                     maybe_attach_async_crash_guard(Res, ResObj);
                 _ ->
-                    ?EV:emit(ServerObj, <<"request">>, [ReqObj, ResObj])
+                    ?EV:emit2(ServerObj, <<"request">>, ReqObj, ResObj)
             end
     end.
 
 maybe_attach_async_crash_guard({ts_promise, PRef} = Prom, ResObj) ->
+    ?H:flush_arena_node_state(),
     case sunbeam_js:get_heap(PRef) of
         #{state := rejected, value := Err} ->
             handle_isolated_http_crash(ResObj, throw, {ts_throw, Err}, []);
@@ -1289,26 +1345,26 @@ ensure_im_readable_state(Self) ->
     end.
 
 make_incoming_message_req(Method, Url, <<"1.1">>, HdrPairs, SockInfo, BodyBin) ->
-    Req = ?H:new_obj_proto(incoming_message_proto(), [
-        {<<"url">>, Url},
-        {<<"method">>, Method},
-        {<<"socket">>, SockInfo},
-        {<<"connection">>, SockInfo}
-    ]),
+    Req = ?H:new_obj_proto_map(incoming_message_proto(), #{
+        <<"url">> => {v, Url},
+        <<"method">> => {v, Method},
+        <<"socket">> => {v, SockInfo},
+        <<"connection">> => {v, SockInfo}
+    }, [<<"url">>, <<"method">>, <<"socket">>, <<"connection">>]),
     ?H:obj_state_put(im_meta, Req, {HdrPairs, BodyBin, false}),
     ?EV:mark_volatile(Req),
     Req;
 make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin) ->
     {Maj, Min} = parse_http_version(Ver),
-    Req = ?H:new_obj_proto(incoming_message_proto(), [
-        {<<"httpVersion">>, Ver},
-        {<<"httpVersionMajor">>, Maj},
-        {<<"httpVersionMinor">>, Min},
-        {<<"url">>, Url},
-        {<<"method">>, Method},
-        {<<"socket">>, SockInfo},
-        {<<"connection">>, SockInfo}
-    ]),
+    Req = ?H:new_obj_proto_map(incoming_message_proto(), #{
+        <<"httpVersion">> => {v, Ver},
+        <<"httpVersionMajor">> => {v, Maj},
+        <<"httpVersionMinor">> => {v, Min},
+        <<"url">> => {v, Url},
+        <<"method">> => {v, Method},
+        <<"socket">> => {v, SockInfo},
+        <<"connection">> => {v, SockInfo}
+    }, [<<"httpVersion">>, <<"httpVersionMajor">>, <<"httpVersionMinor">>, <<"url">>, <<"method">>, <<"socket">>, <<"connection">>]),
     ?H:obj_state_put(im_meta, Req, {HdrPairs, BodyBin, false}),
     ?EV:mark_volatile(Req),
     Req.
@@ -1401,19 +1457,25 @@ server_response_ctor() ->
                 }),
                 This
             end, StreamBase),
-            ?H:method(Ctor, <<"setHeader">>, fun(This, Args) ->
-                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-                Val = ?H:arg(Args, 1),
-                Lower = fast_lower(Name),
+            ?H:direct_method(Ctor, <<"setHeader">>, direct_this2, 2, fun(This, NameRaw, Val) ->
+                Name = case NameRaw of
+                    B when is_binary(B) -> B;
+                    undefined -> <<>>;
+                    _ -> ?H:to_bin(NameRaw)
+                end,
+                Lower = fast_lower_hdr(Name),
                 St = get_server_res_state(This),
                 Hdrs = maps:get(headers, St),
                 put_server_res_state(This, St#{headers => Hdrs#{Lower => {Name, Val}}}),
                 This
             end),
-            ?H:method(Ctor, <<"appendHeader">>, fun(This, Args) ->
-                Name = ?H:to_bin(?H:arg(Args, 0, <<>>)),
-                Val = ?H:arg(Args, 1),
-                Lower = fast_lower(Name),
+            ?H:direct_method(Ctor, <<"appendHeader">>, direct_this2, 2, fun(This, NameRaw, Val) ->
+                Name = case NameRaw of
+                    B when is_binary(B) -> B;
+                    undefined -> <<>>;
+                    _ -> ?H:to_bin(NameRaw)
+                end,
+                Lower = fast_lower_hdr(Name),
                 St = get_server_res_state(This),
                 Hdrs = maps:get(headers, St),
                 NewVal = case maps:find(Lower, Hdrs) of
@@ -1434,8 +1496,13 @@ server_response_ctor() ->
                 put_server_res_state(This, St#{headers => Hdrs#{Lower => {Name, NewVal}}}),
                 This
             end),
-            ?H:method(Ctor, <<"getHeader">>, fun(This, Args) ->
-                Lower = fast_lower(?H:to_bin(?H:arg(Args, 0, <<>>))),
+            ?H:direct_method(Ctor, <<"getHeader">>, direct_this1, 1, fun(This, NameRaw) ->
+                Name = case NameRaw of
+                    B when is_binary(B) -> B;
+                    undefined -> <<>>;
+                    _ -> ?H:to_bin(NameRaw)
+                end,
+                Lower = fast_lower_hdr(Name),
                 St = get_server_res_state(This),
                 case maps:find(Lower, maps:get(headers, St)) of
                     {ok, {_, Val}} -> Val;
@@ -1451,22 +1518,30 @@ server_response_ctor() ->
                 St = get_server_res_state(This),
                 ?H:list_to_arr(maps:keys(maps:get(headers, St)))
             end),
-            ?H:method(Ctor, <<"hasHeader">>, fun(This, Args) ->
-                Lower = fast_lower(?H:to_bin(?H:arg(Args, 0, <<>>))),
+            ?H:direct_method(Ctor, <<"hasHeader">>, direct_this1, 1, fun(This, NameRaw) ->
+                Name = case NameRaw of
+                    B when is_binary(B) -> B;
+                    undefined -> <<>>;
+                    _ -> ?H:to_bin(NameRaw)
+                end,
+                Lower = fast_lower_hdr(Name),
                 St = get_server_res_state(This),
                 maps:is_key(Lower, maps:get(headers, St))
             end),
-            ?H:method(Ctor, <<"removeHeader">>, fun(This, Args) ->
-                Lower = fast_lower(?H:to_bin(?H:arg(Args, 0, <<>>))),
+            ?H:direct_method(Ctor, <<"removeHeader">>, direct_this1, 1, fun(This, NameRaw) ->
+                Name = case NameRaw of
+                    B when is_binary(B) -> B;
+                    undefined -> <<>>;
+                    _ -> ?H:to_bin(NameRaw)
+                end,
+                Lower = fast_lower_hdr(Name),
                 St = get_server_res_state(This),
                 Hdrs = maps:remove(Lower, maps:get(headers, St)),
                 put_server_res_state(This, St#{headers => Hdrs}),
                 undefined
             end),
-            ?H:method(Ctor, <<"writeHead">>, fun(This, Args) ->
-                Status = ?H:to_int(?H:arg(Args, 0), 200),
-                A1 = ?H:arg(Args, 1),
-                A2 = ?H:arg(Args, 2),
+            ?H:direct_method(Ctor, <<"writeHead">>, direct_this3, 3, fun(This, StatusRaw, A1, A2) ->
+                Status = if is_integer(StatusRaw) -> StatusRaw; true -> ?H:to_int(StatusRaw, 200) end,
                 {StatusMsg, HdrsArg} = case is_binary(A1) of
                     true -> {A1, A2};
                     false -> {status_text_for(Status), A1}
@@ -1486,8 +1561,8 @@ server_response_ctor() ->
                 end,
                 This
             end),
-            ?H:method(Ctor, <<"write">>, fun(This, Args) ->
-                {ChunkBin, Cb} = parse_write_args(Args),
+            ?H:direct_method(Ctor, <<"write">>, direct_this3, 3, fun(This, A0, A1, A2) ->
+                {ChunkBin, Cb} = parse_write_args3(A0, A1, A2),
                 St0 = get_server_res_state(This),
                 case maps:get(ended, St0, false) of
                     true -> false;
@@ -1525,8 +1600,8 @@ server_response_ctor() ->
                         true
                 end
             end),
-            ?H:method(Ctor, <<"end">>, fun(This, Args) ->
-                {DataOpt, Enc, Cb} = parse_end_args(Args),
+            ?H:direct_method(Ctor, <<"end">>, direct_this3, 3, fun(This, A0, A1, A2) ->
+                {DataOpt, Enc, Cb} = parse_end_args3(A0, A1, A2),
                 St0 = get_server_res_state(This),
                 case maps:get(ended, St0, false) of
                     true ->
@@ -1569,7 +1644,7 @@ server_response_ctor() ->
                                         ok
                                 end;
                             false ->
-                                %% Fast single-shot buffered response path (zero overhead for Express/raw HTTP!)
+                                %% Fast single-shot buffered response path (zero overhead for Express/raw HTTP & fused TLS!)
                                 Chunks0 = maps:get(chunks, St0),
                                 BodyBin = case {Chunks0, DataOpt, Enc} of
                                     {[], undefined, _} -> <<>>;
@@ -1599,24 +1674,9 @@ server_response_ctor() ->
                                 end,
                                 HdrsMap = maps:get(headers, St0),
                                 ReqKeepAlive = maps:get(keep_alive, St0, false),
-                                IsTlsResp = maps:get(transport, St0, gen_tcp) =/= gen_tcp,
-                                {RawResp, UseKeepAlive} = encode_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin, IsHead, ReqKeepAlive, IsTlsResp),
+                                Transport = maps:get(transport, St0, gen_tcp),
                                 ConnPid = maps:get(conn_pid, St0, undefined),
-                                case ConnPid of
-                                    Pid when is_pid(Pid), Pid =:= self() ->
-                                        erlang:put(sunbeam_http_inline_resp, {send_resp, RawResp, UseKeepAlive});
-                                    Pid when is_pid(Pid) ->
-                                        Pid ! {send_resp, RawResp, UseKeepAlive};
-                                    _ ->
-                                        Sock = maps:get(sock, St0),
-                                        Transport = maps:get(transport, St0),
-                                        case Sock of
-                                            undefined -> ok;
-                                            _ ->
-                                                _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
-                                                transport_close(Transport, Sock)
-                                        end
-                                end
+                                dispatch_buffered_http_response(StatusCode, StatusMsg, HdrsMap, BodyBin, IsHead, ReqKeepAlive, Transport, ConnPid, St0)
                         end,
                         put_server_res_state(This, St0#{ended => true, chunks => []}),
                         ?H:set_props(This, [
@@ -1704,7 +1764,19 @@ server_response_ctor() ->
 
 merge_headers_arg({ts_obj, HRef} = HdrsArg, Hdrs0) ->
     case sunbeam_js:get_heap(HRef) of
-        #{props := Props} ->
+        #{props := #{<<"Content-Type">> := {v, CT}, <<"Content-Length">> := {v, CL}} = Props} = Entry
+          when map_size(Props) =:= 2, map_size(Hdrs0) =:= 0, not is_map_key(split_props, Entry) ->
+            #{
+                <<"content-type">> => {<<"Content-Type">>, CT},
+                <<"content-length">> => {<<"Content-Length">>, CL}
+            };
+        #{props := #{<<"content-type">> := {v, CT}, <<"content-length">> := {v, CL}} = Props} = Entry
+          when map_size(Props) =:= 2, map_size(Hdrs0) =:= 0, not is_map_key(split_props, Entry) ->
+            #{
+                <<"content-type">> => {<<"content-type">>, CT},
+                <<"content-length">> => {<<"content-length">>, CL}
+            };
+        #{props := Props} = Entry when not is_map_key(split_props, Entry) ->
             maps:fold(fun
                 (K, {v, V}, Acc) -> Acc#{fast_lower_hdr(K) => {K, V}};
                 (K, _, Acc) -> Acc#{fast_lower_hdr(K) => {K, ?H:get(HdrsArg, K)}}
@@ -1760,11 +1832,11 @@ flat_header_pairs([K, V | Rest]) -> [{K, V} | flat_header_pairs(Rest)];
 flat_header_pairs(_) -> [].
 
 make_server_response(Sock, Transport, ConnPid, ReqObj, SockInfo, ReqKeepAlive, IsHead) ->
-    Res = ?H:new_obj_proto(server_response_proto(), [
-        {<<"req">>, ReqObj},
-        {<<"socket">>, SockInfo},
-        {<<"connection">>, SockInfo}
-    ]),
+    Res = ?H:new_obj_proto_map(server_response_proto(), #{
+        <<"req">> => {v, ReqObj},
+        <<"socket">> => {v, SockInfo},
+        <<"connection">> => {v, SockInfo}
+    }, [<<"req">>, <<"socket">>, <<"connection">>]),
     ?H:obj_state_put(server_res, Res, #{
         sock => Sock,
         transport => Transport,
@@ -1833,6 +1905,7 @@ flush_response_headers(This, St0) ->
         no_body_status => NoBodyStatus
     },
     put_server_res_state(This, St1),
+    ?H:flush_arena_node_state(),
     ?H:set(This, <<"headersSent">>, true),
     send_stream_bytes(ConnPid, St1, HeadData),
     St1.
@@ -1857,7 +1930,7 @@ status_line_bin(404, <<"Not Found">>) -> <<"HTTP/1.1 404 Not Found\r\n">>;
 status_line_bin(500, <<"Internal Server Error">>) -> <<"HTTP/1.1 500 Internal Server Error\r\n">>;
 status_line_bin(Code, Msg) -> [<<"HTTP/1.1 ">>, integer_to_binary(Code), <<" ">>, Msg, <<"\r\n">>].
 
-encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead, ReqKeepAlive, IsTlsResp) ->
+dispatch_buffered_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead, ReqKeepAlive, Transport, ConnPid, St0) ->
     NoBodyStatus = (StatusCode =:= 204) orelse (StatusCode =:= 304) orelse (StatusCode >= 100 andalso StatusCode < 200),
     HdrsMap = case NoBodyStatus of
         true -> maps:remove(<<"content-length">>, HdrsMap0);
@@ -1882,10 +1955,8 @@ encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead, ReqKeepAl
             end
     end,
     case ?H:nif_loaded() of
-        true ->
-            HdrList0 = maps:fold(fun(_Lower, {OrigName, Val}, Acc) ->
-                [{OrigName, normalize_nif_hdr_val(Val)} | Acc]
-            end, [], HdrsMap),
+        true when StatusCode >= 100, StatusCode =< 999 ->
+            HdrList0 = hdrs_map_to_nif_list(HdrsMap),
             HdrList1 = case ExplicitConn of
                 undefined ->
                     ConnVal = case UseKeepAlive of
@@ -1900,12 +1971,26 @@ encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead, ReqKeepAl
                 true -> [{<<"Content-Length">>, byte_size(BodyBin)} | HdrList1];
                 false -> HdrList1
             end,
-            WireOut = case IsTlsResp of
-                true -> sunbeam_nif:http_build_response(StatusCode, StatusMsg, HdrList2, WireBody);
-                false -> sunbeam_nif:http_build_response_iolist(StatusCode, StatusMsg, HdrList2, WireBody)
-            end,
-            {WireOut, UseKeepAlive};
-        false ->
+            case Transport of
+                {nif_tls, SslRes} when is_pid(ConnPid), ConnPid =:= self() ->
+                    %% Fused 1-NIF-call HTTP format + TLS 1.3 encrypt (0 intermediate binary alloc!)
+                    case sunbeam_nif:http_build_and_tls_write(SslRes, StatusCode, StatusMsg, HdrList2, WireBody) of
+                        {ok, CipherBin} ->
+                            erlang:put(sunbeam_http_inline_resp, {send_raw_tcp, CipherBin, UseKeepAlive});
+                        {error, Reason} ->
+                            erlang:put(sunbeam_http_inline_resp, {send_raw_tcp_err, Reason})
+                    end;
+                {nif_tls, _SslRes} when is_pid(ConnPid) ->
+                    %% Async HTTPS handler: let ConnPid run fused NIF sequentially on its own loop
+                    ConnPid ! {send_tls_fused, StatusCode, StatusMsg, HdrList2, WireBody, UseKeepAlive};
+                gen_tcp ->
+                    WireOut = sunbeam_nif:http_build_response_iolist(StatusCode, StatusMsg, HdrList2, WireBody),
+                    deliver_raw_http_response(ConnPid, St0, WireOut, UseKeepAlive);
+                _ ->
+                    WireOut = sunbeam_nif:http_build_response(StatusCode, StatusMsg, HdrList2, WireBody),
+                    deliver_raw_http_response(ConnPid, St0, WireOut, UseKeepAlive)
+            end;
+        _ ->
             StatusLine = status_line_bin(StatusCode, StatusMsg),
             HdrLines0 = maps:fold(fun(_Lower, {OrigName, Val}, Acc) ->
                 [format_header_lines(OrigName, Val) | Acc]
@@ -1923,8 +2008,32 @@ encode_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead, ReqKeepAl
                 _ ->
                     []
             end,
-            {[StatusLine, HdrLines0, CLHeader, ConnHeader, <<"\r\n">>, WireBody], UseKeepAlive}
+            RawResp = [StatusLine, HdrLines0, CLHeader, ConnHeader, <<"\r\n">>, WireBody],
+            deliver_raw_http_response(ConnPid, St0, RawResp, UseKeepAlive)
     end.
+
+deliver_raw_http_response(Pid, _St0, RawResp, UseKeepAlive) when is_pid(Pid), Pid =:= self() ->
+    erlang:put(sunbeam_http_inline_resp, {send_resp, RawResp, UseKeepAlive});
+deliver_raw_http_response(Pid, _St0, RawResp, UseKeepAlive) when is_pid(Pid) ->
+    Pid ! {send_resp, RawResp, UseKeepAlive};
+deliver_raw_http_response(_, St0, RawResp, _UseKeepAlive) ->
+    Sock = maps:get(sock, St0),
+    Transport = maps:get(transport, St0),
+    case Sock of
+        undefined -> ok;
+        _ ->
+            _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
+            transport_close(Transport, Sock)
+    end.
+
+hdrs_map_to_nif_list(M) when map_size(M) =:= 0 ->
+    [];
+hdrs_map_to_nif_list(#{<<"content-type">> := {N1, V1}, <<"content-length">> := {N2, V2}} = M) when map_size(M) =:= 2 ->
+    [{N1, normalize_nif_hdr_val(V1)}, {N2, normalize_nif_hdr_val(V2)}];
+hdrs_map_to_nif_list(HdrsMap) ->
+    maps:fold(fun(_Lower, {OrigName, Val}, Acc) ->
+        [{OrigName, normalize_nif_hdr_val(Val)} | Acc]
+    end, [], HdrsMap).
 
 normalize_nif_hdr_val(V) when is_binary(V) -> V;
 normalize_nif_hdr_val(V) when is_integer(V) -> V;
@@ -2763,15 +2872,7 @@ read_http_request_or_upgrade(Sock, Transport, InitBuf, Timeout) ->
                     end,
                     case BodyRes of
                         {ok, BodyBin1, Trailing} ->
-                            {ok, #{
-                                method => Method,
-                                url => Url,
-                                version => Ver,
-                                headers => HdrPairs,
-                                body => BodyBin1,
-                                trailing => Trailing,
-                                conn_mode => ConnMode
-                            }};
+                            {ok, Method, Url, Ver, HdrPairs, BodyBin1, Trailing, ConnMode};
                         {error, R3} -> {error, R3}
                     end;
                 _ ->
@@ -2814,6 +2915,8 @@ extract_req_framing([{K, V} | Rest], Up, CL, Chunked, Conn) ->
             extract_req_framing(Rest, Up, CL, Chunked, Conn)
     end.
 
+read_http_request_nif(Sock, {nif_tls, SslRes} = Transport, <<>>, Timeout) ->
+    read_http_request_nif_tls(Sock, SslRes, Transport, Timeout);
 read_http_request_nif(Sock, Transport, <<>>, Timeout) ->
     case transport_recv(Transport, Sock, Timeout) of
         {ok, Chunk} -> read_http_request_nif(Sock, Transport, Chunk, Timeout);
@@ -2830,6 +2933,53 @@ read_http_request_nif(Sock, Transport, Acc, Timeout) ->
             end;
         error ->
             {error, invalid_request_line}
+    end.
+
+%% Fused 1-NIF-call TLS 1.3 decrypt + HTTP/1.1 request head parse (0 intermediate plaintext binary alloc!)
+read_http_request_nif_tls(Sock, SslRes, Transport, Timeout) ->
+    case gen_tcp:recv(Sock, 0, Timeout) of
+        {ok, CipherIn} ->
+            case sunbeam_nif:tls_recv_and_parse_http(SslRes, CipherIn) of
+                {ok, Method, Target, Ver, Hdrs, FramingMeta, RestPlain, HandshakeOut} ->
+                    case HandshakeOut of
+                        <<>> -> ok;
+                        _ -> _ = gen_tcp:send(Sock, HandshakeOut)
+                    end,
+                    {ok, Method, Target, Ver, Hdrs, FramingMeta, RestPlain};
+                {raw, <<>>, HandshakeOut} ->
+                    case HandshakeOut of
+                        <<>> -> ok;
+                        _ -> _ = gen_tcp:send(Sock, HandshakeOut)
+                    end,
+                    read_http_request_nif_tls(Sock, SslRes, Transport, Timeout);
+                {raw, PlainBin, HandshakeOut} ->
+                    case HandshakeOut of
+                        <<>> -> ok;
+                        _ -> _ = gen_tcp:send(Sock, HandshakeOut)
+                    end,
+                    read_http_request_nif(Sock, Transport, PlainBin, Timeout);
+                {eof, <<>>, HandshakeOut} ->
+                    case HandshakeOut of
+                        <<>> -> ok;
+                        _ -> _ = gen_tcp:send(Sock, HandshakeOut)
+                    end,
+                    {error, closed};
+                {eof, PlainBin, HandshakeOut} ->
+                    case HandshakeOut of
+                        <<>> -> ok;
+                        _ -> _ = gen_tcp:send(Sock, HandshakeOut)
+                    end,
+                    case sunbeam_nif:http_parse_request_ex(PlainBin) of
+                        {ok, Method, Target, Ver, Hdrs, FramingMeta, RestBin} ->
+                            {ok, Method, Target, Ver, Hdrs, FramingMeta, RestBin};
+                        _ ->
+                            {error, closed}
+                    end;
+                {error, Reason} ->
+                    {error, Reason}
+            end;
+        {error, Reason} ->
+            {error, Reason}
     end.
 
 read_http_response_nif(Sock, Transport, <<>>, Timeout) ->
@@ -4164,9 +4314,12 @@ parse_listen_args(Args) ->
     end.
 
 parse_write_args(Args) ->
-    Data = ?H:arg(Args, 0, <<>>),
-    A1 = ?H:arg(Args, 1),
-    A2 = ?H:arg(Args, 2),
+    parse_write_args3(?H:arg(Args, 0, <<>>), ?H:arg(Args, 1), ?H:arg(Args, 2)).
+
+parse_write_args3(Data, undefined, undefined) when is_binary(Data) ->
+    {Data, undefined};
+parse_write_args3(Data0, A1, A2) ->
+    Data = case Data0 of undefined -> <<>>; _ -> Data0 end,
     {Enc, Cb} = case ?H:is_callable(A1) of
         true -> {<<"utf8">>, A1};
         false ->
@@ -4180,9 +4333,13 @@ parse_write_args(Args) ->
     {Bin, Cb}.
 
 parse_end_args(Args) ->
-    A0 = ?H:arg(Args, 0),
-    A1 = ?H:arg(Args, 1),
-    A2 = ?H:arg(Args, 2),
+    parse_end_args3(?H:arg(Args, 0), ?H:arg(Args, 1), ?H:arg(Args, 2)).
+
+parse_end_args3(undefined, undefined, undefined) ->
+    {undefined, <<"utf8">>, undefined};
+parse_end_args3(A0, undefined, undefined) when is_binary(A0) ->
+    {A0, <<"utf8">>, undefined};
+parse_end_args3(A0, A1, A2) ->
     case ?H:is_nullish(A0) of
         true -> {undefined, <<"utf8">>, undefined};
         false ->

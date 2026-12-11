@@ -343,6 +343,12 @@ inspect_rec({ts_err, _} = E, _Depth, _Seen, _Opts) ->
     end;
 inspect_rec({ts_promise, _}, _Depth, _Seen, _Opts) ->
     <<"Promise { <pending> }">>;
+inspect_rec({ts_fast_fn, _, _, Name, _}, _Depth, _Seen, _Opts) ->
+    case Name of
+        <<>> -> <<"[Function (anonymous)]">>;
+        _ when is_binary(Name) -> [<<"[Function: ">>, Name, <<"]">>];
+        _ -> <<"[Function (anonymous)]">>
+    end;
 inspect_rec({ts_fn, _} = Fn, _Depth, _Seen, _Opts) ->
     Name = case ?H:get(Fn, <<"name">>) of
         N when is_binary(N), byte_size(N) > 0 -> N;

@@ -968,3 +968,67 @@ recv_until_substr(Sock, Needle, Acc, Retries) ->
                     recv_until_substr(Sock, Needle, Acc, Retries - 1)
             end
     end.
+
+wave17_cow_buffer_fast_fn_arena_test() ->
+    setup_rt(),
+    BufferMod = sunbeam_node_registry:import_node(<<"node:buffer">>),
+    Buffer = ?H:get(BufferMod, <<"Buffer">>),
+    EventsMod = sunbeam_node_registry:import_node(<<"node:events">>),
+    EE = ?H:get(EventsMod, <<"EventEmitter">>),
+    Util = sunbeam_node_registry:import_node(<<"node:util">>),
+
+    %% 1. Zero-copy binary-backed Buffer.from + direct reads + shared subarray + COW promotion
+    B1 = sunbeam_node_buffer:from_binary(<<"hello world">>),
+    {ts_buf, Ref1} = B1,
+    ?assert(maps:is_key(bin, sunbeam_js:get_heap(Ref1))),
+    ?assertEqual(<<"hello world">>, ?H:call_method(B1, <<"toString">>, [])),
+    ?assertEqual(11, ?H:call_method(Buffer, <<"byteLength">>, [<<"hello world">>])),
+    ?assertEqual($h, ?H:call_method(B1, <<"readUInt8">>, [0])),
+    ?assertEqual(6, ?H:call_method(B1, <<"indexOf">>, [<<"world">>])),
+    ?assertEqual(true, ?H:call_method(B1, <<"includes">>, [<<"world">>])),
+    ?assertEqual(true, ?H:call_method(B1, <<"equals">>, [sunbeam_node_buffer:from_binary(<<"hello world">>)])),
+    %% Shared subarray before mutation
+    Sub1 = ?H:call_method(B1, <<"subarray">>, [0, 5]),
+    Sub2 = ?H:call_method(B1, <<"subarray">>, [2, 7]),
+    ?assertEqual(true, ?H:call_method(Buffer, <<"isBuffer">>, [Sub1])),
+    ?assertEqual(<<"hello">>, ?H:call_method(Sub1, <<"toString">>, [])),
+    ?assertEqual(<<"llo w">>, ?H:call_method(Sub2, <<"toString">>, [])),
+    %% Mutate Sub1 via writeUInt8 -> COW promotes shared backing & reflects in BOTH B1 and Sub2!
+    ?assertEqual(3, ?H:call_method(Sub1, <<"writeUInt8">>, [$X, 2])),
+    ?assertEqual(<<"heXlo world">>, ?H:call_method(B1, <<"toString">>, [])),
+    ?assertEqual(<<"Xlo w">>, ?H:call_method(Sub2, <<"toString">>, [])),
+    %% Buffer.from(existingBuf) must be an independent copy
+    Copy1 = ?H:call_method(Buffer, <<"from">>, [B1]),
+    ?H:call_method(Copy1, <<"writeUInt8">>, [$Z, 0]),
+    ?assertEqual(<<"ZeXlo world">>, ?H:call_method(Copy1, <<"toString">>, [])),
+    ?assertEqual(<<"heXlo world">>, ?H:call_method(B1, <<"toString">>, [])),
+    %% FastBuffer-style slice chaining: new Buffer(buf.buffer, off, len)
+    FB0 = sunbeam_node_buffer:from_binary(<<"ABCDEFGH">>),
+    FB1 = ?H:construct(Buffer, [?H:get(FB0, <<"buffer">>), 2, 6]),
+    ?assertEqual(<<"CDEFGH">>, ?H:call_method(FB1, <<"toString">>, [])),
+    FB2 = ?H:construct(Buffer, [?H:get(FB1, <<"buffer">>), ?H:get(FB1, <<"byteOffset">>) + 2, 4]),
+    ?assertEqual(<<"EFGH">>, ?H:call_method(FB2, <<"toString">>, [])),
+
+    %% 2. {ts_fast_fn, ...} in EventEmitter, is_callable, util.inspect
+    FastCell = sunbeam_rt:cell_new(0),
+    FastFn = {ts_fast_fn, direct2, fun(A, B) ->
+        sunbeam_rt:cell_set(FastCell, A + B),
+        A + B
+    end, <<"addFast">>, 2},
+    ?assertEqual(true, ?H:is_callable(FastFn)),
+    ?assertEqual(<<"[Function: addFast]">>, ?H:call_method(Util, <<"inspect">>, [FastFn])),
+    Emitter = ?H:construct(EE, []),
+    ?H:call_method(Emitter, <<"on">>, [<<"sum">>, FastFn]),
+    ?assertEqual(true, sunbeam_node_events:emit2(Emitter, <<"sum">>, 19, 23)),
+    ?assertEqual(42, sunbeam_rt:cell_get(FastCell)),
+
+    %% 3. Arena pdict obj_state sync + escape flush
+    sunbeam_rt:begin_req_arena(),
+    LocalObj = ?H:new_obj([]),
+    ?H:obj_state_put(test_tag, LocalObj, {hello, 123}),
+    ?assertEqual({hello, 123}, ?H:obj_state_get(test_tag, LocalObj)),
+    ?H:flush_arena_node_state(),
+    sunbeam_rt:end_req_arena(true),
+    %% After arena handoff, reading from Tab still finds the flushed state!
+    ?assertEqual({hello, 123}, ?H:obj_state_get(test_tag, LocalObj)),
+    ok.
