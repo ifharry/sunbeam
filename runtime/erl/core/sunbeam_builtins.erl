@@ -1492,6 +1492,12 @@ translate_re_loop(<<"\\u", H1, H2, H3, H4, Rest/binary>>, InClass, Acc) ->
         false ->
             translate_re_loop(<<H1, H2, H3, H4, Rest/binary>>, InClass, [<<"\\u">> | Acc])
     end;
+translate_re_loop(<<"\\", C, "-", Next, Rest/binary>>, true, Acc)
+  when (C =:= $d orelse C =:= $D orelse C =:= $s orelse C =:= $S orelse C =:= $w orelse C =:= $W),
+       Next =/= $] ->
+    %% In non-unicode JS RegExp, `[\s-_]` treats `-` after a shorthand class as literal `-`;
+    %% PCRE2 rejects it as an invalid range unless escaped as `\-`.
+    translate_re_loop(<<Next, Rest/binary>>, true, [<<$\\, C, $\\, $->> | Acc]);
 translate_re_loop(<<"\\", C, Rest/binary>>, InClass, Acc) ->
     translate_re_loop(Rest, InClass, [<<$\\, C>> | Acc]);
 translate_re_loop(<<"[^]", Rest/binary>>, false, Acc) ->

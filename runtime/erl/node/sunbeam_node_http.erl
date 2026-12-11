@@ -3340,9 +3340,13 @@ request_ctor() ->
                     true -> BaseRedir;
                     false -> ?H:to_bin(?H:get(Init, <<"redirect">>, BaseRedir))
                 end,
-                Signal = case ?H:is_nullish(Init) of
+                RawSignal = case ?H:is_nullish(Init) of
                     true -> BaseSig;
                     false -> ?H:get(Init, <<"signal">>, BaseSig)
+                end,
+                Signal = case ?H:is_nullish(RawSignal) of
+                    true -> ?H:construct(sunbeam_node_events:abort_signal_ctor(), []);
+                    false -> RawSignal
                 end,
                 ?H:set(This, <<"url">>, BaseUrl),
                 ?H:set(This, <<"method">>, Method),
