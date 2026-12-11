@@ -27,7 +27,7 @@ use sunbeam_ir::{
 };
 
 use crate::direct::analyze_module_direct_calls;
-use crate::func::{compile_direct_trampoline, compile_ir_function};
+use crate::func::compile_ir_function;
 
 /// Errors produced during IR -> BEAM code generation.
 #[derive(Debug, Error)]
@@ -67,16 +67,20 @@ pub fn compile_module(module: &IrModule) -> Result<Vec<u8>, CodegenError> {
         mb = mb.with_source_file(&module.source_path);
     }
 
-    // 1. Pre-declare all IR functions (standard 3-arity ABI) + direct fast-entry functions.
-    let mut func_decls: HashMap<FuncId, FuncDecl> = HashMap::with_capacity(module.functions.len());
-    for ir_fn in &module.functions {
-        let decl = mb.declare_function(&ir_fn.beam_name, 3, false);
-        func_decls.insert(ir_fn.id, decl);
-    }
-
+    // 1. Analyze qualifying direct-entry functions (`direct0..3` / `direct_this0..3`) and
+    //    pre-declare BEAM functions (direct functions compile directly to `$direct` without a
+    //    redundant 3-arity wrapper since `make_fn_direct/5` wraps the `$direct` fun directly).
     let direct_analysis = analyze_module_direct_calls(module, &mut |name, arity| {
         mb.declare_function(name, arity, false)
     });
+
+    let mut func_decls: HashMap<FuncId, FuncDecl> = HashMap::with_capacity(module.functions.len());
+    for ir_fn in &module.functions {
+        if !direct_analysis.direct_funcs.contains_key(&ir_fn.id) {
+            let decl = mb.declare_function(&ir_fn.beam_name, 3, false);
+            func_decls.insert(ir_fn.id, decl);
+        }
+    }
 
     let init_decl = func_decls
         .get(&module.init_fn)
@@ -89,12 +93,9 @@ pub fn compile_module(module: &IrModule) -> Result<Vec<u8>, CodegenError> {
     //    - '__sunbeam_main'/0
     emit_module_entrypoints(&mut mb, module, &init_decl);
 
-    // 3. Compile every IR function body (emitting a frame-free 3-arity trampoline + direct entry
-    //    whenever the function qualifies for direct lexical calls).
+    // 3. Compile every IR function body.
     for ir_fn in &module.functions {
-        let decl = func_decls[&ir_fn.id].clone();
         if let Some(direct_info) = direct_analysis.direct_funcs.get(&ir_fn.id) {
-            compile_direct_trampoline(&mut mb, ir_fn, &decl, direct_info);
             compile_ir_function(
                 &mut mb,
                 module,
@@ -105,6 +106,7 @@ pub fn compile_module(module: &IrModule) -> Result<Vec<u8>, CodegenError> {
                 Some(direct_info),
             )?;
         } else {
+            let decl = func_decls[&ir_fn.id].clone();
             compile_ir_function(
                 &mut mb,
                 module,

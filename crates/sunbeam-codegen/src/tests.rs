@@ -594,7 +594,7 @@ fn test_execute_compiled_closure_and_try_finally_on_otp29() {
     let mock_rt = r#"-module(sunbeam_rt).
 -export([module_exports/1, module_object/1, finish_module/1, cjs_init/3, cjs_finish/1,
          cell_new/1, cell_get/1, cell_set/2, cell_pre_incr/2, cell_post_incr/2,
-         make_fn/4, call/3, arg_at/2, rest_args/2, throw_js/1, catch_error/3, rethrow/3]).
+         make_fn/4, make_fn_direct/5, call/3, arg_at/2, rest_args/2, throw_js/1, catch_error/3, rethrow/3]).
 
 ensure_ets() ->
     case ets:info(mock_heap) of
@@ -631,7 +631,16 @@ cell_post_incr({ts_cell, Id}, Delta) ->
     ets:update_counter(mock_heap, {cell, Id}, {2, Delta}) - Delta.
 
 make_fn(Fun2, _Name, _Arity, _Kind) -> {ts_fn, Fun2}.
-call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args).
+make_fn_direct(Fun, Tag, _Name, _Arity, _Kind) -> {ts_fn_direct, Tag, Fun}.
+call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args);
+call({ts_fn_direct, direct0, F}, _This, _Args) -> F();
+call({ts_fn_direct, direct1, F}, _This, Args) -> F(arg_at(Args, 0));
+call({ts_fn_direct, direct2, F}, _This, Args) -> F(arg_at(Args, 0), arg_at(Args, 1));
+call({ts_fn_direct, direct3, F}, _This, Args) -> F(arg_at(Args, 0), arg_at(Args, 1), arg_at(Args, 2));
+call({ts_fn_direct, direct_this0, F}, This, _Args) -> F(This);
+call({ts_fn_direct, direct_this1, F}, This, Args) -> F(This, arg_at(Args, 0));
+call({ts_fn_direct, direct_this2, F}, This, Args) -> F(This, arg_at(Args, 0), arg_at(Args, 1));
+call({ts_fn_direct, direct_this3, F}, This, Args) -> F(This, arg_at(Args, 0), arg_at(Args, 1), arg_at(Args, 2)).
 
 arg_at(Args, Idx) when Idx < length(Args) -> lists:nth(Idx + 1, Args);
 arg_at(_, _) -> undefined.
@@ -1154,7 +1163,7 @@ fn test_atomic_cell_incr_emission_and_otp29_exec() {
     let mock_rt = r#"-module(sunbeam_rt).
 -export([module_exports/1, module_object/1, finish_module/1, cjs_init/3, cjs_finish/1,
          cell_new/1, cell_get/1, cell_set/2, cell_pre_incr/2, cell_post_incr/2, cell_add_assign/2,
-         make_fn/4, call/3, arg_at/2]).
+         make_fn/4, make_fn_direct/5, call/3, arg_at/2]).
 
 ensure_ets() ->
     case ets:info(mock_atomic) of
@@ -1182,7 +1191,16 @@ cell_post_incr({ts_cell, Id}, Delta) -> ets:update_counter(mock_atomic, {cell, I
 cell_add_assign({ts_cell, Id}, Val) -> ets:update_counter(mock_atomic, {cell, Id}, {2, Val}).
 
 make_fn(Fun2, _Name, _Arity, _Kind) -> {ts_fn, Fun2}.
-call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args).
+make_fn_direct(Fun, Tag, _Name, _Arity, _Kind) -> {ts_fn_direct, Tag, Fun}.
+call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args);
+call({ts_fn_direct, direct0, F}, _This, _Args) -> F();
+call({ts_fn_direct, direct1, F}, _This, Args) -> F(arg_at(Args, 0));
+call({ts_fn_direct, direct2, F}, _This, Args) -> F(arg_at(Args, 0), arg_at(Args, 1));
+call({ts_fn_direct, direct3, F}, _This, Args) -> F(arg_at(Args, 0), arg_at(Args, 1), arg_at(Args, 2));
+call({ts_fn_direct, direct_this0, F}, This, _Args) -> F(This);
+call({ts_fn_direct, direct_this1, F}, This, Args) -> F(This, arg_at(Args, 0));
+call({ts_fn_direct, direct_this2, F}, This, Args) -> F(This, arg_at(Args, 0), arg_at(Args, 1));
+call({ts_fn_direct, direct_this3, F}, This, Args) -> F(This, arg_at(Args, 0), arg_at(Args, 1), arg_at(Args, 2)).
 arg_at(Args, Idx) when Idx < length(Args) -> lists:nth(Idx + 1, Args);
 arg_at(_, _) -> undefined.
 "#;
@@ -1419,6 +1437,13 @@ fn test_direct_lexical_calls_and_trampolines_on_otp29() {
             name: "addExport".into(),
             value: e(IrExprKind::Local(LocalId(0))),
         }),
+        s(IrStmtKind::ExportNamed {
+            name: "thisAddExport".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(3),
+                captures: vec![],
+            }),
+        }),
     ];
 
     // fn 1: add(a, b = 10) => a + b  (qualifies for direct/2)
@@ -1492,6 +1517,23 @@ fn test_direct_lexical_calls_and_trampolines_on_otp29() {
         })),
     }))))];
 
+    // fn 3: function thisAdd(delta) { return this + delta; }  (qualifies for direct_this1!)
+    let mut this_add_fn = empty_fn(3, "__fn_3_thisAdd", FunctionKind::Regular);
+    this_add_fn.arity = 1;
+    this_add_fn.locals = vec![IrLocal { id: LocalId(0), name: "delta".into(), is_cell: false }];
+    this_add_fn.params = vec![IrParam {
+        local: LocalId(0),
+        name: "delta".into(),
+        is_cell: false,
+        is_rest: false,
+        default: None,
+    }];
+    this_add_fn.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Binary {
+        op: BinaryOp::Add,
+        left: Box::new(e(IrExprKind::This)),
+        right: Box::new(e(IrExprKind::Local(LocalId(0)))),
+    }))))];
+
     let module = IrModule {
         module_atom: mod_atom.clone(),
         source_path: "exec/direct_lexical.ts".into(),
@@ -1500,7 +1542,7 @@ fn test_direct_lexical_calls_and_trampolines_on_otp29() {
         imports: vec![],
         require_map: vec![],
         init_fn: FuncId(0),
-        functions: vec![init, add_fn, sum_fn],
+        functions: vec![init, add_fn, sum_fn, this_add_fn],
     };
 
     let bytes = compile_module(&module).expect("compile direct lexical");
@@ -1509,7 +1551,7 @@ fn test_direct_lexical_calls_and_trampolines_on_otp29() {
     let beam_path = dir.join(format!("{mod_atom}.beam"));
     std::fs::write(&beam_path, &bytes).unwrap();
 
-    // Verify beam_disasm contains the direct fast entries AND local `call` instructions!
+    // Verify beam_disasm contains direct fast entries, local `call` instructions, AND make_fn_direct/5!
     let dis_out = Command::new(find_erl())
         .arg("-noshell")
         .arg("-eval")
@@ -1523,13 +1565,17 @@ fn test_direct_lexical_calls_and_trampolines_on_otp29() {
     let dis = String::from_utf8_lossy(&dis_out.stdout);
     assert!(dis.contains("'__fn_1_add$direct'"), "missing add$direct:\n{dis}");
     assert!(dis.contains("'__fn_2_sumTo$direct'"), "missing sumTo$direct:\n{dis}");
+    assert!(dis.contains("'__fn_3_thisAdd$direct'"), "missing thisAdd$direct:\n{dis}");
     assert!(dis.contains("{call,2,"), "expected local BEAM call/2:\n{dis}");
-    assert!(dis.contains("{call_only,2,"), "expected frame-free call_only trampoline:\n{dis}");
+    assert!(
+        dis.contains("{extfunc,sunbeam_rt,make_fn_direct,5}"),
+        "expected make_fn_direct/5 dynamic fixed-arity closure:\n{dis}"
+    );
 
-    // Execute on real OTP 29 BEAM verifying BOTH direct calls AND dynamic trampoline call!
+    // Execute on real OTP 29 BEAM verifying direct lexical calls AND dynamic make_fn_direct/5 calls!
     let mock_rt = r#"-module(sunbeam_rt).
 -export([module_exports/1, module_object/1, finish_module/1, cjs_init/3, cjs_finish/1,
-         make_fn/4, call/3, call1/3]).
+         make_fn/4, make_fn_direct/5, call/3, call1/3]).
 ensure_ets() ->
     case ets:info(mock_direct) of
         undefined -> ets:new(mock_direct, [named_table, public]);
@@ -1542,9 +1588,22 @@ module_object(Mod) -> ensure_ets(), {module_obj, Mod}.
 finish_module(Mod) ->
     ensure_ets(),
     maps:from_list([{K, V} || {{exp, M, K}, V} <- ets:tab2list(mock_direct), M =:= Mod]).
+arg_at(Args, Idx) when Idx < length(Args) -> lists:nth(Idx + 1, Args);
+arg_at(_, _) -> undefined.
 make_fn(Fun2, _Name, _Arity, _Kind) -> {ts_fn, Fun2}.
-call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args).
-call1({ts_fn, Fun2}, This, A1) -> Fun2(This, [A1]).
+make_fn_direct(Fun, Tag, _Name, _Arity, _Kind) -> {ts_fn_direct, Tag, Fun}.
+call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args);
+call({ts_fn_direct, direct0, F}, _This, _Args) -> F();
+call({ts_fn_direct, direct1, F}, _This, Args) -> F(arg_at(Args, 0));
+call({ts_fn_direct, direct2, F}, _This, Args) -> F(arg_at(Args, 0), arg_at(Args, 1));
+call({ts_fn_direct, direct3, F}, _This, Args) -> F(arg_at(Args, 0), arg_at(Args, 1), arg_at(Args, 2));
+call({ts_fn_direct, direct_this0, F}, This, _Args) -> F(This);
+call({ts_fn_direct, direct_this1, F}, This, Args) -> F(This, arg_at(Args, 0));
+call({ts_fn_direct, direct_this2, F}, This, Args) -> F(This, arg_at(Args, 0), arg_at(Args, 1));
+call({ts_fn_direct, direct_this3, F}, This, Args) -> F(This, arg_at(Args, 0), arg_at(Args, 1), arg_at(Args, 2)).
+call1({ts_fn, Fun2}, This, A1) -> Fun2(This, [A1]);
+call1({ts_fn_direct, direct1, F}, _This, A1) -> F(A1);
+call1({ts_fn_direct, direct_this1, F}, This, A1) -> F(This, A1).
 "#;
     let mock_js = r#"-module(sunbeam_js).
 -export([set_prop/3, add/2, sub/2, lte/2]).
@@ -1576,6 +1635,8 @@ Exps = '{mod_atom}':'__sunbeam_init'(),
 AddFn = maps:get(<<"addExport">>, Exps),
 30 = sunbeam_rt:call(AddFn, undefined, [12, 18]),
 19 = sunbeam_rt:call(AddFn, undefined, [9]),
+ThisAddFn = maps:get(<<"thisAddExport">>, Exps),
+107 = sunbeam_rt:call(ThisAddFn, 100, [7]),
 io:format("DIRECT_LEXICAL_OK~n"),
 halt(0).
 "#

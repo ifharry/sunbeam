@@ -1629,15 +1629,82 @@ impl<'a> FuncCompiler<'a> {
             .functions
             .get(func_id.0 as usize)
             .ok_or(CodegenError::InvalidFuncId(func_id))?;
+
+        let js_name = target_fn.js_name.clone();
+        let arity = target_fn.arity as i64;
+        let kind_atom = target_fn.kind.abi_atom();
+
+        // Fast direct-arity closure path (`sunbeam_rt:make_fn_direct/5`):
+        // Targets `'__fn_<id>$direct'` directly via `make_fun3` (with `env: []` when 0 captures,
+        // or `env: [EnvTuple]` when capturing) so `call0..3` / `call_method0..3` invoke the
+        // native BEAM fun with ZERO `ArgsList` cons-cell allocation!
+        if let Some(dinfo) = self.direct_analysis.direct_funcs.get(&func_id) {
+            let entry_label = dinfo.decl.entry_label;
+            let has_env = dinfo.has_env;
+            let tag_atom = dinfo.tag_atom();
+
+            if has_env {
+                let mut ops = Vec::with_capacity(captures.len());
+                for cap in captures {
+                    match cap {
+                        CaptureSource::ParentLocal(lid) => {
+                            ops.push(Operand::Y(self.local_y(*lid)?));
+                        }
+                        CaptureSource::ParentCapture(cid) => {
+                            ops.push(Operand::Y(self.capture_y(*cid)?));
+                        }
+                        CaptureSource::ParentThis => {
+                            ops.push(Operand::Y(self.y_this));
+                        }
+                    }
+                }
+                self.emit_test_heap(captures.len() as u32 + 1, 0);
+                self.emit(Instruction::PutTuple2 {
+                    dst: Reg::X(0),
+                    elements: ops,
+                });
+                self.emit_test_heap_alloc(
+                    vec![
+                        AllocItem::Words(1),
+                        AllocItem::Floats(0),
+                        AllocItem::Funs(1),
+                    ],
+                    1,
+                );
+                self.emit(Instruction::MakeFun3 {
+                    entry_label,
+                    dst: Reg::X(0),
+                    env: vec![Operand::X(0)],
+                });
+            } else {
+                self.emit_test_heap_alloc(
+                    vec![
+                        AllocItem::Words(1),
+                        AllocItem::Floats(0),
+                        AllocItem::Funs(1),
+                    ],
+                    0,
+                );
+                self.emit(Instruction::MakeFun3 {
+                    entry_label,
+                    dst: Reg::X(0),
+                    env: vec![],
+                });
+            }
+
+            self.emit_move(Operand::atom(tag_atom), Reg::X(1));
+            self.emit_move(Operand::string(js_name), Reg::X(2));
+            self.emit_move(Operand::Int(arity), Reg::X(3));
+            self.emit_move(Operand::atom(kind_atom), Reg::X(4));
+            self.emit_call_ext("sunbeam_rt", "make_fn_direct", 5);
+            return Ok(());
+        }
+
         let target_decl = self
             .func_decls
             .get(&func_id)
             .ok_or(CodegenError::InvalidFuncId(func_id))?;
-
         let entry_label = target_decl.entry_label;
-        let js_name = target_fn.js_name.clone();
-        let arity = target_fn.arity as i64;
-        let kind_atom = target_fn.kind.abi_atom();
 
         // Build EnvTuple in x0
         if captures.is_empty() {
@@ -2191,6 +2258,9 @@ impl<'a> FuncCompiler<'a> {
                 let Some(dinfo) = self.direct_analysis.direct_funcs.get(&binding.func_id) else {
                     return Ok(false);
                 };
+                if dinfo.uses_this {
+                    return Ok(false);
+                }
                 let y_callee = self.local_y(*lid)?;
                 let env_plan = if !dinfo.has_env {
                     DirectEnv::None
@@ -2216,6 +2286,9 @@ impl<'a> FuncCompiler<'a> {
                 let Some(dinfo) = self.direct_analysis.direct_funcs.get(&binding.func_id) else {
                     return Ok(false);
                 };
+                if dinfo.uses_this {
+                    return Ok(false);
+                }
                 let y_callee = self.capture_y(*cid)?;
                 if !dinfo.has_env {
                     let guard = if binding.func_id == self.func.id {

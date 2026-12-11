@@ -114,7 +114,14 @@ impl<'a> FuncCompiler<'a> {
         let mut next_y = 0u32;
 
         let (y_this, y_args, y_env) = if let Some(dinfo) = direct_mode {
-            // Direct fast entry: no y_this / y_args slots; store incoming EnvTuple in y_env if needed.
+            // Direct fast entry: optional y_this (x0) if `uses_this`, no y_args, optional y_env.
+            let yt = if dinfo.uses_this {
+                let s = next_y;
+                next_y += 1;
+                s
+            } else {
+                0
+            };
             let ye = if dinfo.has_env {
                 let s = next_y;
                 next_y += 1;
@@ -122,7 +129,7 @@ impl<'a> FuncCompiler<'a> {
             } else {
                 None
             };
-            (0, 0, ye)
+            (yt, 0, ye)
         } else {
             // Standard 3-arity ABI: y(0) = This, y(1) = ArgsList
             let yt = next_y;
@@ -765,7 +772,8 @@ impl<'a> FuncCompiler<'a> {
         };
 
         if let Some(dinfo) = self.direct_mode {
-            let env_x = dinfo.num_params as u32;
+            let arg_offset = u32::from(dinfo.uses_this);
+            let env_x = arg_offset + dinfo.num_params as u32;
             // Guard EnvTuple arity BEFORE `allocate` for strict OTP 29 `beam_validator`.
             if dinfo.has_env {
                 fb.is_tuple(func_info_label, Operand::X(env_x));
@@ -775,6 +783,10 @@ impl<'a> FuncCompiler<'a> {
             fb.allocate(total_y, dinfo.direct_arity);
 
             let mut initialized_ys: HashSet<u32> = HashSet::new();
+            if dinfo.uses_this {
+                fb.move_op(Operand::X(0), Reg::Y(y_this));
+                initialized_ys.insert(y_this);
+            }
             if dinfo.has_env {
                 if let Some(ye) = self.y_env {
                     fb.move_op(Operand::X(env_x), Reg::Y(ye));
@@ -788,7 +800,7 @@ impl<'a> FuncCompiler<'a> {
             }
             for (idx, param) in self.func.params.iter().enumerate() {
                 let y = self.local_base + param.local.0;
-                fb.move_op(Operand::X(idx as u32), Reg::Y(y));
+                fb.move_op(Operand::X(arg_offset + idx as u32), Reg::Y(y));
                 initialized_ys.insert(y);
             }
 
@@ -839,125 +851,6 @@ impl<'a> FuncCompiler<'a> {
 
         fb.finish();
     }
-}
-
-/// Emit a frame-free 3-arity ABI trampoline `'__fn_<id>'(This, ArgsList, EnvTuple)` that unpacks
-/// `ArgsList` into registers `x0..x(N-1)` and tail-calls (`call_only`) `'__fn_<id>$direct'/arity`.
-pub(crate) fn compile_direct_trampoline(
-    mb: &mut BeamModuleBuilder,
-    func: &IrFunction,
-    decl: &FuncDecl,
-    dinfo: &DirectFuncInfo,
-) {
-    let target = dinfo.decl.entry_label;
-    let arity = dinfo.direct_arity;
-    let has_env = dinfo.has_env;
-    let n = dinfo.num_params;
-
-    // Pre-allocate labels before borrowing `mb` inside `define_function*`.
-    let l0 = if n >= 1 { mb.alloc_label() } else { 0 };
-    let l1 = if n >= 2 { mb.alloc_label() } else { 0 };
-    let l2 = if n >= 3 { mb.alloc_label() } else { 0 };
-
-    let mut fb = if func.span.line > 0 {
-        mb.define_function_at_line(decl, func.span.line)
-    } else {
-        mb.define_function(decl)
-    };
-
-    match n {
-        0 => {
-            if has_env {
-                fb.move_op(Operand::X(2), Reg::X(0));
-            }
-            fb.call_only(arity, target);
-        }
-        1 => {
-            fb.is_nonempty_list(l0, Operand::X(1));
-            fb.get_list(Operand::X(1), Reg::X(0), Reg::X(1));
-            if has_env {
-                fb.move_op(Operand::X(2), Reg::X(1));
-            }
-            fb.call_only(arity, target);
-
-            fb.label(l0);
-            fb.move_op(Operand::atom("undefined"), Reg::X(0));
-            if has_env {
-                fb.move_op(Operand::X(2), Reg::X(1));
-            }
-            fb.call_only(arity, target);
-        }
-        2 => {
-            if has_env {
-                fb.move_op(Operand::X(2), Reg::X(3));
-            }
-            fb.is_nonempty_list(l0, Operand::X(1));
-            fb.get_list(Operand::X(1), Reg::X(0), Reg::X(2));
-            fb.is_nonempty_list(l1, Operand::X(2));
-            fb.get_list(Operand::X(2), Reg::X(1), Reg::X(2));
-            if has_env {
-                fb.move_op(Operand::X(3), Reg::X(2));
-            }
-            fb.call_only(arity, target);
-
-            fb.label(l1);
-            fb.move_op(Operand::atom("undefined"), Reg::X(1));
-            if has_env {
-                fb.move_op(Operand::X(3), Reg::X(2));
-            }
-            fb.call_only(arity, target);
-
-            fb.label(l0);
-            fb.move_op(Operand::atom("undefined"), Reg::X(0));
-            fb.move_op(Operand::atom("undefined"), Reg::X(1));
-            if has_env {
-                fb.move_op(Operand::X(3), Reg::X(2));
-            }
-            fb.call_only(arity, target);
-        }
-        3 => {
-            if has_env {
-                fb.move_op(Operand::X(2), Reg::X(4));
-            }
-            fb.is_nonempty_list(l0, Operand::X(1));
-            fb.get_list(Operand::X(1), Reg::X(0), Reg::X(3));
-            fb.is_nonempty_list(l1, Operand::X(3));
-            fb.get_list(Operand::X(3), Reg::X(1), Reg::X(3));
-            fb.is_nonempty_list(l2, Operand::X(3));
-            fb.get_list(Operand::X(3), Reg::X(2), Reg::X(3));
-            if has_env {
-                fb.move_op(Operand::X(4), Reg::X(3));
-            }
-            fb.call_only(arity, target);
-
-            fb.label(l2);
-            fb.move_op(Operand::atom("undefined"), Reg::X(2));
-            if has_env {
-                fb.move_op(Operand::X(4), Reg::X(3));
-            }
-            fb.call_only(arity, target);
-
-            fb.label(l1);
-            fb.move_op(Operand::atom("undefined"), Reg::X(1));
-            fb.move_op(Operand::atom("undefined"), Reg::X(2));
-            if has_env {
-                fb.move_op(Operand::X(4), Reg::X(3));
-            }
-            fb.call_only(arity, target);
-
-            fb.label(l0);
-            fb.move_op(Operand::atom("undefined"), Reg::X(0));
-            fb.move_op(Operand::atom("undefined"), Reg::X(1));
-            fb.move_op(Operand::atom("undefined"), Reg::X(2));
-            if has_env {
-                fb.move_op(Operand::X(4), Reg::X(3));
-            }
-            fb.call_only(arity, target);
-        }
-        _ => unreachable!(),
-    }
-
-    fb.finish();
 }
 
 /// Top-level helper to compile one `IrFunction` into `BeamModuleBuilder`.
