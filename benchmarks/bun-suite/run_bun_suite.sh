@@ -12,7 +12,11 @@ BENCH_RUNS="${BENCH_RUNS:-3}"
 BOMB_CONNS="${BOMB_CONNS:-50}"
 BOMB_DUR="${BOMB_DUR:-5s}"
 BUILD_ROOT="${BUN_SUITE_BUILD_DIR:-/tmp/bun-suite-build}"
-SUNBEAM_ERL_FLAGS="${SUNBEAM_ERL_FLAGS:-+P 1048576 +SDio 32}"
+_NPROC="$(nproc 2>/dev/null || echo 16)"
+_IOT=$(( _NPROC / 4 )); (( _IOT < 2 )) && _IOT=2; (( _IOT > 8 )) && _IOT=8
+_IOP=$(( _NPROC / 8 )); (( _IOP < 2 )) && _IOP=2; (( _IOP > 4 )) && _IOP=4; (( _IOP > _IOT )) && _IOP=$_IOT
+_SDIO=$(( _NPROC * 2 )); (( _SDIO < 32 )) && _SDIO=32; (( _SDIO > 128 )) && _SDIO=128
+SUNBEAM_ERL_FLAGS="${SUNBEAM_ERL_FLAGS:-+P 1048576 +IOt $_IOT +IOp $_IOP +SDio $_SDIO}"
 
 if [[ -n "${SUNBEAM_BIN:-}" ]]; then
   SB="$SUNBEAM_BIN"

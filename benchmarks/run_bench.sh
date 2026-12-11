@@ -10,7 +10,11 @@ ERL_BIN="${ERL_BIN:-/home/harry/.local/bin/erl}"
 BENCH_RUNS="${BENCH_RUNS:-1}"
 BENCH_TIMEOUT="${BENCH_TIMEOUT:-120}"
 BUILD_ROOT="${BENCH_BUILD_DIR:-/tmp/sunbeam-bench-build}"
-SUNBEAM_ERL_FLAGS="${SUNBEAM_ERL_FLAGS:-+P 1048576 +SDio 32}"
+_NPROC="$(nproc 2>/dev/null || echo 16)"
+_IOT=$(( _NPROC / 4 )); (( _IOT < 2 )) && _IOT=2; (( _IOT > 8 )) && _IOT=8
+_IOP=$(( _NPROC / 8 )); (( _IOP < 2 )) && _IOP=2; (( _IOP > 4 )) && _IOP=4; (( _IOP > _IOT )) && _IOP=$_IOT
+_SDIO=$(( _NPROC * 2 )); (( _SDIO < 32 )) && _SDIO=32; (( _SDIO > 128 )) && _SDIO=128
+SUNBEAM_ERL_FLAGS="${SUNBEAM_ERL_FLAGS:-+P 1048576 +IOt $_IOT +IOp $_IOP +SDio $_SDIO}"
 
 if [[ -n "${SUNBEAM_BIN:-}" ]]; then
   SUNBEAM="$SUNBEAM_BIN"
