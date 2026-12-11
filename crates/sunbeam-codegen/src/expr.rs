@@ -1872,21 +1872,25 @@ impl<'a> FuncCompiler<'a> {
                 return Ok(());
             }
 
-            let mut ys = Vec::with_capacity(elems.len());
-            for elem in elems {
-                if let IrArrayElem::Expr(e) = elem {
-                    let y = self.alloc_temp();
-                    self.emit_expr(e)?;
-                    self.emit_move(Operand::X(0), Reg::Y(y));
-                    ys.push(y);
+            if elems.len() <= 64 {
+                let mut ys = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    if let IrArrayElem::Expr(e) = elem {
+                        let y = self.alloc_temp();
+                        self.emit_expr(e)?;
+                        self.emit_move(Operand::X(0), Reg::Y(y));
+                        ys.push(y);
+                    }
                 }
+                self.emit_list_from_y_slots(&ys);
+                self.emit_call_ext("sunbeam_js", "new_array", 1);
+                for y in ys.into_iter().rev() {
+                    self.free_temp(y);
+                }
+                return Ok(());
             }
-            self.emit_list_from_y_slots(&ys);
-            self.emit_call_ext("sunbeam_js", "new_array", 1);
-            for y in ys.into_iter().rev() {
-                self.free_temp(y);
-            }
-        } else {
+        }
+        {
             let y_arr = self.alloc_temp();
             self.emit_call_ext("sunbeam_js", "new_array", 0);
             self.emit_move(Operand::X(0), Reg::Y(y_arr));
@@ -1958,59 +1962,61 @@ impl<'a> FuncCompiler<'a> {
                 })
                 .collect();
 
-            let (pair_ops, allocated_temps) = if let Some(ops) = all_simple {
-                (ops, Vec::new())
-            } else {
-                // Evaluate every key & value strictly left-to-right (spilling any non-constant
-                // operand into a temp Y slot so later side effects cannot alter earlier values).
-                let mut temps = Vec::new();
-                let mut ops = Vec::with_capacity(props.len());
-                for prop in props {
-                    if let IrObjProp::KeyValue { key, value } = prop {
-                        let k_op = if let Some(c) = Self::try_const_etf(key) {
-                            Operand::Literal(c)
-                        } else {
-                            let yk = self.alloc_temp();
-                            self.emit_expr(key)?;
-                            self.emit_move(Operand::X(0), Reg::Y(yk));
-                            temps.push(yk);
-                            Operand::Y(yk)
-                        };
-                        let v_op = if let Some(c) = Self::try_const_etf(value) {
-                            Operand::Literal(c)
-                        } else {
-                            let yv = self.alloc_temp();
-                            self.emit_expr(value)?;
-                            self.emit_move(Operand::X(0), Reg::Y(yv));
-                            temps.push(yv);
-                            Operand::Y(yv)
-                        };
-                        ops.push((k_op, v_op));
+            if all_simple.is_some() || props.len() <= 64 {
+                let (pair_ops, allocated_temps) = if let Some(ops) = all_simple {
+                    (ops, Vec::new())
+                } else {
+                    // Evaluate every key & value strictly left-to-right (spilling any non-constant
+                    // operand into a temp Y slot so later side effects cannot alter earlier values).
+                    let mut temps = Vec::new();
+                    let mut ops = Vec::with_capacity(props.len());
+                    for prop in props {
+                        if let IrObjProp::KeyValue { key, value } = prop {
+                            let k_op = if let Some(c) = Self::try_const_etf(key) {
+                                Operand::Literal(c)
+                            } else {
+                                let yk = self.alloc_temp();
+                                self.emit_expr(key)?;
+                                self.emit_move(Operand::X(0), Reg::Y(yk));
+                                temps.push(yk);
+                                Operand::Y(yk)
+                            };
+                            let v_op = if let Some(c) = Self::try_const_etf(value) {
+                                Operand::Literal(c)
+                            } else {
+                                let yv = self.alloc_temp();
+                                self.emit_expr(value)?;
+                                self.emit_move(Operand::X(0), Reg::Y(yv));
+                                temps.push(yv);
+                                Operand::Y(yv)
+                            };
+                            ops.push((k_op, v_op));
+                        }
                     }
+                    (ops, temps)
+                };
+
+                // 3 words per 2-tuple + 2 words per cons cell = 5 words per pair
+                self.emit_test_heap((pair_ops.len() as u32) * 5, 0);
+                self.emit_move(Operand::Nil, Reg::X(0));
+                for (k_op, v_op) in pair_ops.into_iter().rev() {
+                    self.emit(Instruction::PutTuple2 {
+                        dst: Reg::X(1),
+                        elements: vec![k_op, v_op],
+                    });
+                    self.emit(Instruction::PutList {
+                        head: Operand::X(1),
+                        tail: Operand::X(0),
+                        dst: Reg::X(0),
+                    });
                 }
-                (ops, temps)
-            };
+                self.emit_call_ext("sunbeam_js", "new_object", 1);
 
-            // 3 words per 2-tuple + 2 words per cons cell = 5 words per pair
-            self.emit_test_heap((pair_ops.len() as u32) * 5, 0);
-            self.emit_move(Operand::Nil, Reg::X(0));
-            for (k_op, v_op) in pair_ops.into_iter().rev() {
-                self.emit(Instruction::PutTuple2 {
-                    dst: Reg::X(1),
-                    elements: vec![k_op, v_op],
-                });
-                self.emit(Instruction::PutList {
-                    head: Operand::X(1),
-                    tail: Operand::X(0),
-                    dst: Reg::X(0),
-                });
+                for y in allocated_temps.into_iter().rev() {
+                    self.free_temp(y);
+                }
+                return Ok(());
             }
-            self.emit_call_ext("sunbeam_js", "new_object", 1);
-
-            for y in allocated_temps.into_iter().rev() {
-                self.free_temp(y);
-            }
-            return Ok(());
         }
 
         let y_obj = self.alloc_temp();
