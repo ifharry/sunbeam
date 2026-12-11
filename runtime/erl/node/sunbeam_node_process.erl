@@ -203,6 +203,15 @@ build_process_object() ->
         halt(134)
     end, <<"abort">>, 0)),
 
+    %% getBuiltinModule(id) — Node.js 22+ & Cloudflare Workers standard API
+    ?H:set(Proc, <<"getBuiltinModule">>, ?H:fn(fun(_, Args) ->
+        Id = ?H:to_bin(?H:arg(Args, 0, <<>>)),
+        case sunbeam_node_registry:is_builtin(Id) of
+            true -> sunbeam_node_registry:import_node(Id);
+            false -> undefined
+        end
+    end, <<"getBuiltinModule">>, 1)),
+
     %% hrtime(prev?) & hrtime.bigint()
     HrtimeFn = ?H:fn(fun(_, Args) ->
         NowNs = erlang:monotonic_time(nanosecond) - ?H:state_get(process_start_ns, 0),
