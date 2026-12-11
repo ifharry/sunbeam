@@ -2299,7 +2299,7 @@ fn stmt_uses_tracked_safely(stmt: &IrStmt, func: &IrFunction, tracked: TrackedRe
             .map_or(true, |e| expr_uses_tracked_safely(e, func, tracked, true)),
         IrStmtKind::VarDecl { init, .. } => init
             .as_ref()
-            .map_or(true, |e| expr_uses_tracked_safely(e, func, tracked, false)),
+            .map_or(true, |e| expr_uses_tracked_safely(e, func, tracked, true)),
         IrStmtKind::Block(s) => stmts_use_tracked_safely(s, func, tracked),
         IrStmtKind::If {
             cond,
@@ -2493,6 +2493,9 @@ fn expr_uses_tracked_safely(
                 IrAssignTarget::Global(_)
                 | IrAssignTarget::Capture(_)
                 | IrAssignTarget::CellCapture(_) => true,
+                IrAssignTarget::Local(lid) | IrAssignTarget::CellLocal(lid) => {
+                    !matches!(tracked, TrackedRef::Local(tl) if *lid == tl)
+                }
                 IrAssignTarget::Member { object, .. } => {
                     matches!(object.kind, IrExprKind::ExportsObject | IrExprKind::ModuleObject)
                 }
