@@ -37,6 +37,18 @@
 #define SB_SEND_FLAGS (MSG_DONTWAIT)
 #endif
 
+#ifdef __APPLE__
+static inline const void *sb_memrchr(const void *s, int c, size_t n) {
+    const unsigned char *p = (const unsigned char *)s + n;
+    unsigned char uc = (unsigned char)c;
+    while (n--) {
+        if (*--p == uc) return p;
+    }
+    return NULL;
+}
+#define memrchr sb_memrchr
+#endif
+
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
@@ -850,9 +862,15 @@ static ERL_NIF_TERM fs_stat_common(ErlNifEnv *env, ERL_NIF_TERM path_term, bool 
     size = (int64_t)st.st_size;
     uid = (uint32_t)st.st_uid;
     gid = (uint32_t)st.st_gid;
+#ifdef __APPLE__
+    atime_ms = (double)st.st_atimespec.tv_sec * 1000.0 + (double)st.st_atimespec.tv_nsec / 1e6;
+    mtime_ms = (double)st.st_mtimespec.tv_sec * 1000.0 + (double)st.st_mtimespec.tv_nsec / 1e6;
+    ctime_ms = (double)st.st_ctimespec.tv_sec * 1000.0 + (double)st.st_ctimespec.tv_nsec / 1e6;
+#else
     atime_ms = (double)st.st_atim.tv_sec * 1000.0 + (double)st.st_atim.tv_nsec / 1e6;
     mtime_ms = (double)st.st_mtim.tv_sec * 1000.0 + (double)st.st_mtim.tv_nsec / 1e6;
     ctime_ms = (double)st.st_ctim.tv_sec * 1000.0 + (double)st.st_ctim.tv_nsec / 1e6;
+#endif
     btime_ms = ctime_ms;
     dev = (int64_t)st.st_dev;
     rdev = (int64_t)st.st_rdev;

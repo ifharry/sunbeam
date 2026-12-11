@@ -64,7 +64,21 @@ if [[ "$NEED_SO" -eq 1 ]]; then
     fi
 
     EXTRA_CFLAGS=""
+    EXTRA_LDFLAGS=""
     EXTRA_LIBS="-lssl -lcrypto -lz"
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        EXTRA_LDFLAGS="-undefined dynamic_lookup"
+        if command -v brew >/dev/null 2>&1; then
+            OSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || brew --prefix openssl 2>/dev/null || true)"
+            if [[ -n "$OSSL_PREFIX" && -d "$OSSL_PREFIX/include" ]]; then
+                EXTRA_CFLAGS="-I$OSSL_PREFIX/include"
+                EXTRA_LDFLAGS="$EXTRA_LDFLAGS -L$OSSL_PREFIX/lib"
+                if [[ -d "$OSSL_PREFIX/lib/pkgconfig" ]]; then
+                    export PKG_CONFIG_PATH="$OSSL_PREFIX/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+                fi
+            fi
+        fi
+    fi
     if command -v pkg-config >/dev/null 2>&1; then
         PKG_CFLAGS="$(pkg-config --cflags openssl zlib 2>/dev/null || true)"
         PKG_LIBS="$(pkg-config --libs openssl zlib 2>/dev/null || true)"
@@ -77,7 +91,7 @@ if [[ "$NEED_SO" -eq 1 ]]; then
     "$CC_BIN" -O3 -march=native -flto=auto -shared -fPIC \
         -Wall -Wextra -Werror \
         -I"$ERL_INCLUDE_DIR" $EXTRA_CFLAGS \
-        "$SRC_C" -o "$TMP_SO" $EXTRA_LIBS
+        "$SRC_C" -o "$TMP_SO" $EXTRA_LDFLAGS $EXTRA_LIBS
     mv -f "$TMP_SO" "$OUT_SO"
 fi
 
