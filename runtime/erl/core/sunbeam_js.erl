@@ -214,6 +214,9 @@ get_heap(Ref) ->
             Entry;
         {static, _Flat, Entry} ->
             Entry;
+        {fn_lite, Kind, CallSpec, Name, Arity} ->
+            Entry = materialize_fn_entry(Kind, CallSpec, Name, Arity),
+            Entry#{watched => true};
         undefined ->
             case ets:lookup(sunbeam_heap, Ref) of
                 [{Ref, #{split_props := true} = Entry}] ->
@@ -226,6 +229,7 @@ get_heap(Ref) ->
                     end,
                     Entry;
                 [{Ref, fn_lite, Kind, CallSpec, Name, Arity}] ->
+                    sunbeam_rt:promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity),
                     materialize_fn_entry(Kind, CallSpec, Name, Arity);
                 [] ->
                     case ets:member(sunbeam_arr_len, Ref) of
@@ -511,7 +515,32 @@ mark_arr_slow({lref, Tab, Id}) ->
     end,
     ok;
 mark_arr_slow(Ref) ->
-    ets:update_element(sunbeam_arr_len, Ref, {3, 1}),
+    ets:update_element(sunbeam_arr_len, Ref, [{3, 1}, {4, mutable}]),
+    sunbeam_rt:invalidate_ro_arr(Ref),
+    ok.
+
+mark_global_arr_mutable(Ref) when is_integer(Ref) ->
+    case erlang:get(sunbeam_arena_active) of
+        undefined ->
+            case ets:lookup(sunbeam_arr_len, Ref) of
+                [{Ref, _, _, watched}] ->
+                    ets:update_element(sunbeam_arr_len, Ref, {4, mutable}),
+                    sunbeam_rt:invalidate_ro_arr(Ref);
+                _ ->
+                    ok
+            end;
+        _ ->
+            case ets:lookup(sunbeam_arr_len, Ref) of
+                [{Ref, _, _, mutable}] ->
+                    ok;
+                [{Ref, _, _, _}] ->
+                    ets:update_element(sunbeam_arr_len, Ref, {4, mutable}),
+                    sunbeam_rt:invalidate_ro_arr(Ref);
+                [] ->
+                    ok
+            end
+    end;
+mark_global_arr_mutable(_) ->
     ok.
 
 arr_len_lookup({lref, Tab, Id}) ->
@@ -526,7 +555,20 @@ arr_len_lookup({lref, Tab, Id}) ->
             ets:lookup(Tab, {al, Id})
     end;
 arr_len_lookup(Ref) ->
-    ets:lookup(sunbeam_arr_len, Ref).
+    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+        {dense, Len, _} -> [{Ref, Len, 0}];
+        {sparse, Len, _} -> [{Ref, Len, 0}];
+        undefined ->
+            case ets:lookup(sunbeam_arr_len, Ref) of
+                [{Ref, Len, 0, clean}] ->
+                    sunbeam_rt:promote_ro_arr(Ref, Len),
+                    [{Ref, Len, 0}];
+                [{Ref, Len, Flags, _}] ->
+                    [{Ref, Len, Flags}];
+                [] ->
+                    []
+            end
+    end.
 
 arr_elems_lookup({lref, Tab, Id}, Idx) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -540,7 +582,19 @@ arr_elems_lookup({lref, Tab, Id}, Idx) ->
             ets:lookup(Tab, {ae, Id, Idx})
     end;
 arr_elems_lookup(Ref, Idx) ->
-    ets:lookup(sunbeam_arr_elems, {Ref, Idx}).
+    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+        {dense, Len, Tuple} when Idx < Len ->
+            [{{Ref, Idx}, element(Idx + 1, Tuple)}];
+        {dense, _, _} ->
+            [];
+        {sparse, _, Map} ->
+            case maps:find(Idx, Map) of
+                {ok, V} -> [{{Ref, Idx}, V}];
+                error -> []
+            end;
+        undefined ->
+            ets:lookup(sunbeam_arr_elems, {Ref, Idx})
+    end.
 
 arr_elems_member({lref, Tab, Id}, Idx) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -554,7 +608,11 @@ arr_elems_member({lref, Tab, Id}, Idx) ->
             ets:member(Tab, {ae, Id, Idx})
     end;
 arr_elems_member(Ref, Idx) ->
-    ets:member(sunbeam_arr_elems, {Ref, Idx}).
+    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+        {dense, Len, _} -> Idx >= 0 andalso Idx < Len;
+        {sparse, _, Map} -> maps:is_key(Idx, Map);
+        undefined -> ets:member(sunbeam_arr_elems, {Ref, Idx})
+    end.
 
 arr_elems_put({lref, Tab, Id}, Idx, Val) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -574,7 +632,9 @@ arr_elems_put({lref, Tab, Id}, Idx, Val) ->
     end;
 arr_elems_put(Ref, Idx, Val) ->
     sunbeam_rt:maybe_escape_val(Val),
-    ets:insert(sunbeam_arr_elems, {{Ref, Idx}, Val}).
+    ets:insert(sunbeam_arr_elems, {{Ref, Idx}, Val}),
+    mark_global_arr_mutable(Ref),
+    true.
 
 arr_elems_del({lref, Tab, Id}, Idx) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -591,7 +651,9 @@ arr_elems_del({lref, Tab, Id}, Idx) ->
             ets:delete(Tab, {ae, Id, Idx})
     end;
 arr_elems_del(Ref, Idx) ->
-    ets:delete(sunbeam_arr_elems, {Ref, Idx}).
+    ets:delete(sunbeam_arr_elems, {Ref, Idx}),
+    mark_global_arr_mutable(Ref),
+    true.
 
 arr_elems_take({lref, Tab, Id}, Idx) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -610,7 +672,14 @@ arr_elems_take({lref, Tab, Id}, Idx) ->
             ets:take(Tab, {ae, Id, Idx})
     end;
 arr_elems_take(Ref, Idx) ->
-    ets:take(sunbeam_arr_elems, {Ref, Idx}).
+    Res = ets:take(sunbeam_arr_elems, {Ref, Idx}),
+    mark_global_arr_mutable(Ref),
+    Res.
+
+arr_len_insert_new({lref, Tab, Id}, Len, Flags) ->
+    arr_len_insert({lref, Tab, Id}, Len, Flags);
+arr_len_insert_new(Ref, Len, Flags) ->
+    ets:insert(sunbeam_arr_len, {Ref, Len, Flags, clean}).
 
 arr_len_insert({lref, Tab, Id}, Len, Flags) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -625,7 +694,13 @@ arr_len_insert({lref, Tab, Id}, Len, Flags) ->
             ets:insert(Tab, {{al, Id}, Len, Flags})
     end;
 arr_len_insert(Ref, Len, Flags) ->
-    ets:insert(sunbeam_arr_len, {Ref, Len, Flags}).
+    case ets:update_element(sunbeam_arr_len, Ref, [{2, Len}, {3, Flags}]) of
+        true ->
+            mark_global_arr_mutable(Ref),
+            true;
+        false ->
+            ets:insert(sunbeam_arr_len, {Ref, Len, Flags, clean})
+    end.
 
 arr_len_incr({lref, Tab, Id}, Delta) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -644,7 +719,9 @@ arr_len_incr({lref, Tab, Id}, Delta) ->
             ets:update_counter(Tab, {al, Id}, {2, Delta})
     end;
 arr_len_incr(Ref, Delta) ->
-    ets:update_counter(sunbeam_arr_len, Ref, {2, Delta}).
+    NewLen = ets:update_counter(sunbeam_arr_len, Ref, {2, Delta}),
+    mark_global_arr_mutable(Ref),
+    NewLen.
 
 arr_get_len({lref, Tab, Id}) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -660,8 +737,19 @@ arr_get_len({lref, Tab, Id}) ->
             end
     end;
 arr_get_len(Ref) ->
-    try ets:lookup_element(sunbeam_arr_len, Ref, 2)
-    catch error:badarg -> 0
+    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+        {dense, Len, _} -> Len;
+        {sparse, Len, _} -> Len;
+        undefined ->
+            case ets:lookup(sunbeam_arr_len, Ref) of
+                [{Ref, Len, 0, clean}] ->
+                    sunbeam_rt:promote_ro_arr(Ref, Len),
+                    Len;
+                [{Ref, Len, _, _}] ->
+                    Len;
+                [] ->
+                    0
+            end
     end.
 
 str_len(Bin) when is_binary(Bin) ->
@@ -682,6 +770,7 @@ arr_set_len({lref, Tab, Id}, NewLen) ->
     end;
 arr_set_len(Ref, NewLen) ->
     ets:update_element(sunbeam_arr_len, Ref, {2, NewLen}),
+    mark_global_arr_mutable(Ref),
     ok.
 
 arr_delete_range(_Ref, From, To) when From >= To ->
@@ -712,10 +801,17 @@ arr_delete_range({lref, Tab, Id} = Ref, From, To) ->
     end;
 arr_delete_range(Ref, From, To) when (To - From) > 256 ->
     ets:select_delete(sunbeam_arr_elems, [{{{Ref, '$1'}, '_'}, [{'>=', '$1', From}], [true]}]),
+    mark_global_arr_mutable(Ref),
     ok;
 arr_delete_range(Ref, From, To) ->
+    arr_delete_range_small(Ref, From, To),
+    mark_global_arr_mutable(Ref),
+    ok.
+
+arr_delete_range_small(_Ref, From, To) when From >= To -> ok;
+arr_delete_range_small(Ref, From, To) ->
     ets:delete(sunbeam_arr_elems, {Ref, From}),
-    arr_delete_range(Ref, From + 1, To).
+    arr_delete_range_small(Ref, From + 1, To).
 
 is_object_like({Tag, _Ref}) when
     Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
@@ -800,11 +896,11 @@ new_array() ->
                     erlang:put(-Id, {arr, 0, 0, #{}}),
                     {ts_arr, Ref};
                 _ ->
-                    arr_len_insert(Ref, 0, 0),
+                    arr_len_insert_new(Ref, 0, 0),
                     {ts_arr, Ref}
             end;
         _ ->
-            arr_len_insert(Ref, 0, 0),
+            arr_len_insert_new(Ref, 0, 0),
             {ts_arr, Ref}
     end.
 
@@ -822,13 +918,13 @@ new_array(Elems) when is_list(Elems) ->
                 _ ->
                     {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
                     arr_elems_insert_rows(Ref, Rows),
-                    arr_len_insert(Ref, Len, 0),
+                    arr_len_insert_new(Ref, Len, 0),
                     {ts_arr, Ref}
             end;
         _ ->
             {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
             arr_elems_insert_rows(Ref, Rows),
-            arr_len_insert(Ref, Len, 0),
+            arr_len_insert_new(Ref, Len, 0),
             {ts_arr, Ref}
     end.
 
@@ -846,13 +942,13 @@ new_array_rev(Rev, Len) ->
                 _ ->
                     Rows = rev_list_to_arr_rows(Rev, Ref, Len - 1, []),
                     arr_elems_insert_rows(Ref, Rows),
-                    arr_len_insert(Ref, Len, 0),
+                    arr_len_insert_new(Ref, Len, 0),
                     {ts_arr, Ref}
             end;
         _ ->
             Rows = rev_list_to_arr_rows(Rev, Ref, Len - 1, []),
             arr_elems_insert_rows(Ref, Rows),
-            arr_len_insert(Ref, Len, 0),
+            arr_len_insert_new(Ref, Len, 0),
             {ts_arr, Ref}
     end.
 
@@ -879,7 +975,7 @@ new_match_array(Elems, Index, Input, Groups) ->
                 _ ->
                     {Rows, Len} = list_to_arr_rows(Elems, Ref, 0, []),
                     case Rows of [] -> ok; _ -> arr_elems_insert_rows(Ref, Rows) end,
-                    arr_len_insert(Ref, Len, 1),
+                    arr_len_insert_new(Ref, Len, 1),
                     put_heap_new(Ref, Entry),
                     {ts_arr, Ref}
             end;
@@ -889,7 +985,7 @@ new_match_array(Elems, Index, Input, Groups) ->
                 [] -> ok;
                 _ -> arr_elems_insert_rows(Ref, Rows)
             end,
-            arr_len_insert(Ref, Len, 1),
+            arr_len_insert_new(Ref, Len, 1),
             put_heap_new(Ref, Entry),
             {ts_arr, Ref}
     end.
@@ -917,8 +1013,10 @@ arr_elems_insert_rows({lref, Tab, Id}, Rows) ->
         _ ->
             ets:insert(Tab, Rows)
     end;
-arr_elems_insert_rows(_Ref, Rows) ->
-    ets:insert(sunbeam_arr_elems, Rows).
+arr_elems_insert_rows(Ref, Rows) ->
+    ets:insert(sunbeam_arr_elems, Rows),
+    mark_global_arr_mutable(Ref),
+    true.
 
 list_to_arr_rows([], _Ref, Idx, Acc) -> {Acc, Idx};
 list_to_arr_rows([H | T], {lref, _Tab, Id} = Ref, Idx, Acc) ->
@@ -1372,8 +1470,15 @@ array_to_list({ts_arr, {lref, Tab, Id}}) ->
             arr_to_list_loop({lref, Tab, Id}, Len - 1, [])
     end;
 array_to_list({ts_arr, Ref}) ->
-    Len = arr_get_len(Ref),
-    arr_to_list_loop(Ref, Len - 1, []);
+    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+        {dense, _, Tuple} ->
+            tuple_to_list(Tuple);
+        {sparse, Len, Map} ->
+            arr_map_to_list_loop(Map, Len - 1, []);
+        undefined ->
+            Len = arr_get_len(Ref),
+            arr_to_list_loop(Ref, Len - 1, [])
+    end;
 array_to_list(L) when is_list(L) ->
     L.
 
@@ -1492,6 +1597,33 @@ get_prop({ts_regexp, Ref}, <<"lastIndex">>) ->
     get_regexp_last_index(Ref);
 get_prop({ts_arr, Ref}, <<"length">>) ->
     arr_get_len(Ref);
+get_prop({ts_arr, Ref} = Arr, Idx) when is_integer(Ref), is_integer(Idx), Idx >= 0 ->
+    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+        {dense, Len, Tuple} when Idx < Len ->
+            element(Idx + 1, Tuple);
+        {dense, _, _} ->
+            lookup_on_proto(default_proto(array), integer_to_binary(Idx), Arr);
+        {sparse, _, Map} ->
+            case maps:find(Idx, Map) of
+                {ok, Val} -> Val;
+                error -> lookup_on_proto(default_proto(array), integer_to_binary(Idx), Arr)
+            end;
+        undefined ->
+            case ets:lookup(sunbeam_arr_elems, {Ref, Idx}) of
+                [{_, Val}] ->
+                    Val;
+                [] ->
+                    case arr_len_lookup(Ref) of
+                        [{_, _Len, 0}] ->
+                            lookup_on_proto(default_proto(array), integer_to_binary(Idx), Arr);
+                        _ ->
+                            case get_heap(Ref) of
+                                undefined -> undefined;
+                                Entry -> lookup_props_then_proto(Entry, integer_to_binary(Idx), Arr)
+                            end
+                    end
+            end
+    end;
 get_prop({ts_arr, Ref} = Arr, Idx) when is_integer(Idx), Idx >= 0 ->
     case arr_elems_lookup(Ref, Idx) of
         [{_, Val}] ->
@@ -1625,6 +1757,16 @@ get_fn_prop_ets(Fn, {lref, Tab, Id} = Ref, Key) ->
     end;
 get_fn_prop_ets(Fn, Ref, Key) ->
     case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+        {fn_lite, Kind, CallSpec, Name, Arity} ->
+            case Key of
+                <<"length">> -> Arity;
+                <<"name">> -> Name;
+                <<"prototype">> when Kind =:= regular ->
+                    Entry0 = materialize_fn_entry(Kind, CallSpec, Name, Arity),
+                    get_heap_prop(Fn, Ref, Entry0#{watched => true}, <<"prototype">>, Fn);
+                _ ->
+                    lookup_on_proto(default_proto(function), Key, Fn)
+            end;
         {static, StaticMap, Entry} ->
             case maps:find(Key, StaticMap) of
                 {ok, {fn, FnObj, _, _}} -> FnObj;
@@ -1660,12 +1802,17 @@ get_fn_prop_tab(Fn, Tab, KeyId, Ref, Key) ->
     case ets:lookup(Tab, KeyId) of
         [{_, fn_lite, Kind, CallSpec, Name, Arity}] ->
             case Key of
-                <<"length">> -> Arity;
-                <<"name">> -> Name;
+                <<"length">> ->
+                    if Tab =:= sunbeam_heap -> sunbeam_rt:promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity); true -> ok end,
+                    Arity;
+                <<"name">> ->
+                    if Tab =:= sunbeam_heap -> sunbeam_rt:promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity); true -> ok end,
+                    Name;
                 <<"prototype">> when Kind =:= regular ->
                     Entry = materialize_fn_entry(Kind, CallSpec, Name, Arity),
                     get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
                 _ ->
+                    if Tab =:= sunbeam_heap -> sunbeam_rt:promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity); true -> ok end,
                     lookup_on_proto(default_proto(function), Key, Fn)
             end;
         [{_, #{props := Props} = Entry}] ->

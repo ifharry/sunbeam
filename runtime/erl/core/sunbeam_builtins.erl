@@ -545,7 +545,7 @@ promise_resolve_val(Val) ->
 
 alloc_sized_array(Len) ->
     Ref = erlang:unique_integer([positive]),
-    ets:insert(sunbeam_arr_len, {Ref, Len, 0}),
+    ets:insert(sunbeam_arr_len, {Ref, Len, 0, mutable}),
     {ts_arr, Ref}.
 
 promise_all(Iterable) ->
