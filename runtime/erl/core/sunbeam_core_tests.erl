@@ -1462,3 +1462,181 @@ flattened_proto_cache_test() ->
     end, lists:seq(1, 5)),
     ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {pc, AppReqRef}}, undefined)),
     ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, arr_proto_pc}, undefined)).
+
+wave14_perf_correctness_test() ->
+    sunbeam_rt:reset(),
+
+    %% 1. Fix #1: Mutable global object stamps mutable => true and NEVER retries promote_ro_obj
+    {ts_obj, WsRef} = WsObj = sunbeam_js:new_object([{<<"state">>, 0}]),
+    ok = sunbeam_rt:begin_req_arena(),
+    sunbeam_js:set_prop(WsObj, <<"state">>, 1),
+    [{WsRef, WsEntry1}] = ets:lookup(sunbeam_heap, WsRef),
+    ?assertEqual(true, maps:get(mutable, WsEntry1, false)),
+    ?assertEqual(false, ets:member(sunbeam_promoted_protos, {ro, WsRef})),
+    %% Reading repeatedly never promotes and never inserts into sunbeam_promoted_protos
+    lists:foreach(fun(_) -> ?assertEqual(1, sunbeam_js:get_prop(WsObj, <<"state">>)) end, lists:seq(1, 20)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, WsRef}}, undefined)),
+    ?assertEqual(false, ets:member(sunbeam_promoted_protos, {ro, WsRef})),
+    ok = sunbeam_rt:end_req_arena(false),
+
+    %% Promoted ro_obj -> mutated -> evicted, watched/ro_promoted stripped, mutable => true set
+    {ts_obj, RoRef} = RoObj = sunbeam_js:new_object([{<<"k">>, <<"v1">>}]),
+    ok = sunbeam_rt:begin_req_arena(),
+    ?assertEqual(<<"v1">>, sunbeam_js:get_prop(RoObj, <<"k">>)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, RoRef}}, undefined)),
+    sunbeam_js:set_prop(RoObj, <<"k">>, <<"v2">>),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, RoRef}}, undefined)),
+    [{RoRef, RoEntryAfter}] = ets:lookup(sunbeam_heap, RoRef),
+    ?assertEqual(true, maps:get(mutable, RoEntryAfter, false)),
+    ?assertEqual(false, maps:is_key(watched, RoEntryAfter)),
+    ?assertEqual(false, maps:is_key(ro_promoted, RoEntryAfter)),
+    ?assertEqual(<<"v2">>, sunbeam_js:get_prop(RoObj, <<"k">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% 2. Fix #2: High-Water-Mark zero-erase arena + arr_clean slot safety + tail trim + destroy
+    ok = sunbeam_rt:begin_req_arena(),
+    %% Req 1: allocate 10 objects with prop <<"stale">> at Ids 1..10
+    _ = [sunbeam_js:new_object([{<<"stale">>, I}]) || I <- lists:seq(1, 10)],
+    ok = sunbeam_rt:reset_req_arena(),
+    %% Req 2: allocate 10 CLEAN arrays at the exact same Ids 1..10 — MUST NOT see <<"stale">>
+    Arrs = [sunbeam_js:new_array([I, I * 10]) || I <- lists:seq(1, 10)],
+    lists:foreach(fun(A) ->
+        ?assertEqual(undefined, sunbeam_js:get_prop(A, <<"stale">>)),
+        ?assertEqual(2, sunbeam_js:get_prop(A, <<"length">>)),
+        ?assertEqual(3, sunbeam_rt:call_method1(A, <<"push">>, 99))
+    end, Arrs),
+    ok = sunbeam_rt:reset_req_arena(),
+    %% Req 3: spike to 150 allocations -> HWM = 150
+    _ = [sunbeam_js:new_object([{<<"big">>, I}]) || I <- lists:seq(1, 150)],
+    ok = sunbeam_rt:reset_req_arena(),
+    ?assertEqual(150, erlang:get(sunbeam_arena_hwm)),
+    %% Req 4: small request (10 allocs) -> HWM > 10 + 64 trims tail -11..-150!
+    _ = [sunbeam_js:new_object([{<<"small">>, I}]) || I <- lists:seq(1, 10)],
+    ok = sunbeam_rt:reset_req_arena(),
+    ?assertEqual(10, erlang:get(sunbeam_arena_hwm)),
+    ?assertEqual(undefined, erlang:get(-150)),
+    ?assertEqual(undefined, erlang:get(-11)),
+    %% Req 5: escape after small alloc (3 objects) MUST erase stale tail -4..-10 and NOT flush them
+    Self = self(),
+    EscPid = spawn(fun() ->
+        ok = sunbeam_rt:begin_req_arena(),
+        _ = [sunbeam_js:new_object([{<<"old">>, I}]) || I <- lists:seq(1, 20)],
+        ok = sunbeam_rt:reset_req_arena(),
+        LiveObj = sunbeam_js:new_object([{<<"live">>, <<"yes">>}]),
+        {ts_obj, {lref, Tab, _}} = LiveObj,
+        ok = sunbeam_rt:escape_req_arena(),
+        TailClean = (erlang:get(-20) =:= undefined andalso erlang:get(-5) =:= undefined),
+        EtsHasOld = (ets:lookup(Tab, 15) =/= []),
+        Self ! {esc_res, LiveObj, TailClean, EtsHasOld}
+    end),
+    MRef = erlang:monitor(process, EscPid),
+    {LiveObj, TailClean, EtsHasOld} = receive {esc_res, LO, TC, HO} -> {LO, TC, HO} end,
+    receive {'DOWN', MRef, process, EscPid, _} -> ok end,
+    ?assertEqual(true, TailClean),
+    ?assertEqual(false, EtsHasOld),
+    ?assertEqual(<<"yes">>, sunbeam_js:get_prop(LiveObj, <<"live">>)),
+    %% destroy_req_arena cleans up all pdict slots and ETS table
+    ok = sunbeam_rt:destroy_req_arena(),
+    ?assertEqual(undefined, erlang:get(sunbeam_arena_tab)),
+    ?assertEqual(undefined, erlang:get(sunbeam_arena_hwm)),
+    ?assertEqual(undefined, erlang:get(-1)),
+
+    %% 3. Fix #3: Read-only global CJS cell promotion (including undefined sentinel & eviction)
+    %% Module-load pattern: cell_new(undefined) then cell_set outside arena stays clean!
+    {ts_cell, ModCellRef} = ModCell = sunbeam_rt:cell_new(undefined),
+    sunbeam_rt:cell_set(ModCell, <<"parseurl">>),
+    {ts_cell, UndefCellRef} = UndefCell = sunbeam_rt:cell_new(undefined),
+    {ts_cell, CntCellRef} = CntCell = sunbeam_rt:cell_new(10),
+    ?assertEqual('$miss', persistent_term:get({sunbeam_pt, {ro_cell, ModCellRef}}, '$miss')),
+    ok = sunbeam_rt:begin_req_arena(),
+    ?assertEqual(<<"parseurl">>, sunbeam_rt:cell_get(ModCell)),
+    ?assertEqual(<<"parseurl">>, persistent_term:get({sunbeam_pt, {ro_cell, ModCellRef}}, '$miss')),
+    %% Undefined-valued cell promotes and returns undefined accurately!
+    ?assertEqual(undefined, sunbeam_rt:cell_get(UndefCell)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {ro_cell, UndefCellRef}}, '$miss')),
+    ?assertEqual(undefined, sunbeam_rt:cell_get(UndefCell)),
+    %% Mutating promoted cell via cell_set evicts immediately and stamps mutable
+    sunbeam_rt:cell_set(ModCell, <<"updated">>),
+    ?assertEqual('$miss', persistent_term:get({sunbeam_pt, {ro_cell, ModCellRef}}, '$miss')),
+    ?assertEqual(<<"updated">>, sunbeam_rt:cell_get(ModCell)),
+    ?assertEqual('$miss', persistent_term:get({sunbeam_pt, {ro_cell, ModCellRef}}, '$miss')),
+    %% Counter cell promoted on first read, then mutated by post_incr/pre_incr/add_assign evicts cleanly
+    ?assertEqual(10, sunbeam_rt:cell_get(CntCell)),
+    ?assertEqual(10, persistent_term:get({sunbeam_pt, {ro_cell, CntCellRef}}, '$miss')),
+    ?assertEqual(10, sunbeam_rt:cell_post_incr(CntCell, 1)),
+    ?assertEqual('$miss', persistent_term:get({sunbeam_pt, {ro_cell, CntCellRef}}, '$miss')),
+    ?assertEqual(11, sunbeam_rt:cell_get(CntCell)),
+    ?assertEqual(12, sunbeam_rt:cell_pre_incr(CntCell, 1)),
+    ?assertEqual(17, sunbeam_rt:cell_add_assign(CntCell, 5)),
+    ?assertEqual(17, sunbeam_rt:cell_get(CntCell)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% 4. Fix #4: make_fn_direct/5 (all 8 tags, call0..3, call_method0..3, proto chain, construct, bind, apply)
+    D0 = sunbeam_rt:make_fn_direct(fun() -> 42 end, direct0, <<"d0">>, 0, arrow),
+    D1 = sunbeam_rt:make_fn_direct(fun(A) -> {d1, A} end, direct1, <<"d1">>, 1, regular),
+    D2 = sunbeam_rt:make_fn_direct(fun(A, B) -> {d2, A, B} end, direct2, <<"d2">>, 2, arrow),
+    D3 = sunbeam_rt:make_fn_direct(fun(A, B, C) -> {d3, A, B, C} end, direct3, <<"d3">>, 3, regular),
+    DT0 = sunbeam_rt:make_fn_direct(fun(T) -> {dt0, T} end, direct_this0, <<"dt0">>, 0, method),
+    DT1 = sunbeam_rt:make_fn_direct(fun(T, A) -> {dt1, T, A} end, direct_this1, <<"dt1">>, 1, method),
+    DT2 = sunbeam_rt:make_fn_direct(fun(T, A, B) -> {dt2, T, A, B} end, direct_this2, <<"dt2">>, 2, regular),
+    DT3 = sunbeam_rt:make_fn_direct(fun(T, A, B, C) -> {dt3, T, A, B, C} end, direct_this3, <<"dt3">>, 3, method),
+
+    %% get_mod_atom_for_fn works on direct fns
+    ?assertEqual({ok, sunbeam_core_tests}, sunbeam_rt:get_mod_atom_for_fn(D1)),
+    ?assertEqual({ok, sunbeam_core_tests}, sunbeam_rt:get_mod_atom_for_fn(DT2)),
+
+    %% Exact arity, missing-arg undefined padding, extra-arg truncation across call0..3 & call/3
+    ?assertEqual(42, sunbeam_rt:call0(D0, undefined)),
+    ?assertEqual(42, sunbeam_rt:call3(D0, undefined, 1, 2, 3)),
+    ?assertEqual({d1, undefined}, sunbeam_rt:call0(D1, undefined)),
+    ?assertEqual({d1, 7}, sunbeam_rt:call1(D1, undefined, 7)),
+    ?assertEqual({d1, 7}, sunbeam_rt:call3(D1, undefined, 7, 8, 9)),
+    ?assertEqual({d2, 1, undefined}, sunbeam_rt:call1(D2, undefined, 1)),
+    ?assertEqual({d2, 1, 2}, sunbeam_rt:call2(D2, undefined, 1, 2)),
+    ?assertEqual({d3, 1, 2, undefined}, sunbeam_rt:call2(D3, undefined, 1, 2)),
+    ?assertEqual({d3, 1, 2, 3}, sunbeam_rt:call3(D3, undefined, 1, 2, 3)),
+    ?assertEqual({d3, 1, 2, 3}, sunbeam_rt:call(D3, undefined, [1, 2, 3, 4])),
+
+    %% Method dispatch via call_method0..3 on prototype chain + arena {lref} objects
+    Proto = sunbeam_js:new_object([
+        {<<"m0">>, DT0},
+        {<<"m1">>, DT1},
+        {<<"m2">>, DT2},
+        {<<"m3">>, DT3}
+    ]),
+    ok = sunbeam_rt:begin_req_arena(),
+    Inst = sunbeam_js:new_object_with_proto(Proto),
+    ?assertEqual({dt0, Inst}, sunbeam_rt:call_method0(Inst, <<"m0">>)),
+    ?assertEqual({dt1, Inst, <<"x">>}, sunbeam_rt:call_method1(Inst, <<"m1">>, <<"x">>)),
+    ?assertEqual({dt1, Inst, undefined}, sunbeam_rt:call_method0(Inst, <<"m1">>)),
+    ?assertEqual({dt2, Inst, 1, 2}, sunbeam_rt:call_method2(Inst, <<"m2">>, 1, 2)),
+    ?assertEqual({dt3, Inst, 1, 2, 3}, sunbeam_rt:call_method3(Inst, <<"m3">>, 1, 2, 3)),
+    ?assertEqual({dt3, Inst, 1, 2, undefined}, sunbeam_rt:call_method2(Inst, <<"m3">>, 1, 2)),
+
+    %% Arena-local direct closure (like Express next()) + local prototype + local RegExp
+    LocalNext = sunbeam_rt:make_fn_direct(fun(Err) -> {next, Err} end, direct1, <<"next">>, 1, regular),
+    ?assertEqual({next, undefined}, sunbeam_rt:call0(LocalNext, undefined)),
+    ?assertEqual({next, <<"err">>}, sunbeam_rt:call1(LocalNext, undefined, <<"err">>)),
+    LocalProto = sunbeam_js:new_object([{<<"lp">>, <<"ok">>}]),
+    LocalChild = sunbeam_js:new_object_with_proto(LocalProto),
+    ?assertEqual(<<"ok">>, sunbeam_js:get_prop(LocalChild, <<"lp">>)),
+    LocalRe = sunbeam_js:new_regexp(<<"abc">>, <<>>),
+    ?assertEqual(true, sunbeam_rt:call_method1(LocalRe, <<"test">>, <<"xxabcyy">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% bind, apply, construct with make_fn_direct
+    Bound = sunbeam_rt:bind(DT2, <<"myThis">>, [10]),
+    ?assertEqual({dt2, <<"myThis">>, 10, 20}, sunbeam_rt:call1(Bound, ignored, 20)),
+    ?assertEqual({dt2, <<"aThis">>, 3, 4}, sunbeam_rt:apply_fn(DT2, <<"aThis">>, [3, 4])),
+    CtorDirect = sunbeam_rt:make_fn_direct(
+        fun(This, X) ->
+            sunbeam_js:set_prop(This, <<"x">>, X),
+            undefined
+        end,
+        direct_this1,
+        <<"Box">>,
+        1,
+        regular
+    ),
+    Box = sunbeam_rt:construct(CtorDirect, [99]),
+    ?assertEqual(99, sunbeam_js:get_prop(Box, <<"x">>)).

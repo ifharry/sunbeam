@@ -170,6 +170,14 @@ get_heap({lref, Tab, Id}) ->
     case erlang:get(sunbeam_arena_pdict) of
         Tab ->
             case erlang:get(-Id) of
+                arr_clean ->
+                    #{
+                        type => arr,
+                        props => #{},
+                        order => [],
+                        proto => default_proto(array),
+                        extensible => true
+                    };
                 undefined ->
                     case erlang:get({al, Id}) of
                         undefined -> undefined;
@@ -216,7 +224,11 @@ get_heap(Ref) ->
         undefined ->
             case ets:lookup(sunbeam_heap, Ref) of
                 [{Ref, Entry}] ->
-                    sunbeam_rt:promote_ro_obj(Ref, Entry),
+                    case Entry of
+                        #{mutable := true} -> ok;
+                        #{ro_promoted := true} -> ok;
+                        _ -> sunbeam_rt:promote_ro_obj(Ref, Entry)
+                    end,
                     Entry;
                 [{Ref, fn_lite, Kind, CallSpec, Name, Arity}] ->
                     materialize_fn_entry(Kind, CallSpec, Name, Arity);
@@ -279,12 +291,30 @@ put_heap({lref, Tab, Id}, Entry) ->
 put_heap(Ref, #{watched := true} = Entry) ->
     sunbeam_rt:maybe_escape_val(Entry),
     invalidate_proto_cache(Ref),
+    Entry1 = case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+        true -> Entry#{mutable => true};
+        false -> strip_watched_mark_mutable(Entry)
+    end,
+    ets:insert(sunbeam_heap, {Ref, Entry1}),
+    ok;
+put_heap(Ref, #{mutable := true} = Entry) ->
+    sunbeam_rt:maybe_escape_val(Entry),
     ets:insert(sunbeam_heap, {Ref, Entry}),
     ok;
 put_heap(Ref, Entry) ->
     sunbeam_rt:maybe_escape_val(Entry),
-    ets:insert(sunbeam_heap, {Ref, Entry}),
+    case erlang:get(sunbeam_arena_active) of
+        undefined ->
+            ets:insert(sunbeam_heap, {Ref, Entry});
+        _ ->
+            sunbeam_rt:invalidate_promoted_ro_obj(Ref),
+            ets:insert(sunbeam_heap, {Ref, Entry#{mutable => true}})
+    end,
     ok.
+
+strip_watched_mark_mutable(Entry) ->
+    M = maps:remove(ro_promoted, maps:remove(watched, Entry)),
+    M#{mutable => true}.
 
 put_heap_new({lref, Tab, Id}, Entry) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -664,6 +694,7 @@ new_array() ->
         {lref, Tab, Id} ->
             case erlang:get(sunbeam_arena_pdict) of
                 Tab ->
+                    erlang:put(-Id, arr_clean),
                     erlang:put(sunbeam_arena_arrs, [Id | erlang:get(sunbeam_arena_arrs)]),
                     erlang:put({al, Id}, {0, 0}),
                     erlang:put({ae, Id}, #{}),
@@ -686,6 +717,7 @@ new_array(Elems) when is_list(Elems) ->
             case erlang:get(sunbeam_arena_pdict) of
                 Tab ->
                     {Map, Len} = list_to_idx_map(Elems, 0, #{}),
+                    erlang:put(-Id, arr_clean),
                     erlang:put(sunbeam_arena_arrs, [Id | erlang:get(sunbeam_arena_arrs)]),
                     erlang:put({al, Id}, {Len, 0}),
                     erlang:put({ae, Id}, Map),
@@ -712,6 +744,7 @@ new_array_rev(Rev, Len) ->
             case erlang:get(sunbeam_arena_pdict) of
                 Tab ->
                     Map = rev_list_to_idx_map(Rev, Len - 1, #{}),
+                    erlang:put(-Id, arr_clean),
                     erlang:put(sunbeam_arena_arrs, [Id | erlang:get(sunbeam_arena_arrs)]),
                     erlang:put({al, Id}, {Len, 0}),
                     erlang:put({ae, Id}, Map),
@@ -1352,7 +1385,11 @@ get_obj_prop_ets(Obj, Ref, Key) ->
         undefined ->
             case ets:lookup(sunbeam_heap, Ref) of
                 [{Ref, #{props := Props} = Entry}] ->
-                    sunbeam_rt:promote_ro_obj(Ref, Entry),
+                    case Entry of
+                        #{mutable := true} -> ok;
+                        #{ro_promoted := true} -> ok;
+                        _ -> sunbeam_rt:promote_ro_obj(Ref, Entry)
+                    end,
                     case maps:find(Key, Props) of
                         {ok, {v, Val}} -> Val;
                         {ok, Desc} -> eval_desc_get(Desc, Obj);
@@ -1440,7 +1477,16 @@ get_fn_prop_tab(Fn, Tab, KeyId, Ref, Key) ->
                     lookup_on_proto(default_proto(function), Key, Fn)
             end;
         [{_, #{props := Props} = Entry}] ->
-            if Tab =:= sunbeam_heap -> sunbeam_rt:promote_ro_obj(Ref, Entry); true -> ok end,
+            case Tab =:= sunbeam_heap of
+                true ->
+                    case Entry of
+                        #{mutable := true} -> ok;
+                        #{ro_promoted := true} -> ok;
+                        _ -> sunbeam_rt:promote_ro_obj(Ref, Entry)
+                    end;
+                false ->
+                    ok
+            end,
             case Key of
                 <<"prototype">> ->
                     get_heap_prop(Fn, Ref, Entry, <<"prototype">>, Fn);
@@ -1680,7 +1726,8 @@ lookup_on_proto(undefined, _PropKey, _Recv) -> undefined;
 lookup_on_proto(null, _PropKey, _Recv) -> undefined;
 lookup_on_proto({ts_proxy, _} = Proxy, PropKey, Recv) ->
     get_prop_with_receiver(Proxy, PropKey, Recv);
-lookup_on_proto({Tag, ProtoRef} = Proto, PropKey, Recv) when Tag =:= ts_obj; Tag =:= ts_fn ->
+lookup_on_proto({Tag, ProtoRef} = Proto, PropKey, Recv)
+  when (Tag =:= ts_obj orelse Tag =:= ts_fn), is_integer(ProtoRef) ->
     %% 1-BIF 0-ETS persistent_term flattened prototype chain lookup!
     case persistent_term:get({sunbeam_pt, {pc, ProtoRef}}, undefined) of
         undefined ->
@@ -1841,15 +1888,26 @@ set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
             case maps:find(Key, Props) of
                 {ok, {v, _}} ->
                     sunbeam_rt:maybe_escape_val(Val),
-                    case erlang:get(sunbeam_arena_active) of
-                        undefined -> ok;
-                        _ -> ets:insert(sunbeam_promoted_protos, {{ro, Ref}, true})
+                    Updated = Entry#{props => Props#{Key => {v, Val}}},
+                    FinalEntry = case Entry of
+                        #{watched := true} ->
+                            invalidate_prop_write(Ref, Key),
+                            case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+                                true -> Updated#{mutable => true};
+                                false -> strip_watched_mark_mutable(Updated)
+                            end;
+                        #{mutable := true} ->
+                            Updated;
+                        _ ->
+                            case erlang:get(sunbeam_arena_active) of
+                                undefined ->
+                                    Updated;
+                                _ ->
+                                    sunbeam_rt:invalidate_promoted_ro_obj(Ref),
+                                    Updated#{mutable => true}
+                            end
                     end,
-                    case maps:is_key(watched, Entry) of
-                        true -> invalidate_prop_write(Ref, Key);
-                        false -> ok
-                    end,
-                    ets:insert(sunbeam_heap, {Ref, Entry#{props => Props#{Key => {v, Val}}}}),
+                    ets:insert(sunbeam_heap, {Ref, FinalEntry}),
                     Val;
                 _ ->
                     set_heap_prop(Obj, Ref, Entry, Key, Val, Obj)
@@ -2082,18 +2140,29 @@ set_heap_prop(Obj, Ref, #{props := Props, order := Order, extensible := Ext} = E
                                             end;
                                         _ ->
                                             sunbeam_rt:maybe_escape_val(Val),
-                                            case erlang:get(sunbeam_arena_active) of
-                                                undefined -> ok;
-                                                _ -> ets:insert(sunbeam_promoted_protos, {{ro, Ref}, true})
-                                            end,
-                                            case maps:is_key(watched, Entry) of
-                                                true -> invalidate_prop_write(Ref, PropKey);
-                                                false -> ok
-                                            end,
-                                            ets:insert(sunbeam_heap, {Ref, Entry#{
+                                            Updated = Entry#{
                                                 props => Props#{PropKey => {v, Val}},
                                                 order => NewOrder
-                                            }})
+                                            },
+                                            FinalEntry = case Entry of
+                                                #{watched := true} ->
+                                                    invalidate_prop_write(Ref, PropKey),
+                                                    case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+                                                        true -> Updated#{mutable => true};
+                                                        false -> strip_watched_mark_mutable(Updated)
+                                                    end;
+                                                #{mutable := true} ->
+                                                    Updated;
+                                                _ ->
+                                                    case erlang:get(sunbeam_arena_active) of
+                                                        undefined ->
+                                                            Updated;
+                                                        _ ->
+                                                            sunbeam_rt:invalidate_promoted_ro_obj(Ref),
+                                                            Updated#{mutable => true}
+                                                    end
+                                            end,
+                                            ets:insert(sunbeam_heap, {Ref, FinalEntry})
                                     end,
                                     Val
                             end;
