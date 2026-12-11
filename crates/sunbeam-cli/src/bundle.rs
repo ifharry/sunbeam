@@ -219,7 +219,17 @@ if [ "$USE_DIST" -eq 1 ]; then
   epmd -daemon >/dev/null 2>&1 || true
 fi
 
-exec erl -noshell +P 1048576 +SDio 32 "${{ERL_FLAGS[@]}}" \
+CPUS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+IOT=$(( CPUS / 4 )); [ "$IOT" -lt 2 ] && IOT=2; [ "$IOT" -gt 8 ] && IOT=8
+IOP=$(( CPUS / 8 )); [ "$IOP" -lt 2 ] && IOP=2; [ "$IOP" -gt 4 ] && IOP=4
+SDIO=$(( CPUS * 2 )); [ "$SDIO" -lt 32 ] && SDIO=32; [ "$SDIO" -gt 128 ] && SDIO=128
+ENV_FLAGS=()
+if [ -n "${{SUNBEAM_ERL_FLAGS:-}}" ]; then
+  read -r -a ENV_FLAGS <<< "$SUNBEAM_ERL_FLAGS"
+fi
+
+exec erl -noshell +P 1048576 +SDio "$SDIO" +IOt "$IOT" +IOp "$IOP" \
+  "${{ENV_FLAGS[@]}}" "${{ERL_FLAGS[@]}}" \
   -pa "$DIR/ebin" -pa "$DIR/rt" \
   -eval "sunbeam_rt:run_entry({entry_atom_bash})" \
   -extra "$DIR/{app_name}" "${{APP_ARGS[@]}}"

@@ -1364,3 +1364,236 @@ fn test_arity_specialized_calls_and_str_len_validate_otp29() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_direct_lexical_calls_and_trampolines_on_otp29() {
+    let dir = temp_dir("direct_lexical");
+    let mod_atom = module_atom_name("exec/direct_lexical.ts");
+
+    // fn 0 (ModuleInit):
+    //   const add = (a, b = 10) => a + b;
+    //   const sumTo = (n) => n <= 0 ? 0 : add(n, sumTo(n - 1));
+    //   export const directRes = sumTo(5); // 15
+    //   export const defaultArgRes = add(7); // 17 (missing 2nd arg -> undefined -> default 10)
+    //   export const addExport = add; // dynamic 3-arity trampoline check!
+    let mut init = empty_fn(0, "__fn_0_init", FunctionKind::ModuleInit);
+    init.locals = vec![
+        IrLocal { id: LocalId(0), name: "add".into(), is_cell: false },
+        IrLocal { id: LocalId(1), name: "sumTo".into(), is_cell: false },
+    ];
+    init.body = vec![
+        s(IrStmtKind::VarDecl {
+            local: LocalId(0),
+            init: Some(e(IrExprKind::MakeClosure {
+                func_id: FuncId(1),
+                captures: vec![],
+            })),
+            is_cell: false,
+        }),
+        s(IrStmtKind::VarDecl {
+            local: LocalId(1),
+            init: Some(e(IrExprKind::MakeClosure {
+                func_id: FuncId(2),
+                captures: vec![
+                    CaptureSource::ParentLocal(LocalId(0)),
+                    CaptureSource::ParentLocal(LocalId(1)),
+                ],
+            })),
+            is_cell: false,
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "directRes".into(),
+            value: e(IrExprKind::Call {
+                callee: Box::new(e(IrExprKind::Local(LocalId(1)))),
+                args: vec![IrCallArg::Expr(e(IrExprKind::Int(5)))],
+            }),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "defaultArgRes".into(),
+            value: e(IrExprKind::Call {
+                callee: Box::new(e(IrExprKind::Local(LocalId(0)))),
+                args: vec![IrCallArg::Expr(e(IrExprKind::Int(7)))],
+            }),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "addExport".into(),
+            value: e(IrExprKind::Local(LocalId(0))),
+        }),
+    ];
+
+    // fn 1: add(a, b = 10) => a + b  (qualifies for direct/2)
+    let mut add_fn = empty_fn(1, "__fn_1_add", FunctionKind::Arrow);
+    add_fn.arity = 1;
+    add_fn.locals = vec![
+        IrLocal { id: LocalId(0), name: "a".into(), is_cell: false },
+        IrLocal { id: LocalId(1), name: "b".into(), is_cell: false },
+    ];
+    add_fn.params = vec![
+        IrParam { local: LocalId(0), name: "a".into(), is_cell: false, is_rest: false, default: None },
+        IrParam {
+            local: LocalId(1),
+            name: "b".into(),
+            is_cell: false,
+            is_rest: false,
+            default: Some(e(IrExprKind::Int(10))),
+        },
+    ];
+    add_fn.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Binary {
+        op: BinaryOp::Add,
+        left: Box::new(e(IrExprKind::Local(LocalId(0)))),
+        right: Box::new(e(IrExprKind::Local(LocalId(1)))),
+    }))))];
+
+    // fn 2: sumTo(n) => n <= 0 ? 0 : add(n, sumTo(n - 1))  (qualifies for direct/2 with SelfEnv!)
+    let mut sum_fn = empty_fn(2, "__fn_2_sumTo", FunctionKind::Arrow);
+    sum_fn.arity = 1;
+    sum_fn.locals = vec![IrLocal { id: LocalId(0), name: "n".into(), is_cell: false }];
+    sum_fn.params = vec![IrParam {
+        local: LocalId(0),
+        name: "n".into(),
+        is_cell: false,
+        is_rest: false,
+        default: None,
+    }];
+    sum_fn.captures = vec![
+        IrCapture {
+            id: CaptureId(0),
+            name: "add".into(),
+            source: CaptureSource::ParentLocal(LocalId(0)),
+            is_cell: false,
+        },
+        IrCapture {
+            id: CaptureId(1),
+            name: "sumTo".into(),
+            source: CaptureSource::ParentLocal(LocalId(1)),
+            is_cell: false,
+        },
+    ];
+    sum_fn.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Conditional {
+        cond: Box::new(e(IrExprKind::Binary {
+            op: BinaryOp::Lte,
+            left: Box::new(e(IrExprKind::Local(LocalId(0)))),
+            right: Box::new(e(IrExprKind::Int(0))),
+        })),
+        consequent: Box::new(e(IrExprKind::Int(0))),
+        alternate: Box::new(e(IrExprKind::Call {
+            callee: Box::new(e(IrExprKind::Capture(CaptureId(0)))),
+            args: vec![
+                IrCallArg::Expr(e(IrExprKind::Local(LocalId(0)))),
+                IrCallArg::Expr(e(IrExprKind::Call {
+                    callee: Box::new(e(IrExprKind::Capture(CaptureId(1)))),
+                    args: vec![IrCallArg::Expr(e(IrExprKind::Binary {
+                        op: BinaryOp::Sub,
+                        left: Box::new(e(IrExprKind::Local(LocalId(0)))),
+                        right: Box::new(e(IrExprKind::Int(1))),
+                    }))],
+                })),
+            ],
+        })),
+    }))))];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "exec/direct_lexical.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        require_map: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init, add_fn, sum_fn],
+    };
+
+    let bytes = compile_module(&module).expect("compile direct lexical");
+    assert_valid_otp29_beam(&mod_atom, &bytes);
+
+    let beam_path = dir.join(format!("{mod_atom}.beam"));
+    std::fs::write(&beam_path, &bytes).unwrap();
+
+    // Verify beam_disasm contains the direct fast entries AND local `call` instructions!
+    let dis_out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(format!(
+            "{{beam_file, _, _, _, _, Code}} = beam_disasm:file(\"{}\"), io:format(\"~p~n\", [Code]), halt(0).",
+            beam_path.display()
+        ))
+        .output()
+        .expect("beam_disasm direct lexical");
+    assert!(dis_out.status.success());
+    let dis = String::from_utf8_lossy(&dis_out.stdout);
+    assert!(dis.contains("'__fn_1_add$direct'"), "missing add$direct:\n{dis}");
+    assert!(dis.contains("'__fn_2_sumTo$direct'"), "missing sumTo$direct:\n{dis}");
+    assert!(dis.contains("{call,2,"), "expected local BEAM call/2:\n{dis}");
+    assert!(dis.contains("{call_only,2,"), "expected frame-free call_only trampoline:\n{dis}");
+
+    // Execute on real OTP 29 BEAM verifying BOTH direct calls AND dynamic trampoline call!
+    let mock_rt = r#"-module(sunbeam_rt).
+-export([module_exports/1, module_object/1, finish_module/1, cjs_init/3, cjs_finish/1,
+         make_fn/4, call/3, call1/3]).
+ensure_ets() ->
+    case ets:info(mock_direct) of
+        undefined -> ets:new(mock_direct, [named_table, public]);
+        _ -> ok
+    end.
+cjs_init(_Mod, _Path, _ReqMap) -> ensure_ets(), ok.
+cjs_finish(Mod) -> finish_module(Mod).
+module_exports(Mod) -> ensure_ets(), {exports, Mod}.
+module_object(Mod) -> ensure_ets(), {module_obj, Mod}.
+finish_module(Mod) ->
+    ensure_ets(),
+    maps:from_list([{K, V} || {{exp, M, K}, V} <- ets:tab2list(mock_direct), M =:= Mod]).
+make_fn(Fun2, _Name, _Arity, _Kind) -> {ts_fn, Fun2}.
+call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args).
+call1({ts_fn, Fun2}, This, A1) -> Fun2(This, [A1]).
+"#;
+    let mock_js = r#"-module(sunbeam_js).
+-export([set_prop/3, add/2, sub/2, lte/2]).
+set_prop({exports, Mod}, Key, Val) -> ets:insert(mock_direct, {{exp, Mod, Key}, Val}), Val.
+add(A, B) -> A + B.
+sub(A, B) -> A - B.
+lte(A, B) -> A =< B.
+"#;
+    let rt_erl = dir.join("sunbeam_rt.erl");
+    let js_erl = dir.join("sunbeam_js.erl");
+    std::fs::write(&rt_erl, mock_rt).unwrap();
+    std::fs::write(&js_erl, mock_js).unwrap();
+    assert!(
+        Command::new(find_erlc())
+            .arg("-o")
+            .arg(&dir)
+            .arg(&rt_erl)
+            .arg(&js_erl)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let eval_code = format!(
+        r#"
+Exps = '{mod_atom}':'__sunbeam_init'(),
+15 = maps:get(<<"directRes">>, Exps),
+17 = maps:get(<<"defaultArgRes">>, Exps),
+AddFn = maps:get(<<"addExport">>, Exps),
+30 = sunbeam_rt:call(AddFn, undefined, [12, 18]),
+19 = sunbeam_rt:call(AddFn, undefined, [9]),
+io:format("DIRECT_LEXICAL_OK~n"),
+halt(0).
+"#
+    );
+    let out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-pa")
+        .arg(&dir)
+        .arg("-eval")
+        .arg(&eval_code)
+        .output()
+        .expect("exec direct lexical on OTP 29");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("DIRECT_LEXICAL_OK"),
+        "direct lexical execution failed!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

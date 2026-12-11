@@ -229,7 +229,7 @@ pub fn build_project(
         let entry_atom = escape_erlang_atom(&project.entry_module);
         let entry_atom_bash = entry_atom.replace('\\', "\\\\").replace('$', "\\$");
         let launcher = format!(
-            "#!/usr/bin/env bash\nset -euo pipefail\nDIR=\"$(cd \"$(dirname \"${{BASH_SOURCE[0]}}\")\" && pwd)\"\nexec erl -noshell +P 1048576 +SDio 32 -pa \"$DIR\" {rt_pa}-eval \"sunbeam_rt:run_entry({entry_atom_bash})\" -extra \"{}\" \"$@\"\n",
+            "#!/usr/bin/env bash\nset -euo pipefail\nDIR=\"$(cd \"$(dirname \"${{BASH_SOURCE[0]}}\")\" && pwd)\"\nCPUS=\"$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)\"\nIOT=$(( CPUS / 4 )); [ \"$IOT\" -lt 2 ] && IOT=2; [ \"$IOT\" -gt 8 ] && IOT=8\nIOP=$(( CPUS / 8 )); [ \"$IOP\" -lt 2 ] && IOP=2; [ \"$IOP\" -gt 4 ] && IOP=4\nSDIO=$(( CPUS * 2 )); [ \"$SDIO\" -lt 32 ] && SDIO=32; [ \"$SDIO\" -gt 128 ] && SDIO=128\nENV_FLAGS=()\nif [ -n \"${{SUNBEAM_ERL_FLAGS:-}}\" ]; then read -r -a ENV_FLAGS <<< \"$SUNBEAM_ERL_FLAGS\"; fi\nexec erl -noshell +P 1048576 +SDio \"$SDIO\" +IOt \"$IOT\" +IOp \"$IOP\" \"${{ENV_FLAGS[@]}}\" -pa \"$DIR\" {rt_pa}-eval \"sunbeam_rt:run_entry({entry_atom_bash})\" -extra \"{}\" \"$@\"\n",
             entry_file.display()
         );
         let launcher_path = out_dir.join("run.sh");

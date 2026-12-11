@@ -1,6 +1,6 @@
 //! Per-function BEAM bytecode compiler, Y-register stack-frame allocator, and control-flow stack.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use sunbeam_beam::{
     AllocItem, BeamModuleBuilder, EtfTerm, FuncDecl, HeapNeed, Instruction, LineLocation, Mfa,
@@ -11,6 +11,7 @@ use sunbeam_ir::{
 };
 
 use crate::CodegenError;
+use crate::direct::{DirectCallAnalysis, DirectFuncInfo};
 
 /// Sentinel value patched with final `total_y_slots` once function body emission completes.
 const DEALLOC_PLACEHOLDER: u32 = u32::MAX;
@@ -63,6 +64,8 @@ pub(crate) struct FuncCompiler<'a> {
     pub(crate) module: &'a IrModule,
     pub(crate) func: &'a IrFunction,
     pub(crate) func_decls: &'a HashMap<FuncId, FuncDecl>,
+    pub(crate) direct_analysis: &'a DirectCallAnalysis,
+    pub(crate) direct_mode: Option<&'a DirectFuncInfo>,
     pub(crate) func_info_label: u32,
 
     /// Buffered body instructions (patched for `allocate` / `init_yregs` / `deallocate` on finish).
@@ -74,6 +77,7 @@ pub(crate) struct FuncCompiler<'a> {
     pub(crate) current_try_depth: u32,
     pub(crate) y_this: u32,
     pub(crate) y_args: u32,
+    pub(crate) y_env: Option<u32>,
     pub(crate) y_exports: Option<u32>,
     pub(crate) y_module: Option<u32>,
     pub(crate) y_arguments: Option<u32>,
@@ -104,16 +108,31 @@ impl<'a> FuncCompiler<'a> {
         func: &'a IrFunction,
         decl: &FuncDecl,
         func_decls: &'a HashMap<FuncId, FuncDecl>,
+        direct_analysis: &'a DirectCallAnalysis,
+        direct_mode: Option<&'a DirectFuncInfo>,
     ) -> Self {
         let mut next_y = 0u32;
 
-        // y(0) = This, y(1) = ArgsList
-        let y_this = next_y;
-        next_y += 1;
-        let y_args = next_y;
-        next_y += 1;
+        let (y_this, y_args, y_env) = if let Some(dinfo) = direct_mode {
+            // Direct fast entry: no y_this / y_args slots; store incoming EnvTuple in y_env if needed.
+            let ye = if dinfo.has_env {
+                let s = next_y;
+                next_y += 1;
+                Some(s)
+            } else {
+                None
+            };
+            (0, 0, ye)
+        } else {
+            // Standard 3-arity ABI: y(0) = This, y(1) = ArgsList
+            let yt = next_y;
+            next_y += 1;
+            let ya = next_y;
+            next_y += 1;
+            (yt, ya, None)
+        };
 
-        // Unpacked captures right after y_this, y_args so prologue can write directly from x2
+        // Unpacked captures right after prologue header slots
         let cap_base = next_y;
         next_y += func.captures.len() as u32;
 
@@ -155,6 +174,8 @@ impl<'a> FuncCompiler<'a> {
             module,
             func,
             func_decls,
+            direct_analysis,
+            direct_mode,
             func_info_label: decl.func_info_label,
             body: Vec::with_capacity(64),
             try_base,
@@ -162,6 +183,7 @@ impl<'a> FuncCompiler<'a> {
             current_try_depth: 0,
             y_this,
             y_args,
+            y_env,
             y_exports,
             y_module,
             y_arguments,
@@ -583,8 +605,35 @@ impl<'a> FuncCompiler<'a> {
             }
         }
 
-        // 4. Bind formal parameters from `ArgsList` (`y_args`) using inline BEAM `is_nonempty_list`
-        //    + `get_list` (zero `sunbeam_rt:arg_at/2` external calls on every JS function invocation!).
+        // 4. Bind formal parameters:
+        //    - In direct fast-entry mode, incoming x(0..N) are ALREADY moved directly into
+        //      `Y(local_y(param.local))` in `finish()` prologue! Only apply default/cell_new if needed.
+        //    - In standard 3-arity mode, unpack from `ArgsList` (`y_args`) inline via BEAM
+        //      `is_nonempty_list` + `get_list` (zero `sunbeam_rt:arg_at/2` external calls!).
+        if self.direct_mode.is_some() {
+            for param in &self.func.params {
+                if param.default.is_none() && !param.is_cell {
+                    continue;
+                }
+                let y_slot = self.local_y(param.local)?;
+                if let Some(default_expr) = &param.default {
+                    let skip_lbl = self.new_label();
+                    self.emit(Instruction::IsEqExact {
+                        fail: skip_lbl,
+                        a: Operand::Y(y_slot),
+                        b: Operand::atom("undefined"),
+                    });
+                    self.emit_expr(default_expr)?;
+                    self.emit_move(Operand::X(0), Reg::Y(y_slot));
+                    self.emit_label(skip_lbl);
+                }
+                if param.is_cell {
+                    self.emit_move(Operand::Y(y_slot), Reg::X(0));
+                    self.emit_call_ext("sunbeam_rt", "cell_new", 1);
+                    self.emit_move(Operand::X(0), Reg::Y(y_slot));
+                }
+            }
+        } else {
         let all_simple_params = !self.func.params.is_empty()
             && self
                 .func
@@ -685,6 +734,7 @@ impl<'a> FuncCompiler<'a> {
             }
             self.free_temp(y_tail);
         }
+        }
 
         // 5. Compile function body statements
         self.emit_stmts(&self.func.body)?;
@@ -714,29 +764,65 @@ impl<'a> FuncCompiler<'a> {
             self.mb.define_function(decl)
         };
 
-        // Guard EnvTuple arity BEFORE `allocate` so failure cleanly jumps to `func_info_label`
-        // with no allocated stack frame (strict OTP 29 `beam_validator` requirement!).
-        if num_caps > 0 {
-            fb.is_tuple(func_info_label, Operand::X(2));
-            fb.test_arity(func_info_label, Operand::X(2), num_caps);
-        }
+        if let Some(dinfo) = self.direct_mode {
+            let env_x = dinfo.num_params as u32;
+            // Guard EnvTuple arity BEFORE `allocate` for strict OTP 29 `beam_validator`.
+            if dinfo.has_env {
+                fb.is_tuple(func_info_label, Operand::X(env_x));
+                fb.test_arity(func_info_label, Operand::X(env_x), num_caps);
+            }
 
-        // Allocate stack frame preserving all 3 incoming registers (x0=This, x1=Args, x2=Env)
-        fb.allocate(total_y, 3);
-        fb.move_op(Operand::X(0), Reg::Y(y_this));
-        fb.move_op(Operand::X(1), Reg::Y(y_args));
+            fb.allocate(total_y, dinfo.direct_arity);
 
-        // Unpack all captures from x2 into dedicated Y slots
-        for i in 0..num_caps {
-            fb.get_tuple_element(Operand::X(2), i, Reg::Y(cap_base + i));
-        }
+            let mut initialized_ys: HashSet<u32> = HashSet::new();
+            if dinfo.has_env {
+                if let Some(ye) = self.y_env {
+                    fb.move_op(Operand::X(env_x), Reg::Y(ye));
+                    initialized_ys.insert(ye);
+                }
+                for i in 0..num_caps {
+                    let y = cap_base + i;
+                    fb.get_tuple_element(Operand::X(env_x), i, Reg::Y(y));
+                    initialized_ys.insert(y);
+                }
+            }
+            for (idx, param) in self.func.params.iter().enumerate() {
+                let y = self.local_base + param.local.0;
+                fb.move_op(Operand::X(idx as u32), Reg::Y(y));
+                initialized_ys.insert(y);
+            }
 
-        // Initialize all remaining Y slots (after y_this, y_args, captures) to `nil`
-        // so every Y register is initialized on every path for `beam_validator`.
-        let first_uninit = cap_base + num_caps;
-        if first_uninit < total_y {
-            let yregs: Vec<u32> = (first_uninit..total_y).collect();
-            fb.init_yregs(&yregs);
+            let uninit: Vec<u32> = (0..total_y)
+                .filter(|y| !initialized_ys.contains(y))
+                .collect();
+            if !uninit.is_empty() {
+                fb.init_yregs(&uninit);
+            }
+        } else {
+            // Guard EnvTuple arity BEFORE `allocate` so failure cleanly jumps to `func_info_label`
+            // with no allocated stack frame (strict OTP 29 `beam_validator` requirement!).
+            if num_caps > 0 {
+                fb.is_tuple(func_info_label, Operand::X(2));
+                fb.test_arity(func_info_label, Operand::X(2), num_caps);
+            }
+
+            // Allocate stack frame preserving all 3 incoming registers (x0=This, x1=Args, x2=Env)
+            fb.allocate(total_y, 3);
+            fb.move_op(Operand::X(0), Reg::Y(y_this));
+            fb.move_op(Operand::X(1), Reg::Y(y_args));
+
+            // Unpack all captures from x2 into dedicated Y slots
+            for i in 0..num_caps {
+                fb.get_tuple_element(Operand::X(2), i, Reg::Y(cap_base + i));
+            }
+
+            // Initialize all remaining Y slots (after y_this, y_args, captures) to `nil`
+            // so every Y register is initialized on every path for `beam_validator`.
+            let first_uninit = cap_base + num_caps;
+            if first_uninit < total_y {
+                let yregs: Vec<u32> = (first_uninit..total_y).collect();
+                fb.init_yregs(&yregs);
+            }
         }
 
         // Emit body instructions, patching placeholder deallocate sizes
@@ -755,6 +841,125 @@ impl<'a> FuncCompiler<'a> {
     }
 }
 
+/// Emit a frame-free 3-arity ABI trampoline `'__fn_<id>'(This, ArgsList, EnvTuple)` that unpacks
+/// `ArgsList` into registers `x0..x(N-1)` and tail-calls (`call_only`) `'__fn_<id>$direct'/arity`.
+pub(crate) fn compile_direct_trampoline(
+    mb: &mut BeamModuleBuilder,
+    func: &IrFunction,
+    decl: &FuncDecl,
+    dinfo: &DirectFuncInfo,
+) {
+    let target = dinfo.decl.entry_label;
+    let arity = dinfo.direct_arity;
+    let has_env = dinfo.has_env;
+    let n = dinfo.num_params;
+
+    // Pre-allocate labels before borrowing `mb` inside `define_function*`.
+    let l0 = if n >= 1 { mb.alloc_label() } else { 0 };
+    let l1 = if n >= 2 { mb.alloc_label() } else { 0 };
+    let l2 = if n >= 3 { mb.alloc_label() } else { 0 };
+
+    let mut fb = if func.span.line > 0 {
+        mb.define_function_at_line(decl, func.span.line)
+    } else {
+        mb.define_function(decl)
+    };
+
+    match n {
+        0 => {
+            if has_env {
+                fb.move_op(Operand::X(2), Reg::X(0));
+            }
+            fb.call_only(arity, target);
+        }
+        1 => {
+            fb.is_nonempty_list(l0, Operand::X(1));
+            fb.get_list(Operand::X(1), Reg::X(0), Reg::X(1));
+            if has_env {
+                fb.move_op(Operand::X(2), Reg::X(1));
+            }
+            fb.call_only(arity, target);
+
+            fb.label(l0);
+            fb.move_op(Operand::atom("undefined"), Reg::X(0));
+            if has_env {
+                fb.move_op(Operand::X(2), Reg::X(1));
+            }
+            fb.call_only(arity, target);
+        }
+        2 => {
+            if has_env {
+                fb.move_op(Operand::X(2), Reg::X(3));
+            }
+            fb.is_nonempty_list(l0, Operand::X(1));
+            fb.get_list(Operand::X(1), Reg::X(0), Reg::X(2));
+            fb.is_nonempty_list(l1, Operand::X(2));
+            fb.get_list(Operand::X(2), Reg::X(1), Reg::X(2));
+            if has_env {
+                fb.move_op(Operand::X(3), Reg::X(2));
+            }
+            fb.call_only(arity, target);
+
+            fb.label(l1);
+            fb.move_op(Operand::atom("undefined"), Reg::X(1));
+            if has_env {
+                fb.move_op(Operand::X(3), Reg::X(2));
+            }
+            fb.call_only(arity, target);
+
+            fb.label(l0);
+            fb.move_op(Operand::atom("undefined"), Reg::X(0));
+            fb.move_op(Operand::atom("undefined"), Reg::X(1));
+            if has_env {
+                fb.move_op(Operand::X(3), Reg::X(2));
+            }
+            fb.call_only(arity, target);
+        }
+        3 => {
+            if has_env {
+                fb.move_op(Operand::X(2), Reg::X(4));
+            }
+            fb.is_nonempty_list(l0, Operand::X(1));
+            fb.get_list(Operand::X(1), Reg::X(0), Reg::X(3));
+            fb.is_nonempty_list(l1, Operand::X(3));
+            fb.get_list(Operand::X(3), Reg::X(1), Reg::X(3));
+            fb.is_nonempty_list(l2, Operand::X(3));
+            fb.get_list(Operand::X(3), Reg::X(2), Reg::X(3));
+            if has_env {
+                fb.move_op(Operand::X(4), Reg::X(3));
+            }
+            fb.call_only(arity, target);
+
+            fb.label(l2);
+            fb.move_op(Operand::atom("undefined"), Reg::X(2));
+            if has_env {
+                fb.move_op(Operand::X(4), Reg::X(3));
+            }
+            fb.call_only(arity, target);
+
+            fb.label(l1);
+            fb.move_op(Operand::atom("undefined"), Reg::X(1));
+            fb.move_op(Operand::atom("undefined"), Reg::X(2));
+            if has_env {
+                fb.move_op(Operand::X(4), Reg::X(3));
+            }
+            fb.call_only(arity, target);
+
+            fb.label(l0);
+            fb.move_op(Operand::atom("undefined"), Reg::X(0));
+            fb.move_op(Operand::atom("undefined"), Reg::X(1));
+            fb.move_op(Operand::atom("undefined"), Reg::X(2));
+            if has_env {
+                fb.move_op(Operand::X(4), Reg::X(3));
+            }
+            fb.call_only(arity, target);
+        }
+        _ => unreachable!(),
+    }
+
+    fb.finish();
+}
+
 /// Top-level helper to compile one `IrFunction` into `BeamModuleBuilder`.
 pub(crate) fn compile_ir_function(
     mb: &mut BeamModuleBuilder,
@@ -762,8 +967,18 @@ pub(crate) fn compile_ir_function(
     func: &IrFunction,
     decl: &FuncDecl,
     func_decls: &HashMap<FuncId, FuncDecl>,
+    direct_analysis: &DirectCallAnalysis,
+    direct_mode: Option<&DirectFuncInfo>,
 ) -> Result<(), CodegenError> {
-    let mut fc = FuncCompiler::new(mb, module, func, decl, func_decls);
+    let mut fc = FuncCompiler::new(
+        mb,
+        module,
+        func,
+        decl,
+        func_decls,
+        direct_analysis,
+        direct_mode,
+    );
     fc.compile_body()?;
     fc.finish(decl);
     Ok(())

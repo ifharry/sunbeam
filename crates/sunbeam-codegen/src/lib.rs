@@ -9,6 +9,7 @@
 //! - Exceptions via native BEAM `try` / `try_end` / `try_case` / `build_stacktrace`.
 //! - Full stack-frame allocation (`allocate`, `init_yregs`, `deallocate`) verified by OTP 29 `beam_validator`.
 
+mod direct;
 mod expr;
 mod func;
 mod stmt;
@@ -25,7 +26,8 @@ use sunbeam_ir::{
     FuncId, ImportSource, IrModule, IrProject, IrValidationError, ModuleFormat, validate_module,
 };
 
-use crate::func::compile_ir_function;
+use crate::direct::analyze_module_direct_calls;
+use crate::func::{compile_direct_trampoline, compile_ir_function};
 
 /// Errors produced during IR -> BEAM code generation.
 #[derive(Debug, Error)]
@@ -65,12 +67,16 @@ pub fn compile_module(module: &IrModule) -> Result<Vec<u8>, CodegenError> {
         mb = mb.with_source_file(&module.source_path);
     }
 
-    // 1. Pre-declare all IR functions so forward references & `make_fun3` closures know entry labels.
+    // 1. Pre-declare all IR functions (standard 3-arity ABI) + direct fast-entry functions.
     let mut func_decls: HashMap<FuncId, FuncDecl> = HashMap::with_capacity(module.functions.len());
     for ir_fn in &module.functions {
         let decl = mb.declare_function(&ir_fn.beam_name, 3, false);
         func_decls.insert(ir_fn.id, decl);
     }
+
+    let direct_analysis = analyze_module_direct_calls(module, &mut |name, arity| {
+        mb.declare_function(name, arity, false)
+    });
 
     let init_decl = func_decls
         .get(&module.init_fn)
@@ -83,10 +89,32 @@ pub fn compile_module(module: &IrModule) -> Result<Vec<u8>, CodegenError> {
     //    - '__sunbeam_main'/0
     emit_module_entrypoints(&mut mb, module, &init_decl);
 
-    // 3. Compile every IR function body.
+    // 3. Compile every IR function body (emitting a frame-free 3-arity trampoline + direct entry
+    //    whenever the function qualifies for direct lexical calls).
     for ir_fn in &module.functions {
         let decl = func_decls[&ir_fn.id].clone();
-        compile_ir_function(&mut mb, module, ir_fn, &decl, &func_decls)?;
+        if let Some(direct_info) = direct_analysis.direct_funcs.get(&ir_fn.id) {
+            compile_direct_trampoline(&mut mb, ir_fn, &decl, direct_info);
+            compile_ir_function(
+                &mut mb,
+                module,
+                ir_fn,
+                &direct_info.decl,
+                &func_decls,
+                &direct_analysis,
+                Some(direct_info),
+            )?;
+        } else {
+            compile_ir_function(
+                &mut mb,
+                module,
+                ir_fn,
+                &decl,
+                &func_decls,
+                &direct_analysis,
+                None,
+            )?;
+        }
     }
 
     // 4. Assemble into OTP 29 `.beam` binary bytes.

@@ -307,8 +307,44 @@ pub fn compile_erl_files(
     Ok(outputs)
 }
 
-/// Standard high-throughput 16-core OTP 29 BEAM VM flags.
-pub const DEFAULT_ERL_VM_FLAGS: &[&str] = &["+P", "1048576", "+SDio", "32"];
+/// Compute tuned, core-scaled Erlang/OTP 29 VM flags based on available CPU parallelism,
+/// honoring `SUNBEAM_ERL_FLAGS` and CLI `--erl-arg` overrides without conflicting defaults.
+pub fn compute_erl_vm_flags(cli_extra_args: &[String]) -> Vec<String> {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let io_threads = (cpus / 4).clamp(2, 8);
+    let io_pollsets = (cpus / 8).clamp(2, 4).min(io_threads);
+    let dirty_io = (cpus * 2).clamp(32, 128);
+
+    let env_flags: Vec<String> = std::env::var("SUNBEAM_ERL_FLAGS")
+        .ok()
+        .map(|s| s.split_whitespace().map(String::from).collect())
+        .unwrap_or_default();
+
+    let has_override = |flag: &str| {
+        env_flags.iter().any(|a| a == flag) || cli_extra_args.iter().any(|a| a == flag)
+    };
+
+    let mut flags = Vec::with_capacity(12 + env_flags.len() + cli_extra_args.len());
+    if !has_override("+P") {
+        flags.push("+P".to_string());
+        flags.push("1048576".to_string());
+    }
+    if !has_override("+SDio") {
+        flags.push("+SDio".to_string());
+        flags.push(dirty_io.to_string());
+    }
+    if !has_override("+IOt") && !has_override("+IOp") {
+        flags.push("+IOt".to_string());
+        flags.push(io_threads.to_string());
+        flags.push("+IOp".to_string());
+        flags.push(io_pollsets.to_string());
+    }
+    flags.extend(env_flags);
+    flags.extend(cli_extra_args.iter().cloned());
+    flags
+}
 
 /// Return the newest modification time of any file matching `exts` (or exact filenames) in `dir`.
 fn newest_file_mtime(dir: &Path, exts: &[&str], exact_names: &[&str]) -> Option<SystemTime> {
@@ -540,7 +576,7 @@ pub fn build_beam_entry_command(
     let erl = find_otp_tool("erl")?;
     let mut cmd = Command::new(&erl);
     cmd.arg("-noshell");
-    cmd.args(DEFAULT_ERL_VM_FLAGS);
+    cmd.args(compute_erl_vm_flags(&erl_opts.erl_args));
 
     if let Some(sname) = &erl_opts.sname {
         cmd.arg("-sname").arg(sname);
@@ -550,9 +586,6 @@ pub fn build_beam_entry_command(
     }
     if let Some(cookie) = &erl_opts.cookie {
         cmd.arg("-setcookie").arg(cookie);
-    }
-    for extra in &erl_opts.erl_args {
-        cmd.arg(extra);
     }
 
     for dir in code_dirs {
@@ -624,5 +657,22 @@ mod tests {
             "'sunbeam$mod$a_b_12345678'"
         );
         assert_eq!(escape_erlang_atom("a'b\\c"), "'a\\'b\\\\c'");
+    }
+
+    #[test]
+    fn test_compute_erl_vm_flags_scales_and_respects_overrides() {
+        let flags = compute_erl_vm_flags(&[]);
+        let pos_iot = flags.iter().position(|f| f == "+IOt").expect("+IOt missing");
+        let pos_iop = flags.iter().position(|f| f == "+IOp").expect("+IOp missing");
+        let iot: usize = flags[pos_iot + 1].parse().unwrap();
+        let iop: usize = flags[pos_iop + 1].parse().unwrap();
+        assert!((2..=8).contains(&iot));
+        assert!((2..=4).contains(&iop));
+        assert!(iop <= iot);
+
+        // User override of +IOt suppresses default +IOt/+IOp so OTP never sees +IOp > +IOt
+        let overridden = compute_erl_vm_flags(&["+IOt".into(), "1".into()]);
+        assert_eq!(overridden.iter().filter(|f| *f == "+IOt").count(), 1);
+        assert!(!overridden.iter().any(|f| f == "+IOp"));
     }
 }

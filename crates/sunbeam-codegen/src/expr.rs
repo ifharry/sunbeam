@@ -1132,6 +1132,9 @@ impl<'a> FuncCompiler<'a> {
 
             // --- Calls & construction ---
             IrExprKind::Call { callee, args } => {
+                if self.try_emit_direct_lexical_call(callee, args)? {
+                    return Ok(());
+                }
                 if let Some(fixed_args) = Self::extract_fixed_call_args(args) {
                     self.emit_call_fixed(callee, &fixed_args)?;
                 } else if let (Some(callee_op), Some(const_args)) = (
@@ -2151,6 +2154,213 @@ impl<'a> FuncCompiler<'a> {
                 dst,
             });
         }
+    }
+
+    /// Attempt to emit a direct local BEAM `call` to `'__fn_<id>$direct'/N` when `callee` is a
+    /// provably immutable lexical binding (`Local` or `Capture`) to a qualifying function in the
+    /// same module. Returns `Ok(true)` if emitted, `Ok(false)` to fall back to `sunbeam_rt:call*`.
+    fn try_emit_direct_lexical_call(
+        &mut self,
+        callee: &IrExpr,
+        args: &[IrCallArg],
+    ) -> Result<bool, CodegenError> {
+        // Spread arguments require dynamic list expansion -> fall back to `sunbeam_rt:call/3`.
+        let mut arg_exprs = Vec::with_capacity(args.len());
+        for a in args {
+            match a {
+                IrCallArg::Expr(e) => arg_exprs.push(e),
+                IrCallArg::Spread(_) => return Ok(false),
+            }
+        }
+
+        enum DirectEnv {
+            None,
+            SelfEnv(u32),
+            Build(Vec<CaptureSource>),
+        }
+
+        let (direct_label, num_params, direct_arity, env_plan, guard_y) = match &callee.kind {
+            IrExprKind::Local(lid) => {
+                let Some(binding) = self
+                    .direct_analysis
+                    .immutable_locals
+                    .get(&(self.func.id, *lid))
+                else {
+                    return Ok(false);
+                };
+                let Some(dinfo) = self.direct_analysis.direct_funcs.get(&binding.func_id) else {
+                    return Ok(false);
+                };
+                let y_callee = self.local_y(*lid)?;
+                let env_plan = if !dinfo.has_env {
+                    DirectEnv::None
+                } else {
+                    DirectEnv::Build(binding.captures.clone())
+                };
+                (
+                    dinfo.decl.entry_label,
+                    dinfo.num_params,
+                    dinfo.direct_arity,
+                    env_plan,
+                    Some(y_callee),
+                )
+            }
+            IrExprKind::Capture(cid) => {
+                let Some(binding) = self.direct_analysis.resolve_capture_binding(
+                    self.module,
+                    self.func,
+                    cid.0,
+                ) else {
+                    return Ok(false);
+                };
+                let Some(dinfo) = self.direct_analysis.direct_funcs.get(&binding.func_id) else {
+                    return Ok(false);
+                };
+                let y_callee = self.capture_y(*cid)?;
+                if !dinfo.has_env {
+                    let guard = if binding.func_id == self.func.id {
+                        None
+                    } else {
+                        Some(y_callee)
+                    };
+                    (
+                        dinfo.decl.entry_label,
+                        dinfo.num_params,
+                        dinfo.direct_arity,
+                        DirectEnv::None,
+                        guard,
+                    )
+                } else if binding.func_id == self.func.id {
+                    let Some(ye) = self.y_env else {
+                        return Ok(false);
+                    };
+                    (
+                        dinfo.decl.entry_label,
+                        dinfo.num_params,
+                        dinfo.direct_arity,
+                        DirectEnv::SelfEnv(ye),
+                        None,
+                    )
+                } else {
+                    return Ok(false);
+                }
+            }
+            _ => return Ok(false),
+        };
+
+        // 1-instruction TDZ safety guard: if an immutable binding has not yet executed its
+        // `VarDecl` (value is still `undefined`), route to `sunbeam_rt:call*` to throw exact JS
+        // `TypeError: undefined is not a function`.
+        let guard_labels = guard_y.map(|yg| {
+            let slow = self.new_label();
+            let done = self.new_label();
+            self.emit(Instruction::IsNeExact {
+                fail: slow,
+                a: Operand::Y(yg),
+                b: Operand::atom("undefined"),
+            });
+            (slow, done)
+        });
+
+        // Evaluate arguments into x(0..num_params)
+        let mut all_simple = arg_exprs.len() <= num_params;
+        let mut simple_ops = Vec::with_capacity(arg_exprs.len());
+        if all_simple {
+            for e in &arg_exprs {
+                if let Some(op) = self.try_simple_operand(e) {
+                    simple_ops.push(op);
+                } else {
+                    all_simple = false;
+                    break;
+                }
+            }
+        }
+
+        if all_simple {
+            for (i, op) in simple_ops.into_iter().enumerate() {
+                self.emit_move(op, Reg::X(i as u32));
+            }
+            for i in arg_exprs.len()..num_params {
+                self.emit_move(Operand::atom("undefined"), Reg::X(i as u32));
+            }
+        } else {
+            let keep = arg_exprs.len().min(num_params);
+            let mut y_args = Vec::with_capacity(keep);
+            for e in &arg_exprs[..keep] {
+                let y = self.alloc_temp();
+                self.emit_expr(e)?;
+                self.emit_move(Operand::X(0), Reg::Y(y));
+                y_args.push(y);
+            }
+            // Evaluate any extra arguments beyond formal arity for JS side effects and discard.
+            for extra in &arg_exprs[keep..] {
+                self.emit_expr(extra)?;
+            }
+            for (i, y) in y_args.iter().enumerate() {
+                self.emit_move(Operand::Y(*y), Reg::X(i as u32));
+            }
+            for i in keep..num_params {
+                self.emit_move(Operand::atom("undefined"), Reg::X(i as u32));
+            }
+            for y in y_args.into_iter().rev() {
+                self.free_temp(y);
+            }
+        }
+
+        // Load EnvTuple into x(num_params) if target captures free variables.
+        match env_plan {
+            DirectEnv::None => {}
+            DirectEnv::SelfEnv(ye) => {
+                self.emit_move(Operand::Y(ye), Reg::X(num_params as u32));
+            }
+            DirectEnv::Build(caps) => {
+                let mut ops = Vec::with_capacity(caps.len());
+                for cap in &caps {
+                    match cap {
+                        CaptureSource::ParentLocal(lid) => {
+                            ops.push(Operand::Y(self.local_y(*lid)?));
+                        }
+                        CaptureSource::ParentCapture(cid) => {
+                            ops.push(Operand::Y(self.capture_y(*cid)?));
+                        }
+                        CaptureSource::ParentThis => {
+                            ops.push(Operand::Y(self.y_this));
+                        }
+                    }
+                }
+                self.emit_test_heap(caps.len() as u32 + 1, num_params as u32);
+                self.emit(Instruction::PutTuple2 {
+                    dst: Reg::X(num_params as u32),
+                    elements: ops,
+                });
+            }
+        }
+
+        self.emit(Instruction::Call {
+            arity: direct_arity,
+            label: direct_label,
+        });
+
+        if let Some((slow_lbl, done_lbl)) = guard_labels {
+            self.emit_jump(done_lbl);
+            self.emit_label(slow_lbl);
+            if let Some(fixed_args) = Self::extract_fixed_call_args(args) {
+                self.emit_call_fixed(callee, &fixed_args)?;
+            } else {
+                let y_callee = self.alloc_temp();
+                self.emit_expr(callee)?;
+                self.emit_move(Operand::X(0), Reg::Y(y_callee));
+                self.emit_call_args_into_x0(args)?;
+                self.emit_move(Operand::X(0), Reg::X(2));
+                self.emit_move(Operand::Y(y_callee), Reg::X(0));
+                self.emit_move(Operand::atom("undefined"), Reg::X(1));
+                self.emit_call_ext("sunbeam_rt", "call", 3);
+                self.free_temp(y_callee);
+            }
+            self.emit_label(done_lbl);
+        }
+
+        Ok(true)
     }
 
     /// Extract 0..=3 non-spread argument expressions for zero-list-alloc `call0..3` / `call_method0..3`.
