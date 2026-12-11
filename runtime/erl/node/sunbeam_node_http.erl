@@ -546,6 +546,21 @@ http_accept_loop(LSock, ServerObj, erl_ssl, ActiveGuard) ->
 
 handle_http_conn(Sock, Transport, ServerObj, ActiveGuard) ->
     SockInfo = make_http_socket_info(Sock, Transport, self()),
+    ConnFd = case ?H:nif_loaded() of
+        true when Transport =:= gen_tcp ->
+            case (try inet:getfd(Sock) catch _:_ -> error end) of
+                {ok, F} when is_integer(F), F >= 0 -> F;
+                _ -> undefined
+            end;
+        true when is_tuple(Transport), element(1, Transport) =:= nif_tls ->
+            case (try inet:getfd(Sock) catch _:_ -> error end) of
+                {ok, F} when is_integer(F), F >= 0 -> F;
+                _ -> undefined
+            end;
+        _ ->
+            undefined
+    end,
+    erlang:put(sunbeam_http_conn_fd, ConnFd),
     erlang:put(sunbeam_http_req_active, false),
     erlang:put(sunbeam_http_local_ticks, []),
     arm_http_active(Transport, Sock),
@@ -599,6 +614,7 @@ handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, Rec
                     ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, <<>>),
                     dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, HeadBin0);
                 [_ | _] ->
+                    erlang:erase(sunbeam_http_conn_fd),
                     erlang:erase(sunbeam_http_req_active),
                     erlang:erase(sunbeam_http_local_ticks),
                     case ArenaWarm of true -> sunbeam_rt:destroy_req_arena(); false -> ok end,
@@ -680,6 +696,16 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             false
     end,
     case erlang:erase(sunbeam_http_inline_resp) of
+        {sent_ok, true} when ReqKeepAlive =:= true ->
+            cleanup_http_req_res_keepalive(ReqObj, ResObj),
+            sunbeam_rt:reset_req_arena(),
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
+            handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, true);
+        {sent_ok, _} ->
+            cleanup_http_req_res(ReqObj, ResObj),
+            sunbeam_rt:destroy_req_arena(),
+            case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
+            transport_close(Transport, Sock);
         {send_raw_tcp, CipherBin, true} when ReqKeepAlive =:= true ->
             cleanup_http_req_res_keepalive(ReqObj, ResObj),
             sunbeam_rt:reset_req_arena(),
@@ -802,15 +828,26 @@ http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj,
                 _ -> _ = (try transport_send(Transport, Sock, FinalBytes) catch _:_ -> ok end)
             end,
             transport_close(Transport, Sock);
+        {send_http_fused, StatusCode, StatusMsg, HdrList2, WireBody, true} when ReqKeepAlive =:= true ->
+            set_http_sock_active(Transport, Sock, false),
+            cleanup_http_req_res_ets(ReqObj, ResObj),
+            SendRes = send_http_fused_on_conn(Sock, StatusCode, StatusMsg, HdrList2, WireBody),
+            case SendRes of
+                ok ->
+                    rearm_http_conn_after_async(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing);
+                {error, _} ->
+                    transport_close(Transport, Sock)
+            end;
+        {send_http_fused, StatusCode, StatusMsg, HdrList2, WireBody, _} ->
+            set_http_sock_active(Transport, Sock, false),
+            cleanup_http_req_res_ets(ReqObj, ResObj),
+            _ = send_http_fused_on_conn(Sock, StatusCode, StatusMsg, HdrList2, WireBody),
+            transport_close(Transport, Sock);
         {send_tls_fused, StatusCode, StatusMsg, HdrList2, WireBody, true} when ReqKeepAlive =:= true ->
             set_http_sock_active(Transport, Sock, false),
             cleanup_http_req_res_ets(ReqObj, ResObj),
             {nif_tls, SslRes} = Transport,
-            SendRes = case sunbeam_nif:http_build_and_tls_write(SslRes, StatusCode, StatusMsg, HdrList2, WireBody) of
-                {ok, <<>>} -> ok;
-                {ok, CipherBin} -> try gen_tcp:send(Sock, CipherBin) catch _:_ -> {error, closed} end;
-                {error, Reason} -> {error, Reason}
-            end,
+            SendRes = send_tls_fused_on_conn(Sock, SslRes, StatusCode, StatusMsg, HdrList2, WireBody),
             case SendRes of
                 ok ->
                     rearm_http_conn_after_async(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing);
@@ -821,11 +858,7 @@ http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj,
             set_http_sock_active(Transport, Sock, false),
             cleanup_http_req_res_ets(ReqObj, ResObj),
             {nif_tls, SslRes} = Transport,
-            case sunbeam_nif:http_build_and_tls_write(SslRes, StatusCode, StatusMsg, HdrList2, WireBody) of
-                {ok, <<>>} -> ok;
-                {ok, CipherBin} -> _ = (try gen_tcp:send(Sock, CipherBin) catch _:_ -> ok end);
-                _ -> ok
-            end,
+            _ = send_tls_fused_on_conn(Sock, SslRes, StatusCode, StatusMsg, HdrList2, WireBody),
             transport_close(Transport, Sock);
         {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
             set_http_sock_active(Transport, Sock, false),
@@ -890,6 +923,35 @@ rearm_http_conn_after_async(Sock, Transport, ServerObj, ActiveGuard, SockInfo, T
     erlang:put(sunbeam_http_local_ticks, []),
     arm_http_active(Transport, Sock),
     handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, false).
+
+send_http_fused_on_conn(Sock, StatusCode, StatusMsg, HdrList2, WireBody) ->
+    case erlang:get(sunbeam_http_conn_fd) of
+        Fd when is_integer(Fd) ->
+            case sunbeam_nif:http_build_and_send(Fd, StatusCode, StatusMsg, HdrList2, WireBody) of
+                {ok, _} -> ok;
+                {partial, RemBin} -> try gen_tcp:send(Sock, RemBin) catch _:_ -> {error, closed} end;
+                {error, Reason} -> {error, Reason}
+            end;
+        _ ->
+            WireOut = sunbeam_nif:http_build_response_iolist(StatusCode, StatusMsg, HdrList2, WireBody),
+            try gen_tcp:send(Sock, WireOut) catch _:_ -> {error, closed} end
+    end.
+
+send_tls_fused_on_conn(Sock, SslRes, StatusCode, StatusMsg, HdrList2, WireBody) ->
+    case erlang:get(sunbeam_http_conn_fd) of
+        Fd when is_integer(Fd) ->
+            case sunbeam_nif:http_build_tls_and_send(Fd, SslRes, StatusCode, StatusMsg, HdrList2, WireBody) of
+                {ok, _} -> ok;
+                {partial, RemCipherBin} -> try gen_tcp:send(Sock, RemCipherBin) catch _:_ -> {error, closed} end;
+                {error, Reason} -> {error, Reason}
+            end;
+        _ ->
+            case sunbeam_nif:http_build_and_tls_write(SslRes, StatusCode, StatusMsg, HdrList2, WireBody) of
+                {ok, <<>>} -> ok;
+                {ok, CipherBin} -> try gen_tcp:send(Sock, CipherBin) catch _:_ -> {error, closed} end;
+                {error, Reason} -> {error, Reason}
+            end
+    end.
 
 set_http_sock_active_once_reset(gen_tcp, Sock) ->
     try
@@ -2050,16 +2112,47 @@ dispatch_buffered_http_response(StatusCode, StatusMsg, HdrsMap0, BodyBin, IsHead
             end,
             case Transport of
                 {nif_tls, SslRes} when is_pid(ConnPid), ConnPid =:= self() ->
-                    %% Fused 1-NIF-call HTTP format + TLS 1.3 encrypt (0 intermediate binary alloc!)
-                    case sunbeam_nif:http_build_and_tls_write(SslRes, StatusCode, StatusMsg, HdrList2, WireBody) of
-                        {ok, CipherBin} ->
-                            erlang:put(sunbeam_http_inline_resp, {send_raw_tcp, CipherBin, UseKeepAlive});
-                        {error, Reason} ->
-                            erlang:put(sunbeam_http_inline_resp, {send_raw_tcp_err, Reason})
+                    %% Direct non-blocking fused HTTP format + TLS 1.3 encrypt + send (0 ErlNifBinary, 0 port_command!)
+                    case erlang:get(sunbeam_http_conn_fd) of
+                        Fd when is_integer(Fd) ->
+                            case sunbeam_nif:http_build_tls_and_send(Fd, SslRes, StatusCode, StatusMsg, HdrList2, WireBody) of
+                                {ok, _} ->
+                                    erlang:put(sunbeam_http_inline_resp, {sent_ok, UseKeepAlive});
+                                {partial, RemCipherBin} ->
+                                    erlang:put(sunbeam_http_inline_resp, {send_raw_tcp, RemCipherBin, UseKeepAlive});
+                                {error, Reason} ->
+                                    erlang:put(sunbeam_http_inline_resp, {send_raw_tcp_err, Reason})
+                            end;
+                        _ ->
+                            case sunbeam_nif:http_build_and_tls_write(SslRes, StatusCode, StatusMsg, HdrList2, WireBody) of
+                                {ok, CipherBin} ->
+                                    erlang:put(sunbeam_http_inline_resp, {send_raw_tcp, CipherBin, UseKeepAlive});
+                                {error, Reason} ->
+                                    erlang:put(sunbeam_http_inline_resp, {send_raw_tcp_err, Reason})
+                            end
                     end;
                 {nif_tls, _SslRes} when is_pid(ConnPid) ->
                     %% Async HTTPS handler: let ConnPid run fused NIF sequentially on its own loop
                     ConnPid ! {send_tls_fused, StatusCode, StatusMsg, HdrList2, WireBody, UseKeepAlive};
+                gen_tcp when is_pid(ConnPid), ConnPid =:= self() ->
+                    %% Direct non-blocking fused HTTP format + sendmsg/send (0 ErlNifBinary, 0 port_command!)
+                    case erlang:get(sunbeam_http_conn_fd) of
+                        Fd when is_integer(Fd) ->
+                            case sunbeam_nif:http_build_and_send(Fd, StatusCode, StatusMsg, HdrList2, WireBody) of
+                                {ok, _} ->
+                                    erlang:put(sunbeam_http_inline_resp, {sent_ok, UseKeepAlive});
+                                {partial, RemBin} ->
+                                    erlang:put(sunbeam_http_inline_resp, {send_raw_tcp, RemBin, UseKeepAlive});
+                                {error, Reason} ->
+                                    erlang:put(sunbeam_http_inline_resp, {send_raw_tcp_err, Reason})
+                            end;
+                        _ ->
+                            WireOut = sunbeam_nif:http_build_response_iolist(StatusCode, StatusMsg, HdrList2, WireBody),
+                            erlang:put(sunbeam_http_inline_resp, {send_resp, WireOut, UseKeepAlive})
+                    end;
+                gen_tcp when is_pid(ConnPid) ->
+                    %% Async HTTP handler: let ConnPid run fused NIF sequentially on its own loop
+                    ConnPid ! {send_http_fused, StatusCode, StatusMsg, HdrList2, WireBody, UseKeepAlive};
                 gen_tcp ->
                     WireOut = sunbeam_nif:http_build_response_iolist(StatusCode, StatusMsg, HdrList2, WireBody),
                     deliver_raw_http_response(ConnPid, St0, WireOut, UseKeepAlive);

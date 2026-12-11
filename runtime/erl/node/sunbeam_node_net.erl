@@ -739,6 +739,16 @@ wrap_upgraded_socket(CSock, Transport, ReaderPid, DispPid) ->
 %% - Greedy strictly-FIFO mailbox drain coalescing up to 8KB (or 1ms tail flush),
 %%   flushing immediately before any control/sync/callback/stop message in strict FIFO!
 upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid) ->
+    Fd = case Transport =:= gen_tcp andalso ?H:nif_loaded() of
+        true ->
+            case (try inet:getfd(Sock) catch _:_ -> error end) of
+                {ok, F} when is_integer(F), F >= 0 -> F;
+                _ -> undefined
+            end;
+        false ->
+            undefined
+    end,
+    erlang:put(sunbeam_ws_writer_fd, Fd),
     upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0).
 
 upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes) ->
@@ -945,6 +955,17 @@ send_from_writer({nif_tls, _}, _Sock, ReaderPid, IoData) ->
     %% TLS 1.3 OpenSSL SSL* is owned exclusively by ReaderPid
     ReaderPid ! {tls_send, IoData},
     ok;
+send_from_writer(gen_tcp, Sock, _ReaderPid, IoData) ->
+    case erlang:get(sunbeam_ws_writer_fd) of
+        Fd when is_integer(Fd) ->
+            case sunbeam_nif:fast_fd_writev(Fd, IoData) of
+                {ok, _} -> ok;
+                {partial, RemBin} -> gen_tcp:send(Sock, RemBin);
+                {error, Reason} -> {error, Reason}
+            end;
+        _ ->
+            gen_tcp:send(Sock, IoData)
+    end;
 send_from_writer(Transport, Sock, _ReaderPid, IoData) ->
     send_direct_raw(Transport, Sock, IoData).
 
@@ -1136,6 +1157,17 @@ run_upgraded_socket_loop(CSock, Transport, SockObj, DispPid) ->
             upgraded_reader_loop(CSock, Transport, SockObj, DispPid, WriterPid, Paused, infinity, UseRecvArena)
     end.
 
+stop_writer_pid(WPid) when is_pid(WPid), WPid =/= self() ->
+    %% Synchronously await WriterPid exit before closing Sock so its cached raw
+    %% Fd can never be closed/reused while fast_fd_writev is in flight!
+    MRef = monitor(process, WPid),
+    WPid ! stop,
+    receive
+        {'DOWN', MRef, process, WPid, _} -> ok
+    after 2000 ->
+        demonitor(MRef, [flush]),
+        ok
+    end;
 stop_writer_pid(WPid) when is_pid(WPid) ->
     WPid ! stop,
     ok;
