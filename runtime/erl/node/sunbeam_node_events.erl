@@ -295,12 +295,36 @@ resolve_invoker({ts_fn, Ref} = Fn) ->
         {ok, arrow, {fun2, F}} -> {afun2, F};
         {ok, arrow, {mfa, M, F, Env}} -> {amfa, M, F, Env};
         {ok, arrow, {native, F}} -> {afun2, F};
+        {ok, arrow, {direct0, F}} -> {ad0, F};
+        {ok, arrow, {direct1, F}} -> {ad1, F};
+        {ok, arrow, {direct2, F}} -> {ad2, F};
+        {ok, arrow, {direct3, F}} -> {ad3, F};
+        {ok, arrow, {direct_this0, F}} -> {adt0, F};
+        {ok, arrow, {direct_this1, F}} -> {adt1, F};
+        {ok, arrow, {direct_this2, F}} -> {adt2, F};
+        {ok, arrow, {direct_this3, F}} -> {adt3, F};
         {ok, regular, {fun2, F}} -> {rfun2, F};
         {ok, method, {fun2, F}} -> {rfun2, F};
         {ok, regular, {mfa, M, F, Env}} -> {rmfa, M, F, Env};
         {ok, method, {mfa, M, F, Env}} -> {rmfa, M, F, Env};
         {ok, regular, {native, F}} -> {rfun2, F};
         {ok, method, {native, F}} -> {rfun2, F};
+        {ok, regular, {direct0, F}} -> {rd0, F};
+        {ok, method, {direct0, F}} -> {rd0, F};
+        {ok, regular, {direct1, F}} -> {rd1, F};
+        {ok, method, {direct1, F}} -> {rd1, F};
+        {ok, regular, {direct2, F}} -> {rd2, F};
+        {ok, method, {direct2, F}} -> {rd2, F};
+        {ok, regular, {direct3, F}} -> {rd3, F};
+        {ok, method, {direct3, F}} -> {rd3, F};
+        {ok, regular, {direct_this0, F}} -> {rdt0, F};
+        {ok, method, {direct_this0, F}} -> {rdt0, F};
+        {ok, regular, {direct_this1, F}} -> {rdt1, F};
+        {ok, method, {direct_this1, F}} -> {rdt1, F};
+        {ok, regular, {direct_this2, F}} -> {rdt2, F};
+        {ok, method, {direct_this2, F}} -> {rdt2, F};
+        {ok, regular, {direct_this3, F}} -> {rdt3, F};
+        {ok, method, {direct_this3, F}} -> {rdt3, F};
         _ -> {generic, Fn}
     end;
 resolve_invoker(Fn) ->
@@ -310,6 +334,60 @@ invoke_fast({afun2, F}, Obj, ArgsList) ->
     F(Obj, ArgsList);
 invoke_fast({amfa, M, F, Env}, Obj, ArgsList) ->
     M:F(Obj, ArgsList, Env);
+invoke_fast({ad0, F}, _Obj, _ArgsList) ->
+    F();
+invoke_fast({ad1, F}, _Obj, []) -> F(undefined);
+invoke_fast({ad1, F}, _Obj, [A0 | _]) -> F(A0);
+invoke_fast({ad2, F}, _Obj, []) -> F(undefined, undefined);
+invoke_fast({ad2, F}, _Obj, [A0]) -> F(A0, undefined);
+invoke_fast({ad2, F}, _Obj, [A0, A1 | _]) -> F(A0, A1);
+invoke_fast({ad3, F}, _Obj, []) -> F(undefined, undefined, undefined);
+invoke_fast({ad3, F}, _Obj, [A0]) -> F(A0, undefined, undefined);
+invoke_fast({ad3, F}, _Obj, [A0, A1]) -> F(A0, A1, undefined);
+invoke_fast({ad3, F}, _Obj, [A0, A1, A2 | _]) -> F(A0, A1, A2);
+invoke_fast({adt0, F}, Obj, _ArgsList) ->
+    F(Obj);
+invoke_fast({adt1, F}, Obj, []) -> F(Obj, undefined);
+invoke_fast({adt1, F}, Obj, [A0 | _]) -> F(Obj, A0);
+invoke_fast({adt2, F}, Obj, []) -> F(Obj, undefined, undefined);
+invoke_fast({adt2, F}, Obj, [A0]) -> F(Obj, A0, undefined);
+invoke_fast({adt2, F}, Obj, [A0, A1 | _]) -> F(Obj, A0, A1);
+invoke_fast({adt3, F}, Obj, []) -> F(Obj, undefined, undefined, undefined);
+invoke_fast({adt3, F}, Obj, [A0]) -> F(Obj, A0, undefined, undefined);
+invoke_fast({adt3, F}, Obj, [A0, A1]) -> F(Obj, A0, A1, undefined);
+invoke_fast({adt3, F}, Obj, [A0, A1, A2 | _]) -> F(Obj, A0, A1, A2);
+invoke_fast({rd0, F}, _Obj, _ArgsList) ->
+    call_reg_no_nt(fun() -> F() end);
+invoke_fast({rd1, F}, _Obj, Args) ->
+    A0 = case Args of [X0 | _] -> X0; [] -> undefined end,
+    call_reg_no_nt(fun() -> F(A0) end);
+invoke_fast({rd2, F}, _Obj, Args) ->
+    {A0, A1} = case Args of [X0, X1 | _] -> {X0, X1}; [X0] -> {X0, undefined}; [] -> {undefined, undefined} end,
+    call_reg_no_nt(fun() -> F(A0, A1) end);
+invoke_fast({rd3, F}, _Obj, Args) ->
+    {A0, A1, A2} = case Args of
+        [X0, X1, X2 | _] -> {X0, X1, X2};
+        [X0, X1] -> {X0, X1, undefined};
+        [X0] -> {X0, undefined, undefined};
+        [] -> {undefined, undefined, undefined}
+    end,
+    call_reg_no_nt(fun() -> F(A0, A1, A2) end);
+invoke_fast({rdt0, F}, Obj, _ArgsList) ->
+    call_reg_no_nt(fun() -> F(Obj) end);
+invoke_fast({rdt1, F}, Obj, Args) ->
+    A0 = case Args of [X0 | _] -> X0; [] -> undefined end,
+    call_reg_no_nt(fun() -> F(Obj, A0) end);
+invoke_fast({rdt2, F}, Obj, Args) ->
+    {A0, A1} = case Args of [X0, X1 | _] -> {X0, X1}; [X0] -> {X0, undefined}; [] -> {undefined, undefined} end,
+    call_reg_no_nt(fun() -> F(Obj, A0, A1) end);
+invoke_fast({rdt3, F}, Obj, Args) ->
+    {A0, A1, A2} = case Args of
+        [X0, X1, X2 | _] -> {X0, X1, X2};
+        [X0, X1] -> {X0, X1, undefined};
+        [X0] -> {X0, undefined, undefined};
+        [] -> {undefined, undefined, undefined}
+    end,
+    call_reg_no_nt(fun() -> F(Obj, A0, A1, A2) end);
 invoke_fast({rfun2, F}, Obj, ArgsList) ->
     case erlang:get(sunbeam_new_target) of
         undefined -> F(Obj, ArgsList);
@@ -330,6 +408,16 @@ invoke_fast({rmfa, M, F, Env}, Obj, ArgsList) ->
     end;
 invoke_fast({generic, Fn}, Obj, ArgsList) ->
     ?H:call(Fn, Obj, ArgsList).
+
+call_reg_no_nt(Thunk) ->
+    case erlang:get(sunbeam_new_target) of
+        undefined -> Thunk();
+        PrevNT ->
+            erlang:erase(sunbeam_new_target),
+            try Thunk()
+            after erlang:put(sunbeam_new_target, PrevNT)
+            end
+    end.
 
 invoke_fast_list([], _Obj, _ArgsList) -> ok;
 invoke_fast_list([Inv | Rest], Obj, ArgsList) ->

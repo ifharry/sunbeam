@@ -404,28 +404,56 @@ run_accepted_tcp_conn(CSock, Transport, ServerObj) ->
 
 isolate_tcp_crash(SockObj, Transport, Sock, Class, Reason, _Stack) ->
     sunbeam_node_sup:inc_crashes_isolated(),
-    Msg = case {Class, Reason} of
-        {throw, {ts_throw, Err}} ->
-            case Err of
-                {ts_obj, _} ->
-                    case ?H:get(Err, <<"message">>) of
-                        M when is_binary(M) -> M;
-                        _ -> ?H:to_bin(Err)
-                    end;
-                _ -> ?H:to_bin(Err)
-            end;
-        _ ->
+    Msg = try
+        case {Class, Reason} of
+            {throw, {ts_throw, Err}} ->
+                format_safe_js_err(Err);
+            _ ->
+                iolist_to_binary(io_lib:format("~p:~p", [Class, Reason]))
+        end
+    catch
+        _:_ ->
             iolist_to_binary(io_lib:format("~p:~p", [Class, Reason]))
     end,
-    io:format(standard_error, "[sunbeam:sup] isolated TCP connection crash: ~ts~n", [Msg]),
-    close_over_transport(Transport, Sock),
-    St = ?H:obj_state_get(net_socket, SockObj, #{}),
-    case maps:get(destroyed, St, false) of
-        true -> ok;
-        false ->
-            maybe_unref_socket(SockObj, St#{destroyed => true, sock => undefined}),
-            ?H:set(SockObj, <<"readyState">>, <<"closed">>),
-            ?H:set(SockObj, <<"destroyed">>, true)
+    try io:format(standard_error, "[sunbeam:sup] isolated TCP connection crash: ~ts~n", [Msg])
+    catch _:_ -> ok
+    end,
+    try close_over_transport(Transport, Sock) catch _:_ -> ok end,
+    try
+        St = ?H:obj_state_get(net_socket, SockObj, #{}),
+        stop_writer_pid(maps:get(writer, St, undefined)),
+        case maps:get(destroyed, St, false) of
+            true -> ok;
+            false ->
+                maybe_unref_socket(SockObj, St#{destroyed => true, sock => undefined}),
+                ?H:set(SockObj, <<"readyState">>, <<"closed">>),
+                ?H:set(SockObj, <<"destroyed">>, true)
+        end
+    catch
+        _:_ -> ok
+    end.
+
+format_safe_js_err({ts_obj, _} = Err) ->
+    try
+        case ?H:get(Err, <<"message">>) of
+            M when is_binary(M) -> M;
+            _ -> ?H:to_bin(Err)
+        end
+    catch
+        _:_ -> iolist_to_binary(io_lib:format("~p", [Err]))
+    end;
+format_safe_js_err({ts_err, _} = Err) ->
+    try
+        case ?H:get(Err, <<"message">>) of
+            M when is_binary(M) -> M;
+            _ -> ?H:to_bin(Err)
+        end
+    catch
+        _:_ -> iolist_to_binary(io_lib:format("~p", [Err]))
+    end;
+format_safe_js_err(Err) ->
+    try ?H:to_bin(Err)
+    catch _:_ -> iolist_to_binary(io_lib:format("~p", [Err]))
     end.
 
 %%--------------------------------------------------------------------
@@ -717,30 +745,8 @@ upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingByt
     end,
     receive
         {ws_send_fast, OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin} ->
-            OptsObj = get_cached_ws_opts(Bin, Mask, Comp, Fin),
-            sunbeam_rt:begin_req_arena(),
-            erlang:put(sunbeam_ws_writer_buf, PendingRev),
-            erlang:put(sunbeam_ws_writer_bytes, PendingBytes),
-            NextCtrl = try
-                ?EV:invoke_fast(OrigInv, SenderObj, [Data, OptsObj, undefined]),
-                drain_writer_fifo(?WS_COALESCE_MAX_MSGS - 1)
-            catch
-                _:_ -> none
-            after
-                sunbeam_rt:end_req_arena(false)
-            end,
-            Rev1 = erlang:erase(sunbeam_ws_writer_buf),
-            Bytes1 = erlang:erase(sunbeam_ws_writer_bytes),
-            case NextCtrl of
-                none when Bytes1 < ?WS_COALESCE_BYTES ->
-                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, Rev1, Bytes1);
-                none ->
-                    flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
-                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
-                Ctrl ->
-                    flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
-                    handle_writer_next(Ctrl, Sock, Transport, SockObj, ReaderPid)
-            end;
+            process_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin,
+                                 Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes);
         {sock_send, IoData} ->
             Sz0 = PendingBytes + fast_chunks_size(IoData),
             {Rev1, Bytes1, NextCtrl} = drain_raw_sock_fifo([IoData | PendingRev], Sz0, ?WS_COALESCE_MAX_MSGS - 1),
@@ -762,8 +768,39 @@ upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingByt
         upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0)
     end.
 
+process_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin,
+                     Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes) ->
+    OptsObj = get_cached_ws_opts(Bin, Mask, Comp, Fin),
+    sunbeam_rt:begin_req_arena(),
+    erlang:put(sunbeam_ws_writer_buf, PendingRev),
+    erlang:put(sunbeam_ws_writer_bytes, PendingBytes),
+    NextCtrl = try
+        ?EV:invoke_fast(OrigInv, SenderObj, [Data, OptsObj, undefined]),
+        drain_writer_fifo(?WS_COALESCE_MAX_MSGS - 1)
+    catch
+        _:_ -> none
+    after
+        ?H:clear_arena_node_state(),
+        sunbeam_rt:end_req_arena(false)
+    end,
+    Rev1 = erlang:erase(sunbeam_ws_writer_buf),
+    Bytes1 = erlang:erase(sunbeam_ws_writer_bytes),
+    case NextCtrl of
+        none when Bytes1 < ?WS_COALESCE_BYTES ->
+            upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, Rev1, Bytes1);
+        none ->
+            flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
+            upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
+        Ctrl ->
+            flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
+            handle_writer_next(Ctrl, Sock, Transport, SockObj, ReaderPid)
+    end.
+
 handle_writer_next(none, Sock, Transport, SockObj, ReaderPid) ->
     upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
+handle_writer_next({msg, {ws_send_fast, OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin}}, Sock, Transport, SockObj, ReaderPid) ->
+    process_ws_send_fast(OrigInv, SenderObj, Data, Bin, Mask, Comp, Fin,
+                         Sock, Transport, SockObj, ReaderPid, [], 0);
 handle_writer_next({msg, {ws_call_sync, From, Ref, OrigInv, SenderObj, Args}}, Sock, Transport, SockObj, ReaderPid) ->
     erlang:put(sunbeam_ws_writer_buf, []),
     erlang:put(sunbeam_ws_writer_bytes, 0),
@@ -772,6 +809,7 @@ handle_writer_next({msg, {ws_call_sync, From, Ref, OrigInv, SenderObj, Args}}, S
     catch
         Class:Reason:Stack -> {err, Class, Reason, Stack}
     end,
+    sunbeam_rt:maybe_escape_for_target(global, Res),
     Rev1 = erlang:erase(sunbeam_ws_writer_buf),
     _Bytes1 = erlang:erase(sunbeam_ws_writer_bytes),
     flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
@@ -782,6 +820,7 @@ handle_writer_next({msg, {sock_send_cb, IoData, Cb}}, Sock, Transport, SockObj, 
     notify_write_cb(SockObj, SendRes, Cb),
     upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
 handle_writer_next({msg, stop}, _Sock, _Transport, _SockObj, _ReaderPid) ->
+    sunbeam_rt:destroy_req_arena(),
     ok;
 handle_writer_next({msg, _Unknown}, Sock, Transport, SockObj, ReaderPid) ->
     upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0).
@@ -855,11 +894,11 @@ drain_raw_sock_fifo(RevAcc, BytesAcc, Left) ->
     receive
         {sock_send, More} ->
             drain_raw_sock_fifo([More | RevAcc], BytesAcc + fast_chunks_size(More), Left - 1);
-        {ws_send_fast, _, _, _, _, _, _, _} = WsMsg ->
-            self() ! WsMsg,
-            {RevAcc, BytesAcc, none};
-        CtrlMsg ->
-            {RevAcc, BytesAcc, {msg, CtrlMsg}}
+        NextMsg ->
+            %% Strict FIFO: carry any non-sock_send message (including ws_send_fast,
+            %% ws_call_sync, sock_send_cb, stop) directly into the next step after
+            %% flushing earlier buffered bytes — NEVER self-requeue!
+            {RevAcc, BytesAcc, {msg, NextMsg}}
     after 0 ->
         {RevAcc, BytesAcc, none}
     end.
@@ -897,14 +936,21 @@ wrap_upgraded_send_lock({ts_obj, Ref} = SockObj) ->
     end,
     case {WriterPid, sunbeam_js:get_heap(Ref)} of
         {WPid, #{props := Props}} when is_pid(WPid) ->
-            maps:foreach(fun(_K, Entry) ->
+            Bound = maps:fold(fun(_K, Entry, Acc) ->
                 Val = case Entry of
                     {v, V} -> V;
                     #{value := V} -> V;
                     _ -> undefined
                 end,
-                maybe_bind_attached_sender(Val, WPid)
-            end, Props),
+                maybe_bind_attached_sender(Val, WPid) orelse Acc
+            end, false, Props),
+            case Bound of
+                true ->
+                    St = ?H:obj_state_get(net_socket, SockObj, #{}),
+                    ?H:obj_state_put(net_socket, SockObj, St#{has_msg_arena => true});
+                false ->
+                    ok
+            end,
             ok;
         _ ->
             ok
@@ -922,15 +968,15 @@ maybe_bind_attached_sender({ts_obj, _} = ConnObj, WriterPid) ->
                         bind_sender_sync_actor(SenderObj, MName, WriterPid)
                     end, [<<"ping">>, <<"pong">>, <<"close">>]),
                     bind_conn_message_arena(ConnObj),
-                    ok;
+                    true;
                 false ->
-                    ok
+                    false
             end;
         _ ->
-            ok
+            false
     end;
 maybe_bind_attached_sender(_, _) ->
-    ok.
+    false.
 
 bind_conn_message_arena(ConnObj) ->
     EmitFn = ?H:fn(fun(This, Args) ->
@@ -942,7 +988,12 @@ bind_conn_message_arena(ConnObj) ->
                 try
                     ?EV:emit(This, <<"message">>, Rest)
                 after
-                    case StartArena of true -> sunbeam_rt:end_req_arena(false); false -> ok end
+                    case StartArena of
+                        true ->
+                            ?H:clear_arena_node_state(),
+                            sunbeam_rt:end_req_arena(false);
+                        false -> ok
+                    end
                 end;
             [Ev | Rest] ->
                 ?EV:emit(This, Ev, Rest)
@@ -1015,6 +1066,9 @@ extract_fast_send_opts(Data, OptsRef) ->
     end.
 
 call_writer_sync(WriterPid, OrigInv, This, Args) ->
+    %% Escape any arena-local refs in Args/This before crossing into WriterPid!
+    sunbeam_rt:maybe_escape_for_target(global, Args),
+    sunbeam_rt:maybe_escape_for_target(global, This),
     Ref = make_ref(),
     MonRef = monitor(process, WriterPid),
     WriterPid ! {ws_call_sync, self(), Ref, OrigInv, This, Args},
@@ -1032,6 +1086,7 @@ call_writer_sync(WriterPid, OrigInv, This, Args) ->
 run_upgraded_socket_loop(CSock, Transport, SockObj, DispPid) ->
     St = ?H:obj_state_get(net_socket, SockObj, #{}),
     WriterPid = maps:get(writer, St, undefined),
+    UseRecvArena = not maps:get(has_msg_arena, St, false),
     case maps:get(destroyed, St, false) of
         true ->
             case is_pid(WriterPid) of true -> WriterPid ! stop; false -> ok end,
@@ -1042,7 +1097,7 @@ run_upgraded_socket_loop(CSock, Transport, SockObj, DispPid) ->
                 false -> set_sock_active_n(Transport, CSock);
                 true -> ok
             end,
-            upgraded_reader_loop(CSock, Transport, SockObj, DispPid, WriterPid, Paused, infinity)
+            upgraded_reader_loop(CSock, Transport, SockObj, DispPid, WriterPid, Paused, infinity, UseRecvArena)
     end.
 
 stop_writer_pid(WPid) when is_pid(WPid) ->
@@ -1051,15 +1106,26 @@ stop_writer_pid(WPid) when is_pid(WPid) ->
 stop_writer_pid(_) ->
     ok.
 
-upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout) ->
+deliver_upgraded_data(SockObj, Transport, Sock, Data, false) ->
+    deliver_socket_data_direct(SockObj, Transport, Sock, Data, true);
+deliver_upgraded_data(SockObj, Transport, Sock, Data, true) ->
+    sunbeam_rt:begin_req_arena(),
+    try
+        deliver_socket_data_direct(SockObj, Transport, Sock, Data, true)
+    after
+        ?H:clear_arena_node_state(),
+        sunbeam_rt:end_req_arena(false)
+    end.
+
+upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena) ->
     receive
         {tls_send, IoData} ->
             _ = send_direct_raw(Transport, Sock, IoData),
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena);
         {unshift_data, Bin} ->
-            case deliver_socket_data_direct(SockObj, Transport, Sock, Bin, true) of
-                ok -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
-                crashed -> stop_writer_pid(WriterPid), ok
+            case deliver_upgraded_data(SockObj, Transport, Sock, Bin, UseRecvArena) of
+                ok -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena);
+                crashed -> stop_writer_pid(WriterPid), sunbeam_rt:destroy_req_arena(), ok
             end;
         {tcp, Sock, Data} ->
             case Transport of
@@ -1068,31 +1134,33 @@ upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeo
                         {ok, Plain, CipherOut, _Done} ->
                             case CipherOut of <<>> -> ok; _ -> _ = gen_tcp:send(Sock, CipherOut) end,
                             case Plain of
-                                <<>> -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
+                                <<>> -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena);
                                 _ ->
-                                    case deliver_socket_data_direct(SockObj, Transport, Sock, Plain, true) of
-                                        ok -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
-                                        crashed -> stop_writer_pid(WriterPid), ok
+                                    case deliver_upgraded_data(SockObj, Transport, Sock, Plain, UseRecvArena) of
+                                        ok -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena);
+                                        crashed -> stop_writer_pid(WriterPid), sunbeam_rt:destroy_req_arena(), ok
                                     end
                             end;
                         {closed, Plain, CipherOut} ->
                             case CipherOut of <<>> -> ok; _ -> _ = gen_tcp:send(Sock, CipherOut) end,
                             case Plain of
                                 <<>> -> ok;
-                                _ -> _ = deliver_socket_data_direct(SockObj, Transport, Sock, Plain, true)
+                                _ -> _ = deliver_upgraded_data(SockObj, Transport, Sock, Plain, UseRecvArena)
                             end,
                             stop_writer_pid(WriterPid),
+                            sunbeam_rt:destroy_req_arena(),
                             DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
                             receive {end_done, _} -> ok after 10000 -> ok end;
                         {error, Reason} ->
                             stop_writer_pid(WriterPid),
+                            sunbeam_rt:destroy_req_arena(),
                             DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
                             receive {end_done, _} -> ok after 10000 -> ok end
                     end;
                 _ ->
-                    case deliver_socket_data_direct(SockObj, Transport, Sock, Data, true) of
-                        ok -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
-                        crashed -> stop_writer_pid(WriterPid), ok
+                    case deliver_upgraded_data(SockObj, Transport, Sock, Data, UseRecvArena) of
+                        ok -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena);
+                        crashed -> stop_writer_pid(WriterPid), sunbeam_rt:destroy_req_arena(), ok
                     end
             end;
         {tcp_passive, Sock} ->
@@ -1100,46 +1168,52 @@ upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeo
                 false -> set_sock_active_n(Transport, Sock);
                 true -> ok
             end,
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena);
         {ssl, Sock, Data} ->
-            case deliver_socket_data_direct(SockObj, Transport, Sock, Data, true) of
+            case deliver_upgraded_data(SockObj, Transport, Sock, Data, UseRecvArena) of
                 ok ->
                     case Paused of false -> set_sock_active_once(Transport, Sock); true -> ok end,
-                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout);
+                    upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena);
                 crashed ->
                     stop_writer_pid(WriterPid),
+                    sunbeam_rt:destroy_req_arena(),
                     ok
             end;
         {tcp_closed, Sock} ->
             stop_writer_pid(WriterPid),
+            sunbeam_rt:destroy_req_arena(),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         {ssl_closed, Sock} ->
             stop_writer_pid(WriterPid),
+            sunbeam_rt:destroy_req_arena(),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, false, undefined, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         {tcp_error, Sock, Reason} ->
             stop_writer_pid(WriterPid),
+            sunbeam_rt:destroy_req_arena(),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         {ssl_error, Sock, Reason} ->
             stop_writer_pid(WriterPid),
+            sunbeam_rt:destroy_req_arena(),
             DispPid ! {dispatch_end, SockObj, Transport, Sock, true, Reason, self()},
             receive {end_done, _} -> ok after 10000 -> ok end;
         pause ->
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, true, Timeout);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, true, Timeout, UseRecvArena);
         resume ->
             set_sock_active_n(Transport, Sock),
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, false, Timeout);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, false, Timeout, UseRecvArena);
         {set_timeout, Ms} ->
             NewT = case Ms > 0 of true -> Ms; false -> infinity end,
-            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, NewT);
+            upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, NewT, UseRecvArena);
         stop ->
             stop_writer_pid(WriterPid),
+            sunbeam_rt:destroy_req_arena(),
             ok
     after Timeout ->
         ?H:post_callback(fun() -> ?EV:emit(SockObj, <<"timeout">>, []) end),
-        upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout)
+        upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena)
     end.
 
 send_direct_raw(gen_tcp, Sock, IoData) ->
@@ -1315,6 +1389,7 @@ net_socket_write(This, Args) ->
                         {_, false} ->
                             WPid ! {sock_send, Bin};
                         {_, true} ->
+                            sunbeam_rt:maybe_escape_for_target(global, Cb),
                             WPid ! {sock_send_cb, Bin, Cb}
                     end,
                     true;
@@ -1418,13 +1493,16 @@ dispatch_upgraded_send(WPid, Chunks, _Sz, []) ->
     WPid ! {sock_send, Chunks},
     true;
 dispatch_upgraded_send(WPid, Chunks, _Sz, [OneCb]) ->
+    sunbeam_rt:maybe_escape_for_target(global, OneCb),
     WPid ! {sock_send_cb, Chunks, OneCb},
     true;
 dispatch_upgraded_send(WPid, Chunks, _Sz, Many) ->
+    sunbeam_rt:maybe_escape_for_target(global, Many),
     CombinedCb = ?H:fn(fun(Self, A) ->
         lists:foreach(fun(F) -> ?H:call(F, Self, A) end, Many),
         undefined
     end, <<"corkCbs">>),
+    sunbeam_rt:maybe_escape_for_target(global, CombinedCb),
     WPid ! {sock_send_cb, Chunks, CombinedCb},
     true.
 
@@ -1585,6 +1663,7 @@ do_sock_send(This, St, Transport, Sock, Bin, Cb) ->
                             WPid ! {sock_send, Bin}
                     end;
                 true ->
+                    sunbeam_rt:maybe_escape_for_target(global, Cb),
                     WPid ! {sock_send_cb, Bin, Cb}
             end,
             true;

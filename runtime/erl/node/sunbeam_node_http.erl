@@ -543,18 +543,19 @@ http_accept_loop(LSock, ServerObj, erl_ssl, ActiveGuard) ->
 
 handle_http_conn(Sock, Transport, ServerObj, ActiveGuard) ->
     SockInfo = make_http_socket_info(Sock, Transport, self()),
-    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, <<>>, 30000).
+    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, <<>>, 30000, false).
 
-handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, RecvTimeout) ->
+handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, RecvTimeout, ArenaWarm) ->
     case read_http_request_or_upgrade(Sock, Transport, InitBuf, RecvTimeout) of
         {upgrade, #{method := Method, url := Url, version := Ver, headers := HdrPairs, head := HeadBin, conn_mode := ConnMode}} ->
             case ?EV:get_listeners(ServerObj, <<"upgrade">>) of
                 [] ->
                     %% No 'upgrade' listener registered: handle as normal HTTP request
-                    sunbeam_rt:begin_req_arena(),
+                    case ArenaWarm of true -> ok; false -> sunbeam_rt:begin_req_arena() end,
                     ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, <<>>),
                     dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, HeadBin);
                 [_ | _] ->
+                    case ArenaWarm of true -> sunbeam_rt:destroy_req_arena(); false -> ok end,
                     DispPid = case ?H:obj_state_get(http_server, ServerObj, #{}) of
                         #{upgrade_disp_pid := P} when is_pid(P) -> P;
                         _ -> sunbeam_node_net:start_upgrade_dispatcher()
@@ -591,10 +592,11 @@ handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, Rec
                     end
             end;
         {ok, #{method := Method, url := Url, version := Ver, headers := HdrPairs, body := BodyBin, trailing := Trailing, conn_mode := ConnMode}} ->
-            sunbeam_rt:begin_req_arena(),
+            case ArenaWarm of true -> ok; false -> sunbeam_rt:begin_req_arena() end,
             ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
             dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, Trailing);
         {error, _} ->
+            case ArenaWarm of true -> sunbeam_rt:destroy_req_arena(); false -> ok end,
             transport_close(Transport, Sock)
     end.
 
@@ -634,24 +636,25 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
     case erlang:erase(sunbeam_http_inline_resp) of
         {send_resp, RawResp, true} when ReqKeepAlive =:= true ->
             cleanup_http_req_res(ReqObj, ResObj),
-            sunbeam_rt:end_req_arena(false),
+            sunbeam_rt:reset_req_arena(),
             SendRes = try transport_send(Transport, Sock, RawResp) catch _:_ -> {error, closed} end,
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             case SendRes of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, true);
                 {error, _} ->
+                    sunbeam_rt:destroy_req_arena(),
                     transport_close(Transport, Sock)
             end;
         {send_resp, RawResp, _} ->
             cleanup_http_req_res(ReqObj, ResObj),
-            sunbeam_rt:end_req_arena(false),
+            sunbeam_rt:destroy_req_arena(),
             _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             transport_close(Transport, Sock);
         {stream_end, FinalBytes, true} when ReqKeepAlive =:= true ->
             cleanup_http_req_res(ReqObj, ResObj),
-            sunbeam_rt:end_req_arena(false),
+            sunbeam_rt:reset_req_arena(),
             SendOk = case iolist_size(FinalBytes) of
                 0 -> ok;
                 _ -> try transport_send(Transport, Sock, FinalBytes) catch _:_ -> {error, closed} end
@@ -659,13 +662,14 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             case SendOk of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, true);
                 {error, _} ->
+                    sunbeam_rt:destroy_req_arena(),
                     transport_close(Transport, Sock)
             end;
         {stream_end, FinalBytes, _} ->
             cleanup_http_req_res(ReqObj, ResObj),
-            sunbeam_rt:end_req_arena(false),
+            sunbeam_rt:destroy_req_arena(),
             case iolist_size(FinalBytes) of
                 0 -> ok;
                 _ -> _ = (try transport_send(Transport, Sock, FinalBytes) catch _:_ -> ok end)
@@ -674,13 +678,14 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             transport_close(Transport, Sock);
         {send_and_close, RawResp} ->
             cleanup_http_req_res(ReqObj, ResObj),
-            sunbeam_rt:end_req_arena(false),
+            sunbeam_rt:destroy_req_arena(),
             _ = (try transport_send(Transport, Sock, RawResp) catch _:_ -> ok end),
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             transport_close(Transport, Sock);
         undefined ->
             %% Async or streaming SSE handler: hand arena to sunbeam_ets_owner
             %% so async/SSE req/res/closures remain alive safely!
+            erlang:erase(sunbeam_node_tab_dirty),
             erlang:erase({ee_volatile, ReqObj}),
             erlang:erase({ee_volatile, ResObj}),
             sunbeam_rt:end_req_arena(true),
@@ -707,7 +712,7 @@ http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj,
             end,
             case SendOk of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, false);
                 {error, _} ->
                     transport_close(Transport, Sock)
             end;
@@ -724,7 +729,7 @@ http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj,
             cleanup_http_req_res_ets(ReqObj, ResObj),
             case (try transport_send(Transport, Sock, RawResp) catch _:_ -> {error, closed} end) of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, false);
                 {error, _} ->
                     transport_close(Transport, Sock)
             end;
@@ -872,14 +877,24 @@ handle_isolated_http_crash(ResObj, Class, Reason, _Stack) ->
     end.
 
 format_http_crash_msg(throw, {ts_throw, Err}) ->
-    case Err of
-        {ts_obj, _} ->
-            case ?H:get(Err, <<"message">>) of
-                M when is_binary(M) -> M;
-                _ -> ?H:to_bin(Err)
-            end;
-        _ ->
-            ?H:to_bin(Err)
+    try
+        case Err of
+            {ts_obj, _} ->
+                case ?H:get(Err, <<"message">>) of
+                    M when is_binary(M) -> M;
+                    _ -> ?H:to_bin(Err)
+                end;
+            {ts_err, _} ->
+                case ?H:get(Err, <<"message">>) of
+                    M when is_binary(M) -> M;
+                    _ -> ?H:to_bin(Err)
+                end;
+            _ ->
+                ?H:to_bin(Err)
+        end
+    catch
+        _:_ ->
+            iolist_to_binary(io_lib:format("~p", [Err]))
     end;
 format_http_crash_msg(Class, Reason) ->
     iolist_to_binary(io_lib:format("~p:~p", [Class, Reason])).
@@ -1164,12 +1179,14 @@ put_im_meta(Obj, Val) ->
     ?H:obj_state_put(im_meta, Obj, Val).
 
 cleanup_http_req_res({_, {lref, _, _}} = ReqObj, {_, {lref, _, _}} = ResObj) ->
-    %% Arena-allocated req/res store all im_meta/server_res/ee_state directly
-    %% inside the request arena Tab, wiped atomically by end_req_arena(false)!
+    %% Clear any {node_st, Tag, Id} rows from Tab before zero-erase reset_req_arena
+    %% reuses IDs 1..Seq on the next keep-alive request!
+    ?H:clear_arena_node_state(),
     erlang:erase({ee_volatile, ReqObj}),
     erlang:erase({ee_volatile, ResObj}),
     ok;
 cleanup_http_req_res(ReqObj, ResObj) ->
+    ?H:clear_arena_node_state(),
     ?H:obj_state_del(im_meta, ReqObj),
     ?H:obj_state_del(server_res, ResObj),
     ?EV:cleanup_volatile(ReqObj),

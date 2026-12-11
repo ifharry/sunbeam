@@ -25,6 +25,7 @@
     obj_state_get/3,
     obj_state_put/3,
     obj_state_del/2,
+    clear_arena_node_state/0,
 
     %% Function & class helpers
     fn/2,
@@ -234,6 +235,7 @@ obj_state_get(Tag, Obj, Default) ->
     state_get({Tag, Obj}, Default).
 
 obj_state_put(Tag, {_, {lref, Tab, Id}}, Val) ->
+    erlang:put(sunbeam_node_tab_dirty, Tab),
     try
         ets:insert(Tab, {{node_st, Tag, Id}, Val})
     catch
@@ -253,6 +255,23 @@ obj_state_del(Tag, {_, {lref, Tab, Id}}) ->
     ok;
 obj_state_del(Tag, Obj) ->
     state_del({Tag, Obj}).
+
+%% Clear any {node_st, Tag, Id} rows written into the current request arena Tab
+%% before zero-erase reset_req_arena()/end_req_arena(false) reuses IDs 1..Seq.
+%% Skips deletion if the arena escaped (Tab is kept alive by sunbeam_ets_owner).
+clear_arena_node_state() ->
+    case erlang:erase(sunbeam_node_tab_dirty) of
+        undefined ->
+            ok;
+        Tab ->
+            case erlang:get(sunbeam_arena_escaped) of
+                true ->
+                    ok;
+                _ ->
+                    try ets:delete_all_objects(Tab) catch error:badarg -> ok end,
+                    ok
+            end
+    end.
 
 %%====================================================================
 %% Function & Class Construction Helpers
