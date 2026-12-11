@@ -950,6 +950,189 @@ wave17_fused_tls_http_and_inline_mutbuf_test() ->
     end, lists:seq(1, 10000)),
     erlang:garbage_collect().
 
+tcp_loopback_pair(ExtraOpts) ->
+    Base = [binary, {active, false}, {packet, 0}, {reuseaddr, true}, {ip, {127, 0, 0, 1}} | ExtraOpts],
+    {ok, Listen} = gen_tcp:listen(0, Base),
+    {ok, Port} = inet:port(Listen),
+    {ok, Cli} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary, {active, false}, {packet, 0} | ExtraOpts], 2000),
+    {ok, Srv} = gen_tcp:accept(Listen, 2000),
+    ok = gen_tcp:close(Listen),
+    {Srv, Cli}.
+
+recv_exact(_Sock, 0, Acc) ->
+    iolist_to_binary(lists:reverse(Acc));
+recv_exact(Sock, Need, Acc) ->
+    {ok, Chunk} = gen_tcp:recv(Sock, 0, 5000),
+    Got = byte_size(Chunk),
+    if
+        Got =:= Need -> iolist_to_binary(lists:reverse([Chunk | Acc]));
+        Got < Need -> recv_exact(Sock, Need - Got, [Chunk | Acc]);
+        true -> error({over_read, Got, Need})
+    end.
+
+saturate_until_partial(Fd, Chunk, MaxIters, SentAcc) when MaxIters > 0 ->
+    case sunbeam_nif:fast_fd_writev(Fd, Chunk) of
+        {ok, N} when N =:= byte_size(Chunk) ->
+            saturate_until_partial(Fd, Chunk, MaxIters - 1, [Chunk | SentAcc]);
+        {partial, Rem} when is_binary(Rem), byte_size(Rem) > 0, byte_size(Rem) =< byte_size(Chunk) ->
+            {ok, Rem, iolist_to_binary(lists:reverse([Chunk | SentAcc]))}
+    end;
+saturate_until_partial(_Fd, _Chunk, 0, _SentAcc) ->
+    error(did_not_trigger_partial).
+
+write_until_peer_err(_Fd, _Data, 0) ->
+    error(did_not_trigger_peer_error);
+write_until_peer_err(Fd, Data, Left) ->
+    case sunbeam_nif:fast_fd_writev(Fd, Data) of
+        {error, Reason} -> {error, Reason};
+        _ ->
+            timer:sleep(10),
+            write_until_peer_err(Fd, Data, Left - 1)
+    end.
+
+wave19_direct_socket_send_test() ->
+    %% 1. http_build_and_send/5 (small inline, 204, 8KB scatter-gather, >4KB headers heap)
+    {Srv1, Cli1} = tcp_loopback_pair([{nodelay, true}]),
+    try
+        {ok, Fd1} = inet:getfd(Srv1),
+        Hdrs = [{<<"Content-Type">>, <<"text/plain">>}, {<<"Connection">>, <<"keep-alive">>}],
+
+        %% Small body (inline single send() fast path)
+        BodySmall = <<"Hello Direct Socket!">>,
+        ExpSmall = sunbeam_nif:http_build_response(200, <<"OK">>, Hdrs, BodySmall),
+        ?assertEqual({ok, byte_size(ExpSmall)},
+                     sunbeam_nif:http_build_and_send(Fd1, 200, <<"OK">>, Hdrs, BodySmall)),
+        ?assertEqual(ExpSmall, recv_exact(Cli1, byte_size(ExpSmall), [])),
+
+        %% 204 No Content
+        Exp204 = <<"HTTP/1.1 204 No Content\r\n\r\n">>,
+        ?assertEqual({ok, byte_size(Exp204)},
+                     sunbeam_nif:http_build_and_send(Fd1, 204, <<"No Content">>, [{<<"Content-Length">>, 99}], <<"ignored">>)),
+        ?assertEqual(Exp204, recv_exact(Cli1, byte_size(Exp204), [])),
+
+        %% 8KB body (2-iovec zero-copy scatter-gather sendmsg)
+        Body8K = sunbeam_nif:buf_fill(8192, <<"SUNBEAM-SCATTER!">>),
+        Exp8K = sunbeam_nif:http_build_response(200, <<"OK">>, Hdrs, Body8K),
+        ?assertEqual({ok, byte_size(Exp8K)},
+                     sunbeam_nif:http_build_and_send(Fd1, 200, <<"OK">>, Hdrs, Body8K)),
+        ?assertEqual(Exp8K, recv_exact(Cli1, byte_size(Exp8K), [])),
+
+        %% >4KB headers (heap head_buf fallback)
+        BigHdrVal = sunbeam_nif:buf_fill(5000, <<"X">>),
+        BigHdrs = [{<<"X-Large">>, BigHdrVal}],
+        ExpBigHdr = sunbeam_nif:http_build_response(200, <<"OK">>, BigHdrs, <<"ok">>),
+        ?assertEqual({ok, byte_size(ExpBigHdr)},
+                     sunbeam_nif:http_build_and_send(Fd1, 200, <<"OK">>, BigHdrs, <<"ok">>)),
+        ?assertEqual(ExpBigHdr, recv_exact(Cli1, byte_size(ExpBigHdr), [])),
+
+        %% 2. fast_fd_writev/2 (empty, single bin, nested iolist, improper list, >32 chunks, byte ints)
+        ?assertEqual({ok, 0}, sunbeam_nif:fast_fd_writev(Fd1, <<>>)),
+        ?assertEqual({ok, 0}, sunbeam_nif:fast_fd_writev(Fd1, [])),
+
+        ?assertEqual({ok, 5}, sunbeam_nif:fast_fd_writev(Fd1, <<"hello">>)),
+        ?assertEqual(<<"hello">>, recv_exact(Cli1, 5, [])),
+
+        Nested = [<<"AA">>, [<<"BB">>, <<>>, <<"CC">>], <<"DD">>],
+        ?assertEqual({ok, 8}, sunbeam_nif:fast_fd_writev(Fd1, Nested)),
+        ?assertEqual(<<"AABBCCDD">>, recv_exact(Cli1, 8, [])),
+
+        Improper = [<<"HEAD">> | <<"TAIL">>],
+        ?assertEqual({ok, 8}, sunbeam_nif:fast_fd_writev(Fd1, Improper)),
+        ?assertEqual(<<"HEADTAIL">>, recv_exact(Cli1, 8, [])),
+
+        Many40 = [<<"z">> || _ <- lists:seq(1, 40)],
+        ?assertEqual({ok, 40}, sunbeam_nif:fast_fd_writev(Fd1, Many40)),
+        ?assertEqual(binary:copy(<<"z">>, 40), recv_exact(Cli1, 40, [])),
+
+        ByteList = [65, <<"BC">>, 68],
+        ?assertEqual({ok, 4}, sunbeam_nif:fast_fd_writev(Fd1, ByteList)),
+        ?assertEqual(<<"ABCD">>, recv_exact(Cli1, 4, [])),
+
+        %% Bad fd returns {error, ebadf}
+        ?assertEqual({error, ebadf}, sunbeam_nif:fast_fd_writev(999999, <<"x">>))
+    after
+        _ = gen_tcp:close(Srv1),
+        _ = gen_tcp:close(Cli1)
+    end,
+
+    %% 3. http_build_tls_and_send/6 over real loopback socket + TLS 1.3 handshake
+    Uid = integer_to_list(erlang:unique_integer([positive])),
+    CertPath = "/tmp/sunbeam_nif_w19_cert_" ++ Uid ++ ".pem",
+    KeyPath = "/tmp/sunbeam_nif_w19_key_" ++ Uid ++ ".pem",
+    _ = os:cmd("openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=localhost -keyout "
+               ++ KeyPath ++ " -out " ++ CertPath ++ " 2>/dev/null"),
+    {Srv2, Cli2} = tcp_loopback_pair([{nodelay, true}]),
+    try
+        {ok, CertPem} = file:read_file(CertPath),
+        {ok, KeyPem} = file:read_file(KeyPath),
+        {ok, SrvCtx} = sunbeam_nif:tls_ctx_new(CertPem, KeyPem),
+        {ok, CliCtx} = sunbeam_nif:tls_client_ctx_new(),
+        {ok, SrvSsl} = sunbeam_nif:tls_new(SrvCtx),
+        {ok, CliSsl} = sunbeam_nif:tls_new_client(CliCtx),
+        tls_handshake_loop(CliSsl, SrvSsl, <<>>, false, false, 16),
+
+        {ok, Fd2} = inet:getfd(Srv2),
+        Hdrs2 = [{<<"Content-Type">>, <<"application/json">>}, {<<"Connection">>, <<"keep-alive">>}],
+
+        %% Small TLS response
+        BodyT1 = <<"{\"ok\":true}">>,
+        ExpT1 = sunbeam_nif:http_build_response(200, <<"OK">>, Hdrs2, BodyT1),
+        {ok, C1Len} = sunbeam_nif:http_build_tls_and_send(Fd2, SrvSsl, 200, <<"OK">>, Hdrs2, BodyT1),
+        ?assert(C1Len > byte_size(ExpT1)),
+        C1Wire = recv_exact(Cli2, C1Len, []),
+        {ok, Pt1, _, true} = sunbeam_nif:tls_feed_and_read(CliSsl, C1Wire),
+        ?assertEqual(ExpT1, Pt1),
+
+        %% Large 18KB TLS response (exceeds both 8KB wire_stack and 16KB cipher_stack)
+        BodyT2 = sunbeam_nif:buf_fill(18000, <<"TLS13-DIRECT-SEND!">>),
+        ExpT2 = sunbeam_nif:http_build_response(200, <<"OK">>, Hdrs2, BodyT2),
+        {ok, C2Len} = sunbeam_nif:http_build_tls_and_send(Fd2, SrvSsl, 200, <<"OK">>, Hdrs2, BodyT2),
+        ?assert(C2Len > byte_size(ExpT2)),
+        C2Wire = recv_exact(Cli2, C2Len, []),
+        {ok, Pt2, _, true} = sunbeam_nif:tls_feed_and_read(CliSsl, C2Wire),
+        ?assertEqual(ExpT2, Pt2)
+    after
+        _ = gen_tcp:close(Srv2),
+        _ = gen_tcp:close(Cli2),
+        _ = file:delete(CertPath),
+        _ = file:delete(KeyPath)
+    end,
+
+    %% 4. EAGAIN / {partial, RemainingBin} saturation + lossless gen_tcp:send fallback
+    {Srv3, Cli3} = tcp_loopback_pair([{sndbuf, 4096}, {recbuf, 4096}]),
+    try
+        {ok, Fd3} = inet:getfd(Srv3),
+        Chunk64K = sunbeam_nif:buf_fill(65536, <<"PARTIAL-TEST-0123456789ABCDEF!">>),
+        {ok, Rem, ExpectedAll} = saturate_until_partial(Fd3, Chunk64K, 512, []),
+        Parent = self(),
+        Reader = spawn_link(fun() ->
+            Got = recv_exact(Cli3, byte_size(ExpectedAll), []),
+            Parent ! {recv_done, Got}
+        end),
+        ok = gen_tcp:send(Srv3, Rem),
+        receive
+            {recv_done, GotAll} ->
+                ?assertEqual(ExpectedAll, GotAll)
+        after 5000 ->
+            exit(Reader, kill),
+            error(partial_drain_timeout)
+        end
+    after
+        _ = gen_tcp:close(Srv3),
+        _ = gen_tcp:close(Cli3)
+    end,
+
+    %% 5. Closed peer returns {error, epipe | econnreset} cleanly with NO SIGPIPE crash!
+    {Srv4, Cli4} = tcp_loopback_pair([{nodelay, true}]),
+    try
+        {ok, Fd4} = inet:getfd(Srv4),
+        ok = gen_tcp:close(Cli4),
+        {error, PeerErr} = write_until_peer_err(Fd4, <<"ping-closed-peer">>, 50),
+        ?assert(PeerErr =:= epipe orelse PeerErr =:= econnreset)
+    after
+        _ = gen_tcp:close(Srv4)
+    end.
+
 %%====================================================================
 %% 6. 16-Core Parallel Concurrency Stress Test
 %%====================================================================

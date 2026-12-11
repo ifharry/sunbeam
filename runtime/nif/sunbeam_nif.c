@@ -25,9 +25,17 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <unistd.h>
+
+#ifdef MSG_NOSIGNAL
+#define SB_SEND_FLAGS (MSG_NOSIGNAL | MSG_DONTWAIT)
+#else
+#define SB_SEND_FLAGS (MSG_DONTWAIT)
+#endif
 
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -188,6 +196,7 @@ static struct {
     ERL_NIF_TERM a_default;
     ERL_NIF_TERM raw;
     ERL_NIF_TERM eof;
+    ERL_NIF_TERM partial;
 
     /* File types */
     ERL_NIF_TERM regular;
@@ -222,6 +231,9 @@ static struct {
     ERL_NIF_TERM enotempty;
     ERL_NIF_TERM espipe;
     ERL_NIF_TERM epipe;
+    ERL_NIF_TERM econnreset;
+    ERL_NIF_TERM enotsock;
+    ERL_NIF_TERM enotconn;
     ERL_NIF_TERM eagain;
     ERL_NIF_TERM eintr;
     ERL_NIF_TERM unknown;
@@ -285,6 +297,7 @@ static void init_atoms(ErlNifEnv *env) {
     ATOM(a_default, "default");
     ATOM(raw, "raw");
     ATOM(eof, "eof");
+    ATOM(partial, "partial");
 
     ATOM(regular, "regular");
     ATOM(directory, "directory");
@@ -317,6 +330,9 @@ static void init_atoms(ErlNifEnv *env) {
     ATOM(enotempty, "enotempty");
     ATOM(espipe, "espipe");
     ATOM(epipe, "epipe");
+    ATOM(econnreset, "econnreset");
+    ATOM(enotsock, "enotsock");
+    ATOM(enotconn, "enotconn");
     ATOM(eagain, "eagain");
     ATOM(eintr, "eintr");
     ATOM(unknown, "unknown");
@@ -412,6 +428,9 @@ static ERL_NIF_TERM errno_to_atom(int err) {
         case ENOTEMPTY:    return A.enotempty;
         case ESPIPE:       return A.espipe;
         case EPIPE:        return A.epipe;
+        case ECONNRESET:   return A.econnreset;
+        case ENOTSOCK:     return A.enotsock;
+        case ENOTCONN:     return A.enotconn;
         case EAGAIN:       return A.eagain;
         case EINTR:        return A.eintr;
         default:           return A.unknown;
@@ -7344,6 +7363,462 @@ static ERL_NIF_TERM nif_http_build_and_tls_write(ErlNifEnv *env, int argc, const
 }
 
 /* =========================================================================
+ * 10b. Direct Non-Blocking Socket Send NIFs (bypass inet_drv port lock!)
+ *      http_build_and_send/5, http_build_tls_and_send/6, fast_fd_writev/2
+ * ========================================================================= */
+
+static ERL_NIF_TERM make_remaining_bin_from_iov(
+    ErlNifEnv *env,
+    const struct iovec *iov,
+    int iovcnt,
+    size_t skip,
+    size_t rem_len
+) {
+    ERL_NIF_TERM res;
+    unsigned char *out = enif_make_new_binary(env, rem_len, &res);
+    unsigned char *dst = out;
+    size_t left_skip = skip;
+    for (int i = 0; i < iovcnt; i++) {
+        size_t len = iov[i].iov_len;
+        if (left_skip >= len) {
+            left_skip -= len;
+            continue;
+        }
+        size_t take = len - left_skip;
+        memcpy(dst, (const unsigned char *)iov[i].iov_base + left_skip, take);
+        dst += take;
+        left_skip = 0;
+    }
+    return res;
+}
+
+static ERL_NIF_TERM send_iov_nonblock(
+    ErlNifEnv *env,
+    int fd,
+    const struct iovec *iov,
+    int iovcnt,
+    size_t total_len,
+    bool has_single_orig,
+    ERL_NIF_TERM single_orig_bin
+) {
+    if (total_len == 0) {
+        return make_ok(env, enif_make_uint64(env, 0));
+    }
+
+    ssize_t n;
+    if (iovcnt == 1) {
+        do {
+            n = send(fd, iov[0].iov_base, iov[0].iov_len, SB_SEND_FLAGS);
+        } while (n < 0 && errno == EINTR);
+    } else {
+        struct msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_iov = (struct iovec *)iov;
+        msg.msg_iovlen = (size_t)iovcnt;
+        do {
+            n = sendmsg(fd, &msg, SB_SEND_FLAGS);
+        } while (n < 0 && errno == EINTR);
+    }
+
+    if (n == (ssize_t)total_len) {
+        return make_ok(env, enif_make_uint64(env, (ErlNifUInt64)total_len));
+    }
+    if (n >= 0) {
+        size_t sent = (size_t)n;
+        ERL_NIF_TERM rem_t;
+        if (has_single_orig && sent == 0) {
+            rem_t = single_orig_bin;
+        } else if (has_single_orig) {
+            rem_t = enif_make_sub_binary(env, single_orig_bin, sent, total_len - sent);
+        } else {
+            rem_t = make_remaining_bin_from_iov(env, iov, iovcnt, sent, total_len - sent);
+        }
+        return enif_make_tuple2(env, A.partial, rem_t);
+    }
+    int err = errno;
+    if (err == EAGAIN || err == EWOULDBLOCK) {
+        ERL_NIF_TERM rem_t = has_single_orig
+            ? single_orig_bin
+            : make_remaining_bin_from_iov(env, iov, iovcnt, 0, total_len);
+        return enif_make_tuple2(env, A.partial, rem_t);
+    }
+    return make_err(env, errno_to_atom(err));
+}
+
+/*
+ * Format HTTP/1.1 status line + headers (+ optional auto Content-Length + "\r\n")
+ * and optional contiguous body into a caller-provided stack buffer or heap buffer.
+ * Returns:
+ *   1 on success (*out_buf, *out_len, *no_body_out set; caller frees *out_buf if != stack_buf)
+ *   0 on badarg
+ *  -1 on enomem
+ */
+static int http_format_into_buf(
+    ErlNifEnv *env,
+    ERL_NIF_TERM code_term,
+    ERL_NIF_TERM msg_term,
+    ERL_NIF_TERM hdrs_term,
+    const unsigned char *body_ptr,
+    size_t body_len,
+    bool copy_body,
+    unsigned char *stack_buf,
+    size_t stack_cap,
+    unsigned char **out_buf,
+    size_t *out_len,
+    bool *no_body_out
+) {
+    int status_code = 200;
+    ErlNifBinary status_msg;
+    if (!enif_get_int(env, code_term, &status_code) || status_code < 100 || status_code > 999 ||
+        !enif_inspect_binary(env, msg_term, &status_msg) ||
+        !enif_is_list(env, hdrs_term)) {
+        return 0;
+    }
+
+    bool no_body = (status_code == 204 || status_code == 304 || (status_code >= 100 && status_code < 200));
+    if (no_body_out) *no_body_out = no_body;
+    const unsigned char *msg_p = status_msg.data;
+    size_t msg_len = status_msg.size;
+    if (msg_len == 0) {
+        msg_p = (const unsigned char *)http_default_reason(status_code, &msg_len);
+    }
+
+    char code_buf[24];
+    size_t code_len = u64_to_dec((uint64_t)status_code, code_buf);
+
+    size_t total = 9 + code_len + 1 + msg_len + 2;
+    bool has_cl = false;
+    bool has_te = false;
+    ERL_NIF_TERM cur = hdrs_term, head, tail;
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        int arity = 0;
+        const ERL_NIF_TERM *pe = NULL;
+        ErlNifBinary nb, vb;
+        if (!enif_get_tuple(env, head, &arity, &pe) || arity != 2 ||
+            !enif_inspect_binary(env, pe[0], &nb)) {
+            return 0;
+        }
+        bool is_cl = ascii_ieq(nb.data, nb.size, "content-length", 14);
+        if (is_cl) has_cl = true;
+        if (!has_te && ascii_ieq(nb.data, nb.size, "transfer-encoding", 17)) has_te = true;
+        if (no_body && is_cl) {
+            cur = tail;
+            continue;
+        }
+        if (enif_inspect_binary(env, pe[1], &vb)) {
+            total += nb.size + 2 + vb.size + 2;
+        } else {
+            ErlNifSInt64 iv = 0;
+            if (enif_get_int64(env, pe[1], &iv)) {
+                char num_tmp[24];
+                size_t nlen = (iv < 0) ? (1 + u64_to_dec((uint64_t)(-iv), num_tmp)) : u64_to_dec((uint64_t)iv, num_tmp);
+                total += nb.size + 2 + nlen + 2;
+            } else if (enif_is_list(env, pe[1])) {
+                ERL_NIF_TERM vc = pe[1], vh, vt;
+                while (enif_get_list_cell(env, vc, &vh, &vt)) {
+                    if (!enif_inspect_binary(env, vh, &vb)) return 0;
+                    total += nb.size + 2 + vb.size + 2;
+                    vc = vt;
+                }
+                if (!enif_is_empty_list(env, vc)) return 0;
+            } else {
+                return 0;
+            }
+        }
+        cur = tail;
+    }
+    if (!enif_is_empty_list(env, cur)) return 0;
+
+    bool add_cl = !no_body && !has_cl && !has_te;
+    char cl_buf[24];
+    size_t cl_len = 0;
+    if (add_cl) {
+        cl_len = u64_to_dec((uint64_t)body_len, cl_buf);
+        total += 16 + cl_len + 2;
+    }
+    size_t wire_body_len = (copy_body && !no_body) ? body_len : 0;
+    total += 2 + wire_body_len;
+
+    unsigned char *buf = (total <= stack_cap) ? stack_buf : (unsigned char *)enif_alloc(total);
+    if (!buf) return -1;
+    unsigned char *p = buf;
+
+    memcpy(p, "HTTP/1.1 ", 9); p += 9;
+    memcpy(p, code_buf, code_len); p += code_len;
+    *p++ = ' ';
+    memcpy(p, msg_p, msg_len); p += msg_len;
+    *p++ = '\r'; *p++ = '\n';
+
+    cur = hdrs_term;
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        int arity = 0;
+        const ERL_NIF_TERM *pe = NULL;
+        ErlNifBinary nb, vb;
+        enif_get_tuple(env, head, &arity, &pe);
+        enif_inspect_binary(env, pe[0], &nb);
+        if (no_body && ascii_ieq(nb.data, nb.size, "content-length", 14)) {
+            cur = tail;
+            continue;
+        }
+        if (enif_inspect_binary(env, pe[1], &vb)) {
+            memcpy(p, nb.data, nb.size); p += nb.size;
+            *p++ = ':'; *p++ = ' ';
+            if (vb.size > 0) { memcpy(p, vb.data, vb.size); p += vb.size; }
+            *p++ = '\r'; *p++ = '\n';
+        } else {
+            ErlNifSInt64 iv = 0;
+            if (enif_get_int64(env, pe[1], &iv)) {
+                memcpy(p, nb.data, nb.size); p += nb.size;
+                *p++ = ':'; *p++ = ' ';
+                if (iv < 0) { *p++ = '-'; iv = -iv; }
+                size_t nlen = u64_to_dec((uint64_t)iv, (char *)p);
+                p += nlen;
+                *p++ = '\r'; *p++ = '\n';
+            } else {
+                ERL_NIF_TERM vc = pe[1], vh, vt;
+                while (enif_get_list_cell(env, vc, &vh, &vt)) {
+                    enif_inspect_binary(env, vh, &vb);
+                    memcpy(p, nb.data, nb.size); p += nb.size;
+                    *p++ = ':'; *p++ = ' ';
+                    if (vb.size > 0) { memcpy(p, vb.data, vb.size); p += vb.size; }
+                    *p++ = '\r'; *p++ = '\n';
+                    vc = vt;
+                }
+            }
+        }
+        cur = tail;
+    }
+
+    if (add_cl) {
+        memcpy(p, "Content-Length: ", 16); p += 16;
+        memcpy(p, cl_buf, cl_len); p += cl_len;
+        *p++ = '\r'; *p++ = '\n';
+    }
+    *p++ = '\r'; *p++ = '\n';
+    if (wire_body_len > 0 && body_ptr) {
+        memcpy(p, body_ptr, wire_body_len);
+    }
+
+    *out_buf = buf;
+    *out_len = total;
+    return 1;
+}
+
+/*
+ * http_build_and_send(Fd, StatusCode, StatusMsgBin, HeadersList, BodyBin) ->
+ *   {ok, TotalBytes} | {partial, RemainingBin} | {error, ErrnoAtom}
+ */
+static ERL_NIF_TERM nif_http_build_and_send(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    int fd = -1;
+    ErlNifBinary body;
+    if (!enif_get_int(env, argv[0], &fd) || fd < 0 ||
+        !enif_inspect_iolist_as_binary(env, argv[4], &body)) {
+        return enif_make_badarg(env);
+    }
+
+    unsigned char head_stack[4096];
+    unsigned char *head_buf = NULL;
+    size_t head_len = 0;
+    bool no_body = false;
+    bool inline_body = (body.size > 0 && body.size <= 2048);
+    int fr = http_format_into_buf(
+        env, argv[1], argv[2], argv[3],
+        body.data, body.size, inline_body,
+        head_stack, sizeof(head_stack),
+        &head_buf, &head_len, &no_body
+    );
+    if (fr == 0) return enif_make_badarg(env);
+    if (fr < 0) return make_err(env, A.enomem);
+
+    struct iovec iov[2];
+    int iovcnt = 1;
+    size_t total = head_len;
+    iov[0].iov_base = head_buf;
+    iov[0].iov_len = head_len;
+    if (!no_body && !inline_body && body.size > 0) {
+        iov[1].iov_base = body.data;
+        iov[1].iov_len = body.size;
+        iovcnt = 2;
+        total += body.size;
+    }
+
+    ERL_NIF_TERM res = send_iov_nonblock(env, fd, iov, iovcnt, total, false, 0);
+    if (head_buf != head_stack) enif_free(head_buf);
+    return res;
+}
+
+/*
+ * http_build_tls_and_send(Fd, SslRes, StatusCode, StatusMsgBin, HeadersList, BodyBin) ->
+ *   {ok, CipherBytes} | {partial, RemainingCipherBin} | {error, Reason}
+ */
+static ERL_NIF_TERM nif_http_build_tls_and_send(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    int fd = -1;
+    TlsSslRes *r = NULL;
+    ErlNifBinary body;
+    if (!enif_get_int(env, argv[0], &fd) || fd < 0 ||
+        !enif_get_resource(env, argv[1], g_tls_ssl_rt, (void **)&r) ||
+        !enif_inspect_iolist_as_binary(env, argv[5], &body)) {
+        return enif_make_badarg(env);
+    }
+
+    unsigned char wire_stack[8192];
+    unsigned char *wire = NULL;
+    size_t wire_len = 0;
+    int fr = http_format_into_buf(
+        env, argv[2], argv[3], argv[4],
+        body.data, body.size, true,
+        wire_stack, sizeof(wire_stack),
+        &wire, &wire_len, NULL
+    );
+    if (fr == 0) return enif_make_badarg(env);
+    if (fr < 0) return make_err(env, A.enomem);
+
+    /* Encrypt under r->mu, drain wbio into stack/heap buffer, then release r->mu before sendmsg */
+    unsigned char cipher_stack[16384];
+    unsigned char *cipher_buf = NULL;
+    size_t cipher_len = 0;
+
+    pthread_mutex_lock(&r->mu);
+    if (!r->ssl || r->closed) {
+        pthread_mutex_unlock(&r->mu);
+        if (wire != wire_stack) enif_free(wire);
+        return make_err(env, A.closed);
+    }
+
+    ERR_clear_error();
+    size_t written = 0;
+    while (written < wire_len) {
+        size_t rem = wire_len - written;
+        int chunk = rem > (size_t)INT_MAX ? INT_MAX : (int)rem;
+        int n = SSL_write(r->ssl, wire + written, chunk);
+        if (n > 0) {
+            written += (size_t)n;
+            continue;
+        }
+        int ssl_err = SSL_get_error(r->ssl, n);
+        if (ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE) {
+            break;
+        }
+        ERL_NIF_TERM err = tls_last_err(env, "SSL_write failed");
+        pthread_mutex_unlock(&r->mu);
+        if (wire != wire_stack) enif_free(wire);
+        return err;
+    }
+
+    if (wire != wire_stack) enif_free(wire);
+
+    int pending = BIO_pending(r->wbio);
+    if (pending > 0) {
+        cipher_buf = ((size_t)pending <= sizeof(cipher_stack))
+            ? cipher_stack
+            : (unsigned char *)enif_alloc((size_t)pending);
+        if (!cipher_buf) {
+            pthread_mutex_unlock(&r->mu);
+            return make_err(env, A.enomem);
+        }
+        int got = BIO_read(r->wbio, cipher_buf, pending);
+        cipher_len = (got > 0) ? (size_t)got : 0;
+    }
+    pthread_mutex_unlock(&r->mu);
+
+    if (cipher_len == 0) {
+        if (cipher_buf && cipher_buf != cipher_stack) enif_free(cipher_buf);
+        return make_ok(env, enif_make_uint64(env, 0));
+    }
+
+    struct iovec iov;
+    iov.iov_base = cipher_buf;
+    iov.iov_len = cipher_len;
+    ERL_NIF_TERM res = send_iov_nonblock(env, fd, &iov, 1, cipher_len, false, 0);
+    if (cipher_buf != cipher_stack) enif_free(cipher_buf);
+    return res;
+}
+
+/*
+ * Collect up to max_iov binary slices from an Erlang iolist without copying.
+ * Returns true if the entire term consisted of binaries and fit in max_iov;
+ * returns false if flattening via enif_inspect_iolist_as_binary is needed.
+ */
+static bool collect_iolist_iov(
+    ErlNifEnv *env,
+    ERL_NIF_TERM term,
+    struct iovec *iov,
+    int max_iov,
+    int *cnt_io,
+    size_t *total_io,
+    int depth
+) {
+    if (depth > 16) return false;
+    ErlNifBinary b;
+    if (enif_inspect_binary(env, term, &b)) {
+        if (b.size == 0) return true;
+        if (*cnt_io >= max_iov) return false;
+        iov[*cnt_io].iov_base = b.data;
+        iov[*cnt_io].iov_len = b.size;
+        (*cnt_io)++;
+        *total_io += b.size;
+        return true;
+    }
+    if (enif_is_empty_list(env, term)) {
+        return true;
+    }
+    ERL_NIF_TERM head, tail;
+    ERL_NIF_TERM cur = term;
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        if (!collect_iolist_iov(env, head, iov, max_iov, cnt_io, total_io, depth + 1)) {
+            return false;
+        }
+        cur = tail;
+    }
+    if (enif_is_empty_list(env, cur)) {
+        return true;
+    }
+    /* Improper list tail (binary tail like [Head | Body]) */
+    return collect_iolist_iov(env, cur, iov, max_iov, cnt_io, total_io, depth + 1);
+}
+
+/*
+ * fast_fd_writev(Fd, IoList) ->
+ *   {ok, Bytes} | {partial, RemainingBin} | {error, ErrnoAtom}
+ */
+static ERL_NIF_TERM nif_fast_fd_writev(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    int fd = -1;
+    if (!enif_get_int(env, argv[0], &fd) || fd < 0) {
+        return enif_make_badarg(env);
+    }
+
+    /* Fast path 1: single binary (zero-copy even on EAGAIN/partial!) */
+    ErlNifBinary single;
+    if (enif_inspect_binary(env, argv[1], &single)) {
+        struct iovec iov;
+        iov.iov_base = single.data;
+        iov.iov_len = single.size;
+        return send_iov_nonblock(env, fd, &iov, 1, single.size, true, argv[1]);
+    }
+
+    /* Fast path 2: scatter-gather up to 32 binary slices directly with ZERO flattening copy! */
+    struct iovec iov[32];
+    int iovcnt = 0;
+    size_t total = 0;
+    if (collect_iolist_iov(env, argv[1], iov, 32, &iovcnt, &total, 0)) {
+        return send_iov_nonblock(env, fd, iov, iovcnt, total, false, 0);
+    }
+
+    /* Fallback: flatten arbitrary iolist (>32 chunks or byte integers) */
+    ErlNifBinary flat;
+    if (!enif_inspect_iolist_as_binary(env, argv[1], &flat)) {
+        return enif_make_badarg(env);
+    }
+    struct iovec fiov;
+    fiov.iov_base = flat.data;
+    fiov.iov_len = flat.size;
+    return send_iov_nonblock(env, fd, &fiov, 1, flat.size, false, 0);
+}
+
+/* =========================================================================
  * 11. AVX2 WebSocket RFC 6455 Unmasking & Framing NIF (ws_*)
  * ========================================================================= */
 
@@ -7737,6 +8212,11 @@ static ErlNifFunc nif_funcs[] = {
     {"tls_version",              1, nif_tls_version,              0},
     {"tls_recv_and_parse_http",  2, nif_tls_recv_and_parse_http,  0},
     {"http_build_and_tls_write", 5, nif_http_build_and_tls_write, 0},
+
+    /* Direct Non-Blocking Socket Send NIFs */
+    {"http_build_and_send",      5, nif_http_build_and_send,      0},
+    {"http_build_tls_and_send",  6, nif_http_build_tls_and_send,  0},
+    {"fast_fd_writev",           2, nif_fast_fd_writev,           0},
 
     /* AVX2 WebSocket RFC 6455 Unmasking & Framing NIFs */
     {"ws_unmask",            2, nif_ws_unmask,            0},

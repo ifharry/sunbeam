@@ -165,6 +165,11 @@
     tls_recv_and_parse_http/2,
     http_build_and_tls_write/5,
 
+    %% 9b. Direct Non-Blocking Socket Send NIFs (bypass inet_drv port lock)
+    http_build_and_send/5,
+    http_build_tls_and_send/6,
+    fast_fd_writev/2,
+
     %% 10. AVX2 WebSocket RFC 6455 Unmasking & Framing NIFs
     ws_unmask/2,
     ws_unmask_mutbuf/4,
@@ -369,6 +374,10 @@ tls_shutdown(_SslRes) -> erlang:nif_error(nif_not_loaded).
 tls_version(_SslRes) -> erlang:nif_error(nif_not_loaded).
 tls_recv_and_parse_http(_SslRes, _CipherBin) -> erlang:nif_error(nif_not_loaded).
 http_build_and_tls_write(_SslRes, _StatusCode, _StatusMsg, _HeadersList, _BodyBin) -> erlang:nif_error(nif_not_loaded).
+
+http_build_and_send(_Fd, _StatusCode, _StatusMsg, _HeadersList, _BodyBin) -> erlang:nif_error(nif_not_loaded).
+http_build_tls_and_send(_Fd, _SslRes, _StatusCode, _StatusMsg, _HeadersList, _BodyBin) -> erlang:nif_error(nif_not_loaded).
+fast_fd_writev(_Fd, _IoList) -> erlang:nif_error(nif_not_loaded).
 
 ws_unmask(_PayloadBin, _MaskKey4Bin) -> erlang:nif_error(nif_not_loaded).
 ws_unmask_mutbuf(_Res, _Off, _Len, _MaskKey4Bin) -> erlang:nif_error(nif_not_loaded).
