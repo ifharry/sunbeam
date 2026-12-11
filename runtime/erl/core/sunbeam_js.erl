@@ -1299,6 +1299,10 @@ define_property({ts_proxy, PRef}, Key, DescMap) ->
                     {ts_proxy, PRef}
             end
     end;
+define_property({ts_fast_fn, _, _, _, _} = Fn, Key, DescMap) when is_map(DescMap) ->
+    PropKey = to_prop_key(Key),
+    fast_fn_define_prop(Fn, PropKey, DescMap),
+    Fn;
 define_property({ts_regexp, Ref} = ReObj, <<"lastIndex">>, DescMap) when is_map(DescMap) ->
     case maps:find(value, DescMap) of
         {ok, Val} -> set_regexp_last_index(Ref, Val);
@@ -1429,14 +1433,20 @@ get_own_property_descriptor({ts_proxy, PRef}, Key) ->
                 Trap -> sunbeam_rt:call(Trap, Handler, [Target, to_prop_key(Key)])
             end
     end;
-get_own_property_descriptor({ts_fast_fn, _, _, Name, Arity}, Key) ->
-    case to_prop_key(Key) of
-        <<"name">> ->
-            desc_map_to_js(#{value => Name, writable => false, enumerable => false, configurable => true});
-        <<"length">> ->
-            desc_map_to_js(#{value => Arity, writable => false, enumerable => false, configurable => true});
-        _ ->
-            undefined
+get_own_property_descriptor({ts_fast_fn, _, _, Name, Arity} = Fn, Key) ->
+    PropKey = to_prop_key(Key),
+    case fast_fn_get_desc(Fn, PropKey) of
+        {ok, Desc} ->
+            desc_map_to_js(normalize_desc(Desc));
+        error ->
+            case PropKey of
+                <<"name">> ->
+                    desc_map_to_js(#{value => Name, writable => false, enumerable => false, configurable => true});
+                <<"length">> ->
+                    desc_map_to_js(#{value => Arity, writable => false, enumerable => false, configurable => true});
+                _ ->
+                    undefined
+            end
     end;
 get_own_property_descriptor(Obj, Key) ->
     case is_object_like(Obj) of
@@ -1769,12 +1779,22 @@ get_prop({ts_fn, {lref, _, _} = Ref} = Fn, Key) when is_binary(Key) ->
     get_fn_prop_ets(Fn, Ref, Key);
 get_prop({ts_fn, Ref} = Fn, Key) when is_binary(Key) ->
     get_fn_prop_ets(Fn, Ref, Key);
-get_prop({ts_fast_fn, _, _, _Name, Arity}, <<"length">>) ->
-    Arity;
-get_prop({ts_fast_fn, _, _, Name, _Arity}, <<"name">>) ->
-    Name;
-get_prop({ts_fast_fn, _, _, _, _} = Fn, Key) when is_binary(Key) ->
-    lookup_on_proto(default_proto(function), Key, Fn);
+get_prop({ts_fast_fn, _, _, _Name, Arity} = Fn, <<"length">>) ->
+    case fast_fn_lookup_prop(Fn, <<"length">>, Fn) of
+        {ok, V} -> V;
+        error -> Arity
+    end;
+get_prop({ts_fast_fn, _, _, Name, _Arity} = Fn, <<"name">>) ->
+    case fast_fn_lookup_prop(Fn, <<"name">>, Fn) of
+        {ok, V} -> V;
+        error -> Name
+    end;
+get_prop({ts_fast_fn, _, _, _, _} = Fn, Key) ->
+    PropKey = to_prop_key(Key),
+    case fast_fn_lookup_prop(Fn, PropKey, Fn) of
+        {ok, V} -> V;
+        error -> lookup_on_proto(fast_fn_proto(Fn), PropKey, Fn)
+    end;
 get_prop({ts_regexp, Ref}, <<"lastIndex">>) ->
     get_regexp_last_index(Ref);
 get_prop({ts_arr, Ref}, <<"length">>) ->
@@ -2141,11 +2161,16 @@ get_prop_with_receiver({ts_otp_bin, Bin}, Key, _Recv) ->
                 _ -> undefined
             end
     end;
-get_prop_with_receiver({ts_fast_fn, _, _, Name, Arity}, Key, Recv) ->
-    case to_prop_key(Key) of
-        <<"length">> -> Arity;
-        <<"name">> -> Name;
-        PropKey -> lookup_on_proto(default_proto(function), PropKey, Recv)
+get_prop_with_receiver({ts_fast_fn, _, _, Name, Arity} = Fn, Key, Recv) ->
+    PropKey = to_prop_key(Key),
+    case fast_fn_lookup_prop(Fn, PropKey, Recv) of
+        {ok, V} -> V;
+        error ->
+            case PropKey of
+                <<"length">> -> Arity;
+                <<"name">> -> Name;
+                _ -> lookup_on_proto(fast_fn_proto(Fn), PropKey, Recv)
+            end
     end;
 get_prop_with_receiver({Tag, Ref} = Obj, Key, Recv) when
     Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
@@ -2484,6 +2509,10 @@ set_prop({ts_buf, Ref}, Idx, Val) when is_integer(Idx), Idx >= 0 ->
 set_prop({ts_typed_arr, _} = TA, Idx, Val) when is_integer(Idx), Idx >= 0 ->
     sunbeam_builtins:typed_array_set(TA, Idx, Val),
     Val;
+set_prop({ts_fast_fn, _, _, _, _} = Fn, Key, Val) ->
+    PropKey = to_prop_key(Key),
+    fast_fn_set_prop(Fn, PropKey, Val, Fn),
+    Val;
 set_prop(Obj, Key, Val) ->
     set_prop_with_receiver(Obj, Key, Val, Obj).
 
@@ -2641,6 +2670,9 @@ set_prop_with_receiver({Tag, Ref} = Obj, Key, Val, Recv) when
         undefined -> Val;
         Entry -> set_heap_prop(Obj, Ref, Entry, PropKey, Val, Recv)
     end;
+set_prop_with_receiver({ts_fast_fn, _, _, _, _} = Fn, Key, Val, Recv) ->
+    fast_fn_set_prop(Fn, to_prop_key(Key), Val, Recv),
+    Val;
 set_prop_with_receiver(_Prim, _Key, Val, _Recv) ->
     Val.
 
@@ -2956,6 +2988,8 @@ del_prop({ts_arr, Ref}, Key) ->
                     del_heap_prop(Ref, get_heap_internal(Ref), PropKey)
             end
     end;
+del_prop({ts_fast_fn, _, _, _, _} = Fn, Key) ->
+    fast_fn_del_prop(Fn, to_prop_key(Key));
 del_prop({Tag, Ref}, Key) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_buf;
     Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set; Tag =:= ts_regexp;
@@ -3094,9 +3128,9 @@ has_own_prop({ts_buf, Ref}, Key) ->
         {ok, Idx} when Idx < BLen -> true;
         _ -> maps:is_key(PropKey, Props)
     end;
-has_own_prop({ts_fast_fn, _, _, _, _}, Key) ->
+has_own_prop({ts_fast_fn, _, _, _, _} = Fn, Key) ->
     PropKey = to_prop_key(Key),
-    PropKey =:= <<"length">> orelse PropKey =:= <<"name">>;
+    PropKey =:= <<"length">> orelse PropKey =:= <<"name">> orelse fast_fn_has_prop(Fn, PropKey);
 has_own_prop({ts_fn, Ref}, Key) ->
     PropKey = to_prop_key(Key),
     #{kind := Kind, props := Props} = get_heap_internal(Ref),
@@ -3164,8 +3198,8 @@ get_proto({ts_arr, Ref}) ->
                 _ -> null
             end
     end;
-get_proto({ts_fast_fn, _, _, _, _}) ->
-    case default_proto(function) of
+get_proto({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_proto(Fn) of
         undefined -> null;
         P -> P
     end;
@@ -3216,6 +3250,13 @@ set_proto({Tag, Ref} = Obj, Proto) when
     end,
     put_heap_noscan(Ref, Entry#{proto => Proto}),
     Obj;
+set_proto({ts_fast_fn, _, _, _, _} = Fn, Proto) ->
+    Entry = case fast_fn_get_entry(Fn) of
+        undefined -> #{props => #{}, proto => Proto};
+        E -> E#{proto => Proto}
+    end,
+    fast_fn_put_entry(Fn, Entry),
+    Fn;
 set_proto(Other, _Proto) ->
     Other.
 
@@ -3248,8 +3289,14 @@ own_keys({ts_typed_arr, Ref}) ->
     IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, Len - 1)],
     {StrKeys, SymKeys} = split_str_sym_keys(Order),
     IdxKeys ++ StrKeys ++ SymKeys;
-own_keys({ts_fast_fn, _, _, _, _}) ->
-    [<<"length">>, <<"name">>];
+own_keys({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{props := Props} ->
+            Extra = [K || K <- maps:keys(Props), K =/= <<"length">>, K =/= <<"name">>],
+            sort_js_own_keys([<<"length">>, <<"name">> | Extra]);
+        _ ->
+            [<<"length">>, <<"name">>]
+    end;
 own_keys({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
     #{props := Props} = get_heap_internal(Ref),
     sort_js_own_keys(maps:keys(Props));
@@ -3280,6 +3327,11 @@ own_symbol_keys({Tag, Ref}) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_buf;
     Tag =:= ts_typed_arr; Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     filter_sym_keys(entry_order(get_heap_internal(Ref)));
+own_symbol_keys({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{props := Props} -> filter_sym_keys(maps:keys(Props));
+        _ -> []
+    end;
 own_symbol_keys({ts_proxy, _} = Proxy) ->
     filter_sym_keys(own_keys(Proxy));
 own_symbol_keys(_) ->
@@ -3340,6 +3392,14 @@ own_enumerable_keys({ts_buf, Ref}) ->
     IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, BLen - 1)],
     Extra = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
     IdxKeys ++ Extra;
+own_enumerable_keys({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{props := Props} ->
+            Keys = [K || {K, D} <- maps:to_list(Props), is_binary(K), is_desc_enumerable(D)],
+            sort_js_own_keys(Keys);
+        _ ->
+            []
+    end;
 own_enumerable_keys({ts_proxy, PRef}) ->
     case get_heap_internal(PRef) of
         #{target := Target} -> own_enumerable_keys(Target);
@@ -3363,6 +3423,13 @@ own_enumerable_keys(Str) when is_binary(Str) ->
 own_enumerable_keys(_) ->
     [].
 
+own_enumerable_symbols({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{props := Props} ->
+            [K || {K, D} <- maps:to_list(Props), is_tuple(K), element(1, K) =:= ts_sym, is_desc_enumerable(D)];
+        _ ->
+            []
+    end;
 own_enumerable_symbols({ts_proxy, PRef}) ->
     case get_heap_internal(PRef) of
         #{target := Target} -> own_enumerable_symbols(Target);
@@ -4442,6 +4509,113 @@ make_array_like_iterator(Obj) ->
 %%====================================================================
 
 heap_ref({_, Ref}) -> Ref.
+
+-define(PT_FAST_FN_SIDE, {sunbeam_pt, has_fast_fn_side}).
+
+fast_fn_has_side() ->
+    persistent_term:get(?PT_FAST_FN_SIDE, false).
+
+fast_fn_mark_side() ->
+    case fast_fn_has_side() of
+        true -> ok;
+        false -> persistent_term:put(?PT_FAST_FN_SIDE, true)
+    end.
+
+fast_fn_get_entry(Fn) ->
+    case fast_fn_has_side() of
+        false -> undefined;
+        true ->
+            case ets:lookup(sunbeam_state, {fast_fn_side, Fn}) of
+                [{_, Entry}] -> Entry;
+                [] -> undefined
+            end
+    end.
+
+fast_fn_put_entry(Fn, Entry) ->
+    sunbeam_rt:maybe_escape_val(Fn),
+    sunbeam_rt:maybe_escape_val(Entry),
+    fast_fn_mark_side(),
+    ets:insert(sunbeam_state, {{fast_fn_side, Fn}, Entry}),
+    ok.
+
+fast_fn_proto(Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{proto := P} -> P;
+        _ -> default_proto(function)
+    end.
+
+fast_fn_get_desc(Fn, PropKey) ->
+    case fast_fn_get_entry(Fn) of
+        #{props := Props} -> maps:find(PropKey, Props);
+        _ -> error
+    end.
+
+fast_fn_has_prop(Fn, PropKey) ->
+    case fast_fn_get_entry(Fn) of
+        #{props := Props} -> maps:is_key(PropKey, Props);
+        _ -> false
+    end.
+
+fast_fn_lookup_prop(Fn, PropKey, Recv) ->
+    case fast_fn_get_desc(Fn, PropKey) of
+        {ok, {v, Val}} -> {ok, Val};
+        {ok, {desc, #{get := Getter}}} when Getter =/= undefined ->
+            {ok, sunbeam_rt:call0(Getter, Recv)};
+        {ok, {desc, #{value := Val}}} -> {ok, Val};
+        {ok, {desc, _}} -> {ok, undefined};
+        error -> error
+    end.
+
+fast_fn_define_prop(Fn, PropKey, DescMap) ->
+    Entry = case fast_fn_get_entry(Fn) of
+        undefined -> #{props => #{}, proto => default_proto(function)};
+        E -> E
+    end,
+    Props = maps:get(props, Entry),
+    FinalDesc = case maps:find(PropKey, Props) of
+        {ok, Old} -> {desc, maps:merge(normalize_desc(Old), DescMap)};
+        error ->
+            case (not maps:is_key(get, DescMap)) andalso (not maps:is_key(set, DescMap)) andalso
+                 maps:get(writable, DescMap, true) =:= true andalso
+                 maps:get(enumerable, DescMap, true) =:= true andalso
+                 maps:get(configurable, DescMap, true) =:= true of
+                true -> {v, maps:get(value, DescMap, undefined)};
+                false -> {desc, DescMap}
+            end
+    end,
+    fast_fn_put_entry(Fn, Entry#{props => Props#{PropKey => FinalDesc}}).
+
+fast_fn_set_prop(Fn, PropKey, Val, Recv) ->
+    Entry = case fast_fn_get_entry(Fn) of
+        undefined -> #{props => #{}, proto => default_proto(function)};
+        E -> E
+    end,
+    Props = maps:get(props, Entry),
+    case maps:find(PropKey, Props) of
+        {ok, {desc, #{set := Setter}}} when Setter =/= undefined ->
+            sunbeam_rt:call1(Setter, Recv, Val),
+            ok;
+        {ok, {desc, #{get := _, set := undefined}}} ->
+            ok;
+        {ok, {desc, #{writable := false}}} ->
+            ok;
+        _ ->
+            fast_fn_put_entry(Fn, Entry#{props => Props#{PropKey => {v, Val}}})
+    end.
+
+fast_fn_del_prop(Fn, PropKey) ->
+    case fast_fn_get_entry(Fn) of
+        #{props := Props} = Entry ->
+            case maps:find(PropKey, Props) of
+                error -> true;
+                {ok, {desc, #{configurable := false}}} -> false;
+                _ ->
+                    fast_fn_put_entry(Fn, Entry#{props => maps:remove(PropKey, Props)}),
+                    true
+            end;
+        _ ->
+            true
+    end.
 
 is_array_index(I) when is_integer(I), I >= 0, I < 4294967295 ->
     {ok, I};
