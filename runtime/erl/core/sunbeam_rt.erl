@@ -210,7 +210,10 @@ reset() ->
             ({{Tag, _} = K, _})
               when Tag =:= sunbeam_pt; Tag =:= sunbeam_ro; Tag =:= sunbeam_pc;
                    Tag =:= sunbeam_rc; Tag =:= sunbeam_fc; Tag =:= sunbeam_sp;
-                   Tag =:= sunbeam_ra; Tag =:= sunbeam_proto; Tag =:= sunbeam_ctor ->
+                   Tag =:= sunbeam_ra; Tag =:= sunbeam_ac;
+                   Tag =:= sunbeam_proto; Tag =:= sunbeam_ctor ->
+                persistent_term:erase(K);
+            ({sunbeam_max_ro_ref = K, _}) ->
                 persistent_term:erase(K);
             (_) -> ok
         end,
@@ -337,7 +340,7 @@ put_state(Key, Val) ->
 %% 1: global_dirty (0/1)
 %% 2: static_dirty (0/1)
 %% 3: proto_dirty  (0/1)
-%% 4: max_proto_ref
+%% 4: max_ro_ref (monotonic max promoted {sunbeam_ro, Ref})
 %% 5: max_static_ref
 %% 6: max_fn_ref
 %% 7: promoted_proto_count  (cap 1024)
@@ -345,10 +348,12 @@ put_state(Key, Val) ->
 %% 9: promoted_ro_obj_count (cap 4096)
 %% 10: promoted_ro_cell_count (cap 1024)
 %% 11: promoted_ro_arr_count (cap 512)
+%% 12: promoted_atomics_cell_count (cap 1024)
 
 snapshot_init_caches({ts_obj, GlobalRef}) ->
-    CacheAtomics = atomics:new(11, [{signed, false}]),
+    CacheAtomics = atomics:new(12, [{signed, false}]),
     persistent_term:put({sunbeam_pt, cache_atomics}, CacheAtomics),
+    persistent_term:put(sunbeam_max_ro_ref, 0),
 
     %% 1. Snapshot plain globalThis data properties into persistent_term
     GlobalSnap = case sunbeam_js:get_heap(GlobalRef) of
@@ -498,6 +503,8 @@ resolve_fn_slot({ts_fn, FRef} = FnObj) ->
         {ok, Kind, CallSpec} -> {fn, FnObj, Kind, CallSpec};
         error -> {v, FnObj}
     end;
+resolve_fn_slot({ts_fast_fn, Tag, F, _, _} = FnObj) ->
+    {fn, FnObj, regular, {Tag, F}};
 resolve_fn_slot(Val) ->
     {v, Val}.
 
@@ -506,6 +513,8 @@ resolve_ro_fn_slot({ts_fn, FRef} = FnObj) ->
         {ok, Kind, CallSpec} -> {ro_fn, FnObj, Kind, CallSpec};
         error -> {ro_v, FnObj}
     end;
+resolve_ro_fn_slot({ts_fast_fn, Tag, F, _, _} = FnObj) ->
+    {ro_fn, FnObj, regular, {Tag, F}};
 resolve_ro_fn_slot(Val) ->
     {ro_v, Val}.
 
@@ -589,6 +598,28 @@ invalidate_promoted_ro_obj(Ref) ->
             ok
     end.
 
+bump_max_ro_ref(Ref, Atomics) when is_integer(Ref) ->
+    case bump_atomic_max(Atomics, 4, Ref) of
+        true ->
+            persistent_term:put(sunbeam_max_ro_ref, atomics:get(Atomics, 4)),
+            ok;
+        false ->
+            ok
+    end;
+bump_max_ro_ref(_, _) ->
+    ok.
+
+bump_atomic_max(Atomics, Slot, Val) ->
+    Cur = atomics:get(Atomics, Slot),
+    if Val =< Cur ->
+           false;
+       true ->
+           case atomics:compare_exchange(Atomics, Slot, Cur, Val) of
+               ok -> true;
+               _ -> bump_atomic_max(Atomics, Slot, Val)
+           end
+    end.
+
 promote_ro_obj(_Ref, #{mutable := true}) ->
     ok;
 promote_ro_obj(_Ref, #{ro_promoted := true}) ->
@@ -621,6 +652,7 @@ promote_ro_obj(Ref, #{type := Type} = _Entry)
                                                     ets:insert(sunbeam_heap, {Ref, Watched}),
                                                     _ = atomics:add_get(Atomics, 9, 1),
                                                     persistent_term:put({sunbeam_ro, Ref}, {ro, Watched}),
+                                                    bump_max_ro_ref(Ref, Atomics),
                                                     ok;
                                                 _ ->
                                                     ok
@@ -651,6 +683,7 @@ promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity) when is_integer(Ref) ->
                                             ets:insert(sunbeam_promoted_refs, {{ro_obj, Ref}, true}),
                                             _ = atomics:add_get(Atomics, 9, 1),
                                             persistent_term:put({sunbeam_ro, Ref}, {fn_lite, Kind, CallSpec, Name, Arity}),
+                                            bump_max_ro_ref(Ref, Atomics),
                                             %% Dekker post-check: abort if materialized/mutated concurrently!
                                             case ets:lookup(sunbeam_heap, Ref) of
                                                 [{Ref, fn_lite, _, _, _, _}] -> ok;
@@ -773,7 +806,7 @@ promote_static({_, {lref, _, _}}) -> ok;
 promote_static({Tag, Ref}) when Tag =:= ts_obj; Tag =:= ts_fn ->
     case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
         undefined -> ok;
-        _Atomics ->
+        Atomics ->
             case ets:insert_new(sunbeam_promoted_protos, {{ro, Ref}, true}) of
                 true ->
                     case sunbeam_js:get_heap(Ref) of
@@ -783,6 +816,7 @@ promote_static({Tag, Ref}) when Tag =:= ts_obj; Tag =:= ts_fn ->
                             ets:insert(sunbeam_promoted_refs, {{ro_obj, Ref}, true}),
                             ets:insert(sunbeam_heap, {Ref, Watched}),
                             persistent_term:put({sunbeam_ro, Ref}, {static, Flat, Watched}),
+                            bump_max_ro_ref(Ref, Atomics),
                             maps:foreach(
                                 fun
                                     (_K, {fn, FnObj, _, _}) -> promote_fn(FnObj);
@@ -1187,6 +1221,12 @@ maybe_escape_val(Val) ->
 contains_lref({lref, _, _}) -> true;
 contains_lref({_, {lref, _, _}}) -> true;
 contains_lref({_, R}) when is_integer(R) -> false;
+contains_lref({ts_fast_fn, _, DirectFun, _, _}) when is_function(DirectFun) ->
+    case erlang:fun_info(DirectFun, env) of
+        {env, []} -> false;
+        {env, Env} -> contains_lref(Env);
+        _ -> false
+    end;
 contains_lref(T) when is_tuple(T) -> contains_lref_tuple(T, tuple_size(T));
 contains_lref([H | T]) -> contains_lref(H) orelse contains_lref(T);
 contains_lref(M) when is_map(M) ->
@@ -1801,6 +1841,11 @@ get_mod_atom_for_fn({ts_fn, Ref}) ->
         error -> undefined
     end,
     callspec_to_mod(CallSpec);
+get_mod_atom_for_fn({ts_fast_fn, _Tag, DirectFun, _Name, _Arity}) when is_function(DirectFun) ->
+    case erlang:fun_info(DirectFun, module) of
+        {module, M} -> {ok, M};
+        _ -> undefined
+    end;
 get_mod_atom_for_fn(Fun) when is_function(Fun) ->
     case erlang:fun_info(Fun, module) of
         {module, M} -> {ok, M};
@@ -1864,7 +1909,7 @@ find_first_user_mod(_Obj, []) ->
     undefined;
 find_first_user_mod(Obj, [K | Rest]) ->
     case (try sunbeam_js:get_prop(Obj, K) catch _:_ -> undefined end) of
-        {ts_fn, _} = Fn ->
+        Fn when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
             case get_mod_atom_for_fn(Fn) of
                 {ok, M} ->
                     case is_user_ts_mod(M) of
@@ -2013,7 +2058,7 @@ cell_new(InitVal) ->
     case erlang:get(sunbeam_arena_pdict) of
         undefined ->
             maybe_escape_val(InitVal),
-            Ref = erlang:unique_integer([positive]),
+            Ref = erlang:unique_integer([positive, monotonic]),
             ets:insert(sunbeam_heap, {Ref, cell, InitVal, clean}),
             {ts_cell, Ref};
         Tab ->
@@ -2034,12 +2079,19 @@ cell_get({ts_cell, {lref, Tab, Id}}) ->
 cell_get({ts_cell, Ref}) ->
     case persistent_term:get({sunbeam_rc, Ref}, '$sunbeam_cell_miss') of
         '$sunbeam_cell_miss' ->
-            case ets:lookup(sunbeam_heap, Ref) of
-                [{Ref, cell, Val, clean}] ->
-                    maybe_promote_ro_cell(Ref),
-                    Val;
-                [{Ref, cell, Val, _Flag}] ->
-                    Val
+            case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+                undefined ->
+                    case ets:lookup(sunbeam_heap, Ref) of
+                        [{Ref, cell, {atomic, ARef}, atomics}] ->
+                            atomics:get(ARef, 1);
+                        [{Ref, cell, Val, clean}] ->
+                            maybe_promote_ro_cell(Ref),
+                            Val;
+                        [{Ref, cell, Val, _Flag}] ->
+                            Val
+                    end;
+                ARef ->
+                    atomics:get(ARef, 1)
             end;
         Val ->
             Val
@@ -2096,11 +2148,99 @@ invalidate_ro_cell(Ref) ->
 
 mark_global_cell_mutable(Ref) ->
     case ets:lookup_element(sunbeam_heap, Ref, 4) of
-        mutable ->
-            ok;
+        mutable -> ok;
+        atomics -> ok;
+        retired -> ok;
         _ ->
             ets:update_element(sunbeam_heap, Ref, {4, mutable}),
             invalidate_ro_cell(Ref)
+    end.
+
+%% Promote hot global integer counter cell to a lock-free OTP atomics slot at {sunbeam_ac, Ref}.
+%% Uses atomic ets:select_replace ({Ref, cell, CurVal, Flag} -> {Ref, cell, {atomic, ARef}, atomics})
+%% so even 16–96 cores concurrently running cell_post_incr from iteration 0 lose 0 updates and 0 duplicates.
+maybe_promote_atomic_cell(Ref) when is_integer(Ref) ->
+    case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
+        undefined -> ok;
+        Atomics ->
+            case atomics:get(Atomics, 12) < 1024 of
+                false -> ok;
+                true ->
+                    case ets:lookup(sunbeam_heap, Ref) of
+                        [{Ref, cell, CurVal, Flag}]
+                          when is_integer(CurVal), Flag =/= retired, Flag =/= atomics,
+                               CurVal >= -4503599627370495, CurVal =< 4503599627370495 ->
+                            ARef = atomics:new(1, [{signed, true}]),
+                            atomics:put(ARef, 1, CurVal),
+                            case ets:select_replace(
+                                sunbeam_heap,
+                                [{{Ref, cell, CurVal, Flag}, [], [{{Ref, cell, {const, {atomic, ARef}}, atomics}}]}]
+                            ) of
+                                1 ->
+                                    invalidate_ro_cell(Ref),
+                                    ets:insert(sunbeam_promoted_refs, {{atomic_cell, Ref}, true}),
+                                    _ = atomics:add_get(Atomics, 12, 1),
+                                    persistent_term:put({sunbeam_ac, Ref}, ARef),
+                                    case ets:lookup_element(sunbeam_heap, Ref, 4) of
+                                        atomics -> ok;
+                                        _ ->
+                                            ets:delete(sunbeam_promoted_refs, {atomic_cell, Ref}),
+                                            persistent_term:erase({sunbeam_ac, Ref}),
+                                            ok
+                                    end;
+                                0 ->
+                                    ok
+                            end;
+                        _ ->
+                            ok
+                    end
+            end
+    end;
+maybe_promote_atomic_cell(_) ->
+    ok.
+
+retire_atomic_cell(Ref, Val) ->
+    ets:update_element(sunbeam_heap, Ref, [{3, Val}, {4, retired}]),
+    case ets:take(sunbeam_promoted_refs, {atomic_cell, Ref}) of
+        [] ->
+            case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+                undefined -> ok;
+                _ -> persistent_term:erase({sunbeam_ac, Ref}), ok
+            end;
+        _ ->
+            persistent_term:erase({sunbeam_ac, Ref}),
+            ok
+    end.
+
+atomic_cell_pre_incr(Ref, ARef, Delta) ->
+    NewVal = atomics:add_get(ARef, 1, Delta),
+    if NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
+           NewVal;
+       true ->
+           Safe = sunbeam_js:add(NewVal - Delta, Delta),
+           retire_atomic_cell(Ref, Safe),
+           Safe
+    end.
+
+atomic_cell_post_incr(Ref, ARef, Delta) ->
+    NewVal = atomics:add_get(ARef, 1, Delta),
+    OldVal = NewVal - Delta,
+    if NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
+           OldVal;
+       true ->
+           Safe = sunbeam_js:add(OldVal, Delta),
+           retire_atomic_cell(Ref, Safe),
+           sunbeam_js:to_number(OldVal)
+    end.
+
+atomic_cell_add_assign(Ref, ARef, Val) ->
+    NewVal = atomics:add_get(ARef, 1, Val),
+    if NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
+           NewVal;
+       true ->
+           Safe = sunbeam_js:add(NewVal - Val, Val),
+           retire_atomic_cell(Ref, Safe),
+           Safe
     end.
 
 cell_set({ts_cell, {lref, Tab, Id}}, Val) ->
@@ -2114,30 +2254,42 @@ cell_set({ts_cell, {lref, Tab, Id}}, Val) ->
             Val
     end;
 cell_set({ts_cell, Ref}, Val) ->
-    maybe_escape_val(Val),
-    case erlang:get(sunbeam_arena_active) of
+    case persistent_term:get({sunbeam_ac, Ref}, undefined) of
         undefined ->
-            case ets:lookup_element(sunbeam_heap, Ref, 4) of
-                clean ->
-                    ets:update_element(sunbeam_heap, Ref, {3, Val});
-                watched ->
+            maybe_escape_val(Val),
+            case ets:lookup(sunbeam_heap, Ref) of
+                [{Ref, cell, {atomic, ARef}, atomics}] ->
+                    if is_integer(Val), Val >= -9007199254740991, Val =< 9007199254740991 ->
+                           atomics:put(ARef, 1, Val);
+                       true ->
+                           retire_atomic_cell(Ref, Val)
+                    end;
+                [{Ref, cell, _, clean}] ->
+                    case erlang:get(sunbeam_arena_active) of
+                        undefined -> ets:update_element(sunbeam_heap, Ref, {3, Val});
+                        _ ->
+                            ets:update_element(sunbeam_heap, Ref, [{3, Val}, {4, mutable}]),
+                            invalidate_ro_cell(Ref)
+                    end;
+                [{Ref, cell, _, watched}] ->
                     ets:update_element(sunbeam_heap, Ref, [{3, Val}, {4, mutable}]),
                     invalidate_ro_cell(Ref);
-                mutable ->
-                    ets:update_element(sunbeam_heap, Ref, {3, Val})
-            end;
-        _ ->
-            case ets:lookup_element(sunbeam_heap, Ref, 4) of
-                mutable ->
-                    ets:update_element(sunbeam_heap, Ref, {3, Val});
                 _ ->
-                    ets:update_element(sunbeam_heap, Ref, [{3, Val}, {4, mutable}]),
-                    invalidate_ro_cell(Ref)
+                    ets:update_element(sunbeam_heap, Ref, {3, Val})
+            end,
+            Val;
+        ARef ->
+            if is_integer(Val), Val >= -9007199254740991, Val =< 9007199254740991 ->
+                   atomics:put(ARef, 1, Val),
+                   Val;
+               true ->
+                   maybe_escape_val(Val),
+                   retire_atomic_cell(Ref, Val),
+                   Val
             end
-    end,
-    Val.
+    end.
 
-%% Lock-free atomic ++x / --x / x += k / x -= k across 16 parallel BEAM cores!
+%% Lock-free atomic ++x / --x / x += k / x -= k across parallel BEAM cores!
 cell_pre_incr({ts_cell, {lref, Tab, Id}}, Delta) ->
     case erlang:get(sunbeam_arena_pdict) of
         Tab ->
@@ -2152,10 +2304,49 @@ cell_pre_incr({ts_cell, {lref, Tab, Id}}, Delta) ->
         _ ->
             cell_pre_incr_tab(Tab, Id, Delta)
     end;
+cell_pre_incr({ts_cell, Ref}, Delta) when is_integer(Delta) ->
+    case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+        undefined ->
+            cell_pre_incr_global_ets(Ref, Delta);
+        ARef ->
+            atomic_cell_pre_incr(Ref, ARef, Delta)
+    end;
 cell_pre_incr({ts_cell, Ref}, Delta) ->
-    Res = cell_pre_incr_tab(sunbeam_heap, Ref, Delta),
-    mark_global_cell_mutable(Ref),
-    Res.
+    case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+        undefined ->
+            Res = cell_pre_incr_tab(sunbeam_heap, Ref, Delta),
+            mark_global_cell_mutable(Ref),
+            Res;
+        ARef ->
+            OldVal = atomics:get(ARef, 1),
+            NewVal = cell_incr_js(OldVal, Delta),
+            retire_atomic_cell(Ref, NewVal),
+            NewVal
+    end.
+
+cell_pre_incr_global_ets(Ref, Delta) ->
+    try ets:update_counter(sunbeam_heap, Ref, {3, Delta}) of
+        NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
+            maybe_promote_atomic_cell(Ref),
+            mark_global_cell_mutable(Ref),
+            NewVal;
+        BigVal ->
+            Safe = sunbeam_js:add(BigVal - Delta, Delta),
+            ets:update_element(sunbeam_heap, Ref, [{3, Safe}, {4, retired}]),
+            invalidate_ro_cell(Ref),
+            Safe
+    catch
+        error:badarg ->
+            case ets:lookup_element(sunbeam_heap, Ref, 3) of
+                {atomic, ARef} ->
+                    atomic_cell_pre_incr(Ref, ARef, Delta);
+                OldVal ->
+                    NewVal = cell_incr_js(OldVal, Delta),
+                    ets:update_element(sunbeam_heap, Ref, {3, NewVal}),
+                    mark_global_cell_mutable(Ref),
+                    NewVal
+            end
+    end.
 
 cell_pre_incr_tab(Tab, Key, Delta) when is_integer(Delta) ->
     try ets:update_counter(Tab, Key, {3, Delta}) of
@@ -2173,10 +2364,17 @@ cell_pre_incr_tab(Tab, Key, Delta) when is_integer(Delta) ->
             NewVal
     end;
 cell_pre_incr_tab(Tab, Key, Delta) ->
-    OldVal = ets:lookup_element(Tab, Key, 3),
-    NewVal = cell_incr_js(OldVal, Delta),
-    ets:update_element(Tab, Key, {3, NewVal}),
-    NewVal.
+    case ets:lookup_element(Tab, Key, 3) of
+        {atomic, ARef} ->
+            OldVal = atomics:get(ARef, 1),
+            NewVal = cell_incr_js(OldVal, Delta),
+            retire_atomic_cell(Key, NewVal),
+            NewVal;
+        OldVal ->
+            NewVal = cell_incr_js(OldVal, Delta),
+            ets:update_element(Tab, Key, {3, NewVal}),
+            NewVal
+    end.
 
 cell_post_incr({ts_cell, {lref, Tab, Id}}, Delta) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -2197,10 +2395,55 @@ cell_post_incr({ts_cell, {lref, Tab, Id}}, Delta) ->
         _ ->
             cell_post_incr_tab(Tab, Id, Delta)
     end;
+cell_post_incr({ts_cell, Ref}, Delta) when is_integer(Delta) ->
+    case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+        undefined ->
+            cell_post_incr_global_ets(Ref, Delta);
+        ARef ->
+            atomic_cell_post_incr(Ref, ARef, Delta)
+    end;
 cell_post_incr({ts_cell, Ref}, Delta) ->
-    Res = cell_post_incr_tab(sunbeam_heap, Ref, Delta),
-    mark_global_cell_mutable(Ref),
-    Res.
+    case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+        undefined ->
+            Res = cell_post_incr_tab(sunbeam_heap, Ref, Delta),
+            mark_global_cell_mutable(Ref),
+            Res;
+        ARef ->
+            OldVal = atomics:get(ARef, 1),
+            NewVal = sunbeam_js:add(OldVal, Delta),
+            retire_atomic_cell(Ref, NewVal),
+            OldVal
+    end.
+
+cell_post_incr_global_ets(Ref, Delta) ->
+    try ets:update_counter(sunbeam_heap, Ref, {3, Delta}) of
+        NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
+            maybe_promote_atomic_cell(Ref),
+            mark_global_cell_mutable(Ref),
+            NewVal - Delta;
+        BigVal ->
+            OldVal = BigVal - Delta,
+            Safe = sunbeam_js:add(OldVal, Delta),
+            ets:update_element(sunbeam_heap, Ref, [{3, Safe}, {4, retired}]),
+            invalidate_ro_cell(Ref),
+            sunbeam_js:to_number(OldVal)
+    catch
+        error:badarg ->
+            case ets:lookup_element(sunbeam_heap, Ref, 3) of
+                {atomic, ARef} ->
+                    atomic_cell_post_incr(Ref, ARef, Delta);
+                {ts_bigint, I} = OldVal ->
+                    ets:update_element(sunbeam_heap, Ref, {3, {ts_bigint, I + Delta}}),
+                    mark_global_cell_mutable(Ref),
+                    OldVal;
+                OldVal ->
+                    OldNum = sunbeam_js:to_number(OldVal),
+                    NewVal = sunbeam_js:add(OldNum, Delta),
+                    ets:update_element(sunbeam_heap, Ref, {3, NewVal}),
+                    mark_global_cell_mutable(Ref),
+                    OldNum
+            end
+    end.
 
 cell_post_incr_tab(Tab, Key, Delta) when is_integer(Delta) ->
     try ets:update_counter(Tab, Key, {3, Delta}) of
@@ -2226,12 +2469,16 @@ cell_post_incr_tab(Tab, Key, Delta) when is_integer(Delta) ->
             end
     end;
 cell_post_incr_tab(Tab, Key, Delta) ->
-    OldVal = ets:lookup_element(Tab, Key, 3),
-    case OldVal of
-        {ts_bigint, I} ->
+    case ets:lookup_element(Tab, Key, 3) of
+        {atomic, ARef} ->
+            OldVal = atomics:get(ARef, 1),
+            NewVal = sunbeam_js:add(OldVal, Delta),
+            retire_atomic_cell(Key, NewVal),
+            OldVal;
+        {ts_bigint, I} = OldVal ->
             ets:update_element(Tab, Key, {3, {ts_bigint, I + trunc(Delta)}}),
             OldVal;
-        _ ->
+        OldVal ->
             OldNum = sunbeam_js:to_number(OldVal),
             NewVal = sunbeam_js:add(OldNum, Delta),
             ets:update_element(Tab, Key, {3, NewVal}),
@@ -2255,11 +2502,50 @@ cell_add_assign({ts_cell, {lref, Tab, Id}}, Val) ->
             maybe_escape_val(Val),
             cell_add_assign_tab(Tab, Id, Val)
     end;
+cell_add_assign({ts_cell, Ref}, Val) when is_integer(Val) ->
+    case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+        undefined ->
+            cell_add_assign_global_ets(Ref, Val);
+        ARef ->
+            atomic_cell_add_assign(Ref, ARef, Val)
+    end;
 cell_add_assign({ts_cell, Ref}, Val) ->
     maybe_escape_val(Val),
-    Res = cell_add_assign_tab(sunbeam_heap, Ref, Val),
-    mark_global_cell_mutable(Ref),
-    Res.
+    case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+        undefined ->
+            Res = cell_add_assign_tab(sunbeam_heap, Ref, Val),
+            mark_global_cell_mutable(Ref),
+            Res;
+        ARef ->
+            OldVal = atomics:get(ARef, 1),
+            NewVal = sunbeam_js:add(OldVal, Val),
+            retire_atomic_cell(Ref, NewVal),
+            NewVal
+    end.
+
+cell_add_assign_global_ets(Ref, Val) ->
+    try ets:update_counter(sunbeam_heap, Ref, {3, Val}) of
+        NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
+            maybe_promote_atomic_cell(Ref),
+            mark_global_cell_mutable(Ref),
+            NewVal;
+        BigVal ->
+            Safe = sunbeam_js:add(BigVal - Val, Val),
+            ets:update_element(sunbeam_heap, Ref, [{3, Safe}, {4, retired}]),
+            invalidate_ro_cell(Ref),
+            Safe
+    catch
+        error:badarg ->
+            case ets:lookup_element(sunbeam_heap, Ref, 3) of
+                {atomic, ARef} ->
+                    atomic_cell_add_assign(Ref, ARef, Val);
+                OldVal ->
+                    NewVal = sunbeam_js:add(OldVal, Val),
+                    ets:update_element(sunbeam_heap, Ref, {3, NewVal}),
+                    mark_global_cell_mutable(Ref),
+                    NewVal
+            end
+    end.
 
 cell_add_assign_tab(Tab, Key, Val) when is_integer(Val) ->
     try ets:update_counter(Tab, Key, {3, Val}) of
@@ -2277,10 +2563,17 @@ cell_add_assign_tab(Tab, Key, Val) when is_integer(Val) ->
             NewVal
     end;
 cell_add_assign_tab(Tab, Key, Val) ->
-    OldVal = ets:lookup_element(Tab, Key, 3),
-    NewVal = sunbeam_js:add(OldVal, Val),
-    ets:update_element(Tab, Key, {3, NewVal}),
-    NewVal.
+    case ets:lookup_element(Tab, Key, 3) of
+        {atomic, ARef} ->
+            OldVal = atomics:get(ARef, 1),
+            NewVal = sunbeam_js:add(OldVal, Val),
+            retire_atomic_cell(Key, NewVal),
+            NewVal;
+        OldVal ->
+            NewVal = sunbeam_js:add(OldVal, Val),
+            ets:update_element(Tab, Key, {3, NewVal}),
+            NewVal
+    end.
 
 cell_incr_js({ts_bigint, I}, Delta) when is_integer(Delta) ->
     {ts_bigint, I + Delta};
@@ -2358,7 +2651,7 @@ make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
     Name = if is_binary(NameBin) -> NameBin; true -> sunbeam_js:to_string(NameBin) end,
     case erlang:get(sunbeam_arena_pdict) of
         undefined ->
-            Ref = erlang:unique_integer([positive]),
+            Ref = erlang:unique_integer([positive, monotonic]),
             ets:insert(sunbeam_heap, {Ref, fn_lite, Kind, CallSpec, Name, Arity}),
             {ts_fn, Ref};
         Tab ->
@@ -2368,6 +2661,8 @@ make_fn_internal(CallSpec, NameBin, Arity, Kind) ->
             {ts_fn, {lref, Tab, Id}}
     end.
 
+call({ts_fast_fn, Tag, F, _, _}, ThisVal, ArgsList) when is_list(ArgsList) ->
+    dispatch_fn_call(regular, {Tag, F}, ThisVal, ArgsList);
 call({ts_fn, {lref, Tab, Id}}, ThisVal, ArgsList) when is_list(ArgsList) ->
     call_from_arena(Tab, Id, ThisVal, ArgsList);
 call({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
@@ -2396,7 +2691,9 @@ call(Other, _ThisVal, _ArgsList) ->
     TypeStr = sunbeam_js:typeof(Other),
     throw_js(make_error(<<"TypeError">>, <<TypeStr/binary, " is not a function">>)).
 
-%% Zero-list arity-specialized call helpers (ABI.md §7 + Wave 14 direct dispatch)
+%% Zero-list arity-specialized call helpers (ABI.md §7 + Wave 14 direct + Wave 17 ts_fast_fn)
+call0({ts_fast_fn, Tag, F, _, _}, ThisVal) ->
+    dispatch_fn_call0(regular, {Tag, F}, ThisVal);
 call0({ts_fn, {lref, Tab, Id}}, ThisVal) ->
     case resolve_arena_fn(Tab, Id) of
         {ok, Kind, CallSpec} -> dispatch_fn_call0(Kind, CallSpec, ThisVal);
@@ -2416,6 +2713,8 @@ call0({ts_fn, Ref}, ThisVal) ->
 call0(Fn, ThisVal) ->
     call(Fn, ThisVal, []).
 
+call1({ts_fast_fn, Tag, F, _, _}, ThisVal, A1) ->
+    dispatch_fn_call1(regular, {Tag, F}, ThisVal, A1);
 call1({ts_fn, {lref, Tab, Id}}, ThisVal, A1) ->
     case resolve_arena_fn(Tab, Id) of
         {ok, Kind, CallSpec} -> dispatch_fn_call1(Kind, CallSpec, ThisVal, A1);
@@ -2435,6 +2734,8 @@ call1({ts_fn, Ref}, ThisVal, A1) ->
 call1(Fn, ThisVal, A1) ->
     call(Fn, ThisVal, [A1]).
 
+call2({ts_fast_fn, Tag, F, _, _}, ThisVal, A1, A2) ->
+    dispatch_fn_call2(regular, {Tag, F}, ThisVal, A1, A2);
 call2({ts_fn, {lref, Tab, Id}}, ThisVal, A1, A2) ->
     case resolve_arena_fn(Tab, Id) of
         {ok, Kind, CallSpec} -> dispatch_fn_call2(Kind, CallSpec, ThisVal, A1, A2);
@@ -2454,6 +2755,8 @@ call2({ts_fn, Ref}, ThisVal, A1, A2) ->
 call2(Fn, ThisVal, A1, A2) ->
     call(Fn, ThisVal, [A1, A2]).
 
+call3({ts_fast_fn, Tag, F, _, _}, ThisVal, A1, A2, A3) ->
+    dispatch_fn_call3(regular, {Tag, F}, ThisVal, A1, A2, A3);
 call3({ts_fn, {lref, Tab, Id}}, ThisVal, A1, A2, A3) ->
     case resolve_arena_fn(Tab, Id) of
         {ok, Kind, CallSpec} -> dispatch_fn_call3(Kind, CallSpec, ThisVal, A1, A2, A3);
@@ -2851,56 +3154,43 @@ call_method({ts_obj, {lref, Tab, Id}} = Obj, Key, Args) when is_binary(Key), is_
             end
     end;
 call_method({ts_obj, Ref} = Obj, Key, Args) when is_binary(Key), is_list(Args) ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
-        {static, StaticMap, Entry} ->
-            case maps:find(Key, StaticMap) of
-                {ok, {fn, _, Kind, CallSpec}} ->
-                    dispatch_fn_call(Kind, CallSpec, Obj, Args);
-                {ok, {v, Val}} ->
-                    call(Val, Obj, Args);
-                error ->
-                    case maps:find(Key, maps:get(props, Entry)) of
+    case Ref =< persistent_term:get(sunbeam_max_ro_ref, 0) of
+        true ->
+            case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+                {static, StaticMap, Entry} ->
+                    case maps:find(Key, StaticMap) of
+                        {ok, {fn, _, Kind, CallSpec}} ->
+                            dispatch_fn_call(Kind, CallSpec, Obj, Args);
+                        {ok, {v, Val}} ->
+                            call(Val, Obj, Args);
+                        error ->
+                            case maps:find(Key, maps:get(props, Entry)) of
+                                {ok, {v, FnVal}} -> call(FnVal, Obj, Args);
+                                {ok, _Desc} -> call(sunbeam_js:get_prop(Obj, Key), Obj, Args);
+                                error -> call_proto_method(maps:get(proto, Entry, undefined), Key, Obj, Args)
+                            end
+                    end;
+                {ro, #{props := Props, proto := Proto}} ->
+                    case maps:find(Key, Props) of
                         {ok, {v, FnVal}} -> call(FnVal, Obj, Args);
                         {ok, _Desc} -> call(sunbeam_js:get_prop(Obj, Key), Obj, Args);
-                        error -> call_proto_method(maps:get(proto, Entry, undefined), Key, Obj, Args)
-                    end
-            end;
-        {ro, #{props := Props, proto := Proto}} ->
-            case maps:find(Key, Props) of
-                {ok, {v, FnVal}} -> call(FnVal, Obj, Args);
-                {ok, _Desc} -> call(sunbeam_js:get_prop(Obj, Key), Obj, Args);
-                error -> call_proto_method(Proto, Key, Obj, Args)
-            end;
-        undefined ->
-            case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
-                '$sunbeam_prop_miss' ->
-                    case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
-                        '$sunbeam_prop_miss' ->
-                            case ets:lookup(sunbeam_heap, Ref) of
-                                [{Ref, #{props := Props, proto := Proto} = Entry}] ->
-                                    case Entry of
-                                        #{mutable := true} -> ok;
-                                        #{ro_promoted := true} -> ok;
-                                        _ -> promote_ro_obj(Ref, Entry)
-                                    end,
-                                    case maps:find(Key, Props) of
-                                        {ok, {v, FnVal}} ->
-                                            call(FnVal, Obj, Args);
-                                        {ok, _Desc} ->
-                                            call(sunbeam_js:get_prop(Obj, Key), Obj, Args);
-                                        error ->
-                                            call_proto_method(Proto, Key, Obj, Args)
-                                    end;
-                                _ ->
-                                    call(undefined, Obj, Args)
-                            end;
-                        Proto ->
-                            call_proto_method(Proto, Key, Obj, Args)
+                        error -> call_proto_method(Proto, Key, Obj, Args)
                     end;
-                FnVal ->
-                    call(FnVal, Obj, Args)
-            end
+                undefined ->
+                    call_method_obj_split_or_heap(Obj, Ref, Key, Args)
+            end;
+        false ->
+            call_method_obj_split_or_heap(Obj, Ref, Key, Args)
     end;
+call_method({ts_fast_fn, Tag, F, _, _}, <<"call">>, Args) when is_list(Args) ->
+    case Args of
+        [] -> dispatch_fn_call0(regular, {Tag, F}, undefined);
+        [ThisArg | Rest] -> dispatch_fn_call(regular, {Tag, F}, ThisArg, Rest)
+    end;
+call_method({ts_fast_fn, _, _, _, _} = FnObj, <<"apply">>, Args) when is_list(Args) ->
+    apply_fn(FnObj, arg_at(Args, 0), arg_at(Args, 1));
+call_method({ts_fast_fn, _, _, _, _} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
+    call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
 call_method({ts_fn, {lref, Tab, Id}} = FnObj, Key, Args) when is_binary(Key), is_list(Args) ->
     case erlang:get(sunbeam_arena_pdict) of
         Tab ->
@@ -3000,6 +3290,36 @@ call_method(ObjVal, KeyVal, ArgsList) ->
     FnVal = sunbeam_js:get_prop(ObjVal, KeyVal),
     call(FnVal, ObjVal, ArgsList).
 
+call_method_obj_split_or_heap(Obj, Ref, Key, Args) ->
+    case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
+        '$sunbeam_prop_miss' ->
+            case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
+                '$sunbeam_prop_miss' ->
+                    case ets:lookup(sunbeam_heap, Ref) of
+                        [{Ref, #{props := Props, proto := Proto} = Entry}] ->
+                            case Entry of
+                                #{mutable := true} -> ok;
+                                #{ro_promoted := true} -> ok;
+                                _ -> promote_ro_obj(Ref, Entry)
+                            end,
+                            case maps:find(Key, Props) of
+                                {ok, {v, FnVal}} ->
+                                    call(FnVal, Obj, Args);
+                                {ok, _Desc} ->
+                                    call(sunbeam_js:get_prop(Obj, Key), Obj, Args);
+                                error ->
+                                    call_proto_method(Proto, Key, Obj, Args)
+                            end;
+                        _ ->
+                            call(undefined, Obj, Args)
+                    end;
+                Proto ->
+                    call_proto_method(Proto, Key, Obj, Args)
+            end;
+        FnVal ->
+            call(FnVal, Obj, Args)
+    end.
+
 %%====================================================================
 %% Zero-List-Allocation Arity-Specialized Method Dispatch (call_method0..3)
 %%====================================================================
@@ -3074,6 +3394,13 @@ call_method0({ts_fn, {lref, Tab, Id}} = FnObj, Key) when is_binary(Key) ->
     end;
 call_method0({ts_fn, Ref} = FnObj, Key) when is_binary(Key) ->
     case lookup_fn_method(Ref, Key, FnObj) of
+        {slot, Kind, CallSpec} -> dispatch_fn_call0(Kind, CallSpec, FnObj);
+        {val, FnVal} -> call0(FnVal, FnObj)
+    end;
+call_method0({ts_fast_fn, Tag, F, _, _}, <<"call">>) ->
+    dispatch_fn_call0(regular, {Tag, F}, undefined);
+call_method0({ts_fast_fn, _, _, _, _} = FnObj, Key) when is_binary(Key) ->
+    case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
         {slot, Kind, CallSpec} -> dispatch_fn_call0(Kind, CallSpec, FnObj);
         {val, FnVal} -> call0(FnVal, FnObj)
     end;
@@ -3231,6 +3558,13 @@ call_method1({ts_fn, Ref} = FnObj, Key, A1) when is_binary(Key) ->
         {slot, Kind, CallSpec} -> dispatch_fn_call1(Kind, CallSpec, FnObj, A1);
         {val, FnVal} -> call1(FnVal, FnObj, A1)
     end;
+call_method1({ts_fast_fn, Tag, F, _, _}, <<"call">>, ThisArg) ->
+    dispatch_fn_call0(regular, {Tag, F}, ThisArg);
+call_method1({ts_fast_fn, _, _, _, _} = FnObj, Key, A1) when is_binary(Key) ->
+    case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
+        {slot, Kind, CallSpec} -> dispatch_fn_call1(Kind, CallSpec, FnObj, A1);
+        {val, FnVal} -> call1(FnVal, FnObj, A1)
+    end;
 call_method1(Obj, Key, A1) ->
     call_method(Obj, Key, [A1]).
 
@@ -3297,6 +3631,15 @@ call_method2({ts_fn, Ref} = FnObj, Key, A1, A2) when is_binary(Key) ->
         {slot, Kind, CallSpec} -> dispatch_fn_call2(Kind, CallSpec, FnObj, A1, A2);
         {val, FnVal} -> call2(FnVal, FnObj, A1, A2)
     end;
+call_method2({ts_fast_fn, Tag, F, _, _}, <<"call">>, ThisArg, A1) ->
+    dispatch_fn_call1(regular, {Tag, F}, ThisArg, A1);
+call_method2({ts_fast_fn, _, _, _, _} = FnObj, <<"apply">>, ThisArg, ArgsArg) ->
+    apply_fn(FnObj, ThisArg, ArgsArg);
+call_method2({ts_fast_fn, _, _, _, _} = FnObj, Key, A1, A2) when is_binary(Key) ->
+    case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
+        {slot, Kind, CallSpec} -> dispatch_fn_call2(Kind, CallSpec, FnObj, A1, A2);
+        {val, FnVal} -> call2(FnVal, FnObj, A1, A2)
+    end;
 call_method2(Obj, Key, A1, A2) ->
     call_method(Obj, Key, [A1, A2]).
 
@@ -3339,6 +3682,13 @@ call_method3({ts_fn, Ref} = FnObj, Key, A1, A2, A3) when is_binary(Key) ->
         {slot, Kind, CallSpec} -> dispatch_fn_call3(Kind, CallSpec, FnObj, A1, A2, A3);
         {val, FnVal} -> call3(FnVal, FnObj, A1, A2, A3)
     end;
+call_method3({ts_fast_fn, Tag, F, _, _}, <<"call">>, ThisArg, A1, A2) ->
+    dispatch_fn_call2(regular, {Tag, F}, ThisArg, A1, A2);
+call_method3({ts_fast_fn, _, _, _, _} = FnObj, Key, A1, A2, A3) when is_binary(Key) ->
+    case lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj) of
+        {slot, Kind, CallSpec} -> dispatch_fn_call3(Kind, CallSpec, FnObj, A1, A2, A3);
+        {val, FnVal} -> call3(FnVal, FnObj, A1, A2, A3)
+    end;
 call_method3(Obj, Key, A1, A2, A3) ->
     call_method(Obj, Key, [A1, A2, A3]).
 
@@ -3369,50 +3719,58 @@ lookup_lref_method(Tab, Id, Key, Obj) ->
     end.
 
 lookup_obj_method(Ref, Key, Obj) ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
-        {static, StaticMap, Entry} ->
-            case maps:find(Key, StaticMap) of
-                {ok, {fn, _, Kind, CallSpec}} -> {slot, Kind, CallSpec};
-                {ok, {v, Val}} -> {val, Val};
-                error ->
-                    case maps:find(Key, maps:get(props, Entry)) of
+    case Ref =< persistent_term:get(sunbeam_max_ro_ref, 0) of
+        true ->
+            case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+                {static, StaticMap, Entry} ->
+                    case maps:find(Key, StaticMap) of
+                        {ok, {fn, _, Kind, CallSpec}} -> {slot, Kind, CallSpec};
+                        {ok, {v, Val}} -> {val, Val};
+                        error ->
+                            case maps:find(Key, maps:get(props, Entry)) of
+                                {ok, {v, FnVal}} -> {val, FnVal};
+                                {ok, _Desc} -> {val, sunbeam_js:get_prop(Obj, Key)};
+                                error -> lookup_proto_method(maps:get(proto, Entry, undefined), Key, Obj)
+                            end
+                    end;
+                {ro, #{props := Props, proto := Proto}} ->
+                    case maps:find(Key, Props) of
                         {ok, {v, FnVal}} -> {val, FnVal};
                         {ok, _Desc} -> {val, sunbeam_js:get_prop(Obj, Key)};
-                        error -> lookup_proto_method(maps:get(proto, Entry, undefined), Key, Obj)
-                    end
-            end;
-        {ro, #{props := Props, proto := Proto}} ->
-            case maps:find(Key, Props) of
-                {ok, {v, FnVal}} -> {val, FnVal};
-                {ok, _Desc} -> {val, sunbeam_js:get_prop(Obj, Key)};
-                error -> lookup_proto_method(Proto, Key, Obj)
-            end;
-        undefined ->
-            case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
-                '$sunbeam_prop_miss' ->
-                    case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
-                        '$sunbeam_prop_miss' ->
-                            case ets:lookup(sunbeam_heap, Ref) of
-                                [{Ref, #{props := Props, proto := Proto} = Entry}] ->
-                                    case Entry of
-                                        #{mutable := true} -> ok;
-                                        #{ro_promoted := true} -> ok;
-                                        _ -> promote_ro_obj(Ref, Entry)
-                                    end,
-                                    case maps:find(Key, Props) of
-                                        {ok, {v, FnVal}} -> {val, FnVal};
-                                        {ok, _Desc} -> {val, sunbeam_js:get_prop(Obj, Key)};
-                                        error -> lookup_proto_method(Proto, Key, Obj)
-                                    end;
-                                _ ->
-                                    {val, undefined}
-                            end;
-                        Proto ->
-                            lookup_proto_method(Proto, Key, Obj)
+                        error -> lookup_proto_method(Proto, Key, Obj)
                     end;
-                FnVal ->
-                    {val, FnVal}
-            end
+                undefined ->
+                    lookup_obj_method_split_or_heap(Ref, Key, Obj)
+            end;
+        false ->
+            lookup_obj_method_split_or_heap(Ref, Key, Obj)
+    end.
+
+lookup_obj_method_split_or_heap(Ref, Key, Obj) ->
+    case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
+        '$sunbeam_prop_miss' ->
+            case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
+                '$sunbeam_prop_miss' ->
+                    case ets:lookup(sunbeam_heap, Ref) of
+                        [{Ref, #{props := Props, proto := Proto} = Entry}] ->
+                            case Entry of
+                                #{mutable := true} -> ok;
+                                #{ro_promoted := true} -> ok;
+                                _ -> promote_ro_obj(Ref, Entry)
+                            end,
+                            case maps:find(Key, Props) of
+                                {ok, {v, FnVal}} -> {val, FnVal};
+                                {ok, _Desc} -> {val, sunbeam_js:get_prop(Obj, Key)};
+                                error -> lookup_proto_method(Proto, Key, Obj)
+                            end;
+                        _ ->
+                            {val, undefined}
+                    end;
+                Proto ->
+                    lookup_proto_method(Proto, Key, Obj)
+            end;
+        FnVal ->
+            {val, FnVal}
     end.
 
 lookup_fn_lref_method(Tab, Id, Key, FnObj) ->
@@ -3924,7 +4282,7 @@ await(Val) ->
     case sunbeam_js:is_object_like(Val) of
         true ->
             case sunbeam_js:get_prop(Val, <<"then">>) of
-                ThenFn when is_tuple(ThenFn), element(1, ThenFn) =:= ts_fn ->
+                ThenFn when is_tuple(ThenFn), (element(1, ThenFn) =:= ts_fn orelse element(1, ThenFn) =:= ts_fast_fn) ->
                     P = sunbeam_builtins:promise_new(),
                     ResolveFn = make_native_fn(fun(_, Args) ->
                         sunbeam_builtins:promise_resolve(P, arg_at(Args, 0)),
@@ -3982,7 +4340,7 @@ make_generator(Thunk, IsAsync) ->
         install_als(AlsEntries),
         gen_proc_start(Thunk)
     end),
-    Ref = erlang:unique_integer([positive]),
+    Ref = erlang:unique_integer([positive, monotonic]),
     ProtoKey = case IsAsync of
         true -> async_generator;
         false -> generator

@@ -160,7 +160,7 @@
 alloc_ref() ->
     case erlang:get(sunbeam_arena_active) of
         undefined ->
-            erlang:unique_integer([positive]);
+            erlang:unique_integer([positive, monotonic]);
         Tab ->
             Id = erlang:get(sunbeam_arena_seq) + 1,
             erlang:put(sunbeam_arena_seq, Id),
@@ -819,6 +819,8 @@ is_object_like({Tag, _Ref}) when
     Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err;
     Tag =:= ts_proxy ->
     true;
+is_object_like({ts_fast_fn, _, _, _, _}) ->
+    true;
 is_object_like(_) ->
     false.
 
@@ -1265,6 +1267,15 @@ get_own_property_descriptor({ts_proxy, PRef}, Key) ->
                 Trap -> sunbeam_rt:call(Trap, Handler, [Target, to_prop_key(Key)])
             end
     end;
+get_own_property_descriptor({ts_fast_fn, _, _, Name, Arity}, Key) ->
+    case to_prop_key(Key) of
+        <<"name">> ->
+            desc_map_to_js(#{value => Name, writable => false, enumerable => false, configurable => true});
+        <<"length">> ->
+            desc_map_to_js(#{value => Arity, writable => false, enumerable => false, configurable => true});
+        _ ->
+            undefined
+    end;
 get_own_property_descriptor(Obj, Key) ->
     case is_object_like(Obj) of
         false -> undefined;
@@ -1593,6 +1604,12 @@ get_prop({ts_fn, {lref, _, _} = Ref} = Fn, Key) when is_binary(Key) ->
     get_fn_prop_ets(Fn, Ref, Key);
 get_prop({ts_fn, Ref} = Fn, Key) when is_binary(Key) ->
     get_fn_prop_ets(Fn, Ref, Key);
+get_prop({ts_fast_fn, _, _, _Name, Arity}, <<"length">>) ->
+    Arity;
+get_prop({ts_fast_fn, _, _, Name, _Arity}, <<"name">>) ->
+    Name;
+get_prop({ts_fast_fn, _, _, _, _} = Fn, Key) when is_binary(Key) ->
+    lookup_on_proto(default_proto(function), Key, Fn);
 get_prop({ts_regexp, Ref}, <<"lastIndex">>) ->
     get_regexp_last_index(Ref);
 get_prop({ts_arr, Ref}, <<"length">>) ->
@@ -1678,50 +1695,58 @@ get_prop(Obj, Key) ->
     get_prop_with_receiver(Obj, Key, Obj).
 
 get_obj_prop_ets(Obj, Ref, Key) ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
-        {static, StaticMap, Entry} ->
-            case maps:find(Key, StaticMap) of
-                {ok, {fn, FnObj, _, _}} -> FnObj;
-                {ok, {v, Val}} -> Val;
-                error ->
-                    case maps:find(Key, maps:get(props, Entry)) of
+    case Ref =< persistent_term:get(sunbeam_max_ro_ref, 0) of
+        true ->
+            case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+                {static, StaticMap, Entry} ->
+                    case maps:find(Key, StaticMap) of
+                        {ok, {fn, FnObj, _, _}} -> FnObj;
+                        {ok, {v, Val}} -> Val;
+                        error ->
+                            case maps:find(Key, maps:get(props, Entry)) of
+                                {ok, {v, Val}} -> Val;
+                                {ok, Desc} -> eval_desc_get(Desc, Obj);
+                                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+                            end
+                    end;
+                {ro, #{props := Props} = Entry} ->
+                    case maps:find(Key, Props) of
                         {ok, {v, Val}} -> Val;
                         {ok, Desc} -> eval_desc_get(Desc, Obj);
                         error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
-                    end
-            end;
-        {ro, #{props := Props} = Entry} ->
-            case maps:find(Key, Props) of
-                {ok, {v, Val}} -> Val;
-                {ok, Desc} -> eval_desc_get(Desc, Obj);
-                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
-            end;
-        undefined ->
-            case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
-                '$sunbeam_prop_miss' ->
-                    case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
-                        '$sunbeam_prop_miss' ->
-                            case ets:lookup(sunbeam_heap, Ref) of
-                                [{Ref, #{props := Props} = Entry}] ->
-                                    case Entry of
-                                        #{mutable := true} -> ok;
-                                        #{ro_promoted := true} -> ok;
-                                        _ -> sunbeam_rt:promote_ro_obj(Ref, Entry)
-                                    end,
-                                    case maps:find(Key, Props) of
-                                        {ok, {v, Val}} -> Val;
-                                        {ok, Desc} -> eval_desc_get(Desc, Obj);
-                                        error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
-                                    end;
-                                [] ->
-                                    undefined
-                            end;
-                        Proto ->
-                            lookup_on_proto(Proto, Key, Obj)
                     end;
-                Val ->
-                    Val
-            end
+                undefined ->
+                    get_obj_prop_split_or_heap(Obj, Ref, Key)
+            end;
+        false ->
+            get_obj_prop_split_or_heap(Obj, Ref, Key)
+    end.
+
+get_obj_prop_split_or_heap(Obj, Ref, Key) ->
+    case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
+        '$sunbeam_prop_miss' ->
+            case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
+                '$sunbeam_prop_miss' ->
+                    case ets:lookup(sunbeam_heap, Ref) of
+                        [{Ref, #{props := Props} = Entry}] ->
+                            case Entry of
+                                #{mutable := true} -> ok;
+                                #{ro_promoted := true} -> ok;
+                                _ -> sunbeam_rt:promote_ro_obj(Ref, Entry)
+                            end,
+                            case maps:find(Key, Props) of
+                                {ok, {v, Val}} -> Val;
+                                {ok, Desc} -> eval_desc_get(Desc, Obj);
+                                error -> lookup_on_proto(maps:get(proto, Entry, undefined), Key, Obj)
+                            end;
+                        [] ->
+                            undefined
+                    end;
+                Proto ->
+                    lookup_on_proto(Proto, Key, Obj)
+            end;
+        Val ->
+            Val
     end.
 
 get_fn_prop_ets(Fn, {lref, Tab, Id} = Ref, Key) ->
@@ -1935,6 +1960,12 @@ get_prop_with_receiver({ts_otp_bin, Bin}, Key, _Recv) ->
                 {ok, Idx} when Idx < byte_size(Bin) -> binary:at(Bin, Idx);
                 _ -> undefined
             end
+    end;
+get_prop_with_receiver({ts_fast_fn, _, _, Name, Arity}, Key, Recv) ->
+    case to_prop_key(Key) of
+        <<"length">> -> Arity;
+        <<"name">> -> Name;
+        PropKey -> lookup_on_proto(default_proto(function), PropKey, Recv)
     end;
 get_prop_with_receiver({Tag, Ref} = Obj, Key, Recv) when
     Tag =:= ts_obj; Tag =:= ts_arr; Tag =:= ts_fn; Tag =:= ts_promise;
@@ -2823,6 +2854,9 @@ has_own_prop({ts_buf, Ref}, Key) ->
         {ok, Idx} when Idx < BLen -> true;
         _ -> maps:is_key(PropKey, Props)
     end;
+has_own_prop({ts_fast_fn, _, _, _, _}, Key) ->
+    PropKey = to_prop_key(Key),
+    PropKey =:= <<"length">> orelse PropKey =:= <<"name">>;
 has_own_prop({ts_fn, Ref}, Key) ->
     PropKey = to_prop_key(Key),
     #{kind := Kind, props := Props} = get_heap(Ref),
@@ -2889,6 +2923,11 @@ get_proto({ts_arr, Ref}) ->
                 #{proto := P} -> P;
                 _ -> null
             end
+    end;
+get_proto({ts_fast_fn, _, _, _, _}) ->
+    case default_proto(function) of
+        undefined -> null;
+        P -> P
     end;
 get_proto({Tag, Ref}) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise;
@@ -2968,6 +3007,8 @@ own_keys({ts_typed_arr, Ref}) ->
     IdxKeys = [integer_to_binary(I) || I <- lists:seq(0, Len - 1)],
     {StrKeys, SymKeys} = split_str_sym_keys(Order),
     IdxKeys ++ StrKeys ++ SymKeys;
+own_keys({ts_fast_fn, _, _, _, _}) ->
+    [<<"length">>, <<"name">>];
 own_keys({Tag, Ref}) when Tag =:= ts_map; Tag =:= ts_set ->
     #{props := Props} = get_heap(Ref),
     sort_js_own_keys(maps:keys(Props));
@@ -3721,6 +3762,7 @@ typeof({ts_otp_atom, _}) -> <<"string">>;
 typeof({ts_bigint, _}) -> <<"bigint">>;
 typeof({ts_sym, _, _}) -> <<"symbol">>;
 typeof({ts_fn, _}) -> <<"function">>;
+typeof({ts_fast_fn, _, _, _, _}) -> <<"function">>;
 typeof({ts_proxy, Ref}) ->
     case get_heap(Ref) of
         #{target := Target} -> typeof(Target);
@@ -3736,7 +3778,7 @@ instanceof(Obj, Ctor) ->
         true ->
             HasInstSym = sunbeam_builtins:well_known_symbol(has_instance),
             case get_prop(Ctor, HasInstSym) of
-                {ts_fn, _} = Fn ->
+                Fn when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
                     to_bool(sunbeam_rt:call(Fn, Ctor, [Obj]));
                 _ ->
                     case is_object_like(Obj) of
@@ -3942,7 +3984,7 @@ to_primitive(Obj, Hint) ->
             %% Check Symbol.toPrimitive
             ToPrimSym = sunbeam_builtins:well_known_symbol(to_primitive),
             case get_prop(Obj, ToPrimSym) of
-                {ts_fn, _} = Exotic ->
+                Exotic when is_tuple(Exotic), (element(1, Exotic) =:= ts_fn orelse element(1, Exotic) =:= ts_fast_fn) ->
                     HintBin = atom_to_binary(Hint, utf8),
                     Res = sunbeam_rt:call(Exotic, Obj, [HintBin]),
                     case is_object_like(Res) of
@@ -3962,7 +4004,7 @@ ordinary_to_primitive(_Obj, []) ->
     sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Cannot convert object to primitive value">>));
 ordinary_to_primitive(Obj, [Method | Rest]) ->
     case get_prop(Obj, Method) of
-        {ts_fn, _} = Fn ->
+        Fn when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
             Res = sunbeam_rt:call(Fn, Obj, []),
             case is_object_like(Res) of
                 false -> Res;
@@ -4039,7 +4081,7 @@ get_iterator(Str) when is_binary(Str) ->
 get_iterator(Iterable) ->
     IterSym = sunbeam_builtins:well_known_symbol(iterator),
     case get_prop(Iterable, IterSym) of
-        {ts_fn, _} = IterFn ->
+        IterFn when is_tuple(IterFn), (element(1, IterFn) =:= ts_fn orelse element(1, IterFn) =:= ts_fast_fn) ->
             IterObj = sunbeam_rt:call(IterFn, Iterable, []),
             {js_iter, IterObj};
         _ ->
@@ -4094,7 +4136,7 @@ iter_close({gen_iter, Gen}) ->
     ok;
 iter_close({js_iter, IterObj}) ->
     case get_prop(IterObj, <<"return">>) of
-        {ts_fn, _} = RetFn ->
+        RetFn when is_tuple(RetFn), (element(1, RetFn) =:= ts_fn orelse element(1, RetFn) =:= ts_fast_fn) ->
             _ = sunbeam_rt:call(RetFn, IterObj, []),
             ok;
         _ ->
@@ -4106,7 +4148,7 @@ iter_close(_) ->
 get_async_iterator(Iterable) ->
     AsyncSym = sunbeam_builtins:well_known_symbol(async_iterator),
     case get_prop(Iterable, AsyncSym) of
-        {ts_fn, _} = AsyncFn ->
+        AsyncFn when is_tuple(AsyncFn), (element(1, AsyncFn) =:= ts_fn orelse element(1, AsyncFn) =:= ts_fast_fn) ->
             IterObj = sunbeam_rt:call(AsyncFn, Iterable, []),
             {async_js_iter, IterObj};
         _ ->

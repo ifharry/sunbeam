@@ -129,6 +129,13 @@ marshal_call_args(Mod, Fun, Arity, JsArgs) ->
                         H -> H
                     end,
                     wrap_js_fun(Arg, EffArity);
+                {ts_fast_fn, _, _, _, _} ->
+                    Hint = callback_arity_hint(Mod, Fun, Arity, Idx),
+                    EffArity = case Hint of
+                        none -> js_fn_arity(Arg);
+                        H -> H
+                    end,
+                    wrap_js_fun(Arg, EffArity);
                 _ ->
                     to_erlang(Arg)
             end,
@@ -174,6 +181,8 @@ callback_arity_hint(timer, tc, 1, 0) -> 0;
 callback_arity_hint(timer, tc, 2, 0) -> 0;
 callback_arity_hint(_, _, _, _) -> none.
 
+js_fn_arity({ts_fast_fn, _, _, _, Arity}) when is_integer(Arity), Arity >= 0 ->
+    Arity;
 js_fn_arity({ts_fn, Ref}) ->
     case sunbeam_js:get_heap(Ref) of
         #{arity := A} when is_integer(A), A >= 0 -> A;
@@ -365,6 +374,8 @@ to_erlang({ts_typed_arr, _} = TA) ->
     sunbeam_builtins:buf_bytes(TA);
 to_erlang({ts_fn, _} = Fn) ->
     wrap_js_fun(Fn, js_fn_arity(Fn));
+to_erlang({ts_fast_fn, _, _, _, _} = Fn) ->
+    wrap_js_fun(Fn, js_fn_arity(Fn));
 to_erlang({ts_map, Ref}) ->
     #{items := Items} = sunbeam_js:get_heap(Ref),
     maps:fold(
@@ -496,6 +507,7 @@ to_disterl({ts_obj, Ref} = Obj, Seen) ->
         fun(K, Acc) ->
             case sunbeam_js:get_prop(Obj, K) of
                 {ts_fn, _} -> Acc;
+                {ts_fast_fn, _, _, _, _} -> Acc;
                 V -> Acc#{K => to_disterl(V, Seen1)}
             end
         end,
@@ -503,6 +515,8 @@ to_disterl({ts_obj, Ref} = Obj, Seen) ->
         Keys
     );
 to_disterl({ts_fn, _}, _Seen) ->
+    undefined;
+to_disterl({ts_fast_fn, _, _, _, _}, _Seen) ->
     undefined;
 to_disterl(Other, _Seen) ->
     Other.

@@ -1866,3 +1866,141 @@ wave16_ro_fn_regexp_arr_promotion_test() ->
     ?assertEqual(undefined, persistent_term:get({sunbeam_ra, SparseRef}, undefined)),
     ?assertEqual(99, sunbeam_js:get_prop(Sparse, <<"extra">>)),
     ok = sunbeam_rt:destroy_req_arena().
+
+wave17_atomics_maxro_fastfn_test() ->
+    sunbeam_rt:reset(),
+
+    %% 1. Win 1: Lock-free OTP atomics for global numeric cells + overflow + non-int retirement
+    {ts_cell, CRef} = Counter = sunbeam_rt:cell_new(0),
+    ?assertEqual(0, sunbeam_rt:cell_post_incr(Counter, 1)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ac, CRef}, undefined)),
+    ?assertEqual(1, sunbeam_rt:cell_get(Counter)),
+    ?assertEqual(2, sunbeam_rt:cell_pre_incr(Counter, 1)),
+    ?assertEqual(12, sunbeam_rt:cell_add_assign(Counter, 10)),
+    ?assertEqual(12, sunbeam_rt:cell_get(Counter)),
+    %% Integer cell_set keeps it atomic!
+    ?assertEqual(0, sunbeam_rt:cell_set(Counter, 0)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ac, CRef}, undefined)),
+
+    %% 16-core parallel stress on promoted atomic cell: exact 0..7999 unique values!
+    Self = self(),
+    Pids = [spawn_link(fun() ->
+        Vals = [sunbeam_rt:cell_post_incr(Counter, 1) || _ <- lists:seq(1, 500)],
+        Self ! {ac_done, self(), Vals}
+    end) || _ <- lists:seq(1, 16)],
+    AllVals = lists:flatmap(fun(P) -> receive {ac_done, P, Vs} -> Vs after 5000 -> error(ac_timeout) end end, Pids),
+    ?assertEqual(8000, sunbeam_rt:cell_get(Counter)),
+    ?assertEqual(lists:seq(0, 7999), lists:sort(AllVals)),
+
+    %% Non-integer cell_set cleanly retires {sunbeam_ac, CRef} back to ETS & never re-promotes
+    ?assertEqual(<<"str">>, sunbeam_rt:cell_set(Counter, <<"str">>)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ac, CRef}, undefined)),
+    ?assertEqual(<<"str">>, sunbeam_rt:cell_get(Counter)),
+    ?assertEqual(<<"str1">>, sunbeam_rt:cell_add_assign(Counter, 1)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ac, CRef}, undefined)),
+
+    %% Float delta & MAX_SAFE_INTEGER overflow retire cleanly back to ETS
+    {ts_cell, FRef} = FltCell = sunbeam_rt:cell_new(10),
+    ?assertEqual(11, sunbeam_rt:cell_pre_incr(FltCell, 1)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ac, FRef}, undefined)),
+    ?assertEqual(12.5, sunbeam_rt:cell_add_assign(FltCell, 1.5)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ac, FRef}, undefined)),
+    ?assertEqual(12.5, sunbeam_rt:cell_get(FltCell)),
+
+    {ts_cell, OvRef} = OvCell = sunbeam_rt:cell_new(0),
+    ?assertEqual(1, sunbeam_rt:cell_pre_incr(OvCell, 1)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ac, OvRef}, undefined)),
+    ?assertEqual(9007199254740991, sunbeam_rt:cell_set(OvCell, 9007199254740991)),
+    Rolled = sunbeam_rt:cell_pre_incr(OvCell, 1),
+    ?assert(is_float(Rolled)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ac, OvRef}, undefined)),
+
+    %% 2. Win 2: sunbeam_max_ro_ref fast skip & monotonic bump on dynamic promotion
+    MaxBefore = persistent_term:get(sunbeam_max_ro_ref, 0),
+    ?assert(MaxBefore > 0),
+    {ts_obj, PostMutRef} = PostMut = sunbeam_js:new_object([{<<"x">>, 1}]),
+    ?assert(PostMutRef > MaxBefore),
+    {ts_obj, PostRoRef} = PostRo = sunbeam_js:new_object([{<<"y">>, 99}]),
+    ?assert(PostRoRef > PostMutRef),
+    ok = sunbeam_rt:begin_req_arena(),
+    %% Post-startup mutable object goes to sunbeam_props without bumping sunbeam_max_ro_ref
+    sunbeam_js:set_prop(PostMut, <<"x">>, 2),
+    ?assertEqual(2, sunbeam_js:get_prop(PostMut, <<"x">>)),
+    ?assertEqual(MaxBefore, persistent_term:get(sunbeam_max_ro_ref, 0)),
+    %% Post-startup read-only object still promotes AND bumps sunbeam_max_ro_ref >= PostRoRef!
+    ?assertEqual(99, sunbeam_js:get_prop(PostRo, <<"y">>)),
+    ?assert(persistent_term:get(sunbeam_max_ro_ref, 0) >= PostRoRef),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ro, PostRoRef}, undefined)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% 3. Win 3: Pure in-memory zero-ref {ts_fast_fn, Tag, DirectFun, NameBin, JsArity}
+    FF0 = {ts_fast_fn, direct0, fun() -> 7 end, <<"f0">>, 0},
+    FF1 = {ts_fast_fn, direct1, fun(A) -> A * 3 end, <<"f1">>, 1},
+    FF2 = {ts_fast_fn, direct2, fun(A, B) -> A + B end, <<"f2">>, 2},
+    FF3 = {ts_fast_fn, direct3, fun(A, B, C) -> {A, B, C} end, <<"f3">>, 3},
+    FFT1 = {ts_fast_fn, direct_this1, fun(This, X) -> {This, X} end, <<"ft1">>, 1},
+    FFT2 = {ts_fast_fn, direct_this2, fun(This, A, B) -> {This, A, B} end, <<"ft2">>, 2},
+
+    ?assertEqual(<<"function">>, sunbeam_js:typeof(FF1)),
+    ?assertEqual(true, sunbeam_js:to_bool(FF1)),
+    ?assertEqual(1, sunbeam_js:get_prop(FF1, <<"length">>)),
+    ?assertEqual(<<"f1">>, sunbeam_js:get_prop(FF1, <<"name">>)),
+    ?assertEqual(true, sunbeam_js:has_own_prop(FF1, <<"length">>)),
+    ?assertEqual([<<"length">>, <<"name">>], sunbeam_js:own_keys(FF1)),
+    ?assertEqual(<<"function f1() { [native code] }">>, sunbeam_js:to_string(FF1)),
+    ObjProtoToStr = sunbeam_js:get_prop(sunbeam_rt:get_state({proto, object}, undefined), <<"toString">>),
+    ?assertEqual(<<"[object Function]">>, sunbeam_rt:call0(ObjProtoToStr, FF1)),
+    ?assertEqual({ok, sunbeam_core_tests}, sunbeam_rt:get_mod_atom_for_fn(FF1)),
+    ?assertEqual(false, sunbeam_rt:is_constructor(FF1)),
+
+    %% Zero-list call0..3, call/3, .call, .apply, .bind
+    ?assertEqual(7, sunbeam_rt:call0(FF0, undefined)),
+    ?assertEqual(15, sunbeam_rt:call1(FF1, undefined, 5)),
+    ?assertEqual(9, sunbeam_rt:call2(FF2, undefined, 4, 5)),
+    ?assertEqual({1, 2, undefined}, sunbeam_rt:call2(FF3, undefined, 1, 2)),
+    ?assertEqual({1, 2, 3}, sunbeam_rt:call3(FF3, undefined, 1, 2, 3)),
+    ?assertEqual({<<"T">>, 99}, sunbeam_rt:call_method2(FFT1, <<"call">>, <<"T">>, 99)),
+    ?assertEqual({<<"T">>, 1, 2}, sunbeam_rt:call_method3(FFT2, <<"call">>, <<"T">>, 1, 2)),
+    ?assertEqual({<<"T">>, 1, 2}, sunbeam_rt:call_method2(FFT2, <<"apply">>, <<"T">>, sunbeam_js:new_array([1, 2]))),
+    BoundFF = sunbeam_rt:call_method2(FFT2, <<"bind">>, <<"BT">>, 10),
+    ?assertEqual({<<"BT">>, 10, 20}, sunbeam_rt:call1(BoundFF, ignored, 20)),
+
+    %% Interop with Array.map, String.replace, JSON.stringify, Promise.then, OTP lists:map
+    Mapped = sunbeam_rt:call_method1(sunbeam_js:new_array([2, 3, 4]), <<"map">>, FF1),
+    ?assertEqual([6, 9, 12], sunbeam_js:array_to_list(Mapped)),
+    RepFn = {ts_fast_fn, direct1, fun(M) -> <<"[", M/binary, "]">> end, <<"rep">>, 1},
+    ?assertEqual(<<"a[b]c">>, sunbeam_rt:call_method2(<<"abc">>, <<"replace">>, <<"b">>, RepFn)),
+    ?assertEqual(<<"{\"a\":1}">>, sunbeam_builtins:json_stringify(sunbeam_js:new_object([{<<"a">>, 1}, {<<"fn">>, FF1}]), undefined, undefined)),
+    P1 = sunbeam_rt:call_method1(sunbeam_rt:get_global(<<"Promise">>), <<"resolve">>, 10),
+    P2 = sunbeam_rt:call_method1(P1, <<"then">>, FF1),
+    ResCell = sunbeam_rt:cell_new(undefined),
+    sunbeam_builtins:promise_attach_erl(P2, fun(fulfilled, V) -> sunbeam_rt:cell_set(ResCell, V) end),
+    sunbeam_event_loop:drain(),
+    ?assertEqual(30, sunbeam_rt:cell_get(ResCell)),
+    OtpLists = sunbeam_rt:import_otp(lists),
+    OtpMapped = sunbeam_rt:call_method2(OtpLists, <<"map">>, FF1, sunbeam_js:new_array([1, 2, 3])),
+    ?assertEqual([3, 6, 9], sunbeam_js:array_to_list(OtpMapped)),
+
+    %% Escape safety: 0-capture ts_fast_fn does NOT escape arena; lref-capturing ts_fast_fn DOES escape!
+    GlobalSink = sunbeam_js:new_object(),
+    EscWorker = spawn(fun() ->
+        ok = sunbeam_rt:begin_req_arena(),
+        %% 0-capture fast fn stored in global keeps arena intact
+        ZeroCap = {ts_fast_fn, direct0, fun() -> 123 end, <<"zc">>, 0},
+        sunbeam_js:set_prop(GlobalSink, <<"zc">>, ZeroCap),
+        StayedLocal = (erlang:get(sunbeam_arena_pdict) =/= undefined),
+        %% lref-capturing fast fn stored in global escapes arena safely!
+        LocalObj = sunbeam_js:new_object([{<<"secret">>, <<"ok42">>}]),
+        CapFn = {ts_fast_fn, direct0, fun() -> sunbeam_js:get_prop(LocalObj, <<"secret">>) end, <<"cap">>, 0},
+        sunbeam_js:set_prop(GlobalSink, <<"cap">>, CapFn),
+        EscapedNow = (erlang:get(sunbeam_arena_pdict) =:= undefined),
+        ok = sunbeam_rt:destroy_req_arena(),
+        Self ! {ff_esc, StayedLocal, EscapedNow}
+    end),
+    MRef = erlang:monitor(process, EscWorker),
+    {StayedLocal, EscapedNow} = receive {ff_esc, SL, EN} -> {SL, EN} end,
+    receive {'DOWN', MRef, process, EscWorker, _} -> ok end,
+    ?assertEqual(true, StayedLocal),
+    ?assertEqual(true, EscapedNow),
+    ?assertEqual(123, sunbeam_rt:call0(sunbeam_js:get_prop(GlobalSink, <<"zc">>), undefined)),
+    ?assertEqual(<<"ok42">>, sunbeam_rt:call0(sunbeam_js:get_prop(GlobalSink, <<"cap">>), undefined)).

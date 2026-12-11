@@ -278,34 +278,38 @@ trigger_reaction({then, OnFulfilled, OnRejected, ChildPromise, AlsCtx}, State, V
     ok.
 
 run_then_reaction(fulfilled, Val, OnFulfilled, _OnRejected, ChildPromise) ->
-    case OnFulfilled of
-        {ts_fn, _} ->
+    case is_js_fn(OnFulfilled) of
+        true ->
             try
-                Res = sunbeam_rt:call(OnFulfilled, undefined, [Val]),
+                Res = sunbeam_rt:call1(OnFulfilled, undefined, Val),
                 promise_resolve(ChildPromise, Res)
             catch
                 throw:{ts_throw, Err} -> promise_reject(ChildPromise, Err);
                 C:R:S -> promise_reject(ChildPromise, sunbeam_rt:catch_error(C, R, S))
             end;
-        _ ->
+        false ->
             promise_resolve(ChildPromise, Val)
     end;
 run_then_reaction(rejected, Reason, _OnFulfilled, OnRejected, ChildPromise) ->
-    case OnRejected of
-        {ts_fn, _} ->
+    case is_js_fn(OnRejected) of
+        true ->
             try
-                Res = sunbeam_rt:call(OnRejected, undefined, [Reason]),
+                Res = sunbeam_rt:call1(OnRejected, undefined, Reason),
                 promise_resolve(ChildPromise, Res)
             catch
                 throw:{ts_throw, Err} -> promise_reject(ChildPromise, Err);
                 C:R:S -> promise_reject(ChildPromise, sunbeam_rt:catch_error(C, R, S))
             end;
-        _ ->
+        false ->
             promise_reject(ChildPromise, Reason)
     end.
 
+is_js_fn({ts_fn, _}) -> true;
+is_js_fn({ts_fast_fn, _, _, _, _}) -> true;
+is_js_fn(_) -> false.
+
 promise_new() ->
-    Ref = erlang:unique_integer([positive]),
+    Ref = erlang:unique_integer([positive, monotonic]),
     Proto = sunbeam_rt:get_state({proto, promise}, undefined),
     Entry = #{
         type => promise,
@@ -346,7 +350,7 @@ promise_resolve({ts_promise, Ref} = Self, Val) ->
     case sunbeam_js:is_object_like(Val) of
         true ->
             case (try sunbeam_js:get_prop(Val, <<"then">>) catch _:_ -> undefined end) of
-                {ts_fn, _} = ThenFn ->
+                ThenFn when is_tuple(ThenFn), (element(1, ThenFn) =:= ts_fn orelse element(1, ThenFn) =:= ts_fast_fn) ->
                     sunbeam_rt:escape_req_arena(),
                     ResFn = sunbeam_rt:make_native_fn(fun(_, Args) -> promise_resolve(Self, arg(Args, 0)), undefined end, <<>>, 1),
                     RejFn = sunbeam_rt:make_native_fn(fun(_, Args) -> promise_reject(Self, arg(Args, 0)), undefined end, <<>>, 1),
@@ -476,8 +480,8 @@ install_promise(GlobalObj) ->
     end),
     def_fn(PromiseProto, <<"finally">>, 1, fun(This, Args) ->
         OnFinally = arg(Args, 0),
-        case OnFinally of
-            {ts_fn, _} ->
+        case is_js_fn(OnFinally) of
+            true ->
                 OnF = sunbeam_rt:make_native_fn(fun(_, FArgs) ->
                     Val = arg(FArgs, 0),
                     Res = sunbeam_rt:call(OnFinally, undefined, []),
@@ -546,7 +550,7 @@ promise_resolve_val(Val) ->
     end.
 
 alloc_sized_array(Len) ->
-    Ref = erlang:unique_integer([positive]),
+    Ref = erlang:unique_integer([positive, monotonic]),
     ets:insert(sunbeam_arr_len, {Ref, Len, 0, mutable}),
     {ts_arr, Ref}.
 
@@ -696,7 +700,7 @@ collect_iterable_or_array_like(Src) ->
             collect_iterable(Str);
         _ ->
             case sunbeam_js:get_prop(Src, IterSym) of
-                {ts_fn, _} ->
+                Fn when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
                     collect_iterable(Src);
                 _ ->
                     Len = sunbeam_js:to_uint32(sunbeam_js:get_prop(Src, <<"length">>)),
@@ -804,7 +808,7 @@ make_error_ctor(TypeBin, Proto) ->
             undefined -> ok;
             ErrCtor ->
                 case sunbeam_js:get_prop(ErrCtor, <<"prepareStackTrace">>) of
-                    {ts_fn, _} ->
+                    Fn when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
                         StackVal = build_error_stack(Err, ErrCtor),
                         sunbeam_js:define_property(Err, <<"stack">>, #{
                             value => StackVal, writable => true, enumerable => false, configurable => true
@@ -827,7 +831,7 @@ build_error_stack(Target, ErrCtor) ->
     end,
     CallSites = capture_call_sites(Limit),
     case sunbeam_js:get_prop(ErrCtor, <<"prepareStackTrace">>) of
-        {ts_fn, _} = PrepFn ->
+        PrepFn when is_tuple(PrepFn), (element(1, PrepFn) =:= ts_fn orelse element(1, PrepFn) =:= ts_fast_fn) ->
             sunbeam_rt:call(PrepFn, ErrCtor, [Target, sunbeam_js:new_array(CallSites)]);
         _ ->
             Name = case sunbeam_js:get_prop(Target, <<"name">>) of
@@ -1031,11 +1035,11 @@ json_parse(TextVal, Reviver) ->
             Msg = iolist_to_binary(io_lib:format("JSON.parse error: ~p", [Reason])),
             sunbeam_rt:throw_js(new_error(<<"SyntaxError">>, Msg))
     end,
-    case Reviver of
-        {ts_fn, _} ->
+    case is_js_fn(Reviver) of
+        true ->
             Holder = sunbeam_js:new_object([{<<>>, JsVal}]),
             json_revive(Holder, <<>>, Reviver);
-        _ ->
+        false ->
             JsVal
     end.
 
@@ -1084,6 +1088,7 @@ json_stringify(Val, Replacer, Space) ->
     end,
     RepSpec = case Replacer of
         {ts_fn, _} -> {fn, Replacer};
+        {ts_fast_fn, _, _, _, _} -> {fn, Replacer};
         {ts_arr, _} -> {list, [sunbeam_js:to_string(K) || K <- sunbeam_js:array_to_list(Replacer)]};
         _ -> none
     end,
@@ -1117,6 +1122,7 @@ has_digit_key([_ | T]) -> has_digit_key(T).
 
 fast_json_val(_Key, undefined, _Seen, _Ctx) -> omit;
 fast_json_val(_Key, {ts_fn, _}, _Seen, _Ctx) -> omit;
+fast_json_val(_Key, {ts_fast_fn, _, _, _, _}, _Seen, _Ctx) -> omit;
 fast_json_val(_Key, {ts_sym, _, _}, _Seen, _Ctx) -> omit;
 fast_json_val(_Key, {ts_bigint, _}, _Seen, _Ctx) ->
     sunbeam_rt:throw_js(new_error(<<"TypeError">>, <<"Do not know how to serialize a BigInt">>));
@@ -1138,7 +1144,7 @@ fast_json_val(Key, {ts_arr, Ref} = Arr, Seen, {_ObjProto, ArrProto, _ObjHas, Arr
             case MaybeToJson of
                 true ->
                     case sunbeam_js:get_prop(Arr, <<"toJSON">>) of
-                        {ts_fn, _} = ToJson ->
+                        ToJson when is_tuple(ToJson), (element(1, ToJson) =:= ts_fn orelse element(1, ToJson) =:= ts_fast_fn) ->
                             NewVal = sunbeam_rt:call(ToJson, Arr, [key_to_bin(Key)]),
                             json_str_val(NewVal, none, <<>>, <<>>, Seen);
                         _ ->
@@ -1160,7 +1166,7 @@ fast_json_val(Key, {ts_obj, Ref} = Obj, Seen, {ObjProto, _ArrProto, ObjHas, _Arr
             case MaybeToJson of
                 true ->
                     case sunbeam_js:get_prop(Obj, <<"toJSON">>) of
-                        {ts_fn, _} = ToJson ->
+                        ToJson when is_tuple(ToJson), (element(1, ToJson) =:= ts_fn orelse element(1, ToJson) =:= ts_fast_fn) ->
                             NewVal = sunbeam_rt:call(ToJson, Obj, [key_to_bin(Key)]),
                             json_str_val(NewVal, none, <<>>, <<>>, Seen);
                         _ ->
@@ -1178,7 +1184,7 @@ fast_json_val(Key, Obj, Seen, _Ctx) ->
 
 json_str_prop_direct(KeyBin, Obj, Seen) ->
     Val1 = case sunbeam_js:get_prop(Obj, <<"toJSON">>) of
-        {ts_fn, _} = ToJson -> sunbeam_rt:call(ToJson, Obj, [KeyBin]);
+        ToJson when is_tuple(ToJson), (element(1, ToJson) =:= ts_fn orelse element(1, ToJson) =:= ts_fast_fn) -> sunbeam_rt:call(ToJson, Obj, [KeyBin]);
         _ -> Obj
     end,
     json_str_val(Val1, none, <<>>, <<>>, Seen).
@@ -1248,9 +1254,9 @@ fast_json_obj_pairs([K | Rest], Props, Obj, Seen, Ctx, Acc) when is_binary(K) ->
                     fast_json_obj_pairs(Rest, Props, Obj, Seen, Ctx, [Entry | Acc])
             end;
         {ok, {desc, #{get := G}}} ->
-            V = case G of
-                {ts_fn, _} -> sunbeam_rt:call(G, Obj, []);
-                _ -> undefined
+            V = case is_js_fn(G) of
+                true -> sunbeam_rt:call(G, Obj, []);
+                false -> undefined
             end,
             case fast_json_val(K, V, Seen, Ctx) of
                 omit ->
@@ -1275,7 +1281,7 @@ json_str_prop(Key, Holder, RepSpec, Gap, Indent, Seen) ->
     Val1 = case sunbeam_js:is_object_like(Val0) of
         true ->
             case sunbeam_js:get_prop(Val0, <<"toJSON">>) of
-                {ts_fn, _} = ToJson -> sunbeam_rt:call(ToJson, Val0, [Key]);
+                ToJson when is_tuple(ToJson), (element(1, ToJson) =:= ts_fn orelse element(1, ToJson) =:= ts_fast_fn) -> sunbeam_rt:call(ToJson, Val0, [Key]);
                 _ -> Val0
             end;
         false -> Val0
@@ -1288,6 +1294,7 @@ json_str_prop(Key, Holder, RepSpec, Gap, Indent, Seen) ->
 
 json_str_val(undefined, _, _, _, _) -> omit;
 json_str_val({ts_fn, _}, _, _, _, _) -> omit;
+json_str_val({ts_fast_fn, _, _, _, _}, _, _, _, _) -> omit;
 json_str_val({ts_sym, _, _}, _, _, _, _) -> omit;
 json_str_val({ts_bigint, _}, _, _, _, _) ->
     sunbeam_rt:throw_js(new_error(<<"TypeError">>, <<"Do not know how to serialize a BigInt">>));
@@ -1422,7 +1429,7 @@ make_regexp(PatternBin, FlagsBin) ->
         {error, {ErrStr, _Pos}} ->
             sunbeam_rt:throw_js(new_error(<<"SyntaxError">>, iolist_to_binary(["Invalid regular expression: ", ErrStr, " in /", Pat, "/"])))
     end,
-    Ref = erlang:unique_integer([positive]),
+    Ref = erlang:unique_integer([positive, monotonic]),
     Proto = sunbeam_rt:get_state({proto, regexp}, undefined),
     IsGlobal = binary:match(FlagsBin, <<"g">>) =/= nomatch,
     IsSticky = binary:match(FlagsBin, <<"y">>) =/= nomatch,
@@ -1768,14 +1775,15 @@ string_replace(Str, {ts_regexp, Ref}, Replacement, ReplaceAll) ->
     end;
 string_replace(Str, SearchVal, Replacement, ReplaceAll) ->
     Needle = sunbeam_js:to_string(SearchVal),
-    case {Needle, ReplaceAll, Replacement} of
-        {<<>>, false, {ts_fn, _}} ->
+    IsFn = is_js_fn(Replacement),
+    case {Needle, ReplaceAll, IsFn} of
+        {<<>>, false, true} ->
             Rep = sunbeam_js:to_string(sunbeam_rt:call(Replacement, undefined, [<<>>, 0, Str])),
             <<Rep/binary, Str/binary>>;
-        {<<>>, false, _} ->
+        {<<>>, false, false} ->
             Rep = sunbeam_js:to_string(Replacement),
             <<Rep/binary, Str/binary>>;
-        {_, false, {ts_fn, _}} ->
+        {_, false, true} ->
             case binary:match(Str, Needle) of
                 nomatch -> Str;
                 {Pos, Len} ->
@@ -1784,7 +1792,7 @@ string_replace(Str, SearchVal, Replacement, ReplaceAll) ->
                     Rep = sunbeam_js:to_string(sunbeam_rt:call(Replacement, undefined, [Needle, byte_offset_to_char_idx(Str, Pos), Str])),
                     <<Pre/binary, Rep/binary, Post/binary>>
             end;
-        {_, false, _} ->
+        {_, false, false} ->
             case binary:match(Str, Needle) of
                 nomatch -> Str;
                 {Pos, Len} ->
@@ -1793,9 +1801,9 @@ string_replace(Str, SearchVal, Replacement, ReplaceAll) ->
                     Rep = expand_replacement_str(sunbeam_js:to_string(Replacement), Needle, [], Pre, Post),
                     <<Pre/binary, Rep/binary, Post/binary>>
             end;
-        {_, true, {ts_fn, _}} ->
+        {_, true, true} ->
             replace_all_str_fn(Str, Needle, Replacement, 0, []);
-        {_, true, _} ->
+        {_, true, false} ->
             RepBin = sunbeam_js:to_string(Replacement),
             case Needle of
                 <<>> ->
@@ -1845,12 +1853,12 @@ replace_with_mp(Str, MP, Replacement, DoGlobal, ByteOff, Acc) ->
                     FullPost = binary:part(Str, StartB + LenB, Size - StartB - LenB),
                     MatchBin = binary:part(Str, StartB, LenB),
                     Groups = pad_capture_groups(MP, Str, GroupIdxs),
-                    RepBin = case Replacement of
-                        {ts_fn, _} ->
+                    RepBin = case is_js_fn(Replacement) of
+                        true ->
                             OffsetChar = byte_offset_to_char_idx(Str, StartB),
                             FnArgs = [MatchBin | Groups] ++ [OffsetChar, Str],
                             sunbeam_js:to_string(sunbeam_rt:call(Replacement, undefined, FnArgs));
-                        _ ->
+                        false ->
                             expand_replacement_str(sunbeam_js:to_string(Replacement), MatchBin, Groups, FullPre, FullPost)
                     end,
                     case DoGlobal of

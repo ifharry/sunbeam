@@ -139,7 +139,7 @@ install_object(GlobalObj, ObjProto) ->
     def_fn(ObjProto, <<"__defineGetter__">>, 2, fun(This, Args) ->
         Key = sunbeam_js:to_prop_key(arg(Args, 0)),
         Fn = arg(Args, 1),
-        case is_tuple(Fn) andalso element(1, Fn) =:= ts_fn of
+        case is_tuple(Fn) andalso (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) of
             false -> sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Getter must be a function">>));
             true ->
                 sunbeam_js:define_property(This, Key, #{get => Fn, enumerable => true, configurable => true}),
@@ -149,7 +149,7 @@ install_object(GlobalObj, ObjProto) ->
     def_fn(ObjProto, <<"__defineSetter__">>, 2, fun(This, Args) ->
         Key = sunbeam_js:to_prop_key(arg(Args, 0)),
         Fn = arg(Args, 1),
-        case is_tuple(Fn) andalso element(1, Fn) =:= ts_fn of
+        case is_tuple(Fn) andalso (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) of
             false -> sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Setter must be a function">>));
             true ->
                 sunbeam_js:define_property(This, Key, #{set => Fn, enumerable => true, configurable => true}),
@@ -359,6 +359,7 @@ object_to_string(Obj) ->
             Tag = case Obj of
                 {ts_arr, _} -> <<"Array">>;
                 {ts_fn, _} -> <<"Function">>;
+                {ts_fast_fn, _, _, _, _} -> <<"Function">>;
                 {ts_err, _} -> <<"Error">>;
                 {ts_regexp, _} -> <<"RegExp">>;
                 {ts_date, _} -> <<"Date">>;
@@ -978,7 +979,7 @@ install_array(GlobalObj, ArrProto) ->
 array_from_source(Src) ->
     IterSym = sunbeam_builtins:well_known_symbol(iterator),
     case sunbeam_js:get_prop(Src, IterSym) of
-        {ts_fn, _} ->
+        Fn when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
             Iter = sunbeam_js:get_iterator(Src),
             collect_iter(Iter, []);
         _ ->
