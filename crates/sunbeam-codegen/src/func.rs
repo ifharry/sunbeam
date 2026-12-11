@@ -11,7 +11,7 @@ use sunbeam_ir::{
 };
 
 use crate::CodegenError;
-use crate::direct::{DirectCallAnalysis, DirectFuncInfo};
+use crate::direct::{ArgumentsMode, DirectCallAnalysis, DirectFuncInfo};
 
 /// Sentinel value patched with final `total_y_slots` once function body emission completes.
 const DEALLOC_PLACEHOLDER: u32 = u32::MAX;
@@ -161,8 +161,18 @@ impl<'a> FuncCompiler<'a> {
             (None, None)
         };
 
-        // Optional `arguments` object slot
-        let y_arguments = if func.uses_arguments {
+        // Optional lazy `arguments` object slot (only allocated when `arguments` can escape;
+        // pure read-only `arguments.length`/`arguments[i]` uses zero-alloc `erlang:length`/`arg_at`!).
+        let args_mode = direct_analysis
+            .arguments_modes
+            .get(&func.id)
+            .copied()
+            .unwrap_or(if func.uses_arguments {
+                ArgumentsMode::Lazy
+            } else {
+                ArgumentsMode::None
+            });
+        let y_arguments = if args_mode == ArgumentsMode::Lazy {
             let a = next_y;
             next_y += 1;
             Some(a)
@@ -585,11 +595,9 @@ impl<'a> FuncCompiler<'a> {
             self.emit_move(Operand::X(0), Reg::Y(ym));
         }
 
-        // 2. Initialize `arguments` object if used
+        // 2. Initialize lazy `arguments` slot to `undefined` (materialized on first escaping access!)
         if let Some(ya) = self.y_arguments {
-            self.emit_move(Operand::Y(self.y_args), Reg::X(0));
-            self.emit_call_ext("sunbeam_rt", "make_arguments", 1);
-            self.emit_move(Operand::X(0), Reg::Y(ya));
+            self.emit_move(Operand::atom("undefined"), Reg::Y(ya));
         }
 
         // 3. Initialize all non-parameter locals:

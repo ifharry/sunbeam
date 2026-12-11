@@ -938,12 +938,7 @@ impl<'a> FuncCompiler<'a> {
                 self.emit_call_ext("sunbeam_rt", "new_target", 0);
             }
             IrExprKind::Arguments => {
-                if let Some(ya) = self.y_arguments {
-                    self.emit_move(Operand::Y(ya), Reg::X(0));
-                } else {
-                    self.emit_move(Operand::Y(self.y_args), Reg::X(0));
-                    self.emit_call_ext("sunbeam_rt", "make_arguments", 1);
-                }
+                self.emit_materialize_arguments_into_x0();
             }
             IrExprKind::ImportMetaUrl => {
                 let path = self.module.source_path.clone();
@@ -1067,9 +1062,85 @@ impl<'a> FuncCompiler<'a> {
 
             // --- Property access ---
             IrExprKind::Member { object, property } => {
-                // Fast path for `expr.length`: inline `is_binary` -> `sunbeam_js:str_len/1` (AVX2 UTF-16 NIF),
-                // falling back to 1-clause `sunbeam_js:get_prop(Obj, <<"length">>)` for arrays/buffers/objects.
-                if matches!(&property.kind, IrExprKind::String(s) if s == "length") {
+                // Wave 17 zero-alloc `arguments.length` and `arguments[i]` fast paths!
+                // Eliminates `sunbeam_rt:make_arguments/1` in Express `res.set`, `app.set`,
+                // `app.get`, `restore`, `wrap`, etc. while preserving 100% JS semantics.
+                if matches!(object.kind, IrExprKind::Arguments) && self.direct_mode.is_none() {
+                    if matches!(&property.kind, IrExprKind::String(s) if s == "length") {
+                        if let Some(ya) = self.y_arguments {
+                            // Lazy mode: use `erlang:length(Args)` if not yet materialized/mutated.
+                            let materialized_lbl = self.new_label();
+                            let done_lbl = self.new_label();
+                            self.emit(Instruction::IsEqExact {
+                                fail: materialized_lbl,
+                                a: Operand::Y(ya),
+                                b: Operand::atom("undefined"),
+                            });
+                            self.emit(Instruction::GcBif1 {
+                                fail: 0,
+                                live: 0,
+                                bif: "length".into(),
+                                arg: Operand::Y(self.y_args),
+                                dst: Reg::X(0),
+                            });
+                            self.emit_jump(done_lbl);
+                            self.emit_label(materialized_lbl);
+                            self.emit_move(Operand::Y(ya), Reg::X(0));
+                            self.emit_move(Operand::string("length"), Reg::X(1));
+                            self.emit_call_ext("sunbeam_js", "get_prop", 2);
+                            self.emit_label(done_lbl);
+                        } else {
+                            // ReadOnly mode: single BEAM BIF `erlang:length(Args)` (0 allocs!).
+                            self.emit(Instruction::GcBif1 {
+                                fail: 0,
+                                live: 0,
+                                bif: "length".into(),
+                                arg: Operand::Y(self.y_args),
+                                dst: Reg::X(0),
+                            });
+                        }
+                    } else if self.y_arguments.is_none()
+                        && matches!(&property.kind, IrExprKind::Int(i) if *i >= 0)
+                    {
+                        // ReadOnly constant index `arguments[0]`, `arguments[1]`, ...
+                        if let IrExprKind::Int(i) = &property.kind {
+                            self.emit_move(Operand::Y(self.y_args), Reg::X(0));
+                            self.emit_move(Operand::Int(*i), Reg::X(1));
+                            self.emit_call_ext("sunbeam_rt", "arg_at", 2);
+                        }
+                    } else {
+                        // Dynamic `arguments[expr]`: evaluate property first (for side effects!),
+                        // then use zero-alloc `arg_at/2` when unmaterialized & integer index.
+                        self.emit_expr(property)?;
+                        let slow_lbl = self.new_label();
+                        let done_lbl = self.new_label();
+                        if let Some(ya) = self.y_arguments {
+                            self.emit(Instruction::IsEqExact {
+                                fail: slow_lbl,
+                                a: Operand::Y(ya),
+                                b: Operand::atom("undefined"),
+                            });
+                        }
+                        self.emit(Instruction::IsInteger {
+                            fail: slow_lbl,
+                            src: Operand::X(0),
+                        });
+                        self.emit_move(Operand::X(0), Reg::X(1));
+                        self.emit_move(Operand::Y(self.y_args), Reg::X(0));
+                        self.emit_call_ext("sunbeam_rt", "arg_at", 2);
+                        self.emit_jump(done_lbl);
+                        self.emit_label(slow_lbl);
+                        let y_key = self.alloc_temp();
+                        self.emit_move(Operand::X(0), Reg::Y(y_key));
+                        self.emit_materialize_arguments_into_x0();
+                        self.emit_move(Operand::Y(y_key), Reg::X(1));
+                        self.emit_call_ext("sunbeam_js", "get_prop", 2);
+                        self.free_temp(y_key);
+                        self.emit_label(done_lbl);
+                    }
+                } else if matches!(&property.kind, IrExprKind::String(s) if s == "length") {
+                    // Fast path for `expr.length`: inline `is_binary` -> `sunbeam_js:str_len/1` (AVX2 UTF-16 NIF),
+                    // falling back to 1-clause `sunbeam_js:get_prop(Obj, <<"length">>)` for arrays/buffers/objects.
                     self.emit_expr(object)?;
                     let not_bin_lbl = self.new_label();
                     let done_lbl = self.new_label();
@@ -1619,6 +1690,30 @@ impl<'a> FuncCompiler<'a> {
         }
     }
 
+    /// Load the function's `arguments` object into `x0`, lazily allocating and caching it
+    /// in `y_arguments` on first escaping access (0 allocations on read-only fast paths!).
+    fn emit_materialize_arguments_into_x0(&mut self) {
+        if let Some(ya) = self.y_arguments {
+            let already_init_lbl = self.new_label();
+            let done_lbl = self.new_label();
+            self.emit(Instruction::IsEqExact {
+                fail: already_init_lbl,
+                a: Operand::Y(ya),
+                b: Operand::atom("undefined"),
+            });
+            self.emit_move(Operand::Y(self.y_args), Reg::X(0));
+            self.emit_call_ext("sunbeam_rt", "make_arguments", 1);
+            self.emit_move(Operand::X(0), Reg::Y(ya));
+            self.emit_jump(done_lbl);
+            self.emit_label(already_init_lbl);
+            self.emit_move(Operand::Y(ya), Reg::X(0));
+            self.emit_label(done_lbl);
+        } else {
+            self.emit_move(Operand::Y(self.y_args), Reg::X(0));
+            self.emit_call_ext("sunbeam_rt", "make_arguments", 1);
+        }
+    }
+
     fn emit_make_closure(
         &mut self,
         func_id: FuncId,
@@ -1690,6 +1785,25 @@ impl<'a> FuncCompiler<'a> {
                     dst: Reg::X(0),
                     env: vec![],
                 });
+            }
+
+            // Wave 17: Pure in-memory zero-ref closure `{ts_fast_fn, Tag, DirectFun, Name, Arity}`!
+            // Zero `alloc_ref`, zero `erlang:put`, zero `erlang:get`, zero ETS.
+            if self.func.kind != sunbeam_ir::FunctionKind::ModuleInit
+                && self.direct_analysis.fast_fn_funcs.contains(&func_id)
+            {
+                self.emit_test_heap(6, 1);
+                self.emit(Instruction::PutTuple2 {
+                    dst: Reg::X(0),
+                    elements: vec![
+                        Operand::atom("ts_fast_fn"),
+                        Operand::atom(tag_atom),
+                        Operand::X(0),
+                        Operand::string(js_name),
+                        Operand::Int(arity),
+                    ],
+                });
+                return Ok(());
             }
 
             self.emit_move(Operand::atom(tag_atom), Reg::X(1));

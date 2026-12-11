@@ -1658,3 +1658,487 @@ halt(0).
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_zero_alloc_arguments_readonly_and_lazy_on_otp29() {
+    let dir = temp_dir("zero_alloc_args");
+    let mod_atom = "sunbeam$mod$zero_alloc_args".to_string();
+
+    // fn 0: ModuleInit exports `readOnly` (fn 1) and `lazyAppGet` (fn 2)
+    let mut init = empty_fn(0, "__sunbeam_init", FunctionKind::ModuleInit);
+    init.body = vec![
+        s(IrStmtKind::ExportNamed {
+            name: "readOnly".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(1),
+                captures: vec![],
+            }),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "lazyAppGet".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(2),
+                captures: vec![],
+            }),
+        }),
+    ];
+
+    // fn 1: function readOnly() { return arguments.length === 2 ? arguments[1] : arguments[0]; }
+    // ReadOnly mode: ZERO `make_arguments/1` calls anywhere in bytecode!
+    let mut ro_fn = empty_fn(1, "__fn_1_readOnly", FunctionKind::Regular);
+    ro_fn.uses_arguments = true;
+    ro_fn.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Conditional {
+        cond: Box::new(e(IrExprKind::Binary {
+            op: BinaryOp::StrictEq,
+            left: Box::new(e(IrExprKind::Member {
+                object: Box::new(e(IrExprKind::Arguments)),
+                property: Box::new(e(IrExprKind::String("length".into()))),
+            })),
+            right: Box::new(e(IrExprKind::Int(2))),
+        })),
+        consequent: Box::new(e(IrExprKind::Member {
+            object: Box::new(e(IrExprKind::Arguments)),
+            property: Box::new(e(IrExprKind::Int(1))),
+        })),
+        alternate: Box::new(e(IrExprKind::Member {
+            object: Box::new(e(IrExprKind::Arguments)),
+            property: Box::new(e(IrExprKind::Int(0))),
+        })),
+    }))))];
+
+    // fn 2: function lazyAppGet(k) { if (arguments.length === 1) return arguments[0]; return arguments; }
+    // Lazy mode: 0 `make_arguments` on 1-arg hot path; materializes on 2-arg cold path!
+    let mut lazy_fn = empty_fn(2, "__fn_2_lazyAppGet", FunctionKind::Regular);
+    lazy_fn.uses_arguments = true;
+    lazy_fn.arity = 1;
+    lazy_fn.locals = vec![IrLocal {
+        id: LocalId(0),
+        name: "k".into(),
+        is_cell: false,
+    }];
+    lazy_fn.params = vec![IrParam {
+        local: LocalId(0),
+        name: "k".into(),
+        is_cell: false,
+        is_rest: false,
+        default: None,
+    }];
+    lazy_fn.body = vec![
+        s(IrStmtKind::If {
+            cond: e(IrExprKind::Binary {
+                op: BinaryOp::StrictEq,
+                left: Box::new(e(IrExprKind::Member {
+                    object: Box::new(e(IrExprKind::Arguments)),
+                    property: Box::new(e(IrExprKind::String("length".into()))),
+                })),
+                right: Box::new(e(IrExprKind::Int(1))),
+            }),
+            then_branch: vec![s(IrStmtKind::Return(Some(e(IrExprKind::Member {
+                object: Box::new(e(IrExprKind::Arguments)),
+                property: Box::new(e(IrExprKind::Int(0))),
+            }))))],
+            else_branch: vec![],
+        }),
+        s(IrStmtKind::Return(Some(e(IrExprKind::Arguments)))),
+    ];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "exec/zero_alloc_args.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        require_map: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init, ro_fn, lazy_fn],
+    };
+
+    let bytes = compile_module(&module).expect("compile zero_alloc_args");
+    assert_valid_otp29_beam(&mod_atom, &bytes);
+
+    let beam_path = dir.join(format!("{mod_atom}.beam"));
+    std::fs::write(&beam_path, &bytes).unwrap();
+
+    // Verify beam_disasm: `readOnly` emits `gc_bif,length` + `arg_at` and ZERO `make_arguments`!
+    let dis_out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(format!(
+            "{{beam_file, _, _, _, _, Code}} = beam_disasm:file(\"{}\"), io:format(\"~p~n\", [Code]), halt(0).",
+            beam_path.display()
+        ))
+        .output()
+        .expect("beam_disasm zero_alloc_args");
+    assert!(dis_out.status.success());
+    let dis = String::from_utf8_lossy(&dis_out.stdout);
+    assert!(dis.contains("{gc_bif,length,"), "expected gc_bif length:\n{dis}");
+    assert!(
+        dis.contains("{extfunc,sunbeam_rt,arg_at,2}"),
+        "expected arg_at/2:\n{dis}"
+    );
+    let ro_start = dis.find("'__fn_1_readOnly'").expect("readOnly fn in disasm");
+    let lazy_start = dis.find("'__fn_2_lazyAppGet'").expect("lazyAppGet fn in disasm");
+    let ro_slice = &dis[ro_start..lazy_start];
+    assert!(
+        !ro_slice.contains("make_arguments"),
+        "readOnly should NEVER call make_arguments:\n{ro_slice}"
+    );
+
+    // Execute on OTP 29 tracking exact `make_arguments` call count!
+    let mock_rt = r#"-module(sunbeam_rt).
+-export([module_exports/1, module_object/1, finish_module/1, cjs_init/3, cjs_finish/1,
+         make_fn/4, call/3, arg_at/2, make_arguments/1]).
+ensure_ets() ->
+    case ets:info(mock_args) of
+        undefined -> ets:new(mock_args, [named_table, public]);
+        _ -> ok
+    end.
+cjs_init(_Mod, _Path, _ReqMap) -> ensure_ets(), ok.
+cjs_finish(Mod) -> finish_module(Mod).
+module_exports(Mod) -> ensure_ets(), {exports, Mod}.
+module_object(Mod) -> ensure_ets(), {module_obj, Mod}.
+finish_module(Mod) ->
+    ensure_ets(),
+    maps:from_list([{K, V} || {{exp, M, K}, V} <- ets:tab2list(mock_args), M =:= Mod]).
+make_fn(Fun2, _Name, _Arity, _Kind) -> {ts_fn, Fun2}.
+call({ts_fn, Fun2}, This, Args) -> Fun2(This, Args).
+arg_at([], _Idx) -> undefined;
+arg_at([H | _], 0) -> H;
+arg_at([_ | T], Idx) when Idx > 0 -> arg_at(T, Idx - 1);
+arg_at(_, _) -> undefined.
+make_arguments(Args) ->
+    ensure_ets(),
+    ets:update_counter(mock_args, make_args_count, {2, 1}, {make_args_count, 0}),
+    {args_obj, Args}.
+"#;
+    let mock_js = r#"-module(sunbeam_js).
+-export([set_prop/3, get_prop/2, strict_eq/2]).
+set_prop({exports, Mod}, Key, Val) -> ets:insert(mock_args, {{exp, Mod, Key}, Val}), Val.
+get_prop({args_obj, Args}, <<"length">>) -> length(Args);
+get_prop({args_obj, Args}, Idx) when is_integer(Idx) -> sunbeam_rt:arg_at(Args, Idx).
+strict_eq(A, B) -> A =:= B.
+"#;
+    let rt_erl = dir.join("sunbeam_rt.erl");
+    let js_erl = dir.join("sunbeam_js.erl");
+    std::fs::write(&rt_erl, mock_rt).unwrap();
+    std::fs::write(&js_erl, mock_js).unwrap();
+    assert!(
+        Command::new(find_erlc())
+            .arg("-o")
+            .arg(&dir)
+            .arg(&rt_erl)
+            .arg(&js_erl)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let eval_code = format!(
+        r#"
+Exps = '{mod_atom}':'__sunbeam_init'(),
+RoFn = maps:get(<<"readOnly">>, Exps),
+LazyFn = maps:get(<<"lazyAppGet">>, Exps),
+%% ReadOnly calls: ZERO make_arguments calls!
+42 = sunbeam_rt:call(RoFn, undefined, [10, 42]),
+99 = sunbeam_rt:call(RoFn, undefined, [99]),
+%% Lazy hot path (1 arg): STILL ZERO make_arguments calls!
+<<"etag">> = sunbeam_rt:call(LazyFn, undefined, [<<"etag">>]),
+[] = ets:lookup(mock_args, make_args_count),
+%% Lazy cold path (2 args): materializes ONCE!
+{{args_obj, [<<"k">>, <<"v">>]}} = sunbeam_rt:call(LazyFn, undefined, [<<"k">>, <<"v">>]),
+[{{make_args_count, 1}}] = ets:lookup(mock_args, make_args_count),
+io:format("ZERO_ALLOC_ARGS_OK~n"),
+halt(0).
+"#
+    );
+    let out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-pa")
+        .arg(&dir)
+        .arg("-eval")
+        .arg(&eval_code)
+        .output()
+        .expect("exec zero_alloc_args on OTP 29");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("ZERO_ALLOC_ARGS_OK"),
+        "zero_alloc_args execution failed!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_fast_fn_pure_in_memory_closures_on_otp29() {
+    let dir = temp_dir("fast_fn_closures");
+    let mod_atom = "sunbeam$mod$fast_fn_closures".to_string();
+
+    // fn 0: ModuleInit exports `run(invoke, base)` (fn 1) and `makeFactory()` (fn 4)
+    let mut init = empty_fn(0, "__sunbeam_init", FunctionKind::ModuleInit);
+    init.body = vec![
+        s(IrStmtKind::ExportNamed {
+            name: "run".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(1),
+                captures: vec![],
+            }),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "makeFactory".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(4),
+                captures: vec![],
+            }),
+        }),
+    ];
+
+    // fn 1: function run(invoke, base) {
+    //   function localCb(x) { return x + base; }   // Pattern 2 -> ts_fast_fn!
+    //   const a = invoke(localCb);
+    //   const b = invoke((y) => y + base);         // Pattern 1 -> ts_fast_fn!
+    //   return a + b;
+    // }
+    let mut run_fn = empty_fn(1, "__fn_1_run", FunctionKind::Regular);
+    run_fn.arity = 2;
+    run_fn.locals = vec![
+        IrLocal { id: LocalId(0), name: "invoke".into(), is_cell: false },
+        IrLocal { id: LocalId(1), name: "base".into(), is_cell: false },
+        IrLocal { id: LocalId(2), name: "localCb".into(), is_cell: false },
+        IrLocal { id: LocalId(3), name: "a".into(), is_cell: false },
+        IrLocal { id: LocalId(4), name: "b".into(), is_cell: false },
+    ];
+    run_fn.params = vec![
+        IrParam { local: LocalId(0), name: "invoke".into(), is_cell: false, is_rest: false, default: None },
+        IrParam { local: LocalId(1), name: "base".into(), is_cell: false, is_rest: false, default: None },
+    ];
+    run_fn.body = vec![
+        s(IrStmtKind::VarDecl {
+            local: LocalId(2),
+            init: Some(e(IrExprKind::MakeClosure {
+                func_id: FuncId(2),
+                captures: vec![CaptureSource::ParentLocal(LocalId(1))],
+            })),
+            is_cell: false,
+        }),
+        s(IrStmtKind::VarDecl {
+            local: LocalId(3),
+            init: Some(e(IrExprKind::Call {
+                callee: Box::new(e(IrExprKind::Local(LocalId(0)))),
+                args: vec![IrCallArg::Expr(e(IrExprKind::Local(LocalId(2))))],
+            })),
+            is_cell: false,
+        }),
+        s(IrStmtKind::VarDecl {
+            local: LocalId(4),
+            init: Some(e(IrExprKind::Call {
+                callee: Box::new(e(IrExprKind::Local(LocalId(0)))),
+                args: vec![IrCallArg::Expr(e(IrExprKind::MakeClosure {
+                    func_id: FuncId(3),
+                    captures: vec![CaptureSource::ParentLocal(LocalId(1))],
+                }))],
+            })),
+            is_cell: false,
+        }),
+        s(IrStmtKind::Return(Some(e(IrExprKind::Binary {
+            op: BinaryOp::Add,
+            left: Box::new(e(IrExprKind::Local(LocalId(3)))),
+            right: Box::new(e(IrExprKind::Local(LocalId(4)))),
+        })))),
+    ];
+
+    // fn 2: localCb(x) -> x + base
+    let mut local_cb = empty_fn(2, "__fn_2_localCb", FunctionKind::Regular);
+    local_cb.js_name = "localCb".into();
+    local_cb.arity = 1;
+    local_cb.locals = vec![IrLocal { id: LocalId(0), name: "x".into(), is_cell: false }];
+    local_cb.params = vec![IrParam { local: LocalId(0), name: "x".into(), is_cell: false, is_rest: false, default: None }];
+    local_cb.captures = vec![IrCapture {
+        id: CaptureId(0),
+        name: "base".into(),
+        source: CaptureSource::ParentLocal(LocalId(1)),
+        is_cell: false,
+    }];
+    local_cb.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Binary {
+        op: BinaryOp::Add,
+        left: Box::new(e(IrExprKind::Local(LocalId(0)))),
+        right: Box::new(e(IrExprKind::Capture(CaptureId(0)))),
+    }))))];
+
+    // fn 3: (y) => y + base
+    let mut inline_cb = empty_fn(3, "__fn_3_inlineCb", FunctionKind::Arrow);
+    inline_cb.js_name = "".into();
+    inline_cb.arity = 1;
+    inline_cb.locals = vec![IrLocal { id: LocalId(0), name: "y".into(), is_cell: false }];
+    inline_cb.params = vec![IrParam { local: LocalId(0), name: "y".into(), is_cell: false, is_rest: false, default: None }];
+    inline_cb.captures = vec![IrCapture {
+        id: CaptureId(0),
+        name: "base".into(),
+        source: CaptureSource::ParentLocal(LocalId(1)),
+        is_cell: false,
+    }];
+    inline_cb.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Binary {
+        op: BinaryOp::Add,
+        left: Box::new(e(IrExprKind::Local(LocalId(0)))),
+        right: Box::new(e(IrExprKind::Capture(CaptureId(0)))),
+    }))))];
+
+    // fn 4: function makeFactory() { function f(v) { return v; } return f; }
+    // Returned closure MUST stay `make_fn_direct/5` (NOT `ts_fast_fn`)!
+    let mut make_factory = empty_fn(4, "__fn_4_makeFactory", FunctionKind::Regular);
+    make_factory.locals = vec![IrLocal { id: LocalId(0), name: "f".into(), is_cell: false }];
+    make_factory.body = vec![
+        s(IrStmtKind::VarDecl {
+            local: LocalId(0),
+            init: Some(e(IrExprKind::MakeClosure {
+                func_id: FuncId(5),
+                captures: vec![],
+            })),
+            is_cell: false,
+        }),
+        s(IrStmtKind::Return(Some(e(IrExprKind::Local(LocalId(0)))))),
+    ];
+
+    let mut factory_inner = empty_fn(5, "__fn_5_f", FunctionKind::Regular);
+    factory_inner.arity = 1;
+    factory_inner.locals = vec![IrLocal { id: LocalId(0), name: "v".into(), is_cell: false }];
+    factory_inner.params = vec![IrParam { local: LocalId(0), name: "v".into(), is_cell: false, is_rest: false, default: None }];
+    factory_inner.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Local(LocalId(0))))))];
+
+    let module = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "exec/fast_fn_closures.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        require_map: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init, run_fn, local_cb, inline_cb, make_factory, factory_inner],
+    };
+
+    let bytes = compile_module(&module).expect("compile fast_fn_closures");
+    assert_valid_otp29_beam(&mod_atom, &bytes);
+
+    let beam_path = dir.join(format!("{mod_atom}.beam"));
+    std::fs::write(&beam_path, &bytes).unwrap();
+
+    // Verify disassembly: `__fn_1_run$direct` emits `ts_fast_fn` tuples and ZERO `make_fn_direct/5`,
+    // while `__fn_4_makeFactory$direct` STILL emits `make_fn_direct/5`!
+    let dis_out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(format!(
+            "{{beam_file, _, _, _, _, Code}} = beam_disasm:file(\"{}\"), io:format(\"~p~n\", [Code]), halt(0).",
+            beam_path.display()
+        ))
+        .output()
+        .expect("beam_disasm fast_fn_closures");
+    assert!(dis_out.status.success());
+    let dis = String::from_utf8_lossy(&dis_out.stdout);
+    let run_start = dis
+        .find("{function,'__fn_1_run$direct'")
+        .expect("run$direct in disasm");
+    let cb_start = dis
+        .find("{function,'__fn_2_localCb$direct'")
+        .expect("localCb$direct in disasm");
+    let run_slice = &dis[run_start..cb_start];
+    assert!(
+        run_slice.contains("{atom,ts_fast_fn}"),
+        "expected pure in-memory ts_fast_fn in run$direct:\n{run_slice}"
+    );
+    assert!(
+        !run_slice.contains("make_fn_direct"),
+        "run$direct should emit ZERO make_fn_direct/5 calls:\n{run_slice}"
+    );
+    let fac_start = dis
+        .find("{function,'__fn_4_makeFactory$direct'")
+        .expect("makeFactory$direct in disasm");
+    let fac_end = dis
+        .find("{function,'__fn_5_f$direct'")
+        .expect("f$direct in disasm");
+    let fac_slice = &dis[fac_start..fac_end];
+    assert!(
+        fac_slice.contains("{extfunc,sunbeam_rt,make_fn_direct,5}"),
+        "returned factory closure must stay make_fn_direct/5:\n{fac_slice}"
+    );
+
+    // Execute on OTP 29 verifying both `{ts_fast_fn, direct1, ...}` closures and factory closure!
+    let mock_rt = r#"-module(sunbeam_rt).
+-export([module_exports/1, module_object/1, finish_module/1, cjs_init/3, cjs_finish/1,
+         make_fn_direct/5, call/3, call1/3]).
+ensure_ets() ->
+    case ets:info(mock_fast_fn) of
+        undefined -> ets:new(mock_fast_fn, [named_table, public]);
+        _ -> ok
+    end.
+cjs_init(_Mod, _Path, _ReqMap) -> ensure_ets(), ok.
+cjs_finish(Mod) -> finish_module(Mod).
+module_exports(Mod) -> ensure_ets(), {exports, Mod}.
+module_object(Mod) -> ensure_ets(), {module_obj, Mod}.
+finish_module(Mod) ->
+    ensure_ets(),
+    maps:from_list([{K, V} || {{exp, M, K}, V} <- ets:tab2list(mock_fast_fn), M =:= Mod]).
+make_fn_direct(Fun, Tag, Name, Arity, _Kind) -> {ts_fn_direct, Tag, Fun, Name, Arity}.
+call({ts_fn_direct, direct0, F, _, _}, _, _) -> F();
+call({ts_fn_direct, direct1, F, _, _}, _, [A]) -> F(A);
+call({ts_fn_direct, direct2, F, _, _}, _, [A, B]) -> F(A, B);
+call({ts_fast_fn, direct1, F, _, _}, _, [A]) -> F(A).
+call1({ts_fn_direct, direct1, F, _, _}, _, A) -> F(A);
+call1({ts_fast_fn, direct1, F, _, _}, _, A) -> F(A).
+"#;
+    let mock_js = r#"-module(sunbeam_js).
+-export([set_prop/3, add/2]).
+set_prop({exports, Mod}, Key, Val) -> ets:insert(mock_fast_fn, {{exp, Mod, Key}, Val}), Val.
+add(A, B) -> A + B.
+"#;
+    let rt_erl = dir.join("sunbeam_rt.erl");
+    let js_erl = dir.join("sunbeam_js.erl");
+    std::fs::write(&rt_erl, mock_rt).unwrap();
+    std::fs::write(&js_erl, mock_js).unwrap();
+    assert!(
+        Command::new(find_erlc())
+            .arg("-o")
+            .arg(&dir)
+            .arg(&rt_erl)
+            .arg(&js_erl)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let eval_code = format!(
+        r#"
+Exps = '{mod_atom}':'__sunbeam_init'(),
+RunFn = maps:get(<<"run">>, Exps),
+Invoker = {{ts_fn_direct, direct1, fun(Cb) ->
+    %% Verify Cb is a pure in-memory ts_fast_fn 5-tuple!
+    {{ts_fast_fn, direct1, F, _Name, 1}} = Cb,
+    F(5)
+end, <<"invoke">>, 1}},
+%% (5 + 100) + (5 + 100) = 210
+210 = sunbeam_rt:call(RunFn, undefined, [Invoker, 100]),
+FacFn = maps:get(<<"makeFactory">>, Exps),
+Inner = sunbeam_rt:call(FacFn, undefined, []),
+{{ts_fn_direct, direct1, _, _, 1}} = Inner,
+77 = sunbeam_rt:call(Inner, undefined, [77]),
+io:format("FAST_FN_OK~n"),
+halt(0).
+"#
+    );
+    let out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-pa")
+        .arg(&dir)
+        .arg("-eval")
+        .arg(&eval_code)
+        .output()
+        .expect("exec fast_fn_closures on OTP 29");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("FAST_FN_OK"),
+        "fast_fn_closures execution failed!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
