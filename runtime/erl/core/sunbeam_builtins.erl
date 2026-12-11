@@ -110,6 +110,7 @@ well_known_symbol(has_instance) -> {ts_sym, has_instance, <<"Symbol.hasInstance"
 well_known_symbol(species) -> {ts_sym, species, <<"Symbol.species">>};
 well_known_symbol(is_concat_spreadable) -> {ts_sym, is_concat_spreadable, <<"Symbol.isConcatSpreadable">>};
 well_known_symbol(match) -> {ts_sym, match, <<"Symbol.match">>};
+well_known_symbol(match_all) -> {ts_sym, match_all, <<"Symbol.matchAll">>};
 well_known_symbol(replace) -> {ts_sym, replace, <<"Symbol.replace">>};
 well_known_symbol(search) -> {ts_sym, search, <<"Symbol.search">>};
 well_known_symbol(split) -> {ts_sym, split, <<"Symbol.split">>};
@@ -131,6 +132,7 @@ install_globals(GlobalObj) ->
     install_collections(GlobalObj),
     install_binary_data(GlobalObj),
     install_proxy_reflect(GlobalObj),
+    install_intl(GlobalObj),
     install_global_utils(GlobalObj),
     ok.
 
@@ -2748,6 +2750,112 @@ install_binary_data(GlobalObj) ->
     end),
     def_fn(TAProto, IterSym, 0, fun(This, _) -> sunbeam_js:make_array_like_iterator(This) end),
     def_fn(TAProto, <<"values">>, 0, fun(This, _) -> sunbeam_js:make_array_like_iterator(This) end),
+    def_fn(TAProto, <<"keys">>, 0, fun({ts_typed_arr, Ref}, _) ->
+        #{length := Len} = sunbeam_js:get_heap(Ref),
+        sunbeam_js:make_array_like_iterator(sunbeam_js:new_array(lists:seq(0, Len - 1)))
+    end),
+    def_fn(TAProto, <<"entries">>, 0, fun({ts_typed_arr, Ref} = This, _) ->
+        #{length := Len} = sunbeam_js:get_heap(Ref),
+        Pairs = [sunbeam_js:new_array([I, typed_array_get(This, I)]) || I <- lists:seq(0, Len - 1)],
+        sunbeam_js:make_array_like_iterator(sunbeam_js:new_array(Pairs))
+    end),
+    def_fn(TAProto, <<"indexOf">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
+        #{length := Len} = sunbeam_js:get_heap(Ref),
+        Target = arg(Args, 0),
+        From0 = trunc(sunbeam_js:to_number_raw(arg(Args, 1, 0))),
+        Start = max(0, if From0 < 0 -> Len + From0; true -> From0 end),
+        ta_index_of(This, Target, Start, Len)
+    end),
+    def_fn(TAProto, <<"lastIndexOf">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
+        #{length := Len} = sunbeam_js:get_heap(Ref),
+        Target = arg(Args, 0),
+        From0 = case arg(Args, 1) of
+            undefined -> Len - 1;
+            F -> trunc(sunbeam_js:to_number_raw(F))
+        end,
+        Start = min(Len - 1, if From0 < 0 -> Len + From0; true -> From0 end),
+        ta_last_index_of(This, Target, Start)
+    end),
+    def_fn(TAProto, <<"includes">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
+        #{length := Len} = sunbeam_js:get_heap(Ref),
+        Target = arg(Args, 0),
+        From0 = trunc(sunbeam_js:to_number_raw(arg(Args, 1, 0))),
+        Start = max(0, if From0 < 0 -> Len + From0; true -> From0 end),
+        ta_includes(This, Target, Start, Len)
+    end),
+    def_fn(TAProto, <<"find">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
+        #{length := Len} = sunbeam_js:get_heap(Ref),
+        Fn = arg(Args, 0),
+        ThisArg = arg(Args, 1),
+        ta_find(This, Fn, ThisArg, 0, Len, value)
+    end),
+    def_fn(TAProto, <<"findIndex">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
+        #{length := Len} = sunbeam_js:get_heap(Ref),
+        Fn = arg(Args, 0),
+        ThisArg = arg(Args, 1),
+        ta_find(This, Fn, ThisArg, 0, Len, index)
+    end),
+    def_fn(TAProto, <<"some">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
+        #{length := Len} = sunbeam_js:get_heap(Ref),
+        Fn = arg(Args, 0),
+        ThisArg = arg(Args, 1),
+        ta_find(This, Fn, ThisArg, 0, Len, index) =/= -1
+    end),
+    def_fn(TAProto, <<"every">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
+        #{length := Len} = sunbeam_js:get_heap(Ref),
+        Fn = arg(Args, 0),
+        ThisArg = arg(Args, 1),
+        ta_every(This, Fn, ThisArg, 0, Len)
+    end),
+    def_fn(TAProto, <<"filter">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
+        #{kind := Kind, length := Len} = sunbeam_js:get_heap(Ref),
+        Fn = arg(Args, 0),
+        ThisArg = arg(Args, 1),
+        Kept = lists:filtermap(fun(I) ->
+            V = typed_array_get(This, I),
+            case sunbeam_js:to_bool(sunbeam_rt:call(Fn, ThisArg, [V, I, This])) of
+                true -> {true, V};
+                false -> false
+            end
+        end, lists:seq(0, Len - 1)),
+        Out = typed_array_new(Kind, length(Kept)),
+        lists:foldl(fun(V, I) -> typed_array_set(Out, I, V), I + 1 end, 0, Kept),
+        Out
+    end),
+    def_fn(TAProto, <<"map">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
+        #{kind := Kind, length := Len} = sunbeam_js:get_heap(Ref),
+        Fn = arg(Args, 0),
+        ThisArg = arg(Args, 1),
+        Out = typed_array_new(Kind, Len),
+        lists:foreach(fun(I) ->
+            V = typed_array_get(This, I),
+            typed_array_set(Out, I, sunbeam_rt:call(Fn, ThisArg, [V, I, This]))
+        end, lists:seq(0, Len - 1)),
+        Out
+    end),
+    def_fn(TAProto, <<"reduce">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
+        #{length := Len} = sunbeam_js:get_heap(Ref),
+        Fn = arg(Args, 0),
+        case length(Args) >= 2 of
+            true ->
+                lists:foldl(fun(I, Acc) ->
+                    sunbeam_rt:call(Fn, undefined, [Acc, typed_array_get(This, I), I, This])
+                end, arg(Args, 1), lists:seq(0, Len - 1));
+            false when Len =:= 0 ->
+                sunbeam_rt:throw_js(new_error(<<"TypeError">>, <<"Reduce of empty array with no initial value">>));
+            false ->
+                lists:foldl(fun(I, Acc) ->
+                    sunbeam_rt:call(Fn, undefined, [Acc, typed_array_get(This, I), I, This])
+                end, typed_array_get(This, 0), lists:seq(1, Len - 1))
+        end
+    end),
+    sunbeam_js:define_getter(TAProto, TagSym, sunbeam_rt:make_native_fn(fun
+        ({ts_typed_arr, Ref}, _) ->
+            #{kind := Kind} = sunbeam_js:get_heap(Ref),
+            typed_array_name(Kind);
+        (_, _) ->
+            undefined
+    end, <<"get [Symbol.toStringTag]">>, 0)),
     sunbeam_js:define_getter(TAProto, <<"buffer">>, sunbeam_rt:make_native_fn(fun
         ({ts_typed_arr, Ref}, _) ->
             #{buf_ref := BRef} = sunbeam_js:get_heap(Ref),
@@ -3316,4 +3424,386 @@ deep_clone(Val, Seen) ->
             typed_array_new(Kind, binary:copy(buf_bytes(Val)));
         _ ->
             Val
+    end.
+
+%%====================================================================
+%% %TypedArray% Helpers & Intl Global
+%%====================================================================
+
+ta_index_of(_This, _Target, I, Len) when I >= Len -> -1;
+ta_index_of(This, Target, I, Len) ->
+    case sunbeam_js:strict_eq(typed_array_get(This, I), Target) of
+        true -> I;
+        false -> ta_index_of(This, Target, I + 1, Len)
+    end.
+
+ta_last_index_of(_This, _Target, I) when I < 0 -> -1;
+ta_last_index_of(This, Target, I) ->
+    case sunbeam_js:strict_eq(typed_array_get(This, I), Target) of
+        true -> I;
+        false -> ta_last_index_of(This, Target, I - 1)
+    end.
+
+ta_includes(_This, _Target, I, Len) when I >= Len -> false;
+ta_includes(This, Target, I, Len) ->
+    V = typed_array_get(This, I),
+    Same = (V =:= {ts_num, nan} andalso Target =:= {ts_num, nan}) orelse sunbeam_js:strict_eq(V, Target),
+    case Same of
+        true -> true;
+        false -> ta_includes(This, Target, I + 1, Len)
+    end.
+
+ta_find(_This, _Fn, _ThisArg, I, Len, value) when I >= Len -> undefined;
+ta_find(_This, _Fn, _ThisArg, I, Len, index) when I >= Len -> -1;
+ta_find(This, Fn, ThisArg, I, Len, Mode) ->
+    V = typed_array_get(This, I),
+    case sunbeam_js:to_bool(sunbeam_rt:call(Fn, ThisArg, [V, I, This])) of
+        true -> case Mode of value -> V; index -> I end;
+        false -> ta_find(This, Fn, ThisArg, I + 1, Len, Mode)
+    end.
+
+ta_every(_This, _Fn, _ThisArg, I, Len) when I >= Len -> true;
+ta_every(This, Fn, ThisArg, I, Len) ->
+    V = typed_array_get(This, I),
+    case sunbeam_js:to_bool(sunbeam_rt:call(Fn, ThisArg, [V, I, This])) of
+        true -> ta_every(This, Fn, ThisArg, I + 1, Len);
+        false -> false
+    end.
+
+typed_array_name(uint8) -> <<"Uint8Array">>;
+typed_array_name(int8) -> <<"Int8Array">>;
+typed_array_name(uint8_clamped) -> <<"Uint8ClampedArray">>;
+typed_array_name(uint16) -> <<"Uint16Array">>;
+typed_array_name(int16) -> <<"Int16Array">>;
+typed_array_name(uint32) -> <<"Uint32Array">>;
+typed_array_name(int32) -> <<"Int32Array">>;
+typed_array_name(float16) -> <<"Float16Array">>;
+typed_array_name(float32) -> <<"Float32Array">>;
+typed_array_name(float64) -> <<"Float64Array">>;
+typed_array_name(bigint64) -> <<"BigInt64Array">>;
+typed_array_name(biguint64) -> <<"BigUint64Array">>.
+
+install_intl(GlobalObj) ->
+    ObjProto = sunbeam_rt:get_state({proto, object}, null),
+    TagSym = well_known_symbol(to_string_tag),
+    Intl = sunbeam_js:new_object(),
+    def_const(Intl, TagSym, <<"Intl">>),
+
+    %% Intl.NumberFormat
+    NFProto = sunbeam_js:new_object_with_proto(ObjProto),
+    def_const(NFProto, TagSym, <<"Intl.NumberFormat">>),
+    def_fn(NFProto, <<"format">>, 1, fun(This, Args) ->
+        Opts = sunbeam_js:get_prop(This, <<"__opts">>),
+        intl_format_number(arg(Args, 0, 0), Opts)
+    end),
+    def_fn(NFProto, <<"resolvedOptions">>, 0, fun(This, _) ->
+        Locale = sunbeam_js:get_prop(This, <<"__locale">>),
+        Opts = sunbeam_js:get_prop(This, <<"__opts">>),
+        Out = sunbeam_js:new_object([{<<"locale">>, Locale}]),
+        case sunbeam_js:is_object_like(Opts) of
+            true ->
+                lists:foreach(fun(K) ->
+                    sunbeam_js:set_prop(Out, K, sunbeam_js:get_prop(Opts, K))
+                end, sunbeam_js:own_enumerable_keys(Opts));
+            false -> ok
+        end,
+        Out
+    end),
+    NFCtor = sunbeam_rt:make_native_ctor(fun(This, Args) ->
+        Loc = intl_extract_locale(arg(Args, 0)),
+        Opts = case arg(Args, 1) of
+            O when is_tuple(O) -> O;
+            _ -> sunbeam_js:new_object()
+        end,
+        Inst = case sunbeam_js:is_object_like(This) of
+            true -> This;
+            false -> sunbeam_js:new_object_with_proto(NFProto)
+        end,
+        sunbeam_js:set_prop(Inst, <<"__locale">>, Loc),
+        sunbeam_js:set_prop(Inst, <<"__opts">>, Opts),
+        Inst
+    end, <<"NumberFormat">>, 0),
+    def_const(NFCtor, <<"prototype">>, NFProto),
+    def_prop(NFProto, <<"constructor">>, NFCtor),
+    def_prop(Intl, <<"NumberFormat">>, NFCtor),
+
+    %% Intl.DateTimeFormat
+    DTFProto = sunbeam_js:new_object_with_proto(ObjProto),
+    def_const(DTFProto, TagSym, <<"Intl.DateTimeFormat">>),
+    def_fn(DTFProto, <<"format">>, 1, fun(This, Args) ->
+        Opts = sunbeam_js:get_prop(This, <<"__opts">>),
+        intl_format_date(arg(Args, 0), Opts)
+    end),
+    def_fn(DTFProto, <<"resolvedOptions">>, 0, fun(This, _) ->
+        Locale = sunbeam_js:get_prop(This, <<"__locale">>),
+        Opts = sunbeam_js:get_prop(This, <<"__opts">>),
+        TZ = case sunbeam_js:is_object_like(Opts) of
+            true ->
+                case sunbeam_js:get_prop(Opts, <<"timeZone">>) of
+                    B when is_binary(B), byte_size(B) > 0 -> B;
+                    _ -> <<"UTC">>
+                end;
+            false -> <<"UTC">>
+        end,
+        sunbeam_js:new_object([
+            {<<"locale">>, Locale},
+            {<<"calendar">>, <<"gregory">>},
+            {<<"numberingSystem">>, <<"latn">>},
+            {<<"timeZone">>, TZ}
+        ])
+    end),
+    DTFCtor = sunbeam_rt:make_native_ctor(fun(This, Args) ->
+        Loc = intl_extract_locale(arg(Args, 0)),
+        Opts = case arg(Args, 1) of
+            O when is_tuple(O) -> O;
+            _ -> sunbeam_js:new_object()
+        end,
+        Inst = case sunbeam_js:is_object_like(This) of
+            true -> This;
+            false -> sunbeam_js:new_object_with_proto(DTFProto)
+        end,
+        sunbeam_js:set_prop(Inst, <<"__locale">>, Loc),
+        sunbeam_js:set_prop(Inst, <<"__opts">>, Opts),
+        Inst
+    end, <<"DateTimeFormat">>, 0),
+    def_const(DTFCtor, <<"prototype">>, DTFProto),
+    def_prop(DTFProto, <<"constructor">>, DTFCtor),
+    def_prop(Intl, <<"DateTimeFormat">>, DTFCtor),
+
+    %% Intl.Collator
+    ColProto = sunbeam_js:new_object_with_proto(ObjProto),
+    def_fn(ColProto, <<"compare">>, 2, fun(_, Args) ->
+        A = sunbeam_js:to_string(arg(Args, 0, <<>>)),
+        B = sunbeam_js:to_string(arg(Args, 1, <<>>)),
+        if A < B -> -1; A > B -> 1; true -> 0 end
+    end),
+    def_fn(ColProto, <<"resolvedOptions">>, 0, fun(This, _) ->
+        sunbeam_js:new_object([{<<"locale">>, sunbeam_js:get_prop(This, <<"__locale">>)}])
+    end),
+    ColCtor = sunbeam_rt:make_native_ctor(fun(This, Args) ->
+        Inst = case sunbeam_js:is_object_like(This) of true -> This; false -> sunbeam_js:new_object_with_proto(ColProto) end,
+        sunbeam_js:set_prop(Inst, <<"__locale">>, intl_extract_locale(arg(Args, 0))),
+        Inst
+    end, <<"Collator">>, 0),
+    def_const(ColCtor, <<"prototype">>, ColProto),
+    def_prop(ColProto, <<"constructor">>, ColCtor),
+    def_prop(Intl, <<"Collator">>, ColCtor),
+
+    %% Intl.PluralRules
+    PRProto = sunbeam_js:new_object_with_proto(ObjProto),
+    def_fn(PRProto, <<"select">>, 1, fun(_, Args) ->
+        case sunbeam_js:to_number_raw(arg(Args, 0, 0)) of
+            N when N == 1 -> <<"one">>;
+            _ -> <<"other">>
+        end
+    end),
+    PRCtor = sunbeam_rt:make_native_ctor(fun(This, _) ->
+        case sunbeam_js:is_object_like(This) of true -> This; false -> sunbeam_js:new_object_with_proto(PRProto) end
+    end, <<"PluralRules">>, 0),
+    def_const(PRCtor, <<"prototype">>, PRProto),
+    def_prop(PRProto, <<"constructor">>, PRCtor),
+    def_prop(Intl, <<"PluralRules">>, PRCtor),
+
+    %% Intl.ListFormat
+    LFProto = sunbeam_js:new_object_with_proto(ObjProto),
+    def_fn(LFProto, <<"format">>, 1, fun(_, Args) ->
+        Items = [sunbeam_js:to_string(X) || X <- collect_iterable(arg(Args, 0))],
+        iolist_to_binary(lists:join(<<", ">>, Items))
+    end),
+    LFCtor = sunbeam_rt:make_native_ctor(fun(This, _) ->
+        case sunbeam_js:is_object_like(This) of true -> This; false -> sunbeam_js:new_object_with_proto(LFProto) end
+    end, <<"ListFormat">>, 0),
+    def_const(LFCtor, <<"prototype">>, LFProto),
+    def_prop(LFProto, <<"constructor">>, LFCtor),
+    def_prop(Intl, <<"ListFormat">>, LFCtor),
+
+    %% Intl.RelativeTimeFormat
+    RTFProto = sunbeam_js:new_object_with_proto(ObjProto),
+    def_fn(RTFProto, <<"format">>, 2, fun(_, Args) ->
+        Val = sunbeam_js:to_string(arg(Args, 0, 0)),
+        Unit = sunbeam_js:to_string(arg(Args, 1, <<>>)),
+        <<Val/binary, " ", Unit/binary>>
+    end),
+    RTFCtor = sunbeam_rt:make_native_ctor(fun(This, _) ->
+        case sunbeam_js:is_object_like(This) of true -> This; false -> sunbeam_js:new_object_with_proto(RTFProto) end
+    end, <<"RelativeTimeFormat">>, 0),
+    def_const(RTFCtor, <<"prototype">>, RTFProto),
+    def_prop(RTFProto, <<"constructor">>, RTFCtor),
+    def_prop(Intl, <<"RelativeTimeFormat">>, RTFCtor),
+
+    def_prop(GlobalObj, <<"Intl">>, Intl),
+    ok.
+
+intl_extract_locale(undefined) -> <<"en-US">>;
+intl_extract_locale({ts_arr, _} = Arr) ->
+    case sunbeam_js:array_to_list(Arr) of
+        [H | _] -> sunbeam_js:to_string(H);
+        [] -> <<"en-US">>
+    end;
+intl_extract_locale(Val) ->
+    sunbeam_js:to_string(Val).
+
+intl_opt(Opts, Key, Default) ->
+    case sunbeam_js:is_object_like(Opts) of
+        true ->
+            case sunbeam_js:get_prop(Opts, Key) of
+                undefined -> Default;
+                V -> V
+            end;
+        false -> Default
+    end.
+
+intl_format_number(RawVal, Opts) ->
+    Num = sunbeam_js:to_number(RawVal),
+    case Num of
+        {ts_num, nan} -> <<"NaN">>;
+        {ts_num, inf} -> <<"∞"/utf8>>;
+        {ts_num, neg_inf} -> <<"-∞"/utf8>>;
+        {ts_num, neg_zero} -> intl_format_finite(0.0, true, Opts);
+        N when is_integer(N) -> intl_format_finite(float(N), N < 0, Opts);
+        N when is_float(N) -> intl_format_finite(N, N < 0.0 orelse (N == 0.0 andalso <<N:64/float>> =:= <<-0.0:64/float>>), Opts);
+        _ -> <<"NaN">>
+    end.
+
+intl_format_finite(N, Neg, Opts) ->
+    Style = sunbeam_js:to_string(intl_opt(Opts, <<"style">>, <<"decimal">>)),
+    Notation = sunbeam_js:to_string(intl_opt(Opts, <<"notation">>, <<"standard">>)),
+    UseGrouping = intl_opt(Opts, <<"useGrouping">>, true) =/= false,
+    Abs0 = abs(N),
+    Abs1 = case Style of <<"percent">> -> Abs0 * 100.0; _ -> Abs0 end,
+    {Abs2, Suffix} = case Notation of
+        <<"compact">> ->
+            if
+                Abs1 >= 1.0e12 -> {Abs1 / 1.0e12, <<"T">>};
+                Abs1 >= 1.0e9  -> {Abs1 / 1.0e9, <<"B">>};
+                Abs1 >= 1.0e6  -> {Abs1 / 1.0e6, <<"M">>};
+                Abs1 >= 1.0e3  -> {Abs1 / 1.0e3, <<"K">>};
+                true -> {Abs1, <<>>}
+            end;
+        _ -> {Abs1, <<>>}
+    end,
+    DefMin = case {Style, Notation} of
+        {<<"currency">>, Not} when Not =/= <<"compact">> -> 2;
+        _ -> 0
+    end,
+    DefMax = case {Style, Notation} of
+        {<<"currency">>, <<"compact">>} -> 1;
+        {<<"currency">>, _} -> 2;
+        {<<"percent">>, _} -> 0;
+        {_, <<"compact">>} -> 1;
+        _ -> 3
+    end,
+    MinFrac = case intl_opt(Opts, <<"minimumFractionDigits">>, undefined) of
+        undefined -> DefMin;
+        V1 -> max(0, min(20, trunc(sunbeam_js:to_number_raw(V1))))
+    end,
+    MaxFrac = case intl_opt(Opts, <<"maximumFractionDigits">>, undefined) of
+        undefined -> max(MinFrac, DefMax);
+        V2 -> max(MinFrac, min(20, trunc(sunbeam_js:to_number_raw(V2))))
+    end,
+    Body = intl_format_decimal(Abs2, MinFrac, MaxFrac, UseGrouping andalso Suffix =:= <<>>),
+    Sign = case Neg of true -> <<"-">>; false -> <<>> end,
+    WithSuffix = <<Body/binary, Suffix/binary>>,
+    case Style of
+        <<"currency">> ->
+            Code = string:uppercase(sunbeam_js:to_string(intl_opt(Opts, <<"currency">>, <<"USD">>))),
+            Sym = intl_currency_symbol(Code),
+            <<Sign/binary, Sym/binary, WithSuffix/binary>>;
+        <<"percent">> ->
+            <<Sign/binary, WithSuffix/binary, "%">>;
+        _ ->
+            <<Sign/binary, WithSuffix/binary>>
+    end.
+
+intl_currency_symbol(<<"USD">>) -> <<"$">>;
+intl_currency_symbol(<<"EUR">>) -> <<"€"/utf8>>;
+intl_currency_symbol(<<"GBP">>) -> <<"£"/utf8>>;
+intl_currency_symbol(<<"JPY">>) -> <<"¥"/utf8>>;
+intl_currency_symbol(<<"CNY">>) -> <<"¥"/utf8>>;
+intl_currency_symbol(<<"CAD">>) -> <<"CA$">>;
+intl_currency_symbol(<<"AUD">>) -> <<"A$">>;
+intl_currency_symbol(<<"INR">>) -> <<"₹"/utf8>>;
+intl_currency_symbol(<<"KRW">>) -> <<"₩"/utf8>>;
+intl_currency_symbol(Code) -> <<Code/binary, " ">>.
+
+intl_format_decimal(Val, MinFrac, MaxFrac, UseGrouping) ->
+    Factor = math:pow(10, MaxFrac),
+    Rounded = float(round(Val * Factor)) / Factor,
+    RawStr = case MaxFrac of
+        0 -> integer_to_list(round(Rounded));
+        _ -> float_to_list(Rounded, [{decimals, MaxFrac}])
+    end,
+    {IntStr, FracStr} = case string:split(RawStr, ".") of
+        [I, F] -> {I, trim_frac(F, MinFrac)};
+        [I] -> {I, lists:duplicate(MinFrac, $0)}
+    end,
+    Grouped = case UseGrouping of
+        true -> add_thousands_sep(IntStr);
+        false -> IntStr
+    end,
+    case FracStr of
+        "" -> list_to_binary(Grouped);
+        _ -> list_to_binary(Grouped ++ "." ++ FracStr)
+    end.
+
+trim_frac(FracStr, MinFrac) ->
+    Rev = lists:reverse(FracStr),
+    TrimmedRev = drop_trailing_zeros(Rev, length(FracStr) - MinFrac),
+    lists:reverse(TrimmedRev).
+
+drop_trailing_zeros([$0 | Rest], CanDrop) when CanDrop > 0 ->
+    drop_trailing_zeros(Rest, CanDrop - 1);
+drop_trailing_zeros(List, _) ->
+    List.
+
+add_thousands_sep(IntStr) ->
+    lists:reverse(insert_commas(lists:reverse(IntStr), 0)).
+
+insert_commas([], _) -> [];
+insert_commas([C | Rest], 3) -> [$,, C | insert_commas(Rest, 1)];
+insert_commas([C | Rest], N) -> [C | insert_commas(Rest, N + 1)].
+
+intl_format_date(RawVal, Opts) ->
+    Ms = case RawVal of
+        undefined -> erlang:system_time(millisecond);
+        {ts_date, Ref} -> maps:get(ms, sunbeam_js:get_heap(Ref));
+        N -> sunbeam_js:to_number(N)
+    end,
+    case is_number(Ms) of
+        false -> <<"Invalid Date">>;
+        true ->
+            Secs = floor(Ms / 1000),
+            {{Y, M, D}, _} = calendar:system_time_to_universal_time(Secs, second),
+            MonthOpt = intl_opt(Opts, <<"month">>, undefined),
+            DayOpt = intl_opt(Opts, <<"day">>, undefined),
+            YearOpt = intl_opt(Opts, <<"year">>, undefined),
+            MonthShort = element(M, {<<"Jan">>,<<"Feb">>,<<"Mar">>,<<"Apr">>,<<"May">>,<<"Jun">>,<<"Jul">>,<<"Aug">>,<<"Sep">>,<<"Oct">>,<<"Nov">>,<<"Dec">>}),
+            MonthLong = element(M, {<<"January">>,<<"February">>,<<"March">>,<<"April">>,<<"May">>,<<"June">>,<<"July">>,<<"August">>,<<"September">>,<<"October">>,<<"November">>,<<"December">>}),
+            MonthBin = case MonthOpt of
+                <<"long">> -> MonthLong;
+                <<"short">> -> MonthShort;
+                <<"2-digit">> -> iolist_to_binary(io_lib:format("~2..0B", [M]));
+                <<"numeric">> -> integer_to_binary(M);
+                _ -> <<>>
+            end,
+            DayBin = case DayOpt of
+                <<"2-digit">> -> iolist_to_binary(io_lib:format("~2..0B", [D]));
+                <<"numeric">> -> integer_to_binary(D);
+                _ -> <<>>
+            end,
+            YearBin = case YearOpt of
+                <<"2-digit">> -> iolist_to_binary(io_lib:format("~2..0B", [Y rem 100]));
+                <<"numeric">> -> integer_to_binary(Y);
+                _ -> <<>>
+            end,
+            case MonthOpt of
+                MO when MO =:= <<"short">>; MO =:= <<"long">> ->
+                    MD = case DayBin of <<>> -> MonthBin; _ -> <<MonthBin/binary, " ", DayBin/binary>> end,
+                    case YearBin of <<>> -> MD; _ -> <<MD/binary, ", ", YearBin/binary>> end;
+                _ when MonthBin =/= <<>> orelse DayBin =/= <<>> orelse YearBin =/= <<>> ->
+                    Parts = [P || P <- [MonthBin, DayBin, YearBin], P =/= <<>>],
+                    iolist_to_binary(lists:join(<<"/">>, Parts));
+                _ ->
+                    iolist_to_binary([integer_to_binary(M), <<"/">>, integer_to_binary(D), <<"/">>, integer_to_binary(Y)])
+            end
     end.
