@@ -2813,7 +2813,7 @@ install_binary_data(GlobalObj) ->
         ThisArg = arg(Args, 1),
         Kept = lists:filtermap(fun(I) ->
             V = typed_array_get(This, I),
-            case sunbeam_js:to_boolean(sunbeam_rt:call(Fn, ThisArg, [V, I, This])) of
+            case sunbeam_js:to_bool(sunbeam_rt:call(Fn, ThisArg, [V, I, This])) of
                 true -> {true, V};
                 false -> false
             end
@@ -3457,7 +3457,7 @@ ta_find(_This, _Fn, _ThisArg, I, Len, value) when I >= Len -> undefined;
 ta_find(_This, _Fn, _ThisArg, I, Len, index) when I >= Len -> -1;
 ta_find(This, Fn, ThisArg, I, Len, Mode) ->
     V = typed_array_get(This, I),
-    case sunbeam_js:to_boolean(sunbeam_rt:call(Fn, ThisArg, [V, I, This])) of
+    case sunbeam_js:to_bool(sunbeam_rt:call(Fn, ThisArg, [V, I, This])) of
         true -> case Mode of value -> V; index -> I end;
         false -> ta_find(This, Fn, ThisArg, I + 1, Len, Mode)
     end.
@@ -3465,7 +3465,7 @@ ta_find(This, Fn, ThisArg, I, Len, Mode) ->
 ta_every(_This, _Fn, _ThisArg, I, Len) when I >= Len -> true;
 ta_every(This, Fn, ThisArg, I, Len) ->
     V = typed_array_get(This, I),
-    case sunbeam_js:to_boolean(sunbeam_rt:call(Fn, ThisArg, [V, I, This])) of
+    case sunbeam_js:to_bool(sunbeam_rt:call(Fn, ThisArg, [V, I, This])) of
         true -> ta_every(This, Fn, ThisArg, I + 1, Len);
         false -> false
     end.
@@ -3657,11 +3657,12 @@ intl_format_number(RawVal, Opts) ->
     Num = sunbeam_js:to_number(RawVal),
     case Num of
         {ts_num, nan} -> <<"NaN">>;
-        {ts_num, pos_inf} -> <<"∞"/utf8>>;
+        {ts_num, inf} -> <<"∞"/utf8>>;
         {ts_num, neg_inf} -> <<"-∞"/utf8>>;
         {ts_num, neg_zero} -> intl_format_finite(0.0, true, Opts);
         N when is_integer(N) -> intl_format_finite(float(N), N < 0, Opts);
-        N when is_float(N) -> intl_format_finite(N, N < 0.0, Opts)
+        N when is_float(N) -> intl_format_finite(N, N < 0.0 orelse (N == 0.0 andalso <<N:64/float>> =:= <<-0.0:64/float>>), Opts);
+        _ -> <<"NaN">>
     end.
 
 intl_format_finite(N, Neg, Opts) ->
@@ -3766,7 +3767,7 @@ intl_format_date(RawVal, Opts) ->
     Ms = case RawVal of
         undefined -> erlang:system_time(millisecond);
         {ts_date, Ref} -> maps:get(ms, sunbeam_js:get_heap(Ref));
-        N -> sunbeam_js:to_number_raw(N)
+        N -> sunbeam_js:to_number(N)
     end,
     case is_number(Ms) of
         false -> <<"Invalid Date">>;
