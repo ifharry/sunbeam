@@ -2276,3 +2276,82 @@ wave20_const_cache_and_fast_re_test() ->
         end,
         Patterns
     ).
+
+fast_fn_side_table_test() ->
+    sunbeam_rt:reset(),
+    ?assertEqual(false, persistent_term:get({sunbeam_pt, has_fast_fn_side}, false)),
+
+    Fn = {ts_fast_fn, direct1, fun(X) -> X + 1 end, <<"inc">>, 1},
+    ?assertEqual(<<"inc">>, sunbeam_js:get_prop(Fn, <<"name">>)),
+    ?assertEqual(1, sunbeam_js:get_prop(Fn, <<"length">>)),
+    ?assertEqual([<<"length">>, <<"name">>], sunbeam_js:own_keys(Fn)),
+    ?assertEqual([], sunbeam_js:own_enumerable_keys(Fn)),
+    ?assertEqual([], sunbeam_js:own_symbol_keys(Fn)),
+    ?assertEqual(false, persistent_term:get({sunbeam_pt, has_fast_fn_side}, false)),
+
+    %% Dynamic own property + method call + enumerable/symbol keys + delete
+    Sym = {ts_sym, erlang:unique_integer([positive]), <<"tag">>},
+    sunbeam_js:set_prop(Fn, <<"meta">>, <<"v1">>),
+    sunbeam_js:set_prop(Fn, Sym, 99),
+    sunbeam_js:set_prop(Fn, <<"greet">>, {ts_fast_fn, direct1, fun(Who) -> <<"hi ", Who/binary>> end, <<"greet">>, 1}),
+    ?assertEqual(true, persistent_term:get({sunbeam_pt, has_fast_fn_side}, false)),
+    ?assertEqual(<<"v1">>, sunbeam_js:get_prop(Fn, <<"meta">>)),
+    ?assertEqual(99, sunbeam_js:get_prop(Fn, Sym)),
+    ?assertEqual(true, sunbeam_js:has_own_prop(Fn, <<"meta">>)),
+    ?assertEqual(true, sunbeam_js:has_own_prop(Fn, Sym)),
+    ?assertEqual(<<"hi world">>, sunbeam_rt:call_method1(Fn, <<"greet">>, <<"world">>)),
+    ?assert(lists:member(<<"meta">>, sunbeam_js:own_enumerable_keys(Fn))),
+    ?assertEqual([Sym], sunbeam_js:own_symbol_keys(Fn)),
+    Copied = sunbeam_js:new_object([]),
+    _ = sunbeam_js:object_assign_spread(Copied, Fn),
+    ?assertEqual(<<"v1">>, sunbeam_js:get_prop(Copied, <<"meta">>)),
+    ?assertEqual(99, sunbeam_js:get_prop(Copied, Sym)),
+    ?assertEqual(true, sunbeam_js:del_prop(Fn, <<"meta">>)),
+    ?assertEqual(false, sunbeam_js:has_own_prop(Fn, <<"meta">>)),
+    ?assertEqual(undefined, sunbeam_js:get_prop(Fn, <<"meta">>)),
+
+    %% define_property: non-writable + non-configurable + getter/setter
+    sunbeam_js:define_property(Fn, <<"locked">>, #{value => 7, writable => false, enumerable => false, configurable => false}),
+    sunbeam_js:set_prop(Fn, <<"locked">>, 8),
+    ?assertEqual(7, sunbeam_js:get_prop(Fn, <<"locked">>)),
+    ?assertEqual(false, sunbeam_js:del_prop(Fn, <<"locked">>)),
+    ?assertNot(lists:member(<<"locked">>, sunbeam_js:own_enumerable_keys(Fn))),
+    Desc = sunbeam_js:get_own_property_descriptor(Fn, <<"locked">>),
+    ?assertEqual(7, sunbeam_js:get_prop(Desc, <<"value">>)),
+    ?assertEqual(false, sunbeam_js:get_prop(Desc, <<"writable">>)),
+
+    Cell = sunbeam_rt:cell_new(10),
+    Getter = {ts_fast_fn, direct0, fun() -> sunbeam_rt:cell_get(Cell) end, <<"get">>, 0},
+    Setter = {ts_fast_fn, direct1, fun(V) -> sunbeam_rt:cell_set(Cell, V) end, <<"set">>, 1},
+    sunbeam_js:define_property(Fn, <<"acc">>, #{get => Getter, set => Setter, enumerable => true, configurable => true}),
+    ?assertEqual(10, sunbeam_js:get_prop(Fn, <<"acc">>)),
+    sunbeam_js:set_prop(Fn, <<"acc">>, 42),
+    ?assertEqual(42, sunbeam_js:get_prop(Fn, <<"acc">>)),
+
+    %% Custom prototype + call_method0
+    CustomProto = sunbeam_js:new_object([
+        {<<"ping">>, {ts_fast_fn, direct0, fun() -> <<"pong">> end, <<"ping">>, 0}}
+    ]),
+    sunbeam_js:set_proto(Fn, CustomProto),
+    ?assertEqual(CustomProto, sunbeam_js:get_proto(Fn)),
+    ?assertEqual(<<"pong">>, sunbeam_rt:call_method0(Fn, <<"ping">>)),
+
+    %% Arena escape safety: arena-local object attached to ts_fast_fn survives worker exit!
+    Self = self(),
+    Worker = spawn(fun() ->
+        ok = sunbeam_rt:begin_req_arena(),
+        LocalObj = sunbeam_js:new_object([{<<"alive">>, <<"yes">>}]),
+        sunbeam_js:set_prop(Fn, <<"arenaObj">>, LocalObj),
+        ok = sunbeam_rt:end_req_arena(false),
+        Self ! arena_done
+    end),
+    MRef = erlang:monitor(process, Worker),
+    receive arena_done -> ok end,
+    receive {'DOWN', MRef, process, Worker, _} -> ok end,
+    EscObj = sunbeam_js:get_prop(Fn, <<"arenaObj">>),
+    ?assertEqual(<<"yes">>, sunbeam_js:get_prop(EscObj, <<"alive">>)),
+
+    %% reset/0 clears the persistent_term flag and ETS side-table
+    sunbeam_rt:reset(),
+    ?assertEqual(false, persistent_term:get({sunbeam_pt, has_fast_fn_side}, false)),
+    ?assertEqual(undefined, sunbeam_js:get_prop(Fn, <<"locked">>)).
