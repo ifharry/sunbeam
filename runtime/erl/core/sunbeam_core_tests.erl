@@ -1352,19 +1352,19 @@ req_arena_test() ->
             _ -> ok
         end
     end, lists:seq(1, 50)),
-    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, MimeRef}}, undefined)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, MimeRef}, undefined)),
     ok = sunbeam_rt:begin_req_arena(),
     ?assertEqual(420, sunbeam_js:get_prop(MimeDb, <<"k_42">>)),
     ?assertEqual(true, sunbeam_js:has_own_prop(MimeDb, <<"k_42">>)),
-    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, MimeRef}}, undefined)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ro, MimeRef}, undefined)),
     ok = sunbeam_rt:end_req_arena(false),
     %% Mutating invalidates & permanently blacklists from re-promotion
     sunbeam_js:set_prop(MimeDb, <<"k_42">>, 999),
-    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, MimeRef}}, undefined)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, MimeRef}, undefined)),
     ?assertEqual(999, sunbeam_js:get_prop(MimeDb, <<"k_42">>)),
     ok = sunbeam_rt:begin_req_arena(),
     ?assertEqual(999, sunbeam_js:get_prop(MimeDb, <<"k_42">>)),
-    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, MimeRef}}, undefined)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, MimeRef}, undefined)),
     ok = sunbeam_rt:end_req_arena(false).
 
 flattened_proto_cache_test() ->
@@ -1408,7 +1408,7 @@ flattened_proto_cache_test() ->
     try
         Req = sunbeam_js:new_object_with_proto(AppReq),
         ?assertEqual(<<"hdr:host">>, sunbeam_rt:call_method1(Req, <<"get">>, <<"host">>)),
-        ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, {pc, AppReqRef}}, undefined)),
+        ?assertNotEqual(undefined, persistent_term:get({sunbeam_pc, AppReqRef}, undefined)),
         %% Child shadowing parent works accurately
         ?assertEqual(<<"from_app">>, sunbeam_js:get_prop(Req, <<"shared">>)),
         %% Level 5 method & value work in 1 BIF
@@ -1443,7 +1443,7 @@ flattened_proto_cache_test() ->
     ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, str_proto_pc}, undefined)),
     sunbeam_js:set_prop(Emitter, <<"ancestorVal">>, 200),
     sunbeam_js:set_prop(Emitter, <<"addedLate">>, <<"yes">>),
-    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {pc, AppReqRef}}, undefined)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_pc, AppReqRef}, undefined)),
     %% Unrelated built-in shortcuts MUST remain intact!
     ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, arr_proto_pc}, undefined)),
     ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, str_proto_pc}, undefined)),
@@ -1453,14 +1453,14 @@ flattened_proto_cache_test() ->
     ?assertEqual(200, sunbeam_js:get_prop(Req2, <<"ancestorVal">>)),
     ?assertEqual(<<"yes">>, sunbeam_js:get_prop(Req2, <<"addedLate">>)),
     ?assertEqual(true, sunbeam_js:has_prop(<<"addedLate">>, Req2)),
-    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, {pc, AppReqRef}}, undefined)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pc, AppReqRef}, undefined)),
 
     %% 3. Repeated mutation (>= 4 evictions) blacklists ONLY this prototype cleanly
     lists:foreach(fun(K) ->
         sunbeam_js:set_prop(Emitter, <<"ancestorVal">>, 300 + K),
         ?assertEqual(300 + K, sunbeam_js:get_prop(Req2, <<"ancestorVal">>))
     end, lists:seq(1, 5)),
-    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {pc, AppReqRef}}, undefined)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_pc, AppReqRef}, undefined)),
     ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, arr_proto_pc}, undefined)).
 
 wave14_perf_correctness_test() ->
@@ -1475,7 +1475,7 @@ wave14_perf_correctness_test() ->
     ?assertEqual(false, ets:member(sunbeam_promoted_protos, {ro, WsRef})),
     %% Reading repeatedly never promotes and never inserts into sunbeam_promoted_protos
     lists:foreach(fun(_) -> ?assertEqual(1, sunbeam_js:get_prop(WsObj, <<"state">>)) end, lists:seq(1, 20)),
-    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, WsRef}}, undefined)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, WsRef}, undefined)),
     ?assertEqual(false, ets:member(sunbeam_promoted_protos, {ro, WsRef})),
     ok = sunbeam_rt:end_req_arena(false),
 
@@ -1483,9 +1483,9 @@ wave14_perf_correctness_test() ->
     {ts_obj, RoRef} = RoObj = sunbeam_js:new_object([{<<"k">>, <<"v1">>}]),
     ok = sunbeam_rt:begin_req_arena(),
     ?assertEqual(<<"v1">>, sunbeam_js:get_prop(RoObj, <<"k">>)),
-    ?assertNotEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, RoRef}}, undefined)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ro, RoRef}, undefined)),
     sunbeam_js:set_prop(RoObj, <<"k">>, <<"v2">>),
-    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {ro_obj, RoRef}}, undefined)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, RoRef}, undefined)),
     [{RoRef, RoEntryAfter}] = ets:lookup(sunbeam_heap, RoRef),
     ?assertEqual(true, maps:get(mutable, RoEntryAfter, false)),
     ?assertEqual(false, maps:is_key(watched, RoEntryAfter)),
@@ -1547,24 +1547,24 @@ wave14_perf_correctness_test() ->
     sunbeam_rt:cell_set(ModCell, <<"parseurl">>),
     {ts_cell, UndefCellRef} = UndefCell = sunbeam_rt:cell_new(undefined),
     {ts_cell, CntCellRef} = CntCell = sunbeam_rt:cell_new(10),
-    ?assertEqual('$miss', persistent_term:get({sunbeam_pt, {ro_cell, ModCellRef}}, '$miss')),
+    ?assertEqual('$miss', persistent_term:get({sunbeam_rc, ModCellRef}, '$miss')),
     ok = sunbeam_rt:begin_req_arena(),
     ?assertEqual(<<"parseurl">>, sunbeam_rt:cell_get(ModCell)),
-    ?assertEqual(<<"parseurl">>, persistent_term:get({sunbeam_pt, {ro_cell, ModCellRef}}, '$miss')),
+    ?assertEqual(<<"parseurl">>, persistent_term:get({sunbeam_rc, ModCellRef}, '$miss')),
     %% Undefined-valued cell promotes and returns undefined accurately!
     ?assertEqual(undefined, sunbeam_rt:cell_get(UndefCell)),
-    ?assertEqual(undefined, persistent_term:get({sunbeam_pt, {ro_cell, UndefCellRef}}, '$miss')),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_rc, UndefCellRef}, '$miss')),
     ?assertEqual(undefined, sunbeam_rt:cell_get(UndefCell)),
     %% Mutating promoted cell via cell_set evicts immediately and stamps mutable
     sunbeam_rt:cell_set(ModCell, <<"updated">>),
-    ?assertEqual('$miss', persistent_term:get({sunbeam_pt, {ro_cell, ModCellRef}}, '$miss')),
+    ?assertEqual('$miss', persistent_term:get({sunbeam_rc, ModCellRef}, '$miss')),
     ?assertEqual(<<"updated">>, sunbeam_rt:cell_get(ModCell)),
-    ?assertEqual('$miss', persistent_term:get({sunbeam_pt, {ro_cell, ModCellRef}}, '$miss')),
+    ?assertEqual('$miss', persistent_term:get({sunbeam_rc, ModCellRef}, '$miss')),
     %% Counter cell promoted on first read, then mutated by post_incr/pre_incr/add_assign evicts cleanly
     ?assertEqual(10, sunbeam_rt:cell_get(CntCell)),
-    ?assertEqual(10, persistent_term:get({sunbeam_pt, {ro_cell, CntCellRef}}, '$miss')),
+    ?assertEqual(10, persistent_term:get({sunbeam_rc, CntCellRef}, '$miss')),
     ?assertEqual(10, sunbeam_rt:cell_post_incr(CntCell, 1)),
-    ?assertEqual('$miss', persistent_term:get({sunbeam_pt, {ro_cell, CntCellRef}}, '$miss')),
+    ?assertEqual('$miss', persistent_term:get({sunbeam_rc, CntCellRef}, '$miss')),
     ?assertEqual(11, sunbeam_rt:cell_get(CntCell)),
     ?assertEqual(12, sunbeam_rt:cell_pre_incr(CntCell, 1)),
     ?assertEqual(17, sunbeam_rt:cell_add_assign(CntCell, 5)),
@@ -1640,3 +1640,229 @@ wave14_perf_correctness_test() ->
     ),
     Box = sunbeam_rt:construct(CtorDirect, [99]),
     ?assertEqual(99, sunbeam_js:get_prop(Box, <<"x">>)).
+
+wave15_split_props_and_packed_arena_test() ->
+    sunbeam_rt:reset(),
+
+    %% 1. sunbeam_props per-property ETS fast path on mutable global objects
+    Proto = sunbeam_js:new_object([
+        {<<"ping">>, sunbeam_rt:make_fn_direct(
+            fun(This, Tag) ->
+                Cnt = sunbeam_js:get_prop(This, <<"count">>),
+                {pong, Tag, Cnt}
+            end,
+            direct_this1, <<"ping">>, 1, method
+        )}
+    ]),
+    {ts_obj, WsRef} = Ws = sunbeam_js:new_object_with_proto(Proto),
+    sunbeam_js:set_prop(Ws, <<"count">>, 0),
+    sunbeam_js:set_prop(Ws, <<"name">>, <<"sock1">>),
+    {ts_obj, FrzRef} = Frz = sunbeam_js:new_object([{<<"a">>, 1}, {<<"b">>, 2}]),
+    {ts_obj, SpPRef} = SpProto = sunbeam_js:new_object([{<<"v">>, 1}]),
+
+    %% Mutate inside an active request arena -> stamps mutable + split_props + populates sunbeam_props!
+    ok = sunbeam_rt:begin_req_arena(),
+    sunbeam_js:set_prop(Ws, <<"count">>, 1),
+    ?assertEqual(1, ets:lookup_element(sunbeam_props, {WsRef, <<"count">>}, 2, miss)),
+    ?assertEqual(<<"sock1">>, ets:lookup_element(sunbeam_props, {WsRef, <<"name">>}, 2, miss)),
+    ?assertEqual(Proto, ets:lookup_element(sunbeam_props, {WsRef, '$proto'}, 2, miss)),
+
+    %% Zero-copy updates (including undefined value!) and new-property additions stay consistent
+    sunbeam_js:set_prop(Ws, <<"count">>, 42),
+    sunbeam_js:set_prop(Ws, <<"opt">>, undefined),
+    ?assertEqual(42, sunbeam_js:get_prop(Ws, <<"count">>)),
+    ?assertEqual(undefined, sunbeam_js:get_prop(Ws, <<"opt">>)),
+    ?assertEqual(true, sunbeam_js:has_prop(<<"opt">>, Ws)),
+    ?assertEqual(true, sunbeam_js:has_prop(<<"ping">>, Ws)),
+    ?assertEqual(false, sunbeam_js:has_prop(<<"nope">>, Ws)),
+    %% Prototype method via {Ref, '$proto'} + missing prop lookup
+    ?assertEqual({pong, <<"hi">>, 42}, sunbeam_rt:call_method1(Ws, <<"ping">>, <<"hi">>)),
+    ?assertEqual(undefined, sunbeam_js:get_prop(Ws, <<"missing">>)),
+
+    %% Object.keys / values / entries / getOwnPropertyDescriptor / JSON.stringify see latest values!
+    ObjCtor = sunbeam_rt:get_global(<<"Object">>),
+    Keys = sunbeam_js:array_to_list(sunbeam_rt:call_method1(ObjCtor, <<"keys">>, Ws)),
+    ?assertEqual([<<"count">>, <<"name">>, <<"opt">>], Keys),
+    Vals = sunbeam_js:array_to_list(sunbeam_rt:call_method1(ObjCtor, <<"values">>, Ws)),
+    ?assertEqual([42, <<"sock1">>, undefined], Vals),
+    Desc = sunbeam_js:get_own_property_descriptor(Ws, <<"count">>),
+    ?assertEqual(42, sunbeam_js:get_prop(Desc, <<"value">>)),
+    Json = sunbeam_builtins:json_stringify(Ws, undefined, undefined),
+    ?assertEqual(<<"{\"count\":42,\"name\":\"sock1\"}">>, Json),
+
+    %% delete removes from sunbeam_props AND sunbeam_heap
+    ?assertEqual(true, sunbeam_js:del_prop(Ws, <<"opt">>)),
+    ?assertEqual(miss, ets:lookup_element(sunbeam_props, {WsRef, <<"opt">>}, 2, miss)),
+    ?assertEqual(false, sunbeam_js:has_prop(<<"opt">>, Ws)),
+
+    %% Generic Object.defineProperty({enumerable: false}) preserves latest split value!
+    sunbeam_js:set_prop(Ws, <<"count">>, 77),
+    sunbeam_js:define_property(Ws, <<"count">>, #{enumerable => false}),
+    ?assertEqual(miss, ets:lookup_element(sunbeam_props, {WsRef, <<"count">>}, 2, miss)),
+    ?assertEqual(miss, ets:lookup_element(sunbeam_props, {WsRef, '$proto'}, 2, miss)),
+    ?assertEqual(77, sunbeam_js:get_prop(Ws, <<"count">>)),
+    ?assertEqual([<<"name">>], sunbeam_js:array_to_list(sunbeam_rt:call_method1(ObjCtor, <<"keys">>, Ws))),
+
+    %% Converting a split prop to a getter invokes the getter instead of returning stale data
+    sunbeam_js:define_property(Ws, <<"name">>, #{
+        get => sunbeam_rt:make_fn_direct(fun() -> <<"computed">> end, direct0, <<"get">>, 0, method),
+        enumerable => true, configurable => true
+    }),
+    ?assertEqual(<<"computed">>, sunbeam_js:get_prop(Ws, <<"name">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% Object.freeze hydrates latest split_props and evicts all rows from sunbeam_props
+    ok = sunbeam_rt:begin_req_arena(),
+    sunbeam_js:set_prop(Frz, <<"a">>, 10),
+    ?assertEqual(10, ets:lookup_element(sunbeam_props, {FrzRef, <<"a">>}, 2, miss)),
+    sunbeam_js:freeze(Frz),
+    ?assertEqual(miss, ets:lookup_element(sunbeam_props, {FrzRef, <<"a">>}, 2, miss)),
+    ?assertEqual(miss, ets:lookup_element(sunbeam_props, {FrzRef, '$proto'}, 2, miss)),
+    sunbeam_js:set_prop(Frz, <<"a">>, 999),
+    ?assertEqual(10, sunbeam_js:get_prop(Frz, <<"a">>)),
+
+    %% Split mutable object used as a prototype evicts split_props on mark_watched & invalidates {sunbeam_pc, ...}
+    sunbeam_js:set_prop(SpProto, <<"v">>, 2),
+    ?assertEqual(2, ets:lookup_element(sunbeam_props, {SpPRef, <<"v">>}, 2, miss)),
+    Child = sunbeam_js:new_object_with_proto(SpProto),
+    ?assertEqual(2, sunbeam_js:get_prop(Child, <<"v">>)),
+    ?assertEqual(miss, ets:lookup_element(sunbeam_props, {SpPRef, <<"v">>}, 2, miss)),
+    sunbeam_js:set_prop(SpProto, <<"v">>, 3),
+    ?assertEqual(3, sunbeam_js:get_prop(Child, <<"v">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% 2. Packed 1-slot arena arrays + escape/flush + zero sunbeam_arena_arrs
+    Self = self(),
+    ArrWorker = spawn(fun() ->
+        ok = sunbeam_rt:begin_req_arena(),
+        ?assertEqual(undefined, erlang:get(sunbeam_arena_arrs)),
+        A1 = sunbeam_js:new_array([10, 20]),
+        ?assertEqual(3, sunbeam_rt:call_method1(A1, <<"push">>, 30)),
+        ?assertEqual(30, sunbeam_rt:call_method0(A1, <<"pop">>)),
+        ?assertEqual([10, 20], sunbeam_js:array_to_list(A1)),
+        %% Slow array (custom property) + match array both survive escape/flush!
+        A2 = sunbeam_js:new_array([1, 2, 3]),
+        sunbeam_js:set_prop(A2, <<"tag">>, <<"slow_arr">>),
+        ?assertEqual(<<"slow_arr">>, sunbeam_js:get_prop(A2, <<"tag">>)),
+        ?assertEqual([1, 2, 3], sunbeam_js:array_to_list(A2)),
+        M = sunbeam_js:new_match_array([<<"ab">>, <<"b">>], 4, <<"xxxxab">>, undefined),
+        ok = sunbeam_rt:escape_req_arena(),
+        Self ! {packed_arrs, A1, A2, M}
+    end),
+    MRef = erlang:monitor(process, ArrWorker),
+    {EscA1, EscA2, EscM} = receive {packed_arrs, X1, X2, X3} -> {X1, X2, X3} end,
+    receive {'DOWN', MRef, process, ArrWorker, _} -> ok end,
+    ?assertEqual([10, 20], sunbeam_js:array_to_list(EscA1)),
+    ?assertEqual([1, 2, 3], sunbeam_js:array_to_list(EscA2)),
+    ?assertEqual(<<"slow_arr">>, sunbeam_js:get_prop(EscA2, <<"tag">>)),
+    ?assertEqual([<<"ab">>, <<"b">>], sunbeam_js:array_to_list(EscM)),
+    ?assertEqual(4, sunbeam_js:get_prop(EscM, <<"index">>)),
+
+    %% 3. put_heap_noscan single-value escape: primitive write keeps arena; local ref escapes safely
+    GlobalHolder = sunbeam_js:new_object([{<<"p">>, 0}]),
+    ok = sunbeam_rt:begin_req_arena(),
+    sunbeam_js:set_prop(GlobalHolder, <<"p">>, 123),
+    ?assertNotEqual(undefined, erlang:get(sunbeam_arena_pdict)),
+    LocalVal = sunbeam_js:new_object([{<<"inner">>, <<"escaped_ok">>}]),
+    sunbeam_js:set_prop(GlobalHolder, <<"obj">>, LocalVal),
+    ?assertEqual(undefined, erlang:get(sunbeam_arena_pdict)),
+    ?assertEqual(<<"escaped_ok">>, sunbeam_js:get_prop(sunbeam_js:get_prop(GlobalHolder, <<"obj">>), <<"inner">>)),
+    ok = sunbeam_rt:destroy_req_arena().
+
+wave16_ro_fn_regexp_arr_promotion_test() ->
+    sunbeam_rt:reset(),
+
+    %% 1. Read-only global fn_lite promotion + lazy .prototype / expando mutation eviction
+    {ts_fn, MwRef} = MwFn = sunbeam_rt:make_fn_direct(
+        fun(Req, _Res, Next) -> {mw, Req, Next} end,
+        direct3, <<"mw">>, 3, regular
+    ),
+    {ts_fn, CtorRef} = CtorFn = sunbeam_rt:make_fn_direct(
+        fun(This, V) -> sunbeam_js:set_prop(This, <<"v">>, V), undefined end,
+        direct_this1, <<"Item">>, 1, regular
+    ),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, MwRef}, undefined)),
+    ok = sunbeam_rt:begin_req_arena(),
+    %% Reading .length on fn_lite promotes {fn_lite, ...} into {sunbeam_ro, MwRef}!
+    ?assertEqual(3, sunbeam_js:get_prop(MwFn, <<"length">>)),
+    ?assertEqual(<<"mw">>, sunbeam_js:get_prop(MwFn, <<"name">>)),
+    ?assertMatch({fn_lite, regular, {direct3, _}, <<"mw">>, 3}, persistent_term:get({sunbeam_ro, MwRef}, undefined)),
+    ?assertMatch([{MwRef, fn_lite, regular, _, <<"mw">>, 3}], sunbeam_rt:heap_lookup(MwRef)),
+    %% Calling fn.call(...) hits {sunbeam_ro, MwRef} cleanly
+    ?assertEqual({mw, <<"r">>, <<"n">>}, sunbeam_rt:call_method(MwFn, <<"call">>, [undefined, <<"r">>, <<"res">>, <<"n">>])),
+    %% Attaching an expando property evicts {sunbeam_ro, MwRef} and stamps mutable
+    sunbeam_js:set_prop(MwFn, <<"route">>, <<"/api">>),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, MwRef}, undefined)),
+    ?assertEqual(<<"/api">>, sunbeam_js:get_prop(MwFn, <<"route">>)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, MwRef}, undefined)),
+    %% Lazy .prototype creation on a promoted fn_lite evicts cleanly and constructs instances
+    ?assertEqual(1, sunbeam_js:get_prop(CtorFn, <<"length">>)),
+    ?assertMatch({fn_lite, regular, _, <<"Item">>, 1}, persistent_term:get({sunbeam_ro, CtorRef}, undefined)),
+    CtorProto = sunbeam_js:get_prop(CtorFn, <<"prototype">>),
+    ?assert(sunbeam_js:is_object_like(CtorProto)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, CtorRef}, undefined)),
+    Item = sunbeam_rt:construct(CtorFn, [55]),
+    ?assertEqual(55, sunbeam_js:get_prop(Item, <<"v">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% 2. Immutable global RegExp promotion (per-process lastIndex does NOT evict!)
+    {ts_regexp, ReRef} = Re = sunbeam_js:new_regexp(<<"([a-z]+)=([0-9]+)">>, <<"g">>),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, ReRef}, undefined)),
+    ok = sunbeam_rt:begin_req_arena(),
+    ?assertEqual(true, sunbeam_rt:call_method1(Re, <<"test">>, <<"a=1 b=2">>)),
+    ?assertMatch({ro, #{type := regexp}}, persistent_term:get({sunbeam_ro, ReRef}, undefined)),
+    ?assertEqual(3, sunbeam_js:get_prop(Re, <<"lastIndex">>)),
+    ?assertEqual(true, sunbeam_rt:call_method1(Re, <<"test">>, <<"a=1 b=2">>)),
+    ?assertEqual(7, sunbeam_js:get_prop(Re, <<"lastIndex">>)),
+    ?assertEqual(false, sunbeam_rt:call_method1(Re, <<"test">>, <<"a=1 b=2">>)),
+    ?assertEqual(0, sunbeam_js:get_prop(Re, <<"lastIndex">>)),
+    %% Still promoted after all lastIndex updates!
+    ?assertMatch({ro, #{type := regexp}}, persistent_term:get({sunbeam_ro, ReRef}, undefined)),
+    %% Attaching an expando property evicts {sunbeam_ro, ReRef}
+    sunbeam_js:set_prop(Re, <<"tag">>, <<"custom">>),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, ReRef}, undefined)),
+    ?assertEqual(<<"custom">>, sunbeam_js:get_prop(Re, <<"tag">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% 3. Read-only global array promotion (dense + sparse + mutation eviction & zero re-promotion)
+    %% Module-load registration (outside arena) keeps array clean
+    {ts_arr, StackRef} = Stack = sunbeam_js:new_array(),
+    _ = sunbeam_rt:call_method1(Stack, <<"push">>, <<"layer0">>),
+    _ = sunbeam_rt:call_method1(Stack, <<"push">>, <<"layer1">>),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ra, StackRef}, undefined)),
+
+    %% Sparse global array built outside arena
+    {ts_arr, SparseRef} = Sparse = sunbeam_js:new_array(),
+    sunbeam_js:set_prop(Sparse, 2, <<"two">>),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ra, SparseRef}, undefined)),
+
+    ok = sunbeam_rt:begin_req_arena(),
+    %% Reading Stack.length promotes dense tuple snapshot into {sunbeam_ra, StackRef}
+    ?assertEqual(2, sunbeam_js:get_prop(Stack, <<"length">>)),
+    ?assertEqual({dense, 2, {<<"layer0">>, <<"layer1">>}}, persistent_term:get({sunbeam_ra, StackRef}, undefined)),
+    ?assertEqual(<<"layer0">>, sunbeam_js:get_prop(Stack, 0)),
+    ?assertEqual(<<"layer1">>, sunbeam_js:get_prop(Stack, 1)),
+    ?assertEqual(undefined, sunbeam_js:get_prop(Stack, 5)),
+    ?assertEqual([<<"layer0">>, <<"layer1">>], sunbeam_js:array_to_list(Stack)),
+    ?assertEqual(true, sunbeam_rt:call_method1(Stack, <<"includes">>, <<"layer1">>)),
+
+    %% Sparse array promotes as {sparse, 3, #{2 => <<"two">>}} preserving holes
+    ?assertEqual(3, sunbeam_js:get_prop(Sparse, <<"length">>)),
+    ?assertEqual({sparse, 3, #{2 => <<"two">>}}, persistent_term:get({sunbeam_ra, SparseRef}, undefined)),
+    ?assertEqual(undefined, sunbeam_js:get_prop(Sparse, 0)),
+    ?assertEqual(<<"two">>, sunbeam_js:get_prop(Sparse, 2)),
+    ?assertEqual(false, sunbeam_js:has_prop(0, Sparse)),
+    ?assertEqual(true, sunbeam_js:has_prop(2, Sparse)),
+
+    %% Mutating promoted Stack evicts {sunbeam_ra, StackRef} & marks mutable (never re-promotes!)
+    ?assertEqual(3, sunbeam_rt:call_method1(Stack, <<"push">>, <<"layer2">>)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ra, StackRef}, undefined)),
+    ?assertEqual(3, sunbeam_js:get_prop(Stack, <<"length">>)),
+    ?assertEqual(<<"layer2">>, sunbeam_js:get_prop(Stack, 2)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ra, StackRef}, undefined)),
+
+    %% Adding a custom prop to Sparse triggers mark_arr_slow -> evicts {sunbeam_ra, SparseRef}
+    sunbeam_js:set_prop(Sparse, <<"extra">>, 99),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ra, SparseRef}, undefined)),
+    ?assertEqual(99, sunbeam_js:get_prop(Sparse, <<"extra">>)),
+    ok = sunbeam_rt:destroy_req_arena().

@@ -1899,31 +1899,83 @@ transform_stream_ctor() ->
             Ctor = ?H:ctor(<<"TransformStream">>, fun(This, Args) ->
                 Transformer = ?H:arg(Args, 0),
                 CtrlRef = ?H:state_new(undefined),
+                ChainRef = ?H:state_new(?H:resolved_promise(undefined)),
                 R = ?H:construct(readable_stream_ctor(), [?H:new_obj([
                     {<<"start">>, ?H:fn(fun(_, A) ->
-                        ?H:state_put(CtrlRef, ?H:arg(A, 0)),
+                        Ctrl = ?H:arg(A, 0),
+                        ?H:set(Ctrl, <<"terminate">>, ?H:fn(fun(_, _) ->
+                            ?H:call_method(Ctrl, <<"close">>, []),
+                            undefined
+                        end, <<"terminate">>, 0)),
+                        ?H:state_put(CtrlRef, Ctrl),
+                        case not ?H:is_nullish(Transformer) andalso ?H:is_callable(?H:get(Transformer, <<"start">>)) of
+                            true ->
+                                StartP = sunbeam_rt:async_spawn(fun() ->
+                                    Res = ?H:call(?H:get(Transformer, <<"start">>), Transformer, [Ctrl]),
+                                    sunbeam_rt:await(Res),
+                                    undefined
+                                end),
+                                ?H:state_put(ChainRef, StartP);
+                            false ->
+                                ok
+                        end,
                         undefined
                     end, <<"start">>, 1)}
                 ])]),
                 W = ?H:construct(writable_stream_ctor(), [?H:new_obj([
                     {<<"write">>, ?H:fn(fun(_, A) ->
                         Chunk = ?H:arg(A, 0),
-                        Ctrl = ?H:state_get(CtrlRef),
-                        case not ?H:is_nullish(Transformer) andalso ?H:is_callable(?H:get(Transformer, <<"transform">>)) of
-                            true -> ?H:call(?H:get(Transformer, <<"transform">>), Transformer, [Chunk, Ctrl]);
-                            false -> ?H:call_method(Ctrl, <<"enqueue">>, [Chunk])
-                        end,
-                        undefined
+                        Prev = ?H:state_get(ChainRef),
+                        Next = sunbeam_rt:async_spawn(fun() ->
+                            sunbeam_rt:await(Prev),
+                            Ctrl = ?H:state_get(CtrlRef),
+                            try
+                                case not ?H:is_nullish(Transformer) andalso ?H:is_callable(?H:get(Transformer, <<"transform">>)) of
+                                    true ->
+                                        Res = ?H:call(?H:get(Transformer, <<"transform">>), Transformer, [Chunk, Ctrl]),
+                                        sunbeam_rt:await(Res);
+                                    false ->
+                                        ?H:call_method(Ctrl, <<"enqueue">>, [Chunk])
+                                end,
+                                undefined
+                            catch
+                                throw:{ts_throw, Err} ->
+                                    ?H:call_method(Ctrl, <<"error">>, [Err]),
+                                    sunbeam_rt:throw_js(Err)
+                            end
+                        end),
+                        ?H:state_put(ChainRef, Next),
+                        Next
                     end, <<"write">>, 1)},
                     {<<"close">>, ?H:fn(fun(_, _) ->
+                        Prev = ?H:state_get(ChainRef),
+                        Next = sunbeam_rt:async_spawn(fun() ->
+                            Ctrl = ?H:state_get(CtrlRef),
+                            try
+                                sunbeam_rt:await(Prev),
+                                case not ?H:is_nullish(Transformer) andalso ?H:is_callable(?H:get(Transformer, <<"flush">>)) of
+                                    true ->
+                                        Res = ?H:call(?H:get(Transformer, <<"flush">>), Transformer, [Ctrl]),
+                                        sunbeam_rt:await(Res);
+                                    false ->
+                                        ok
+                                end,
+                                ?H:call_method(Ctrl, <<"close">>, []),
+                                undefined
+                            catch
+                                throw:{ts_throw, Err} ->
+                                    ?H:call_method(Ctrl, <<"error">>, [Err]),
+                                    sunbeam_rt:throw_js(Err)
+                            end
+                        end),
+                        ?H:state_put(ChainRef, Next),
+                        Next
+                    end, <<"close">>)},
+                    {<<"abort">>, ?H:fn(fun(_, A) ->
                         Ctrl = ?H:state_get(CtrlRef),
-                        case not ?H:is_nullish(Transformer) andalso ?H:is_callable(?H:get(Transformer, <<"flush">>)) of
-                            true -> ?H:call(?H:get(Transformer, <<"flush">>), Transformer, [Ctrl]);
-                            false -> ok
-                        end,
-                        ?H:call_method(Ctrl, <<"close">>, []),
+                        ?H:call_method(Ctrl, <<"error">>, [?H:arg(A, 0)]),
                         undefined
-                    end, <<"close">>)}
+                    end, <<"abort">>, 1)}
                 ])]),
                 ?H:set(This, <<"readable">>, R),
                 ?H:set(This, <<"writable">>, W),

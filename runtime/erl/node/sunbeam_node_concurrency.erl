@@ -1793,10 +1793,14 @@ diagnostics_channel_exports() ->
         {<<"Channel">>, ChanCtor},
         {<<"channel">>, ?H:fn(fun(_, Args) -> get_or_create_channel(?H:arg(Args, 0), ChanCtor) end, <<"channel">>, 1)},
         {<<"hasSubscribers">>, ?H:fn(fun(_, Args) ->
-            Name = ?H:arg(Args, 0),
-            case ?H:state_get({diag_channel, Name}) of
-                undefined -> false;
-                Ch -> ?H:to_bool(?H:get(Ch, <<"hasSubscribers">>, false))
+            case persistent_term:get(sunbeam_dc_has_subs, false) of
+                false -> false;
+                true ->
+                    Name = ?H:arg(Args, 0),
+                    case ?H:state_get({diag_channel, Name}) of
+                        undefined -> false;
+                        Ch -> ?H:to_bool(?H:get(Ch, <<"hasSubscribers">>, false))
+                    end
             end
         end, <<"hasSubscribers">>, 1)},
         {<<"subscribe">>, ?H:fn(fun(_, Args) ->
@@ -1834,7 +1838,10 @@ make_diag_channel_ctor() ->
     end, undefined),
 
     ?H:class_getter(Cls, <<"hasSubscribers">>, fun(This, _) ->
-        length(?H:obj_state_get(dc_subs, This, [])) > 0
+        case persistent_term:get(sunbeam_dc_has_subs, false) of
+            false -> false;
+            true -> ?H:obj_state_get(dc_subs, This, []) =/= []
+        end
     end),
 
     ?H:method(Cls, <<"subscribe">>, fun(This, Args) ->
@@ -1844,30 +1851,45 @@ make_diag_channel_ctor() ->
             true ->
                 Subs = ?H:obj_state_get(dc_subs, This, []),
                 ?H:obj_state_put(dc_subs, This, Subs ++ [Fn]),
+                case persistent_term:get(sunbeam_dc_has_subs, false) of
+                    true -> ok;
+                    false -> persistent_term:put(sunbeam_dc_has_subs, true)
+                end,
                 undefined
         end
     end),
 
     ?H:method(Cls, <<"unsubscribe">>, fun(This, Args) ->
-        Fn = ?H:arg(Args, 0),
-        Subs = ?H:obj_state_get(dc_subs, This, []),
-        case remove_first(Fn, Subs, []) of
-            {ok, Rest} ->
-                ?H:obj_state_put(dc_subs, This, Rest),
-                true;
-            not_found ->
-                false
+        case persistent_term:get(sunbeam_dc_has_subs, false) of
+            false -> false;
+            true ->
+                Fn = ?H:arg(Args, 0),
+                Subs = ?H:obj_state_get(dc_subs, This, []),
+                case remove_first(Fn, Subs, []) of
+                    {ok, Rest} ->
+                        ?H:obj_state_put(dc_subs, This, Rest),
+                        true;
+                    not_found ->
+                        false
+                end
         end
     end),
 
     ?H:method(Cls, <<"publish">>, fun(This, Args) ->
-        Msg = ?H:arg(Args, 0),
-        Name = ?H:get(This, <<"name">>),
-        Subs = ?H:obj_state_get(dc_subs, This, []),
-        lists:foreach(fun(Sub) ->
-            ?H:call(Sub, undefined, [Msg, Name])
-        end, Subs),
-        undefined
+        case persistent_term:get(sunbeam_dc_has_subs, false) of
+            false -> undefined;
+            true ->
+                case ?H:obj_state_get(dc_subs, This, []) of
+                    [] -> undefined;
+                    Subs ->
+                        Msg = ?H:arg(Args, 0),
+                        Name = ?H:get(This, <<"name">>),
+                        lists:foreach(fun(Sub) ->
+                            ?H:call(Sub, undefined, [Msg, Name])
+                        end, Subs),
+                        undefined
+                end
+        end
     end),
 
     ?H:method(Cls, <<"bindStore">>, fun(This, Args) ->
@@ -1875,15 +1897,23 @@ make_diag_channel_ctor() ->
         Transform = ?H:arg(Args, 1),
         Stores = ?H:obj_state_get(dc_stores, This, []),
         ?H:obj_state_put(dc_stores, This, Stores ++ [{Store, Transform}]),
+        case persistent_term:get(sunbeam_dc_has_stores, false) of
+            true -> ok;
+            false -> persistent_term:put(sunbeam_dc_has_stores, true)
+        end,
         undefined
     end),
 
     ?H:method(Cls, <<"unbindStore">>, fun(This, Args) ->
-        Store = ?H:arg(Args, 0),
-        Stores = ?H:obj_state_get(dc_stores, This, []),
-        NewStores = [S || {St, _} = S <- Stores, St =/= Store],
-        ?H:obj_state_put(dc_stores, This, NewStores),
-        length(NewStores) < length(Stores)
+        case persistent_term:get(sunbeam_dc_has_stores, false) of
+            false -> false;
+            true ->
+                Store = ?H:arg(Args, 0),
+                Stores = ?H:obj_state_get(dc_stores, This, []),
+                NewStores = [S || {St, _} = S <- Stores, St =/= Store],
+                ?H:obj_state_put(dc_stores, This, NewStores),
+                length(NewStores) < length(Stores)
+        end
     end),
 
     ?H:method(Cls, <<"runStores">>, fun(This, Args) ->
@@ -1894,8 +1924,13 @@ make_diag_channel_ctor() ->
             true -> lists:nthtail(3, Args);
             false -> []
         end,
-        Stores = ?H:obj_state_get(dc_stores, This, []),
-        run_dc_stores(Stores, Ctx, fun() -> ?H:call(Fn, ThisArg, RestArgs) end)
+        case persistent_term:get(sunbeam_dc_has_stores, false) of
+            false ->
+                ?H:call(Fn, ThisArg, RestArgs);
+            true ->
+                Stores = ?H:obj_state_get(dc_stores, This, []),
+                run_dc_stores(Stores, Ctx, fun() -> ?H:call(Fn, ThisArg, RestArgs) end)
+        end
     end),
 
     Cls.
@@ -1934,11 +1969,15 @@ make_tracing_channel(NameOrObj, ChanCtor) ->
         {<<"error">>, Err}
     ]),
     ?H:getter(TC, <<"hasSubscribers">>, fun(_, _) ->
-        ?H:to_bool(?H:get(Start, <<"hasSubscribers">>)) orelse
-        ?H:to_bool(?H:get(End, <<"hasSubscribers">>)) orelse
-        ?H:to_bool(?H:get(AsyncStart, <<"hasSubscribers">>)) orelse
-        ?H:to_bool(?H:get(AsyncEnd, <<"hasSubscribers">>)) orelse
-        ?H:to_bool(?H:get(Err, <<"hasSubscribers">>))
+        case persistent_term:get(sunbeam_dc_has_subs, false) of
+            false -> false;
+            true ->
+                ?H:to_bool(?H:get(Start, <<"hasSubscribers">>)) orelse
+                ?H:to_bool(?H:get(End, <<"hasSubscribers">>)) orelse
+                ?H:to_bool(?H:get(AsyncStart, <<"hasSubscribers">>)) orelse
+                ?H:to_bool(?H:get(AsyncEnd, <<"hasSubscribers">>)) orelse
+                ?H:to_bool(?H:get(Err, <<"hasSubscribers">>))
+        end
     end),
     ?H:set(TC, <<"subscribe">>, ?H:fn(fun(_, Args) ->
         Subs = ?H:arg(Args, 0, ?H:new_obj()),

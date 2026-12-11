@@ -152,6 +152,8 @@ pt_put(Key, Val) ->
 pt_clear_all() ->
     lists:foreach(fun
         ({{sunbeam_node_pt, _} = K, _}) -> persistent_term:erase(K);
+        ({sunbeam_dc_has_subs, _}) -> persistent_term:erase(sunbeam_dc_has_subs);
+        ({sunbeam_dc_has_stores, _}) -> persistent_term:erase(sunbeam_dc_has_stores);
         (_) -> ok
     end, persistent_term:get()),
     ok.
