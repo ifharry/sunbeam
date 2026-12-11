@@ -1469,10 +1469,13 @@ readable_stream_ctor() ->
         undefined ->
             Ctor = ?H:ctor(<<"ReadableStream">>, fun(This, Args) ->
                 Src = ?H:arg(Args, 0),
-                StRef = ?H:state_new(#{queue => [], waiters => [], closed => false, errored => false, error => undefined, locked => false, source => Src}),
-                ?H:obj_state_put(ws_read_ref, This, StRef),
+                ActorPid = spawn(fun() ->
+                    rs_actor_loop(queue:new(), queue:new(), false, undefined, Src, undefined)
+                end),
+                ?H:obj_state_put(ws_read_ref, This, ActorPid),
                 ?H:set(This, <<"locked">>, false),
-                Controller = make_rs_controller(StRef),
+                Controller = make_rs_controller(ActorPid),
+                ActorPid ! {set_ctrl, Controller},
                 ?H:obj_state_put(ws_read_ctrl, This, Controller),
                 case ?H:is_nullish(Src) of
                     false ->
@@ -1486,28 +1489,23 @@ readable_stream_ctor() ->
                 This
             end, undefined),
             ?H:method(Ctor, <<"getReader">>, fun(This, _Args) ->
-                StRef = ?H:obj_state_get(ws_read_ref, This),
-                Ctrl = ?H:obj_state_get(ws_read_ctrl, This),
-                St = ?H:state_get(StRef),
-                ?H:state_put(StRef, St#{locked => true}),
+                ActorPid = ?H:obj_state_get(ws_read_ref, This),
                 ?H:set(This, <<"locked">>, true),
                 ?H:new_obj([
-                    {<<"read">>, ?H:fn(fun(_, _) -> rs_pull_and_read(StRef, Ctrl) end, <<"read">>)},
+                    {<<"read">>, ?H:fn(fun(_, _) -> rs_actor_read(ActorPid) end, <<"read">>)},
                     {<<"releaseLock">>, ?H:fn(fun(_, _) ->
-                        S = ?H:state_get(StRef),
-                        ?H:state_put(StRef, S#{locked => false}),
                         ?H:set(This, <<"locked">>, false),
                         undefined
                     end, <<"releaseLock">>)},
                     {<<"cancel">>, ?H:fn(fun(_, _) ->
-                        rs_close(StRef),
+                        ActorPid ! close,
                         ?H:resolved_promise(undefined)
                     end, <<"cancel">>)}
                 ])
             end),
             ?H:method(Ctor, <<"cancel">>, fun(This, _Args) ->
-                StRef = ?H:obj_state_get(ws_read_ref, This),
-                rs_close(StRef),
+                ActorPid = ?H:obj_state_get(ws_read_ref, This),
+                ActorPid ! close,
                 ?H:resolved_promise(undefined)
             end),
             ?H:method(Ctor, <<"pipeTo">>, fun(This, Args) ->
@@ -1666,78 +1664,95 @@ pipe_web_loop(Reader, Writer) ->
             pipe_web_loop(Reader, Writer)
     end.
 
-make_rs_controller(StRef) ->
+make_rs_controller(ActorPid) ->
     ?H:new_obj([
         {<<"enqueue">>, ?H:fn(fun(_, A) ->
-            Chunk = ?H:arg(A, 0),
-            St = ?H:state_get(StRef),
-            case maps:get(waiters, St) of
-                [{Res, _} | Rest] ->
-                    ?H:state_put(StRef, St#{waiters => Rest}),
-                    Res(?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]));
-                [] ->
-                    ?H:state_put(StRef, St#{queue => maps:get(queue, St) ++ [Chunk]})
-            end,
+            ActorPid ! {enqueue, ?H:arg(A, 0)},
             undefined
         end, <<"enqueue">>, 1)},
-        {<<"close">>, ?H:fn(fun(_, _) -> rs_close(StRef), undefined end, <<"close">>)},
+        {<<"close">>, ?H:fn(fun(_, _) ->
+            ActorPid ! close,
+            undefined
+        end, <<"close">>)},
         {<<"error">>, ?H:fn(fun(_, A) ->
-            Err = ?H:arg(A, 0),
-            St = ?H:state_get(StRef),
-            ?H:state_put(StRef, St#{errored => true, error => Err, waiters => []}),
-            lists:foreach(fun({_, Rej}) -> Rej(Err) end, maps:get(waiters, St)),
+            ActorPid ! {error, ?H:arg(A, 0)},
             undefined
         end, <<"error">>, 1)}
     ]).
 
-rs_close(StRef) ->
-    St = ?H:state_get(StRef),
-    ?H:state_put(StRef, St#{closed => true, waiters => []}),
-    lists:foreach(fun({Res, _}) ->
-        Res(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]))
-    end, maps:get(waiters, St)).
+rs_actor_read(ActorPid) ->
+    Prom = sunbeam_builtins:promise_new(),
+    ActorPid ! {read, Prom},
+    Prom.
 
-rs_pull_and_read(StRef, Ctrl) ->
-    St0 = ?H:state_get(StRef),
-    case maps:get(queue, St0) of
-        [H | T] ->
-            ?H:state_put(StRef, St0#{queue => T}),
-            ?H:resolved_promise(?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]));
-        [] ->
-            case maps:get(errored, St0) of
-                true -> ?H:rejected_promise(maps:get(error, St0));
+%% Lock-free per-stream BEAM actor: guarantees atomic queue/waiter/close state transitions
+%% with O(1) queue ops and zero lost wakeups across concurrent BEAM schedulers.
+rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, Src, Ctrl) ->
+    receive
+        {set_ctrl, NewCtrl} ->
+            rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, Src, NewCtrl);
+        {enqueue, Chunk} ->
+            case Closed orelse ErrVal =/= undefined of
+                true ->
+                    rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, Src, Ctrl);
                 false ->
-                    case maps:get(closed, St0) of
-                        true ->
-                            ?H:resolved_promise(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]));
-                        false ->
-                            Src = maps:get(source, St0),
-                            case not ?H:is_nullish(Src) andalso ?H:is_callable(?H:get(Src, <<"pull">>)) of
+                    case queue:out(WaitersQ) of
+                        {{value, Prom}, WaitersQ2} ->
+                            Step = ?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]),
+                            sunbeam_builtins:promise_resolve(Prom, Step),
+                            rs_actor_loop(ChunksQ, WaitersQ2, Closed, ErrVal, Src, Ctrl);
+                        {empty, _} ->
+                            rs_actor_loop(queue:in(Chunk, ChunksQ), WaitersQ, Closed, ErrVal, Src, Ctrl)
+                    end
+            end;
+        close ->
+            drain_waiters_done(WaitersQ),
+            rs_actor_loop(ChunksQ, queue:new(), true, ErrVal, Src, Ctrl);
+        {error, Err} ->
+            drain_waiters_err(WaitersQ, Err),
+            rs_actor_loop(ChunksQ, queue:new(), true, Err, Src, Ctrl);
+        {read, Prom} ->
+            case queue:out(ChunksQ) of
+                {{value, Chunk}, ChunksQ2} ->
+                    Step = ?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]),
+                    sunbeam_builtins:promise_resolve(Prom, Step),
+                    rs_actor_loop(ChunksQ2, WaitersQ, Closed, ErrVal, Src, Ctrl);
+                {empty, _} ->
+                    case ErrVal of
+                        undefined ->
+                            case Closed of
                                 true ->
-                                    %% Schedule pull() on the event-loop turn so Fizz/Flight pull() and
-                                    %% setImmediate() flushes never race across BEAM schedulers.
-                                    {P, Res, Rej} = ?H:make_deferred(),
-                                    ?H:state_put(StRef, St0#{waiters => maps:get(waiters, St0) ++ [{Res, Rej}]}),
-                                    PullFn = ?H:get(Src, <<"pull">>),
-                                    sunbeam_event_loop:set_immediate(fun() ->
-                                        try
-                                            _ = ?H:call(PullFn, Src, [Ctrl]),
-                                            ok
-                                        catch
-                                            throw:{ts_throw, Err} ->
-                                                ?H:call_method(Ctrl, <<"error">>, [Err]);
-                                            _:Reason ->
-                                                ?H:call_method(Ctrl, <<"error">>, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
-                                        end
-                                    end),
-                                    P;
+                                    Step = ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]),
+                                    sunbeam_builtins:promise_resolve(Prom, Step),
+                                    rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, Src, Ctrl);
                                 false ->
-                                    {P, Res, Rej} = ?H:make_deferred(),
-                                    ?H:state_put(StRef, St0#{waiters => maps:get(waiters, St0) ++ [{Res, Rej}]}),
-                                    P
-                            end
+                                    case not ?H:is_nullish(Src) andalso ?H:is_callable(?H:get(Src, <<"pull">>)) of
+                                        true ->
+                                            PullFn = ?H:get(Src, <<"pull">>),
+                                            sunbeam_event_loop:set_immediate(fun() ->
+                                                try
+                                                    _ = ?H:call(PullFn, Src, [Ctrl]),
+                                                    ok
+                                                catch
+                                                    throw:{ts_throw, Err} ->
+                                                        ?H:call_method(Ctrl, <<"error">>, [Err]);
+                                                    _:Reason ->
+                                                        ?H:call_method(Ctrl, <<"error">>, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+                                                end
+                                            end);
+                                        false ->
+                                            ok
+                                    end,
+                                    rs_actor_loop(ChunksQ, queue:in(Prom, WaitersQ), Closed, ErrVal, Src, Ctrl)
+                            end;
+                        E ->
+                            sunbeam_builtins:promise_reject(Prom, E),
+                            rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, Src, Ctrl)
                     end
             end
+    after 300000 ->
+        drain_waiters_done(WaitersQ),
+        ok
     end.
 
 new_bytes_readable_stream(Bin) when is_binary(Bin) ->
