@@ -174,6 +174,24 @@ alloc_ref() ->
             {lref, Tab, Id}
     end.
 
+const_or_pt_ro(Ref) ->
+    case sunbeam_const:ro(Ref) of
+        undefined -> persistent_term:get({sunbeam_ro, Ref}, undefined);
+        Hit -> Hit
+    end.
+
+const_or_pt_ra(Ref) ->
+    case sunbeam_const:ra(Ref) of
+        undefined -> persistent_term:get({sunbeam_ra, Ref}, undefined);
+        Hit -> Hit
+    end.
+
+const_or_pt_pc(Ref) ->
+    case sunbeam_const:pc(Ref) of
+        undefined -> persistent_term:get({sunbeam_pc, Ref}, undefined);
+        Hit -> Hit
+    end.
+
 %% External ABI-compatible heap lookup: normalizes reversed `rorder` to forward `order`
 %% so external callers (e.g. sunbeam_node_helpers:set_props, sunbeam_node_querystring)
 %% always see `order` in JS insertion order. Core & hot callers that do not read `order`
@@ -240,7 +258,7 @@ get_heap_internal({lref, Tab, Id}) ->
             end
     end;
 get_heap_internal(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+    case const_or_pt_ro(Ref) of
         {ro, Entry} ->
             Entry;
         {static, _Flat, Entry} ->
@@ -657,7 +675,7 @@ arr_len_lookup({lref, Tab, Id}) ->
             ets:lookup(Tab, {al, Id})
     end;
 arr_len_lookup(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+    case const_or_pt_ra(Ref) of
         {dense, Len, _} -> [{Ref, Len, 0}];
         {sparse, Len, _} -> [{Ref, Len, 0}];
         undefined ->
@@ -689,7 +707,7 @@ arr_elems_lookup({lref, Tab, Id}, Idx) ->
             ets:lookup(Tab, {ae, Id, Idx})
     end;
 arr_elems_lookup(Ref, Idx) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+    case const_or_pt_ra(Ref) of
         {dense, Len, Tuple} when Idx < Len ->
             [{{Ref, Idx}, element(Idx + 1, Tuple)}];
         {dense, _, _} ->
@@ -717,7 +735,7 @@ arr_elems_member({lref, Tab, Id}, Idx) ->
             ets:member(Tab, {ae, Id, Idx})
     end;
 arr_elems_member(Ref, Idx) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+    case const_or_pt_ra(Ref) of
         {dense, Len, _} -> Idx >= 0 andalso Idx < Len;
         {sparse, _, Map} -> maps:is_key(Idx, Map);
         undefined -> ets:member(sunbeam_arr_elems, {Ref, Idx})
@@ -848,7 +866,7 @@ arr_get_len({lref, Tab, Id}) ->
             end
     end;
 arr_get_len(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+    case const_or_pt_ra(Ref) of
         {dense, Len, _} -> Len;
         {sparse, Len, _} -> Len;
         undefined ->
@@ -1625,7 +1643,7 @@ array_to_list({ts_arr, {lref, Tab, Id}}) ->
             arr_to_list_loop({lref, Tab, Id}, Len - 1, [])
     end;
 array_to_list({ts_arr, Ref}) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+    case const_or_pt_ra(Ref) of
         {dense, _, Tuple} ->
             tuple_to_list(Tuple);
         {sparse, Len, Map} ->
@@ -1762,7 +1780,7 @@ get_prop({ts_regexp, Ref}, <<"lastIndex">>) ->
 get_prop({ts_arr, Ref}, <<"length">>) ->
     arr_get_len(Ref);
 get_prop({ts_arr, Ref} = Arr, Idx) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, is_integer(Idx), Idx >= 0 ->
-    case persistent_term:get({sunbeam_ra, Ref}, undefined) of
+    case const_or_pt_ra(Ref) of
         {dense, Len, Tuple} when Idx < Len ->
             element(Idx + 1, Tuple);
         {dense, _, _} ->
@@ -1842,7 +1860,7 @@ get_prop(Obj, Key) ->
     get_prop_with_receiver(Obj, Key, Obj).
 
 get_obj_prop_ets(Obj, Ref, Key) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+    case const_or_pt_ro(Ref) of
         {static, StaticMap, Entry} ->
             case maps:find(Key, StaticMap) of
                 {ok, {fn, FnObj, _, _}} -> FnObj;
@@ -1932,7 +1950,7 @@ get_fn_prop_ets(Fn, {lref, Tab, Id} = Ref, Key) ->
             get_fn_prop_tab(Fn, Tab, Id, Ref, Key)
     end;
 get_fn_prop_ets(Fn, Ref, Key) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+    case const_or_pt_ro(Ref) of
         {fn_lite, Kind, CallSpec, Name, Arity} ->
             case Key of
                 <<"length">> -> Arity;
@@ -2260,8 +2278,8 @@ lookup_on_proto({ts_proxy, _} = Proxy, PropKey, Recv) ->
     get_prop_with_receiver(Proxy, PropKey, Recv);
 lookup_on_proto({Tag, ProtoRef} = Proto, PropKey, Recv)
   when (Tag =:= ts_obj orelse Tag =:= ts_fn), is_integer(ProtoRef) ->
-    %% 1-BIF 0-ETS persistent_term flattened prototype chain lookup!
-    case persistent_term:get({sunbeam_pc, ProtoRef}, undefined) of
+    %% 1-BIF 0-ETS compiled const / persistent_term flattened prototype chain lookup!
+    case const_or_pt_pc(ProtoRef) of
         undefined ->
             lookup_on_proto_ets(ProtoRef, Proto, PropKey, Recv);
         ChainMap ->
@@ -2859,7 +2877,7 @@ set_own_on_receiver(Recv, PropKey, Val) ->
 find_proto_desc(undefined, _PropKey) -> not_found;
 find_proto_desc(null, _PropKey) -> not_found;
 find_proto_desc({Tag, Ref} = Proto, PropKey) when (Tag =:= ts_obj orelse Tag =:= ts_fn), is_integer(Ref) ->
-    case persistent_term:get({sunbeam_pc, Ref}, undefined) of
+    case const_or_pt_pc(Ref) of
         undefined ->
             _ = sunbeam_rt:promote_proto(Proto),
             case persistent_term:get({sunbeam_pc, Ref}, undefined) of

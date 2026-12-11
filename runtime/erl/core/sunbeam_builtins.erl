@@ -1438,11 +1438,18 @@ make_regexp(PatternBin, FlagsBin) ->
         {namelist, N} -> N;
         _ -> []
     end,
+    FastRe = case IsGlobal orelse IsSticky orelse Names =/= []
+                  orelse binary:match(FlagsBin, <<"m">>) =/= nomatch
+                  orelse binary:match(FlagsBin, <<"u">>) =/= nomatch of
+        true -> none;
+        false -> compile_fast_re(Pat, binary:match(FlagsBin, <<"i">>) =/= nomatch)
+    end,
     Entry = #{
         type => regexp,
         pattern => Pat,
         flags => FlagsBin,
         compiled => Compiled,
+        fast_re => FastRe,
         is_global => IsGlobal,
         is_sticky => IsSticky,
         namelist => Names,
@@ -1533,10 +1540,22 @@ flags_to_re_opts(FlagsBin) ->
     F4.
 
 regexp_exec({ts_regexp, Ref}, Str) ->
-    Entry = sunbeam_js:get_heap(Ref),
+    Entry = sunbeam_js:get_heap_raw(Ref),
     regexp_exec_entry(Ref, Entry, Str).
 
-regexp_exec_entry(Ref, #{compiled := MP, is_global := IsGlobal, is_sticky := IsSticky, namelist := Names}, Str) ->
+regexp_exec_entry(Ref, #{fast_re := FastRe} = Entry, Str) when FastRe =/= none ->
+    case fast_re_exec(FastRe, Str) of
+        {match, StartPos, MatchBin} ->
+            sunbeam_js:new_match_array([MatchBin], StartPos, Str, undefined);
+        nomatch ->
+            null;
+        fallback ->
+            regexp_exec_pcre(Ref, Entry, Str)
+    end;
+regexp_exec_entry(Ref, Entry, Str) ->
+    regexp_exec_pcre(Ref, Entry, Str).
+
+regexp_exec_pcre(Ref, #{compiled := MP, is_global := IsGlobal, is_sticky := IsSticky, namelist := Names}, Str) ->
     Stateful = IsGlobal orelse IsSticky,
     Offset = case Stateful of
         true ->
@@ -1586,10 +1605,19 @@ regexp_exec_entry(Ref, #{compiled := MP, is_global := IsGlobal, is_sticky := IsS
     end.
 
 regexp_test({ts_regexp, Ref}, Str) ->
-    Entry = sunbeam_js:get_heap(Ref),
+    Entry = sunbeam_js:get_heap_raw(Ref),
     regexp_test_entry(Ref, Entry, Str).
 
-regexp_test_entry(Ref, #{compiled := MP, is_global := IsGlobal, is_sticky := IsSticky}, Str) ->
+regexp_test_entry(Ref, #{fast_re := FastRe} = Entry, Str) when FastRe =/= none ->
+    case fast_re_test(FastRe, Str) of
+        true -> true;
+        false -> false;
+        fallback -> regexp_test_pcre(Ref, Entry, Str)
+    end;
+regexp_test_entry(Ref, Entry, Str) ->
+    regexp_test_pcre(Ref, Entry, Str).
+
+regexp_test_pcre(Ref, #{compiled := MP, is_global := IsGlobal, is_sticky := IsSticky}, Str) ->
     case IsGlobal orelse IsSticky of
         false ->
             re:run(Str, MP, [{capture, none}]) =:= match;
@@ -1645,6 +1673,485 @@ pad_capture_groups(_, Str, GroupIdxs) ->
             {S, L} -> binary:part(Str, S, L)
         end || C <- GroupIdxs
     ].
+
+%%====================================================================
+%% Zero-PCRE Fast Binary Matcher for Simple RegExps (Wave 20)
+%%====================================================================
+
+compile_fast_re(<<"^\\/?$">>, _CI) ->
+    {path_root, true};
+compile_fast_re(<<"^\\/?(?=\\/|$)">>, _CI) ->
+    {path_root, false};
+compile_fast_re(<<"^", Rest/binary>> = Pat, CI) ->
+    case try_parse_path_prefix(Rest, CI) of
+        {ok, Spec} ->
+            Spec;
+        error ->
+            case try_parse_anchored_class_pat(Rest, CI) of
+                {ok, Spec} ->
+                    Spec;
+                error ->
+                    Sz = byte_size(Rest),
+                    case Sz > 1 andalso binary:at(Rest, Sz - 1) =:= $$ of
+                        true ->
+                            Inner = binary:part(Rest, 0, Sz - 1),
+                            case parse_plain_literal(Inner) of
+                                {ok, Lit} -> {exact_lit, normalize_ci_lit(Lit, CI), CI};
+                                error -> none
+                            end;
+                        false ->
+                            case parse_plain_literal(Rest) of
+                                {ok, Lit} -> {prefix_lit, normalize_ci_lit(Lit, CI), CI};
+                                error -> compile_fast_re_unanchored(Pat, CI)
+                            end
+                    end
+            end
+    end;
+compile_fast_re(Pat, CI) ->
+    compile_fast_re_unanchored(Pat, CI).
+
+compile_fast_re_unanchored(<<"[", Rest/binary>>, CI) ->
+    case parse_char_class_bracket(Rest, CI) of
+        {ok, Mask, HasHigh, <<>>} ->
+            {char_class_any, Mask, HasHigh};
+        _ ->
+            none
+    end;
+compile_fast_re_unanchored(Pat, CI) ->
+    case parse_plain_literal(Pat) of
+        {ok, Lit} ->
+            Norm = normalize_ci_lit(Lit, CI),
+            Cp = case CI of
+                false -> binary:compile_pattern(Norm);
+                true -> undefined
+            end,
+            {sub_lit, Norm, Cp, CI};
+        error ->
+            none
+    end.
+
+%% Match Express / path-to-regexp patterns:
+%%   \/lit\/?$        and   \/lit\/?(?=\/|$)
+try_parse_path_prefix(<<"\\/", Rest/binary>>, CI) ->
+    Sz = byte_size(Rest),
+    if Sz > 11 ->
+           Tail11 = binary:part(Rest, Sz - 11, 11),
+           case Tail11 of
+               <<"\\/?(?=\\/|$)">> ->
+                   Mid = binary:part(Rest, 0, Sz - 11),
+                   case parse_plain_literal(Mid) of
+                       {ok, Lit} ->
+                           Pref = <<"/", (normalize_ci_lit(Lit, CI))/binary>>,
+                           {ok, {path_prefix, Pref, false, CI}};
+                       error -> error
+                   end;
+               _ ->
+                   try_parse_path_prefix_end(Rest, Sz, CI)
+           end;
+       true ->
+           try_parse_path_prefix_end(Rest, Sz, CI)
+    end;
+try_parse_path_prefix(_, _) ->
+    error.
+
+try_parse_path_prefix_end(Rest, Sz, CI) when Sz > 4 ->
+    case binary:part(Rest, Sz - 4, 4) of
+        <<"\\/?$">> ->
+            Mid = binary:part(Rest, 0, Sz - 4),
+            case parse_plain_literal(Mid) of
+                {ok, Lit} ->
+                    Pref = <<"/", (normalize_ci_lit(Lit, CI))/binary>>,
+                    {ok, {path_prefix, Pref, true, CI}};
+                error -> error
+            end;
+        _ ->
+            error
+    end;
+try_parse_path_prefix_end(_, _, _) ->
+    error.
+
+%% Match ^[class]+$ and ^[class]+\/[class]+$ (content-type TOKEN/TEXT/TYPE_REGEXP!)
+try_parse_anchored_class_pat(<<"[", Rest/binary>>, CI) ->
+    case parse_char_class_bracket(Rest, CI) of
+        {ok, Mask1, HasHigh1, <<"+$">>} ->
+            {ok, {full_class_plus, Mask1, HasHigh1}};
+        {ok, Mask1, HasHigh1, <<"+\\/[", Rest2/binary>>} ->
+            case parse_char_class_bracket(Rest2, CI) of
+                {ok, Mask2, HasHigh2, <<"+$">>} ->
+                    {ok, {two_class_slash, Mask1, Mask2, HasHigh1 orelse HasHigh2}};
+                _ ->
+                    error
+            end;
+        _ ->
+            error
+    end;
+try_parse_anchored_class_pat(_, _) ->
+    error.
+
+parse_char_class_bracket(<<"^", Rest/binary>>, CI) ->
+    case parse_char_class_items(Rest, 0, false, CI, false) of
+        {ok, Mask, _HasHigh, After} ->
+            NegMask = (bnot Mask) band ((1 bsl 128) - 1),
+            {ok, NegMask, true, After};
+        error ->
+            error
+    end;
+parse_char_class_bracket(Rest, CI) ->
+    parse_char_class_items(Rest, 0, false, CI, false).
+
+parse_char_class_items(<<"]", Rest/binary>>, Mask, HasHigh, _CI, true) ->
+    {ok, Mask, HasHigh, Rest};
+parse_char_class_items(<<>>, _Mask, _HasHigh, _CI, _HasAny) ->
+    error;
+parse_char_class_items(Bin, Mask, HasHigh, CI, _HasAny) ->
+    case read_cc_atom(Bin) of
+        {ok, C1, <<"-", Rest1/binary>>} when byte_size(Rest1) > 0 ->
+            case Rest1 of
+                <<"]", _/binary>> ->
+                    %% Literal trailing '-'
+                    {M1, H1} = cc_add_char(C1, Mask, HasHigh, CI),
+                    {M2, H2} = cc_add_char($-, M1, H1, CI),
+                    parse_char_class_items(Rest1, M2, H2, CI, true);
+                _ ->
+                    case read_cc_atom(Rest1) of
+                        {ok, C2, Rest2} when C2 >= C1 ->
+                            {M1, H1} = cc_add_range(C1, C2, Mask, HasHigh, CI),
+                            parse_char_class_items(Rest2, M1, H1, CI, true);
+                        _ ->
+                            error
+                    end
+            end;
+        {ok, C1, Rest1} ->
+            {M1, H1} = cc_add_char(C1, Mask, HasHigh, CI),
+            parse_char_class_items(Rest1, M1, H1, CI, true);
+        error ->
+            error
+    end.
+
+read_cc_atom(<<"\\u", H1, H2, H3, H4, Rest/binary>>) ->
+    case is_hex(H1) andalso is_hex(H2) andalso is_hex(H3) andalso is_hex(H4) of
+        true -> {ok, list_to_integer([H1, H2, H3, H4], 16), Rest};
+        false -> error
+    end;
+read_cc_atom(<<"\\x", H1, H2, Rest/binary>>) ->
+    case is_hex(H1) andalso is_hex(H2) of
+        true -> {ok, list_to_integer([H1, H2], 16), Rest};
+        false -> error
+    end;
+read_cc_atom(<<"\\t", Rest/binary>>) -> {ok, 9, Rest};
+read_cc_atom(<<"\\n", Rest/binary>>) -> {ok, 10, Rest};
+read_cc_atom(<<"\\v", Rest/binary>>) -> {ok, 11, Rest};
+read_cc_atom(<<"\\f", Rest/binary>>) -> {ok, 12, Rest};
+read_cc_atom(<<"\\r", Rest/binary>>) -> {ok, 13, Rest};
+read_cc_atom(<<"\\", C, Rest/binary>>) when C < 128 ->
+    case C of
+        $d -> error; $D -> error; $w -> error; $W -> error;
+        $s -> error; $S -> error; $p -> error; $P -> error;
+        $b -> error; $B -> error; $c -> error; $0 -> error;
+        _ when C >= $1, C =< $9 -> error;
+        _ -> {ok, C, Rest}
+    end;
+read_cc_atom(<<C, Rest/binary>>) when C < 128, C =/= $\\ ->
+    {ok, C, Rest};
+read_cc_atom(_) ->
+    error.
+
+cc_add_char(C, Mask, HasHigh, CI) when C < 128 ->
+    M1 = Mask bor (1 bsl C),
+    M2 = case CI of
+        true when C >= $A, C =< $Z -> M1 bor (1 bsl (C + 32));
+        true when C >= $a, C =< $z -> M1 bor (1 bsl (C - 32));
+        _ -> M1
+    end,
+    {M2, HasHigh};
+cc_add_char(_C, Mask, _HasHigh, _CI) ->
+    {Mask, true}.
+
+cc_add_range(C1, C2, Mask, HasHigh, _CI) when C1 > C2 ->
+    {Mask, HasHigh};
+cc_add_range(C1, C2, Mask, _HasHigh, _CI) when C1 >= 128 ->
+    _ = C2,
+    {Mask, true};
+cc_add_range(C1, C2, Mask, HasHigh, CI) ->
+    {M1, H1} = cc_add_char(C1, Mask, HasHigh, CI),
+    cc_add_range(C1 + 1, C2, M1, H1, CI).
+
+parse_plain_literal(<<>>) ->
+    error;
+parse_plain_literal(Bin) ->
+    parse_plain_literal_loop(Bin, []).
+
+parse_plain_literal_loop(<<>>, []) ->
+    error;
+parse_plain_literal_loop(<<>>, Acc) ->
+    {ok, list_to_binary(lists:reverse(Acc))};
+parse_plain_literal_loop(<<"\\", C, Rest/binary>>, Acc)
+  when C =:= $/; C =:= $.; C =:= $-; C =:= $_; C =:= $:; C =:= $;; C =:= $= ->
+    parse_plain_literal_loop(Rest, [C | Acc]);
+parse_plain_literal_loop(<<C, Rest/binary>>, Acc)
+  when C < 128, C =/= $^, C =/= $$, C =/= $\\, C =/= $., C =/= $*, C =/= $+,
+       C =/= $?, C =/= $(, C =/= $), C =/= $[, C =/= $], C =/= ${, C =/= $}, C =/= $| ->
+    parse_plain_literal_loop(Rest, [C | Acc]);
+parse_plain_literal_loop(_, _) ->
+    error.
+
+normalize_ci_lit(Bin, false) -> Bin;
+normalize_ci_lit(Bin, true) -> ascii_lower(Bin).
+
+ascii_lower(Bin) ->
+    << <<(if C >= $A, C =< $Z -> C + 32; true -> C end)>> || <<C>> <= Bin >>.
+
+ascii_eq_ci(<<>>, <<>>) -> true;
+ascii_eq_ci(<<A, R1/binary>>, <<B, R2/binary>>) when A < 128 ->
+    LA = if A >= $A, A =< $Z -> A + 32; true -> A end,
+    if LA =:= B -> ascii_eq_ci(R1, R2);
+       true -> false
+    end;
+ascii_eq_ci(_, _) -> false.
+
+ascii_prefix_ci(Str, LowerPref) ->
+    PLen = byte_size(LowerPref),
+    if byte_size(Str) < PLen -> false;
+       true -> ascii_eq_ci(binary:part(Str, 0, PLen), LowerPref)
+    end.
+
+ascii_find_ci(Str, LowerNeedle) ->
+    SLen = byte_size(Str),
+    NLen = byte_size(LowerNeedle),
+    if SLen < NLen -> nomatch;
+       true -> ascii_find_ci_loop(Str, LowerNeedle, 0, SLen - NLen, NLen)
+    end.
+
+ascii_find_ci_loop(_Str, _Needle, Pos, MaxPos, _NLen) when Pos > MaxPos ->
+    nomatch;
+ascii_find_ci_loop(Str, Needle, Pos, MaxPos, NLen) ->
+    case ascii_eq_ci(binary:part(Str, Pos, NLen), Needle) of
+        true -> {Pos, NLen};
+        false -> ascii_find_ci_loop(Str, Needle, Pos + 1, MaxPos, NLen)
+    end.
+
+fast_re_test({exact_lit, Lit, false}, Str) ->
+    Str =:= Lit;
+fast_re_test({exact_lit, LowerLit, true}, Str) ->
+    case sunbeam_js:is_ascii(Str) of
+        true -> byte_size(Str) =:= byte_size(LowerLit) andalso ascii_eq_ci(Str, LowerLit);
+        false -> fallback
+    end;
+fast_re_test({prefix_lit, Lit, false}, Str) ->
+    PLen = byte_size(Lit),
+    byte_size(Str) >= PLen andalso binary:part(Str, 0, PLen) =:= Lit;
+fast_re_test({prefix_lit, LowerLit, true}, Str) ->
+    case sunbeam_js:is_ascii(Str) of
+        true -> ascii_prefix_ci(Str, LowerLit);
+        false -> fallback
+    end;
+fast_re_test({sub_lit, _Lit, Cp, false}, Str) ->
+    binary:match(Str, Cp) =/= nomatch;
+fast_re_test({sub_lit, LowerLit, _, true}, Str) ->
+    case sunbeam_js:is_ascii(Str) of
+        true -> ascii_find_ci(Str, LowerLit) =/= nomatch;
+        false -> fallback
+    end;
+fast_re_test({path_root, true}, Str) ->
+    Str =:= <<>> orelse Str =:= <<"/">>;
+fast_re_test({path_root, false}, Str) ->
+    Str =:= <<>> orelse (byte_size(Str) > 0 andalso binary:at(Str, 0) =:= $/);
+fast_re_test({path_prefix, Pref, EndOnly, CI}, Str) ->
+    case match_path_prefix(Pref, EndOnly, CI, Str) of
+        {ok, _} -> true;
+        nomatch -> false;
+        fallback -> fallback
+    end;
+fast_re_test({char_class_any, Mask, HasHigh}, Str) ->
+    fast_cc_any_test(Str, Mask, HasHigh);
+fast_re_test({full_class_plus, Mask, HasHigh}, Str) ->
+    case byte_size(Str) of
+        0 -> false;
+        _ -> fast_cc_all_test(Str, Mask, HasHigh)
+    end;
+fast_re_test({two_class_slash, Mask1, Mask2, HasHigh}, Str) ->
+    fast_two_class_slash(Str, Mask1, Mask2, HasHigh).
+
+fast_re_exec({exact_lit, Lit, false}, Str) ->
+    if Str =:= Lit -> {match, 0, Str}; true -> nomatch end;
+fast_re_exec({exact_lit, LowerLit, true}, Str) ->
+    case sunbeam_js:is_ascii(Str) of
+        true ->
+            if byte_size(Str) =:= byte_size(LowerLit) ->
+                   case ascii_eq_ci(Str, LowerLit) of
+                       true -> {match, 0, Str};
+                       false -> nomatch
+                   end;
+               true -> nomatch
+            end;
+        false -> fallback
+    end;
+fast_re_exec({prefix_lit, Lit, false}, Str) ->
+    PLen = byte_size(Lit),
+    if byte_size(Str) >= PLen ->
+           Part = binary:part(Str, 0, PLen),
+           if Part =:= Lit -> {match, 0, Part}; true -> nomatch end;
+       true -> nomatch
+    end;
+fast_re_exec({prefix_lit, LowerLit, true}, Str) ->
+    case sunbeam_js:is_ascii(Str) of
+        true ->
+            PLen = byte_size(LowerLit),
+            if byte_size(Str) >= PLen ->
+                   Part = binary:part(Str, 0, PLen),
+                   case ascii_eq_ci(Part, LowerLit) of
+                       true -> {match, 0, Part};
+                       false -> nomatch
+                   end;
+               true -> nomatch
+            end;
+        false -> fallback
+    end;
+fast_re_exec({sub_lit, _Lit, Cp, false}, Str) ->
+    case sunbeam_js:is_ascii(Str) of
+        true ->
+            case binary:match(Str, Cp) of
+                nomatch -> nomatch;
+                {Pos, Len} -> {match, Pos, binary:part(Str, Pos, Len)}
+            end;
+        false -> fallback
+    end;
+fast_re_exec({sub_lit, LowerLit, _, true}, Str) ->
+    case sunbeam_js:is_ascii(Str) of
+        true ->
+            case ascii_find_ci(Str, LowerLit) of
+                nomatch -> nomatch;
+                {Pos, Len} -> {match, Pos, binary:part(Str, Pos, Len)}
+            end;
+        false -> fallback
+    end;
+fast_re_exec({path_root, true}, Str) ->
+    case Str of
+        <<>> -> {match, 0, <<>>};
+        <<"/">> -> {match, 0, <<"/">>};
+        _ -> nomatch
+    end;
+fast_re_exec({path_root, false}, Str) ->
+    case Str of
+        <<>> -> {match, 0, <<>>};
+        <<"/">> -> {match, 0, <<"/">>};
+        <<"//", _/binary>> -> {match, 0, <<"/">>};
+        <<"/", _/binary>> -> {match, 0, <<>>};
+        _ -> nomatch
+    end;
+fast_re_exec({path_prefix, Pref, EndOnly, CI}, Str) ->
+    case match_path_prefix(Pref, EndOnly, CI, Str) of
+        {ok, Len} -> {match, 0, binary:part(Str, 0, Len)};
+        nomatch -> nomatch;
+        fallback -> fallback
+    end;
+fast_re_exec({char_class_any, Mask, _HasHigh}, Str) ->
+    case sunbeam_js:is_ascii(Str) of
+        true -> fast_cc_any_exec(Str, 0, Mask);
+        false -> fallback
+    end;
+fast_re_exec({full_class_plus, Mask, HasHigh}, Str) ->
+    case byte_size(Str) of
+        0 -> nomatch;
+        _ ->
+            case fast_cc_all_test(Str, Mask, HasHigh) of
+                true -> {match, 0, Str};
+                false -> nomatch;
+                fallback -> fallback
+            end
+    end;
+fast_re_exec({two_class_slash, Mask1, Mask2, HasHigh}, Str) ->
+    case fast_two_class_slash(Str, Mask1, Mask2, HasHigh) of
+        true -> {match, 0, Str};
+        false -> nomatch;
+        fallback -> fallback
+    end.
+
+match_path_prefix(Pref, EndOnly, CI, Str) ->
+    PLen = byte_size(Pref),
+    SLen = byte_size(Str),
+    if SLen < PLen ->
+           nomatch;
+       CI ->
+           case sunbeam_js:is_ascii(Str) of
+               false -> fallback;
+               true ->
+                   case ascii_eq_ci(binary:part(Str, 0, PLen), Pref) of
+                       false -> nomatch;
+                       true -> match_path_suffix(Str, PLen, SLen, EndOnly)
+                   end
+           end;
+       true ->
+           case binary:part(Str, 0, PLen) =:= Pref of
+               false -> nomatch;
+               true -> match_path_suffix(Str, PLen, SLen, EndOnly)
+           end
+    end.
+
+match_path_suffix(_Str, PLen, SLen, _EndOnly) when SLen =:= PLen ->
+    {ok, PLen};
+match_path_suffix(Str, PLen, SLen, true) ->
+    case SLen =:= PLen + 1 andalso binary:at(Str, PLen) =:= $/ of
+        true -> {ok, SLen};
+        false -> nomatch
+    end;
+match_path_suffix(Str, PLen, SLen, false) ->
+    case binary:at(Str, PLen) of
+        $/ ->
+            case SLen =:= PLen + 1 of
+                true -> {ok, SLen};
+                false ->
+                    case binary:at(Str, PLen + 1) of
+                        $/ -> {ok, PLen + 1};
+                        _ -> {ok, PLen}
+                    end
+            end;
+        _ ->
+            nomatch
+    end.
+
+fast_cc_any_test(<<>>, _Mask, _HasHigh) -> false;
+fast_cc_any_test(<<C, Rest/binary>>, Mask, HasHigh) when C < 128 ->
+    case (Mask bsr C) band 1 of
+        1 -> true;
+        0 -> fast_cc_any_test(Rest, Mask, HasHigh)
+    end;
+fast_cc_any_test(_, _Mask, true) -> fallback;
+fast_cc_any_test(<<_, Rest/binary>>, Mask, false) ->
+    fast_cc_any_test(Rest, Mask, false).
+
+fast_cc_any_exec(<<>>, _Pos, _Mask) -> nomatch;
+fast_cc_any_exec(<<C, Rest/binary>>, Pos, Mask) ->
+    case (Mask bsr C) band 1 of
+        1 -> {match, Pos, <<C>>};
+        0 -> fast_cc_any_exec(Rest, Pos + 1, Mask)
+    end.
+
+fast_cc_all_test(<<>>, _Mask, _HasHigh) -> true;
+fast_cc_all_test(<<C, Rest/binary>>, Mask, HasHigh) when C < 128 ->
+    case (Mask bsr C) band 1 of
+        1 -> fast_cc_all_test(Rest, Mask, HasHigh);
+        0 -> false
+    end;
+fast_cc_all_test(_, _Mask, true) -> fallback;
+fast_cc_all_test(_, _Mask, false) -> false.
+
+fast_two_class_slash(Str, Mask1, Mask2, HasHigh) ->
+    fast_two_class_part1(Str, Mask1, Mask2, HasHigh, false).
+
+fast_two_class_part1(<<>>, _Mask1, _Mask2, _HasHigh, _Seen1) -> false;
+fast_two_class_part1(<<"/", Rest/binary>>, _Mask1, Mask2, HasHigh, true) ->
+    case byte_size(Rest) of
+        0 -> false;
+        _ -> fast_cc_all_test(Rest, Mask2, HasHigh)
+    end;
+fast_two_class_part1(<<C, Rest/binary>>, Mask1, Mask2, HasHigh, _Seen1) when C < 128 ->
+    case (Mask1 bsr C) band 1 of
+        1 -> fast_two_class_part1(Rest, Mask1, Mask2, HasHigh, true);
+        0 -> false
+    end;
+fast_two_class_part1(_, _Mask1, _Mask2, true, _Seen1) -> fallback;
+fast_two_class_part1(_, _Mask1, _Mask2, false, _Seen1) -> false.
 
 extract_named_groups_fast([], _MP, _Str, _ByteOffset, _IsSticky) ->
     undefined;

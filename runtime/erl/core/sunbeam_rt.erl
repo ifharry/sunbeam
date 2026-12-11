@@ -15,7 +15,9 @@
     run_entry/1,
     run_entry_no_halt/1,
     mark_server_started/0,
-    alloc_global_ref/0
+    alloc_global_ref/0,
+    compile_const_cache/0,
+    reset_const_cache/0
 ]).
 
 %% Module system
@@ -225,6 +227,7 @@ reset() ->
         end,
         persistent_term:get()
     ),
+    reset_const_cache(),
     init().
 
 ensure_ets_tables() ->
@@ -286,21 +289,31 @@ ets_owner_wait() ->
     end.
 
 get_state({proto, Name} = Key) ->
-    case persistent_term:get({sunbeam_proto, Name}, undefined) of
+    case sunbeam_const:proto(Name) of
         undefined ->
-            case ets:lookup(sunbeam_state, Key) of
-                [{Key, Val}] -> {ok, Val};
-                [] -> undefined
+            case persistent_term:get({sunbeam_proto, Name}, undefined) of
+                undefined ->
+                    case ets:lookup(sunbeam_state, Key) of
+                        [{Key, Val}] -> {ok, Val};
+                        [] -> undefined
+                    end;
+                Val ->
+                    {ok, Val}
             end;
         Val ->
             {ok, Val}
     end;
 get_state({ctor, Name} = Key) ->
-    case persistent_term:get({sunbeam_ctor, Name}, undefined) of
+    case sunbeam_const:ctor(Name) of
         undefined ->
-            case ets:lookup(sunbeam_state, Key) of
-                [{Key, Val}] -> {ok, Val};
-                [] -> undefined
+            case persistent_term:get({sunbeam_ctor, Name}, undefined) of
+                undefined ->
+                    case ets:lookup(sunbeam_state, Key) of
+                        [{Key, Val}] -> {ok, Val};
+                        [] -> undefined
+                    end;
+                Val ->
+                    {ok, Val}
             end;
         Val ->
             {ok, Val}
@@ -312,13 +325,21 @@ get_state(Key) ->
     end.
 
 get_state({proto, Name}, Default) ->
-    case persistent_term:get({sunbeam_proto, Name}, undefined) of
-        undefined -> Default;
+    case sunbeam_const:proto(Name) of
+        undefined ->
+            case persistent_term:get({sunbeam_proto, Name}, undefined) of
+                undefined -> Default;
+                Val -> Val
+            end;
         Val -> Val
     end;
 get_state({ctor, Name}, Default) ->
-    case persistent_term:get({sunbeam_ctor, Name}, undefined) of
-        undefined -> Default;
+    case sunbeam_const:ctor(Name) of
+        undefined ->
+            case persistent_term:get({sunbeam_ctor, Name}, undefined) of
+                undefined -> Default;
+                Val -> Val
+            end;
         Val -> Val
     end;
 get_state(Key, Default) ->
@@ -331,11 +352,13 @@ put_state({proto, Name} = Key, Val) ->
     maybe_escape_val(Val),
     ets:insert(sunbeam_state, {Key, Val}),
     persistent_term:put({sunbeam_proto, Name}, Val),
+    invalidate_const_cache(),
     ok;
 put_state({ctor, Name} = Key, Val) ->
     maybe_escape_val(Val),
     ets:insert(sunbeam_state, {Key, Val}),
     persistent_term:put({sunbeam_ctor, Name}, Val),
+    invalidate_const_cache(),
     ok;
 put_state(Key, Val) ->
     maybe_escape_val(Val),
@@ -346,7 +369,7 @@ put_state(Key, Val) ->
 %% 1: global_dirty (0/1)
 %% 2: static_dirty (0/1)
 %% 3: proto_dirty  (0/1)
-%% 4: (reserved)
+%% 4: const_cache_state (0=idle, 1=compiling, 2=compiled, 3=invalidated)
 %% 5: max_static_ref
 %% 6: max_fn_ref
 %% 7: promoted_proto_count  (cap 1024)
@@ -600,6 +623,7 @@ invalidate_promoted_proto_ref(AncestorRef) ->
                 end,
                 Deps
             ),
+            invalidate_const_cache(),
             ok
     end.
 
@@ -611,8 +635,265 @@ invalidate_promoted_ro_obj(Ref) ->
         [] -> ok;
         _ ->
             persistent_term:erase({sunbeam_ro, Ref}),
+            invalidate_const_cache(),
             ok
     end.
+
+%%====================================================================
+%% JIT-Compiled BEAM Constants Module (sunbeam_const)
+%%====================================================================
+
+maybe_schedule_const_compile(Atomics) ->
+    case persistent_term:get(sunbeam_ref_base, 0) of
+        ?POST_INIT_REF_BASE ->
+            case atomics:compare_exchange(Atomics, 4, 0, 1) of
+                ok ->
+                    spawn(fun() ->
+                        timer:sleep(150),
+                        do_compile_const_cache(Atomics, 1)
+                    end),
+                    ok;
+                _ ->
+                    ok
+            end;
+        _ ->
+            ok
+    end.
+
+compile_const_cache() ->
+    case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
+        undefined ->
+            ok;
+        Atomics ->
+            atomics:put(Atomics, 4, 1),
+            do_compile_const_cache(Atomics, 1)
+    end.
+
+do_compile_const_cache(Atomics, ExpectedState) ->
+    try
+        case atomics:get(Atomics, 4) of
+            ExpectedState ->
+                Entries = persistent_term:get(),
+                {Ro, Pc, Rc, Ra, Fc, Proto, Ctor} = partition_const_entries(Entries, [], [], [], [], [], [], []),
+                Forms = build_const_forms(Ro, Pc, Rc, Ra, Fc, Proto, Ctor),
+                case compile:forms(Forms, [no_line_info]) of
+                    {ok, sunbeam_const, Bin} ->
+                        case atomics:compare_exchange(Atomics, 4, ExpectedState, 2) of
+                            ok ->
+                                _ = code:soft_purge(sunbeam_const),
+                                {module, sunbeam_const} = code:load_binary(sunbeam_const, "sunbeam_const.erl", Bin),
+                                ok;
+                            _ ->
+                                ok
+                        end;
+                    _ ->
+                        ok
+                end;
+            _ ->
+                ok
+        end
+    catch
+        _:_ -> ok
+    end.
+
+invalidate_const_cache() ->
+    case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
+        undefined ->
+            ok;
+        Atomics ->
+            case atomics:get(Atomics, 4) of
+                0 -> ok;
+                3 -> ok;
+                _ ->
+                    atomics:put(Atomics, 4, 3),
+                    reset_const_cache()
+            end
+    end.
+
+reset_const_cache() ->
+    case sunbeam_const:compiled() of
+        false ->
+            ok;
+        true ->
+            Forms = build_const_stub_forms(),
+            case compile:forms(Forms, [no_line_info]) of
+                {ok, sunbeam_const, Bin} ->
+                    _ = code:soft_purge(sunbeam_const),
+                    {module, sunbeam_const} = code:load_binary(sunbeam_const, "sunbeam_const.erl", Bin),
+                    ok;
+                _ ->
+                    ok
+            end
+    end.
+
+partition_const_entries([], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
+    {lists:sublist(Ro, 1024), lists:sublist(Pc, 512), lists:sublist(Rc, 1024),
+     lists:sublist(Ra, 512), lists:sublist(Fc, 2048), lists:sublist(Proto, 256),
+     lists:sublist(Ctor, 256)};
+partition_const_entries([{{sunbeam_ro, Ref}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) when is_integer(Ref) ->
+    Ro1 = case sanitize_ro_val(Val) of
+        {ok, Safe} -> [{Ref, Safe} | Ro];
+        error -> Ro
+    end,
+    partition_const_entries(Rest, Ro1, Pc, Rc, Ra, Fc, Proto, Ctor);
+partition_const_entries([{{sunbeam_pc, Ref}, ChainMap} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor)
+  when is_integer(Ref), is_map(ChainMap) ->
+    Pc1 = case sanitize_chain_map(ChainMap) of
+        {ok, SafeMap} -> [{Ref, SafeMap} | Pc];
+        error -> Pc
+    end,
+    partition_const_entries(Rest, Ro, Pc1, Rc, Ra, Fc, Proto, Ctor);
+partition_const_entries([{{sunbeam_rc, Ref}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) when is_integer(Ref) ->
+    Rc1 = case is_const_safe(Val) of
+        true -> [{Ref, Val} | Rc];
+        false -> Rc
+    end,
+    partition_const_entries(Rest, Ro, Pc, Rc1, Ra, Fc, Proto, Ctor);
+partition_const_entries([{{sunbeam_ra, Ref}, Snap} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) when is_integer(Ref) ->
+    Ra1 = case is_const_safe(Snap) of
+        true -> [{Ref, Snap} | Ra];
+        false -> Ra
+    end,
+    partition_const_entries(Rest, Ro, Pc, Rc, Ra1, Fc, Proto, Ctor);
+partition_const_entries([{{sunbeam_fc, Ref}, Slot} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) when is_integer(Ref) ->
+    Fc1 = case is_const_safe(Slot) of
+        true -> [{Ref, Slot} | Fc];
+        false -> Fc
+    end,
+    partition_const_entries(Rest, Ro, Pc, Rc, Ra, Fc1, Proto, Ctor);
+partition_const_entries([{{sunbeam_proto, Name}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
+    Proto1 = case is_const_safe(Name) andalso is_const_safe(Val) of
+        true -> [{Name, Val} | Proto];
+        false -> Proto
+    end,
+    partition_const_entries(Rest, Ro, Pc, Rc, Ra, Fc, Proto1, Ctor);
+partition_const_entries([{{sunbeam_ctor, Name}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
+    Ctor1 = case is_const_safe(Name) andalso is_const_safe(Val) of
+        true -> [{Name, Val} | Ctor];
+        false -> Ctor
+    end,
+    partition_const_entries(Rest, Ro, Pc, Rc, Ra, Fc, Proto, Ctor1);
+partition_const_entries([_ | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
+    partition_const_entries(Rest, Ro, Pc, Rc, Ra, Fc, Proto, Ctor).
+
+sanitize_ro_val({static, StaticMap, Entry}) ->
+    case is_const_safe(Entry) of
+        false ->
+            error;
+        true ->
+            case sanitize_chain_map(StaticMap) of
+                {ok, SafeMap} -> {ok, {static, SafeMap, Entry}};
+                error -> error
+            end
+    end;
+sanitize_ro_val(Val) ->
+    case is_const_safe(Val) of
+        true -> {ok, Val};
+        false -> error
+    end.
+
+%% Degrade any local-fun {fn, FnObj, Kind, CallSpec} slot in a prototype/static map
+%% to {v, FnObj} (100% identical semantics via FnObj ref!) so the entire map compiles!
+sanitize_chain_map(Map) ->
+    try
+        Safe = maps:map(
+            fun
+                (K, {fn, FnObj, Kind, CallSpec}) ->
+                    case is_const_safe(K) andalso is_const_safe(FnObj) of
+                        false -> throw(unsafe);
+                        true ->
+                            case is_const_safe(CallSpec) of
+                                true -> {fn, FnObj, Kind, CallSpec};
+                                false -> {v, FnObj}
+                            end
+                    end;
+                (K, {ro_fn, FnObj, Kind, CallSpec}) ->
+                    case is_const_safe(K) andalso is_const_safe(FnObj) of
+                        false -> throw(unsafe);
+                        true ->
+                            case is_const_safe(CallSpec) of
+                                true -> {ro_fn, FnObj, Kind, CallSpec};
+                                false -> {ro_v, FnObj}
+                            end
+                    end;
+                (K, V) ->
+                    case is_const_safe(K) andalso is_const_safe(V) of
+                        true -> V;
+                        false -> throw(unsafe)
+                    end
+            end,
+            Map
+        ),
+        {ok, Safe}
+    catch
+        throw:unsafe -> error
+    end.
+
+is_const_safe(T) when is_integer(T); is_float(T); is_atom(T); is_binary(T) -> true;
+is_const_safe([]) -> true;
+is_const_safe([H | T]) -> is_const_safe(H) andalso is_const_safe(T);
+is_const_safe(T) when is_tuple(T) -> is_const_safe_tuple(T, 1, tuple_size(T));
+is_const_safe(M) when is_map(M) -> is_const_safe_iter(maps:next(maps:iterator(M)));
+is_const_safe(F) when is_function(F) ->
+    erlang:fun_info(F, type) =:= {type, external};
+is_const_safe(_) -> false.
+
+is_const_safe_tuple(_T, I, Sz) when I > Sz -> true;
+is_const_safe_tuple(T, I, Sz) ->
+    is_const_safe(element(I, T)) andalso is_const_safe_tuple(T, I + 1, Sz).
+
+is_const_safe_iter(none) -> true;
+is_const_safe_iter({K, V, Iter}) ->
+    is_const_safe(K) andalso is_const_safe(V) andalso is_const_safe_iter(maps:next(Iter)).
+
+term_to_abs(T) when is_integer(T); is_float(T); is_atom(T); is_binary(T) ->
+    erl_parse:abstract(T);
+term_to_abs([]) ->
+    {nil, 1};
+term_to_abs([H | T]) ->
+    {cons, 1, term_to_abs(H), term_to_abs(T)};
+term_to_abs(T) when is_tuple(T) ->
+    {tuple, 1, [term_to_abs(E) || E <- tuple_to_list(T)]};
+term_to_abs(M) when is_map(M) ->
+    {map, 1, [{map_field_assoc, 1, term_to_abs(K), term_to_abs(V)} || {K, V} <- maps:to_list(M)]};
+term_to_abs(F) when is_function(F) ->
+    {module, M} = erlang:fun_info(F, module),
+    {name, N} = erlang:fun_info(F, name),
+    {arity, A} = erlang:fun_info(F, arity),
+    {'fun', 1, {function, {atom, 1, M}, {atom, 1, N}, {integer, 1, A}}}.
+
+build_lookup_fn(Name, Pairs, DefaultAtom) ->
+    Clauses = [{clause, 1, [term_to_abs(K)], [], [term_to_abs(V)]} || {K, V} <- Pairs]
+              ++ [{clause, 1, [{var, 1, '_'}], [], [{atom, 1, DefaultAtom}]}],
+    {function, 1, Name, 1, Clauses}.
+
+build_const_forms(Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
+    [
+        {attribute, 1, module, sunbeam_const},
+        {attribute, 1, export, [{ro, 1}, {pc, 1}, {rc, 1}, {ra, 1}, {fc, 1}, {proto, 1}, {ctor, 1}, {compiled, 0}]},
+        build_lookup_fn(ro, Ro, undefined),
+        build_lookup_fn(pc, Pc, undefined),
+        build_lookup_fn(rc, Rc, '$sunbeam_cell_miss'),
+        build_lookup_fn(ra, Ra, undefined),
+        build_lookup_fn(fc, Fc, undefined),
+        build_lookup_fn(proto, Proto, undefined),
+        build_lookup_fn(ctor, Ctor, undefined),
+        {function, 1, compiled, 0, [{clause, 1, [], [], [{atom, 1, true}]}]}
+    ].
+
+build_const_stub_forms() ->
+    [
+        {attribute, 1, module, sunbeam_const},
+        {attribute, 1, export, [{ro, 1}, {pc, 1}, {rc, 1}, {ra, 1}, {fc, 1}, {proto, 1}, {ctor, 1}, {compiled, 0}]},
+        build_lookup_fn(ro, [], undefined),
+        build_lookup_fn(pc, [], undefined),
+        build_lookup_fn(rc, [], '$sunbeam_cell_miss'),
+        build_lookup_fn(ra, [], undefined),
+        build_lookup_fn(fc, [], undefined),
+        build_lookup_fn(proto, [], undefined),
+        build_lookup_fn(ctor, [], undefined),
+        {function, 1, compiled, 0, [{clause, 1, [], [], [{atom, 1, false}]}]}
+    ].
 
 promote_ro_obj(_Ref, #{mutable := true}) ->
     ok;
@@ -646,6 +927,7 @@ promote_ro_obj(Ref, #{type := Type} = _Entry)
                                                     ets:insert(sunbeam_heap, {Ref, Watched}),
                                                     _ = atomics:add_get(Atomics, 9, 1),
                                                     persistent_term:put({sunbeam_ro, Ref}, {ro, Watched}),
+                                                    maybe_schedule_const_compile(Atomics),
                                                     ok;
                                                 _ ->
                                                     ok
@@ -712,6 +994,7 @@ promote_ro_arr(Ref, Len) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, is_int
                                                     Snap = snapshot_ro_arr(Ref, CurLen),
                                                     _ = atomics:add_get(Atomics, 11, 1),
                                                     persistent_term:put({sunbeam_ra, Ref}, Snap),
+                                                    maybe_schedule_const_compile(Atomics),
                                                     %% Dekker post-check: abort if mutated concurrently!
                                                     case ets:lookup(sunbeam_arr_len, Ref) of
                                                         [{Ref, CurLen, 0, watched}] -> ok;
@@ -751,6 +1034,7 @@ invalidate_ro_arr(Ref) ->
         [] -> ok;
         _ ->
             persistent_term:erase({sunbeam_ra, Ref}),
+            invalidate_const_cache(),
             ok
     end.
 
@@ -985,7 +1269,7 @@ resolve_fn_call({lref, Tab, Id}) ->
             end
     end;
 resolve_fn_call(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_fc, Ref}, undefined) of
+    case const_or_pt_fc(Ref) of
         {Kind, CallSpec} ->
             {ok, Kind, CallSpec};
         undefined ->
@@ -993,6 +1277,24 @@ resolve_fn_call(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
     end;
 resolve_fn_call(Ref) ->
     resolve_fn_call_ets(Ref).
+
+const_or_pt_fc(Ref) ->
+    case sunbeam_const:fc(Ref) of
+        undefined -> persistent_term:get({sunbeam_fc, Ref}, undefined);
+        Hit -> Hit
+    end.
+
+const_or_pt_ro(Ref) ->
+    case sunbeam_const:ro(Ref) of
+        undefined -> persistent_term:get({sunbeam_ro, Ref}, undefined);
+        Hit -> Hit
+    end.
+
+const_or_pt_pc(Ref) ->
+    case sunbeam_const:pc(Ref) of
+        undefined -> persistent_term:get({sunbeam_pc, Ref}, undefined);
+        Hit -> Hit
+    end.
 
 resolve_fn_call_ets(Ref) ->
     case ets:lookup(sunbeam_heap, Ref) of
@@ -1248,7 +1550,7 @@ heap_lookup({lref, Tab, Id}) ->
             ets:lookup(Tab, Id)
     end;
 heap_lookup(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+    case const_or_pt_ro(Ref) of
         {ro, Entry} -> [{Ref, Entry}];
         {static, _Flat, Entry} -> [{Ref, Entry}];
         {fn_lite, K, CS, N, A} -> [{Ref, fn_lite, K, CS, N, A}];
@@ -1818,6 +2120,7 @@ reload_module(ModAtom) when is_atom(ModAtom) ->
             ok
     end,
     invalidate_promoted_protos(),
+    invalidate_const_cache(),
     {_ExportsObj, _ModuleObj} = ensure_module_slot(ModAtom),
     case code:ensure_loaded(ModAtom) of
         {module, ModAtom} ->
@@ -2075,21 +2378,26 @@ cell_get({ts_cell, {lref, Tab, Id}}) ->
             ets:lookup_element(Tab, Id, 3)
     end;
 cell_get({ts_cell, Ref}) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_rc, Ref}, '$sunbeam_cell_miss') of
+    case sunbeam_const:rc(Ref) of
         '$sunbeam_cell_miss' ->
-            case persistent_term:get({sunbeam_ac, Ref}, undefined) of
-                undefined ->
-                    case ets:lookup(sunbeam_heap, Ref) of
-                        [{Ref, cell, {atomic, ARef}, atomics}] ->
-                            atomics:get(ARef, 1);
-                        [{Ref, cell, Val, clean}] ->
-                            maybe_promote_ro_cell(Ref),
-                            Val;
-                        [{Ref, cell, Val, _Flag}] ->
-                            Val
+            case persistent_term:get({sunbeam_rc, Ref}, '$sunbeam_cell_miss') of
+                '$sunbeam_cell_miss' ->
+                    case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+                        undefined ->
+                            case ets:lookup(sunbeam_heap, Ref) of
+                                [{Ref, cell, {atomic, ARef}, atomics}] ->
+                                    atomics:get(ARef, 1);
+                                [{Ref, cell, Val, clean}] ->
+                                    maybe_promote_ro_cell(Ref),
+                                    Val;
+                                [{Ref, cell, Val, _Flag}] ->
+                                    Val
+                            end;
+                        ARef ->
+                            atomics:get(ARef, 1)
                     end;
-                ARef ->
-                    atomics:get(ARef, 1)
+                Val ->
+                    Val
             end;
         Val ->
             Val
@@ -2120,6 +2428,7 @@ maybe_promote_ro_cell(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
                                                 [{Ref, cell, CurVal, watched}] ->
                                                     _ = atomics:add_get(Atomics, 10, 1),
                                                     persistent_term:put({sunbeam_rc, Ref}, CurVal),
+                                                    maybe_schedule_const_compile(Atomics),
                                                     case ets:lookup_element(sunbeam_heap, Ref, 4) of
                                                         watched -> ok;
                                                         _ -> invalidate_ro_cell(Ref)
@@ -2143,6 +2452,7 @@ invalidate_ro_cell(Ref) ->
         [] -> ok;
         _ ->
             persistent_term:erase({sunbeam_rc, Ref}),
+            invalidate_const_cache(),
             ok
     end.
 
@@ -2677,7 +2987,7 @@ call({ts_fast_fn, Tag, F, _, _}, ThisVal, ArgsList) when is_list(ArgsList) ->
 call({ts_fn, {lref, Tab, Id}}, ThisVal, ArgsList) when is_list(ArgsList) ->
     call_from_arena(Tab, Id, ThisVal, ArgsList);
 call({ts_fn, Ref}, ThisVal, ArgsList) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, is_list(ArgsList) ->
-    case persistent_term:get({sunbeam_fc, Ref}, undefined) of
+    case const_or_pt_fc(Ref) of
         {Kind, CallSpec} ->
             dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList);
         undefined ->
@@ -2714,7 +3024,7 @@ call0({ts_fn, {lref, Tab, Id}}, ThisVal) ->
         error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
     end;
 call0({ts_fn, Ref}, ThisVal) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_fc, Ref}, undefined) of
+    case const_or_pt_fc(Ref) of
         {Kind, CallSpec} -> dispatch_fn_call0(Kind, CallSpec, ThisVal);
         undefined ->
             case resolve_ets_fn(Ref) of
@@ -2741,7 +3051,7 @@ call1({ts_fn, {lref, Tab, Id}}, ThisVal, A1) ->
         error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
     end;
 call1({ts_fn, Ref}, ThisVal, A1) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_fc, Ref}, undefined) of
+    case const_or_pt_fc(Ref) of
         {Kind, CallSpec} -> dispatch_fn_call1(Kind, CallSpec, ThisVal, A1);
         undefined ->
             case resolve_ets_fn(Ref) of
@@ -2768,7 +3078,7 @@ call2({ts_fn, {lref, Tab, Id}}, ThisVal, A1, A2) ->
         error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
     end;
 call2({ts_fn, Ref}, ThisVal, A1, A2) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_fc, Ref}, undefined) of
+    case const_or_pt_fc(Ref) of
         {Kind, CallSpec} -> dispatch_fn_call2(Kind, CallSpec, ThisVal, A1, A2);
         undefined ->
             case resolve_ets_fn(Ref) of
@@ -2795,7 +3105,7 @@ call3({ts_fn, {lref, Tab, Id}}, ThisVal, A1, A2, A3) ->
         error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
     end;
 call3({ts_fn, Ref}, ThisVal, A1, A2, A3) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_fc, Ref}, undefined) of
+    case const_or_pt_fc(Ref) of
         {Kind, CallSpec} -> dispatch_fn_call3(Kind, CallSpec, ThisVal, A1, A2, A3);
         undefined ->
             case resolve_ets_fn(Ref) of
@@ -3192,7 +3502,7 @@ call_method({ts_obj, {lref, Tab, Id}} = Obj, Key, Args) when is_binary(Key), is_
     end;
 call_method({ts_obj, Ref} = Obj, Key, Args)
   when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, is_binary(Key), is_list(Args) ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+    case const_or_pt_ro(Ref) of
         {static, StaticMap, Entry} ->
             case maps:find(Key, StaticMap) of
                 {ok, {fn, _, Kind, CallSpec}} ->
@@ -3245,7 +3555,7 @@ call_method({ts_fn, {lref, Tab, Id}} = FnObj, Key, Args) when is_binary(Key), is
     end;
 call_method({ts_fn, Ref} = FnObj, Key, Args)
   when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, is_binary(Key), is_list(Args) ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+    case const_or_pt_ro(Ref) of
         {fn_lite, _, _, _, _} when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
             call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
         {fn_lite, _, _, _, _} ->
@@ -3747,7 +4057,7 @@ lookup_lref_method(Tab, Id, Key, Obj) ->
     end.
 
 lookup_obj_method(Ref, Key, Obj) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+    case const_or_pt_ro(Ref) of
         {static, StaticMap, Entry} ->
             case maps:find(Key, StaticMap) of
                 {ok, {fn, _, Kind, CallSpec}} -> {slot, Kind, CallSpec};
@@ -3847,7 +4157,7 @@ lookup_fn_lref_method(Tab, Id, Key, FnObj) ->
     end.
 
 lookup_fn_method(Ref, Key, FnObj) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ro, Ref}, undefined) of
+    case const_or_pt_ro(Ref) of
         {fn_lite, _, _, _, _} when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
             lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj);
         {fn_lite, _, _, _, _} ->
@@ -3900,7 +4210,7 @@ lookup_fn_method_ets(Ref, Key, FnObj) ->
 
 lookup_proto_method({PTag, PRef} = Proto, Key, Recv)
   when (PTag =:= ts_obj orelse PTag =:= ts_fn), is_integer(PRef) ->
-    case persistent_term:get({sunbeam_pc, PRef}, undefined) of
+    case const_or_pt_pc(PRef) of
         undefined ->
             _ = promote_proto(Proto),
             case persistent_term:get({sunbeam_pc, PRef}, undefined) of
@@ -3927,7 +4237,7 @@ lookup_chain_slot(ChainMap, Key, Recv) ->
     end.
 
 call_proto_method({PTag, PRef} = Proto, Key, Recv, Args) when (PTag =:= ts_obj orelse PTag =:= ts_fn), is_integer(PRef) ->
-    case persistent_term:get({sunbeam_pc, PRef}, undefined) of
+    case const_or_pt_pc(PRef) of
         undefined ->
             _ = promote_proto(Proto),
             case persistent_term:get({sunbeam_pc, PRef}, undefined) of

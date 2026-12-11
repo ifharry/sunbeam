@@ -2175,3 +2175,104 @@ wave18_post_init_rorder_set_props_fast_test() ->
     sunbeam_rt:reset(),
     {ts_obj, ResetRef} = sunbeam_js:new_object(),
     ?assert(ResetRef < PostBase).
+
+wave20_const_cache_and_fast_re_test() ->
+    sunbeam_rt:reset(),
+    ?assertEqual(false, sunbeam_const:compiled()),
+
+    %% 1. Win 1: JIT-compiled sunbeam_const jump tables + invalidation + reset/0
+    {ts_obj, RoRef} = RoObj = sunbeam_js:new_object([{<<"mime">>, <<"text/html">>}]),
+    {ts_cell, CellRef} = Cell = sunbeam_rt:cell_new(<<"cjs_mod">>),
+    {ts_arr, ArrRef} = Arr = sunbeam_js:new_array([<<"a">>, <<"b">>]),
+    {ts_obj, ProtoRef} = CustomProto = sunbeam_js:new_object([{<<"tag">>, <<"proto_v1">>}]),
+    Child = sunbeam_js:new_object_with_proto(CustomProto),
+
+    ok = sunbeam_rt:begin_req_arena(),
+    %% Trigger PT promotions
+    ?assertEqual(<<"text/html">>, sunbeam_js:get_prop(RoObj, <<"mime">>)),
+    ?assertEqual(<<"cjs_mod">>, sunbeam_rt:cell_get(Cell)),
+    ?assertEqual(2, sunbeam_js:get_prop(Arr, <<"length">>)),
+    ?assertEqual(<<"proto_v1">>, sunbeam_js:get_prop(Child, <<"tag">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% Compile sunbeam_const and verify direct BeamAsm hits!
+    ok = sunbeam_rt:compile_const_cache(),
+    ?assertEqual(true, sunbeam_const:compiled()),
+    ?assertMatch({ro, _}, sunbeam_const:ro(RoRef)),
+    ?assertEqual(<<"cjs_mod">>, sunbeam_const:rc(CellRef)),
+    ?assertEqual({dense, 2, {<<"a">>, <<"b">>}}, sunbeam_const:ra(ArrRef)),
+    ?assertNotEqual(undefined, sunbeam_const:pc(ProtoRef)),
+    ?assertNotEqual(undefined, sunbeam_const:proto(object)),
+    ?assertNotEqual(undefined, sunbeam_const:ctor(object)),
+
+    %% Reads via normal runtime API hit sunbeam_const identically
+    ?assertEqual(<<"text/html">>, sunbeam_js:get_prop(RoObj, <<"mime">>)),
+    ?assertEqual(<<"cjs_mod">>, sunbeam_rt:cell_get(Cell)),
+    ?assertEqual(<<"b">>, sunbeam_js:get_prop(Arr, 1)),
+    ?assertEqual(<<"proto_v1">>, sunbeam_js:get_prop(Child, <<"tag">>)),
+
+    %% Mutating a compiled RO object invalidates sunbeam_const immediately -> ZERO stale reads!
+    sunbeam_js:set_prop(RoObj, <<"mime">>, <<"application/json">>),
+    ?assertEqual(false, sunbeam_const:compiled()),
+    ?assertEqual(undefined, sunbeam_const:ro(RoRef)),
+    ?assertEqual(<<"application/json">>, sunbeam_js:get_prop(RoObj, <<"mime">>)),
+
+    %% Re-compile and verify cell invalidation
+    ok = sunbeam_rt:compile_const_cache(),
+    ?assertEqual(true, sunbeam_const:compiled()),
+    ?assertEqual(<<"cjs_mod">>, sunbeam_const:rc(CellRef)),
+    sunbeam_rt:cell_set(Cell, <<"updated_cjs">>),
+    ?assertEqual(false, sunbeam_const:compiled()),
+    ?assertEqual(<<"updated_cjs">>, sunbeam_rt:cell_get(Cell)),
+
+    %% Re-compile and verify reset/0 restores stub
+    ok = sunbeam_rt:compile_const_cache(),
+    ?assertEqual(true, sunbeam_const:compiled()),
+    sunbeam_rt:reset(),
+    ?assertEqual(false, sunbeam_const:compiled()),
+
+    %% 2. Win 2: Zero-PCRE fast_re differential equivalence vs PCRE re:run
+    Patterns = [
+        {<<"^hello$">>, <<>>, [<<>>, <<"hello">>, <<"Hello">>, <<"hello!">>, <<"xhello">>]},
+        {<<"^hello$">>, <<"i">>, [<<>>, <<"hello">>, <<"HeLLo">>, <<"hello!">>, <<"café"/utf8>>]},
+        {<<"^/api">>, <<>>, [<<>>, <<"/api">>, <<"/api/v1">>, <<"/API/v1">>, <<"x/api">>]},
+        {<<"charset=">>, <<"i">>, [<<"text/plain">>, <<"text/html; CHARSET=utf-8">>, <<"charset=">>, <<"café charset=utf-8"/utf8>>]},
+        {<<"^\\/?$">>, <<>>, [<<>>, <<"/">>, <<"//">>, <<"/a">>, <<"a">>]},
+        {<<"^\\/?(?=\\/|$)">>, <<>>, [<<>>, <<"/">>, <<"//">>, <<"/a">>, <<"/api/x">>, <<"a">>]},
+        {<<"^\\/api\\/?$">>, <<"i">>, [<<>>, <<"/api">>, <<"/api/">>, <<"/API/">>, <<"/api//">>, <<"/api/x">>, <<"/apix">>]},
+        {<<"^\\/api\\/?(?=\\/|$)">>, <<"i">>, [<<>>, <<"/api">>, <<"/api/">>, <<"/api//">>, <<"/api/users">>, <<"/API/Users">>, <<"/apix">>]},
+        {<<"[;, \\t]">>, <<>>, [<<"abc">>, <<"a;b">>, <<"a,b">>, <<"a b">>, <<"a\tb">>, <<"café;x"/utf8>>]},
+        {<<"[^a-z]">>, <<>>, [<<"abc">>, <<"ab1c">>, <<"A">>, <<>>]},
+        {<<"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$">>, <<>>, [<<>>, <<"utf-8">>, <<"charset">>, <<"bad space">>, <<"a/b">>]},
+        {<<"^[\\u000b\\u0020-\\u007e\\u0080-\\u00ff]+$">>, <<>>, [<<>>, <<"hello world">>, <<"bad\nline">>, <<"café"/utf8>>]},
+        {<<"^[!#$%&'*+.^_`|~0-9A-Za-z-]+\\/[!#$%&'*+.^_`|~0-9A-Za-z-]+$">>, <<>>,
+            [<<>>, <<"text/html">>, <<"application/json">>, <<"text/">>, <<"/html">>, <<"a/b/c">>, <<"text/html; charset=utf-8">>]}
+    ],
+    lists:foreach(
+        fun({Pat, Flags, Inputs}) ->
+            {ts_regexp, ReRef} = ReObj = sunbeam_js:new_regexp(Pat, Flags),
+            Entry = sunbeam_js:get_heap_raw(ReRef),
+            ?assertNotEqual(none, maps:get(fast_re, Entry)),
+            PcreOnlyEntry = Entry#{fast_re => none},
+            lists:foreach(
+                fun(In) ->
+                    FastT = sunbeam_rt:call_method1(ReObj, <<"test">>, In),
+                    PcreT = sunbeam_builtins:regexp_test_entry(ReRef, PcreOnlyEntry, In),
+                    ?assertEqual({Pat, Flags, In, PcreT}, {Pat, Flags, In, FastT}),
+                    FastE = sunbeam_rt:call_method1(ReObj, <<"exec">>, In),
+                    PcreE = sunbeam_builtins:regexp_exec_entry(ReRef, PcreOnlyEntry, In),
+                    case {PcreE, FastE} of
+                        {null, null} -> ok;
+                        {{ts_arr, _}, {ts_arr, _}} ->
+                            ?assertEqual(sunbeam_js:array_to_list(PcreE), sunbeam_js:array_to_list(FastE)),
+                            ?assertEqual(sunbeam_js:get_prop(PcreE, <<"index">>), sunbeam_js:get_prop(FastE, <<"index">>)),
+                            ?assertEqual(sunbeam_js:get_prop(PcreE, <<"input">>), sunbeam_js:get_prop(FastE, <<"input">>));
+                        Other ->
+                            ?assertEqual({Pat, Flags, In, match_eq}, Other)
+                    end
+                end,
+                Inputs
+            )
+        end,
+        Patterns
+    ).
