@@ -1479,11 +1479,13 @@ begin_req_arena() ->
 %% Zero-erase reset for keep-alive connections: overwrites -1..-Seq in place
 %% on the next request without iterating erase_arena_ids/1 or ets:delete_all_objects/1.
 reset_req_arena() ->
+    flush_deferred_escapes(),
     Tab = erlang:get(sunbeam_arena_active),
     PdictTab = erlang:get(sunbeam_arena_pdict),
     Escaped = erlang:get(sunbeam_arena_escaped),
     case Tab =/= undefined andalso PdictTab =:= Tab andalso Escaped =/= true of
         true ->
+            erase_arena_weak_keys(),
             Base = case erlang:get(sunbeam_arena_base) of undefined -> 0; B -> B end,
             Seq = case erlang:get(sunbeam_arena_seq) of undefined -> Base; S -> S end,
             HWM = case erlang:get(sunbeam_arena_hwm) of undefined -> Base; H -> H end,
@@ -3048,7 +3050,7 @@ cell_get({ts_cell, Ref}) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
                     case persistent_term:get({sunbeam_ac, Ref}, undefined) of
                         undefined ->
                             case ets:lookup(sunbeam_heap, Ref) of
-                                [{Ref, cell, {atomic, ARef}, atomics}] ->
+                                [{Ref, cell, {atomic, ARef}, _Flag}] ->
                                     atomics:get(ARef, 1);
                                 [{Ref, cell, Val, clean}] ->
                                     maybe_promote_ro_cell(Ref),
@@ -3125,7 +3127,10 @@ mark_global_cell_mutable(Ref) ->
         atomics -> ok;
         retired -> ok;
         _ ->
-            ets:update_element(sunbeam_heap, Ref, {4, mutable}),
+            _ = ets:select_replace(sunbeam_heap, [
+                {{Ref, cell, '$1', clean}, [], [{{Ref, cell, '$1', mutable}}]},
+                {{Ref, cell, '$1', watched}, [], [{{Ref, cell, '$1', mutable}}]}
+            ]),
             invalidate_ro_cell(Ref)
     end.
 
