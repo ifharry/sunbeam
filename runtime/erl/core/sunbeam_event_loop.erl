@@ -613,21 +613,21 @@ wrap_als(Fun) ->
     sunbeam_rt:escape_req_arena(),
     Als = sunbeam_rt:capture_als(),
     IsoG = erlang:get(sunbeam_iso_g),
-    IsoLoop = erlang:get(sunbeam_iso_loop),
     ModTab = erlang:get(sunbeam_mod_tab),
-    case Als =:= [] andalso IsoG =:= undefined andalso IsoLoop =:= undefined andalso ModTab =:= undefined of
+    case Als =:= [] andalso IsoG =:= undefined andalso ModTab =:= undefined of
         true ->
             Fun;
         false ->
+            %% Note: NEVER propagate `sunbeam_iso_loop` onto the global `sunbeam_event_loop`
+            %% process — timer/IO callbacks on the global event loop must not block on an
+            %% isolate turn lock. Only inherit `sunbeam_als_map`, `sunbeam_iso_g`, `sunbeam_mod_tab`.
             fun() ->
                 PrevG = case IsoG of undefined -> undefined; _ -> erlang:put(sunbeam_iso_g, IsoG) end,
-                PrevL = case IsoLoop of undefined -> undefined; _ -> erlang:put(sunbeam_iso_loop, IsoLoop) end,
                 PrevM = case ModTab of undefined -> undefined; _ -> erlang:put(sunbeam_mod_tab, ModTab) end,
                 try
                     sunbeam_rt:with_als(Als, Fun)
                 after
                     restore_iso_pdict(ModTab, PrevM, sunbeam_mod_tab),
-                    restore_iso_pdict(IsoLoop, PrevL, sunbeam_iso_loop),
                     restore_iso_pdict(IsoG, PrevG, sunbeam_iso_g)
                 end
             end
