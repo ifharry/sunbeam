@@ -107,12 +107,16 @@ parse_agent_reg(Opts) ->
     end.
 
 do_agent_start(start_link, unnamed, InitFnOrVal) ->
+    sunbeam_rt:escape_req_arena(),
     gen_server:start_link(?MODULE, {agent_init, InitFnOrVal}, []);
 do_agent_start(start_link, RegSpec, InitFnOrVal) ->
+    sunbeam_rt:escape_req_arena(),
     gen_server:start_link(RegSpec, ?MODULE, {agent_init, InitFnOrVal}, []);
 do_agent_start(start, unnamed, InitFnOrVal) ->
+    sunbeam_rt:escape_req_arena(),
     gen_server:start(?MODULE, {agent_init, InitFnOrVal}, []);
 do_agent_start(start, RegSpec, InitFnOrVal) ->
+    sunbeam_rt:escape_req_arena(),
     gen_server:start(RegSpec, ?MODULE, {agent_init, InitFnOrVal}, []).
 
 js_agent_child_spec(Args) ->
@@ -218,6 +222,7 @@ agent_get_and_update(Target, Fn, Timeout) ->
     agent_call(ErlTarget, {agent_get_and_update, Fn}, Timeout).
 
 agent_cast(Target, Fn) ->
+    sunbeam_rt:escape_req_arena(),
     ErlTarget = sunbeam_std_gen_server:resolve_target(Target),
     ok = gen_server:cast(ErlTarget, {agent_cast, Fn}),
     undefined.
@@ -226,6 +231,7 @@ agent_stop(Target, Reason, Timeout) ->
     sunbeam_std_gen_server:stop_target(Target, Reason, Timeout).
 
 agent_call(ErlTarget, Req, Timeout) ->
+    sunbeam_rt:escape_req_arena(),
     try gen_server:call(ErlTarget, Req, Timeout) of
         {ok, Val} -> Val;
         {js_error, ErrVal} -> sunbeam_rt:throw_js(ErrVal)
@@ -368,6 +374,7 @@ task_exports() ->
     ?H:add_fn(Obj, <<"start">>, 1, fun(_, Args) ->
         Fn = sunbeam_rt:arg_at(Args, 0),
         validate_fn(Fn, <<"Task.start">>),
+        sunbeam_rt:escape_req_arena(),
         Als = sunbeam_rt:capture_als(),
         spawn(fun() ->
             sunbeam_rt:install_als(Als),
@@ -377,6 +384,7 @@ task_exports() ->
     ?H:add_fn(Obj, <<"startLink">>, 1, fun(_, Args) ->
         Fn = sunbeam_rt:arg_at(Args, 0),
         validate_fn(Fn, <<"Task.startLink">>),
+        sunbeam_rt:escape_req_arena(),
         Als = sunbeam_rt:capture_als(),
         spawn_link(fun() ->
             sunbeam_rt:install_als(Als),
@@ -414,6 +422,7 @@ validate_fn(_, Name) ->
 
 js_task_async(Fn) ->
     validate_fn(Fn, <<"Task.async">>),
+    sunbeam_rt:escape_req_arena(),
     Caller = self(),
     Als = sunbeam_rt:capture_als(),
     Tag = make_ref(),
@@ -659,6 +668,7 @@ run_async_stream([], _Fn, _Als, _Tag, _MaxConc, _Timeout, ActiveByPid, _ActiveBy
     end;
 run_async_stream([{Idx, Item} | Rest], Fn, Als, StreamTag, MaxConc, Timeout, ActiveByPid, ActiveByMRef, Done, Ordered)
         when map_size(ActiveByPid) < MaxConc ->
+    sunbeam_rt:escape_req_arena(),
     Caller = self(),
     {Pid, MRef} = spawn_monitor(fun() ->
         sunbeam_rt:install_als(Als),
@@ -754,6 +764,7 @@ js_task_race(FnsIterable, Timeout) ->
             ?H:throw_error(<<"TypeError">>, <<"Task.race requires a non-empty array of functions">>);
         _ ->
             lists:foreach(fun(Fn) -> validate_fn(Fn, <<"Task.race">>) end, Fns),
+            sunbeam_rt:escape_req_arena(),
             Caller = self(),
             Als = sunbeam_rt:capture_als(),
             RaceTag = make_ref(),

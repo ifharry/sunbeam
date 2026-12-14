@@ -652,6 +652,7 @@ make_worker_ctor(_PortCtor) ->
         erlang:put({wt_drain_flag, This}, {WorkerPortId, DrainFlag}),
 
         SelfWorker = This,
+        sunbeam_rt:escape_req_arena(),
         Pid = spawn(fun() ->
             run_worker_process(SelfWorker, WorkerPortId, DrainFlag, RefId, ExitedFlag, ThreadId, ThreadName, Script, IsEval, WorkerData)
         end),

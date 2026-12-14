@@ -175,6 +175,7 @@ js_broadcast_call(NameAtom, Msg, Timeout) ->
         [] -> undefined;
         _ -> ?H:to_wire(Msg)
     end,
+    sunbeam_rt:escape_req_arena(),
     lists:foreach(
         fun(TargetNode) ->
             spawn(fun() ->

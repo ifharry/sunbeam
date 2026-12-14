@@ -2469,6 +2469,7 @@ make_streaming_incoming_message(StatusCode, StatusMsg, Ver, HdrPairs, Transport,
     Res.
 
 execute_client_request(ReqObj, ReqSpec, BodyBin) ->
+    sunbeam_rt:escape_req_arena(),
     sunbeam_event_loop:enter_active_proc(),
     HasRespAtStart = ?EV:get_listeners(ReqObj, <<"response">>) =/= [],
     spawn(fun() ->
@@ -4393,6 +4394,7 @@ fetch_fn() ->
                     HdrsMap = headers_obj_to_req_map(HdrsObj),
                     BodyBin = ?H:obj_state_get(web_body, ReqObj, <<>>),
                     RedirectMode = ?H:to_bin(?H:get(ReqObj, <<"redirect">>, <<"follow">>)),
+                    sunbeam_rt:escape_req_arena(),
                     sunbeam_event_loop:enter_active_proc(),
                     spawn(fun() ->
                         try

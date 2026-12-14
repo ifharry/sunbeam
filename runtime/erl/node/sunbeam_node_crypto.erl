@@ -1192,6 +1192,7 @@ pbkdf2_promise(_This, Args) ->
     KeyLen = ?H:to_int(?H:arg(Args, 3), 0),
     DigestVal = ?H:arg(Args, 4, <<"sha1">>),
     Prom = sunbeam_builtins:promise_new(),
+    sunbeam_rt:escape_req_arena(),
     sunbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
         try
@@ -1222,6 +1223,7 @@ pbkdf2_async(_This, Args) ->
     KeyLen = ?H:to_int(?H:arg(Args, 3), 0),
     DigestVal = ?H:arg(Args, 4, <<"sha1">>),
     Cb = ?H:arg(Args, 5),
+    sunbeam_rt:escape_req_arena(),
     sunbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
         Res = try
@@ -1270,6 +1272,7 @@ scrypt_promise(_This, Args) ->
     Opts = ?H:arg(Args, 3),
     {N, R, P} = parse_scrypt_opts(Opts),
     Prom = sunbeam_builtins:promise_new(),
+    sunbeam_rt:escape_req_arena(),
     sunbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
         try
@@ -1302,6 +1305,7 @@ scrypt_async(_This, Args) ->
         false -> {A3, A4}
     end,
     {N, R, P} = parse_scrypt_opts(Opts),
+    sunbeam_rt:escape_req_arena(),
     sunbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
         Res = try
@@ -1504,6 +1508,7 @@ generate_key_pair_async(_This, Args) ->
     end,
     HandleId = {keygen, erlang:unique_integer([positive])},
     ?H:event_loop_ref(HandleId),
+    sunbeam_rt:escape_req_arena(),
     spawn(fun() ->
         Res = try
             Pair = generate_key_pair_sync(undefined, [TypeArg, Opts]),

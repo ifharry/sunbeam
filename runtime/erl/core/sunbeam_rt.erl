@@ -1648,12 +1648,12 @@ flush_arena_ids_range(Tab, Base, Id) ->
     case erlang:erase(-Id) of
         undefined -> ok;
         {arr, Len, Flags, ElemMap} ->
-            ets:insert(Tab, {{al, Id}, Len, Flags}),
+            ets:insert(real_arena_tab(Tab), {{al, Id}, Len, Flags}),
             flush_arr_elem_map(Tab, Id, ElemMap);
         {arr_slow, Len, Flags, ElemMap, Entry} ->
-            ets:insert(Tab, {{al, Id}, Len, Flags}),
+            ets:insert(real_arena_tab(Tab), {{al, Id}, Len, Flags}),
             flush_arr_elem_map(Tab, Id, ElemMap),
-            ets:insert(Tab, {Id, Entry});
+            ets:insert(real_arena_tab(Tab), {Id, Entry});
         {fn_lite, Kind, CallSpec, Name, Arity} ->
             ets:insert(real_arena_tab(Tab), {Id, fn_lite, Kind, CallSpec, Name, Arity});
         {cell, Val} ->
