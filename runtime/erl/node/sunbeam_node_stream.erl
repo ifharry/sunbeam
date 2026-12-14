@@ -684,32 +684,24 @@ maybe_emit_end(Obj) ->
     end.
 
 make_stream_async_iterator(Stream) ->
-    QRef = ?H:state_new(#{queue => [], waiters => [], ended => false, error => undefined}),
+    sunbeam_rt:escape_req_arena(),
+    ActorPid = spawn(fun() ->
+        stream_iter_actor_loop(queue:new(), queue:new(), false, none)
+    end),
     OnData = ?H:fn(fun(_, A) ->
         Chunk = ?H:arg(A, 0),
-        St = ?H:state_get(QRef),
-        case maps:get(waiters, St) of
-            [{Res, _Rej} | Rest] ->
-                ?H:state_put(QRef, St#{waiters => Rest}),
-                Res(?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]));
-            [] ->
-                ?H:state_put(QRef, St#{queue => maps:get(queue, St) ++ [Chunk]})
-        end,
+        sunbeam_rt:maybe_escape_val(Chunk),
+        ActorPid ! {data, Chunk},
         undefined
     end, <<"iterOnData">>),
     OnEnd = ?H:fn(fun(_, _) ->
-        St = ?H:state_get(QRef),
-        ?H:state_put(QRef, St#{ended => true, waiters => []}),
-        lists:foreach(fun({Res, _}) ->
-            Res(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]))
-        end, maps:get(waiters, St)),
+        ActorPid ! ended,
         undefined
     end, <<"iterOnEnd">>),
     OnErr = ?H:fn(fun(_, A) ->
         Err = ?H:arg(A, 0),
-        St = ?H:state_get(QRef),
-        ?H:state_put(QRef, St#{ended => true, error => Err, waiters => []}),
-        lists:foreach(fun({_, Rej}) -> Rej(Err) end, maps:get(waiters, St)),
+        sunbeam_rt:maybe_escape_val(Err),
+        ActorPid ! {err, Err},
         undefined
     end, <<"iterOnErr">>),
     ?H:call_method(Stream, <<"on">>, [<<"data">>, OnData]),
@@ -717,35 +709,86 @@ make_stream_async_iterator(Stream) ->
     ?H:call_method(Stream, <<"once">>, [<<"error">>, OnErr]),
     Iter = ?H:new_obj([
         {<<"next">>, ?H:fn(fun(_, _) ->
-            St = ?H:state_get(QRef),
-            case maps:get(queue, St) of
-                [H | T] ->
-                    ?H:state_put(QRef, St#{queue => T}),
-                    ?H:resolved_promise(?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]));
-                [] ->
-                    case maps:get(error, St) of
-                        undefined ->
-                            case maps:get(ended, St) of
-                                true ->
-                                    ?H:resolved_promise(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]));
-                                false ->
-                                    {P, Res, Rej} = ?H:make_deferred(),
-                                    ?H:state_put(QRef, St#{waiters => maps:get(waiters, St) ++ [{Res, Rej}]}),
-                                    P
-                            end;
-                        Err ->
-                            ?H:state_put(QRef, St#{error => undefined}),
-                            ?H:rejected_promise(Err)
-                    end
+            case erlang:is_process_alive(ActorPid) of
+                true ->
+                    Prom = sunbeam_builtins:promise_new(),
+                    ActorPid ! {next, Prom},
+                    Prom;
+                false ->
+                    ?H:resolved_promise(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]))
             end
         end, <<"next">>)},
         {<<"return">>, ?H:fn(fun(_, _) ->
+            ActorPid ! ended,
             ?H:resolved_promise(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]))
         end, <<"return">>)}
     ]),
     AsyncIterSym = sunbeam_builtins:well_known_symbol(async_iterator),
     ?H:set(Iter, AsyncIterSym, ?H:fn(fun(Self, _) -> Self end, <<"[Symbol.asyncIterator]">>)),
     Iter.
+
+stream_iter_actor_loop(ChunksQ, WaitersQ, Ended, ErrState) ->
+    Timeout = case (Ended orelse ErrState =/= none) andalso queue:is_empty(ChunksQ) andalso queue:is_empty(WaitersQ) of
+        true -> 5000;
+        false -> 300000
+    end,
+    receive
+        {data, Chunk} ->
+            case Ended orelse ErrState =/= none of
+                true ->
+                    stream_iter_actor_loop(ChunksQ, WaitersQ, Ended, ErrState);
+                false ->
+                    case queue:out(WaitersQ) of
+                        {{value, Prom}, WaitersQ2} ->
+                            Step = ?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]),
+                            sunbeam_builtins:promise_resolve(Prom, Step),
+                            stream_iter_actor_loop(ChunksQ, WaitersQ2, Ended, ErrState);
+                        {empty, _} ->
+                            stream_iter_actor_loop(queue:in(Chunk, ChunksQ), WaitersQ, Ended, ErrState)
+                    end
+            end;
+        ended ->
+            case ErrState of
+                none ->
+                    drain_waiters_done(WaitersQ),
+                    stream_iter_actor_loop(ChunksQ, queue:new(), true, none);
+                _ ->
+                    stream_iter_actor_loop(ChunksQ, WaitersQ, true, ErrState)
+            end;
+        {err, Err} ->
+            case Ended orelse ErrState =/= none of
+                true ->
+                    stream_iter_actor_loop(ChunksQ, WaitersQ, Ended, ErrState);
+                false ->
+                    drain_waiters_err(WaitersQ, Err),
+                    stream_iter_actor_loop(ChunksQ, queue:new(), true, {error, Err})
+            end;
+        {next, Prom} ->
+            case queue:out(ChunksQ) of
+                {{value, Chunk}, ChunksQ2} ->
+                    Step = ?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]),
+                    sunbeam_builtins:promise_resolve(Prom, Step),
+                    stream_iter_actor_loop(ChunksQ2, WaitersQ, Ended, ErrState);
+                {empty, _} ->
+                    case ErrState of
+                        {error, E} ->
+                            sunbeam_builtins:promise_reject(Prom, E),
+                            stream_iter_actor_loop(ChunksQ, WaitersQ, true, none);
+                        none ->
+                            case Ended of
+                                true ->
+                                    Step = ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]),
+                                    sunbeam_builtins:promise_resolve(Prom, Step),
+                                    stream_iter_actor_loop(ChunksQ, WaitersQ, true, none);
+                                false ->
+                                    stream_iter_actor_loop(ChunksQ, queue:in(Prom, WaitersQ), false, none)
+                            end
+                    end
+            end
+    after Timeout ->
+        drain_waiters_done(WaitersQ),
+        ok
+    end.
 
 %%====================================================================
 %% Writable Stream
