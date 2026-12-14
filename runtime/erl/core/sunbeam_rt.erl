@@ -1438,10 +1438,38 @@ escape_req_arena() ->
                 erase_arena_range(Seq + 1, HWM);
                true -> ok
             end,
+            flush_escaped_node_pdict(),
             give_arena_to_owner(Tab),
             erlang:erase(sunbeam_arena_tab),
             ok
     end.
+
+flush_escaped_node_pdict() ->
+    NodeTab = erlang:erase(sunbeam_node_pdict_tab),
+    case erlang:erase(sunbeam_node_pdict_keys) of
+        undefined ->
+            ok;
+        [] ->
+            ok;
+        Keys ->
+            if NodeTab =/= undefined -> erlang:put(sunbeam_node_tab_dirty, NodeTab); true -> ok end,
+            flush_escaped_node_keys(Keys, NodeTab)
+    end.
+
+flush_escaped_node_keys([], _Tab) ->
+    ok;
+flush_escaped_node_keys([Key | Rest], Tab) ->
+    case erlang:erase(Key) of
+        undefined ->
+            ok;
+        Val ->
+            if Tab =/= undefined ->
+                try ets:insert(Tab, {Key, Val}) catch error:badarg -> ok end;
+               true ->
+                ok
+            end
+    end,
+    flush_escaped_node_keys(Rest, Tab).
 
 erase_arena_range(From, To) when From > To -> ok;
 erase_arena_range(From, To) ->

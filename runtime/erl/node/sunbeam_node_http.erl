@@ -50,6 +50,9 @@ http_exports() ->
         {<<"get">>, ?H:fn(fun(_This, Args) ->
             do_http_get(false, Args)
         end, <<"get">>, 3)},
+        {<<"sendWebResponse">>, ?H:fn(fun(_This, Args) ->
+            do_send_web_response(?H:arg(Args, 0), ?H:arg(Args, 1), ?H:arg(Args, 2))
+        end, <<"sendWebResponse">>, 3)},
         {<<"maxHeaderSize">>, 16384}
     ]).
 
@@ -658,6 +661,14 @@ handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, Rec
             case ArenaWarm of true -> ok; false -> sunbeam_rt:begin_req_arena() end,
             ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
             dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, Trailing);
+        {error, invalid_request_line} ->
+            case ArenaWarm of true -> sunbeam_rt:destroy_req_arena(); false -> ok end,
+            _ = (try transport_send(Transport, Sock, <<"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request">>) catch _:_ -> ok end),
+            transport_close(Transport, Sock);
+        {error, header_too_large} ->
+            case ArenaWarm of true -> sunbeam_rt:destroy_req_arena(); false -> ok end,
+            _ = (try transport_send(Transport, Sock, <<"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain\r\nContent-Length: 31\r\nConnection: close\r\n\r\nRequest Header Fields Too Large">>) catch _:_ -> ok end),
+            transport_close(Transport, Sock);
         {error, _} ->
             case ArenaWarm of true -> sunbeam_rt:destroy_req_arena(); false -> ok end,
             transport_close(Transport, Sock)
@@ -700,7 +711,7 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             cleanup_http_req_res_keepalive(ReqObj, ResObj),
             sunbeam_rt:reset_req_arena(),
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
-            handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, true);
+            handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 30000, true);
         {sent_ok, _} ->
             cleanup_http_req_res(ReqObj, ResObj),
             sunbeam_rt:destroy_req_arena(),
@@ -716,7 +727,7 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             case SendRes of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, true);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 30000, true);
                 {error, _} ->
                     sunbeam_rt:destroy_req_arena(),
                     transport_close(Transport, Sock)
@@ -742,7 +753,7 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             case SendRes of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, true);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 30000, true);
                 {error, _} ->
                     sunbeam_rt:destroy_req_arena(),
                     transport_close(Transport, Sock)
@@ -763,7 +774,7 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             case SendOk of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, true);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 30000, true);
                 {error, _} ->
                     sunbeam_rt:destroy_req_arena(),
                     transport_close(Transport, Sock)
@@ -922,7 +933,7 @@ rearm_http_conn_after_async(Sock, Transport, ServerObj, ActiveGuard, SockInfo, T
     erlang:put(sunbeam_http_req_active, false),
     erlang:put(sunbeam_http_local_ticks, []),
     arm_http_active(Transport, Sock),
-    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 5000, false).
+    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 30000, false).
 
 send_http_fused_on_conn(Sock, StatusCode, StatusMsg, HdrList2, WireBody) ->
     case erlang:get(sunbeam_http_conn_fd) of
@@ -2207,6 +2218,7 @@ hdrs_map_to_nif_list(HdrsMap) ->
 
 normalize_nif_hdr_val(V) when is_binary(V) -> V;
 normalize_nif_hdr_val(V) when is_integer(V) -> V;
+normalize_nif_hdr_val(V) when is_list(V) -> V;
 normalize_nif_hdr_val({ts_arr, _} = Arr) -> [?H:to_bin(E) || E <- ?H:arr_to_list(Arr)];
 normalize_nif_hdr_val(V) -> ?H:to_bin(V).
 
@@ -2218,6 +2230,8 @@ encode_chunked_body(Bin) ->
 
 format_header_lines(Name, {ts_arr, _} = Arr) ->
     [[Name, <<": ">>, ?H:to_bin(V), <<"\r\n">>] || V <- ?H:arr_to_list(Arr)];
+format_header_lines(Name, Val) when is_list(Val) ->
+    [[Name, <<": ">>, ?H:to_bin(V), <<"\r\n">>] || V <- Val];
 format_header_lines(Name, Val) when is_binary(Val) ->
     [Name, <<": ">>, Val, <<"\r\n">>];
 format_header_lines(Name, Val) when is_integer(Val) ->
@@ -3148,11 +3162,19 @@ read_http_request_nif(Sock, Transport, <<>>, Timeout) ->
 read_http_request_nif(Sock, Transport, Acc, Timeout) ->
     case sunbeam_nif:http_parse_request_ex(Acc) of
         {ok, Method, Target, Ver, Hdrs, FramingMeta, RestBin} ->
-            {ok, Method, Target, Ver, Hdrs, FramingMeta, RestBin};
+            case byte_size(Acc) - byte_size(RestBin) > 65536 of
+                true -> {error, header_too_large};
+                false -> {ok, Method, Target, Ver, Hdrs, FramingMeta, RestBin}
+            end;
         incomplete ->
-            case transport_recv(Transport, Sock, Timeout) of
-                {ok, Chunk} -> read_http_request_nif(Sock, Transport, <<Acc/binary, Chunk/binary>>, Timeout);
-                {error, Reason} -> {error, Reason}
+            case byte_size(Acc) > 65536 of
+                true ->
+                    {error, header_too_large};
+                false ->
+                    case transport_recv(Transport, Sock, Timeout) of
+                        {ok, Chunk} -> read_http_request_nif(Sock, Transport, <<Acc/binary, Chunk/binary>>, Timeout);
+                        {error, Reason} -> {error, Reason}
+                    end
             end;
         error ->
             {error, invalid_request_line}
@@ -3469,41 +3491,164 @@ build_node_headers_slow([{K, V} | Rest], Props, RevOrder) ->
 %% 6. Web Fetch API: Headers, FormData, Request, Response, fetch
 %%====================================================================
 
+fast_trim_bin(<<>>) -> <<>>;
+fast_trim_bin(Bin) when is_binary(Bin) ->
+    Sz = byte_size(Bin),
+    First = binary:first(Bin),
+    Last = binary:last(Bin),
+    case (First =:= $\s orelse First =:= $\t orelse First =:= $\r orelse First =:= $\n orelse
+          Last =:= $\s orelse Last =:= $\t orelse Last =:= $\r orelse Last =:= $\n) of
+        false -> Bin;
+        true -> fast_trim_left(Bin, 0, Sz)
+    end.
+
+fast_trim_left(_Bin, I, Sz) when I >= Sz -> <<>>;
+fast_trim_left(Bin, I, Sz) ->
+    case binary:at(Bin, I) of
+        C when C =:= $\s; C =:= $\t; C =:= $\r; C =:= $\n -> fast_trim_left(Bin, I + 1, Sz);
+        _ -> fast_trim_right(Bin, I, Sz - 1)
+    end.
+
+fast_trim_right(_Bin, Start, End) when End < Start -> <<>>;
+fast_trim_right(Bin, Start, End) ->
+    case binary:at(Bin, End) of
+        C when C =:= $\s; C =:= $\t; C =:= $\r; C =:= $\n -> fast_trim_right(Bin, Start, End - 1);
+        _ -> binary:part(Bin, Start, End - Start + 1)
+    end.
+
+headers_proto_fast() ->
+    case persistent_term:get({sunbeam_pt, proto_web_headers}, undefined) of
+        undefined ->
+            Ctor = headers_ctor(),
+            Proto = ?H:get(Ctor, <<"prototype">>),
+            persistent_term:put({sunbeam_pt, proto_web_headers}, Proto),
+            Proto;
+        Proto ->
+            Proto
+    end.
+
+make_headers_obj_fast(Init) ->
+    Obj = sunbeam_js:new_object_with_proto(headers_proto_fast()),
+    case Init of
+        undefined -> ?H:obj_state_put(web_headers, Obj, []);
+        null -> ?H:obj_state_put(web_headers, Obj, []);
+        _ -> init_headers_from(Obj, Init)
+    end,
+    Obj.
+
+do_send_web_response(ResObj, WebResp, ExtraHdrsArg) ->
+    case ?H:obj_state_get(web_body, WebResp) of
+        null_body ->
+            do_send_web_response_bin(ResObj, WebResp, <<>>, ExtraHdrsArg);
+        BodyBin when is_binary(BodyBin) ->
+            do_send_web_response_bin(ResObj, WebResp, BodyBin, ExtraHdrsArg);
+        _ ->
+            false
+    end.
+
+do_send_web_response_bin(ResObj, WebResp, BodyBin, ExtraHdrsArg) ->
+    St0 = get_server_res_state(ResObj),
+    case maps:get(ended, St0, false) of
+        true ->
+            true;
+        false ->
+            StatusRaw = ?H:get(WebResp, <<"status">>, 200),
+            StatusCode = if is_integer(StatusRaw) -> StatusRaw; true -> ?H:to_int(StatusRaw, 200) end,
+            StatusMsg = case ?H:get(WebResp, <<"statusText">>) of
+                ST when is_binary(ST), byte_size(ST) > 0 -> ST;
+                _ -> status_text_for(StatusCode)
+            end,
+            HdrsObj = ?H:get(WebResp, <<"headers">>),
+            Entries = case HdrsObj of
+                {ts_obj, _} -> ?H:obj_state_get(web_headers, HdrsObj, []);
+                _ -> []
+            end,
+            HdrsMap0 = build_srv_hdrs_from_web(Entries, maps:get(headers, St0, #{})),
+            HdrsMap1 = case ?H:is_nullish(ExtraHdrsArg) of
+                true -> HdrsMap0;
+                false -> merge_headers_arg(ExtraHdrsArg, HdrsMap0)
+            end,
+            IsHead = maps:get(is_head, St0, false),
+            ReqKeepAlive = maps:get(keep_alive, St0, false),
+            Transport = maps:get(transport, St0, gen_tcp),
+            ConnPid = maps:get(conn_pid, St0, undefined),
+            dispatch_buffered_http_response(StatusCode, StatusMsg, HdrsMap1, BodyBin, IsHead, ReqKeepAlive, Transport, ConnPid, St0),
+            put_server_res_state(ResObj, St0#{ended => true, chunks => [], headers => HdrsMap1}),
+            sunbeam_js:set_props_fast(ResObj, #{
+                <<"statusCode">> => StatusCode,
+                <<"statusMessage">> => StatusMsg,
+                <<"headersSent">> => true,
+                <<"writable">> => false,
+                <<"writableEnded">> => true,
+                <<"writableFinished">> => true,
+                <<"finished">> => true
+            }),
+            true
+    end.
+
+build_srv_hdrs_from_web([], Acc) ->
+    Acc;
+build_srv_hdrs_from_web([{K, V} | Rest], Acc) ->
+    case K of
+        <<"transfer-encoding">> -> build_srv_hdrs_from_web(Rest, Acc);
+        <<"connection">> -> build_srv_hdrs_from_web(Rest, Acc);
+        <<"keep-alive">> -> build_srv_hdrs_from_web(Rest, Acc);
+        <<"set-cookie">> ->
+            Acc1 = case maps:find(<<"set-cookie">>, Acc) of
+                {ok, {_, Prev}} when is_list(Prev) -> Acc#{<<"set-cookie">> => {<<"set-cookie">>, Prev ++ [V]}};
+                {ok, {_, Prev}} -> Acc#{<<"set-cookie">> => {<<"set-cookie">>, [Prev, V]}};
+                error -> Acc#{<<"set-cookie">> => {<<"set-cookie">>, [V]}}
+            end,
+            build_srv_hdrs_from_web(Rest, Acc1);
+        _ ->
+            Acc1 = case maps:find(K, Acc) of
+                {ok, {_, Prev}} when is_binary(Prev) -> Acc#{K => {K, <<Prev/binary, ", ", V/binary>>}};
+                _ -> Acc#{K => {K, V}}
+            end,
+            build_srv_hdrs_from_web(Rest, Acc1)
+    end.
+
 headers_ctor() ->
     case ?H:state_get(ctor_web_headers) of
         undefined ->
             Ctor = ?H:ctor(<<"Headers">>, fun(This, Args) ->
                 Init = ?H:arg(Args, 0),
-                ?H:obj_state_put(web_headers, This, []),
-                init_headers_from(This, Init),
+                case Init of
+                    undefined -> ?H:obj_state_put(web_headers, This, []);
+                    null -> ?H:obj_state_put(web_headers, This, []);
+                    _ ->
+                        ?H:obj_state_put(web_headers, This, []),
+                        init_headers_from(This, Init)
+                end,
                 This
             end, undefined),
             ?H:method(Ctor, <<"append">>, fun(This, Args) ->
-                Name = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
-                Val = string:trim(?H:to_bin(?H:arg(Args, 1, <<>>))),
+                Name = fast_lower_hdr(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                Val = fast_trim_bin(?H:to_bin(?H:arg(Args, 1, <<>>))),
                 Entries = ?H:obj_state_get(web_headers, This, []),
                 ?H:obj_state_put(web_headers, This, Entries ++ [{Name, Val}]),
                 undefined
             end),
             ?H:method(Ctor, <<"set">>, fun(This, Args) ->
-                Name = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
-                Val = string:trim(?H:to_bin(?H:arg(Args, 1, <<>>))),
+                Name = fast_lower_hdr(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                Val = fast_trim_bin(?H:to_bin(?H:arg(Args, 1, <<>>))),
                 Entries = ?H:obj_state_get(web_headers, This, []),
                 Filtered = [E || {K, _} = E <- Entries, K =/= Name],
                 ?H:obj_state_put(web_headers, This, Filtered ++ [{Name, Val}]),
                 undefined
             end),
             ?H:method(Ctor, <<"delete">>, fun(This, Args) ->
-                Name = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                Name = fast_lower_hdr(?H:to_bin(?H:arg(Args, 0, <<>>))),
                 Entries = ?H:obj_state_get(web_headers, This, []),
                 ?H:obj_state_put(web_headers, This, [E || {K, _} = E <- Entries, K =/= Name]),
                 undefined
             end),
             ?H:method(Ctor, <<"get">>, fun(This, Args) ->
-                Name = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                Name = fast_lower_hdr(?H:to_bin(?H:arg(Args, 0, <<>>))),
                 Entries = ?H:obj_state_get(web_headers, This, []),
                 case [V || {K, V} <- Entries, K =:= Name] of
                     [] -> null;
+                    [Single] -> Single;
                     Vals -> join_bins(Vals, <<", ">>)
                 end
             end),
@@ -3512,7 +3657,7 @@ headers_ctor() ->
                 ?H:list_to_arr([V || {<<"set-cookie">>, V} <- Entries])
             end),
             ?H:method(Ctor, <<"has">>, fun(This, Args) ->
-                Name = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<>>))),
+                Name = fast_lower_hdr(?H:to_bin(?H:arg(Args, 0, <<>>))),
                 Entries = ?H:obj_state_get(web_headers, This, []),
                 lists:any(fun({K, _}) -> K =:= Name end, Entries)
             end),
@@ -3555,26 +3700,38 @@ init_headers_from(HdrsObj, Init) ->
                 {ts_arr, _} ->
                     Pairs = lists:filtermap(fun(Pair) ->
                         case ?H:arr_to_list(Pair) of
-                            [K, V | _] -> {true, {string:lowercase(?H:to_bin(K)), string:trim(?H:to_bin(V))}};
+                            [K, V | _] -> {true, {fast_lower_hdr(?H:to_bin(K)), fast_trim_bin(?H:to_bin(V))}};
                             _ -> false
                         end
                     end, ?H:arr_to_list(Init)),
                     ?H:obj_state_put(web_headers, HdrsObj, Pairs);
                 _ ->
-                    Pairs = [{string:lowercase(K), string:trim(?H:to_bin(V))} || {K, V} <- ?H:obj_pairs(Init)],
+                    Pairs = lists:flatmap(fun({K, V}) ->
+                        LK = fast_lower_hdr(K),
+                        case V of
+                            {ts_arr, _} -> [{LK, fast_trim_bin(?H:to_bin(Item))} || Item <- ?H:arr_to_list(V)];
+                            undefined -> [];
+                            B when is_binary(B) -> [{LK, fast_trim_bin(B)}];
+                            _ -> [{LK, fast_trim_bin(?H:to_bin(V))}]
+                        end
+                    end, ?H:obj_pairs(Init)),
                     ?H:obj_state_put(web_headers, HdrsObj, Pairs)
             end
     end.
 
 combined_header_entries(HdrsObj) ->
-    Entries = ?H:obj_state_get(web_headers, HdrsObj, []),
-    {Order, Map} = lists:foldl(fun({K, V}, {Ord, M}) ->
-        case maps:find(K, M) of
-            error -> {Ord ++ [K], M#{K => [V]}};
-            {ok, Vs} -> {Ord, M#{K => Vs ++ [V]}}
-        end
-    end, {[], #{}}, Entries),
-    lists:sort([{K, join_bins(maps:get(K, Map), <<", ">>)} || K <- Order]).
+    case ?H:obj_state_get(web_headers, HdrsObj, []) of
+        [] -> [];
+        [{_, _}] = Single -> Single;
+        Entries ->
+            {Order, Map} = lists:foldl(fun({K, V}, {Ord, M}) ->
+                case maps:find(K, M) of
+                    error -> {[K | Ord], M#{K => [V]}};
+                    {ok, Vs} -> {Ord, M#{K => Vs ++ [V]}}
+                end
+            end, {[], #{}}, Entries),
+            lists:sort([{K, join_bins(maps:get(K, Map), <<", ">>)} || K <- Order])
+    end.
 
 %%--------------------------------------------------------------------
 %% FormData
@@ -3681,15 +3838,16 @@ request_ctor() ->
                     false ->
                         case ?H:get(Init, <<"method">>) of
                             undefined -> BaseMethod;
-                            M -> string:uppercase(?H:to_bin(M))
+                            M when is_binary(M) -> fast_upper_method(M);
+                            M -> fast_upper_method(?H:to_bin(M))
                         end
                 end,
                 HdrsObj = case ?H:is_nullish(Init) of
-                    true -> ?H:construct(headers_ctor(), [BaseHdrs]);
+                    true -> make_headers_obj_fast(BaseHdrs);
                     false ->
                         case ?H:get(Init, <<"headers">>) of
-                            undefined -> ?H:construct(headers_ctor(), [BaseHdrs]);
-                            HInit -> ?H:construct(headers_ctor(), [HInit])
+                            undefined -> make_headers_obj_fast(BaseHdrs);
+                            HInit -> make_headers_obj_fast(HInit)
                         end
                 end,
                 BodyVal = case ?H:is_nullish(Init) of
@@ -3721,26 +3879,56 @@ request_ctor() ->
                     true -> BaseSig;
                     false -> ?H:get(Init, <<"signal">>, BaseSig)
                 end,
-                Signal = case ?H:is_nullish(RawSignal) of
-                    true -> ?H:construct(sunbeam_node_events:abort_signal_ctor(), []);
-                    false -> RawSignal
-                end,
-                ?H:set(This, <<"url">>, BaseUrl),
-                ?H:set(This, <<"method">>, Method),
-                ?H:set(This, <<"headers">>, HdrsObj),
-                case IsStreamBody of
+                BaseProps0 = #{
+                    <<"url">> => BaseUrl,
+                    <<"method">> => Method,
+                    <<"headers">> => HdrsObj,
+                    <<"bodyUsed">> => false,
+                    <<"redirect">> => Redirect
+                },
+                BaseProps1 = case IsStreamBody of
                     true ->
-                        ?H:set(This, <<"body">>, BodyVal),
-                        ?H:obj_state_put(web_body, This, {streaming_body, BodyVal, []});
+                        ?H:obj_state_put(web_body, This, {streaming_body, BodyVal, []}),
+                        BaseProps0#{<<"body">> => BodyVal};
                     false ->
-                        ?H:set(This, <<"body">>, case BodyBin of <<>> -> null; _ -> sunbeam_node_stream:new_bytes_readable_stream(BodyBin) end),
-                        ?H:obj_state_put(web_body, This, BodyBin)
+                        ?H:obj_state_put(web_body, This, BodyBin),
+                        case BodyBin of
+                            <<>> -> BaseProps0#{<<"body">> => null};
+                            _ -> BaseProps0
+                        end
                 end,
-                ?H:set(This, <<"bodyUsed">>, false),
-                ?H:set(This, <<"redirect">>, Redirect),
-                ?H:set(This, <<"signal">>, Signal),
+                BaseProps2 = case ?H:is_nullish(RawSignal) of
+                    true -> BaseProps1;
+                    false -> BaseProps1#{<<"signal">> => RawSignal}
+                end,
+                sunbeam_js:set_props_fast(This, BaseProps2),
                 This
             end, undefined),
+            ReqProto = ?H:get(Ctor, <<"prototype">>),
+            sunbeam_js:define_property(ReqProto, <<"body">>, #{
+                get => ?H:fn(fun(This, _) ->
+                    case ?H:obj_state_get(web_body, This, <<>>) of
+                        {streaming_body, StreamObj, _} -> StreamObj;
+                        <<>> -> null;
+                        BodyBin when is_binary(BodyBin) ->
+                            Stream = sunbeam_node_stream:new_bytes_readable_stream(BodyBin),
+                            sunbeam_js:define_property(This, <<"body">>, #{value => Stream, writable => true, enumerable => true, configurable => true}),
+                            Stream;
+                        _ -> null
+                    end
+                end, <<"get body">>, 0),
+                enumerable => true,
+                configurable => true
+            }),
+            sunbeam_js:define_property(ReqProto, <<"signal">>, #{
+                get => ?H:fn(fun(This, _) ->
+                    Sig = ?H:construct(sunbeam_node_events:abort_signal_ctor(), []),
+                    sunbeam_js:define_property(This, <<"signal">>, #{value => Sig, writable => true, enumerable => true, configurable => true}),
+                    Sig
+                end, <<"get signal">>, 0),
+                enumerable => true,
+                configurable => true
+            }),
             attach_body_mixin_methods(Ctor),
             ?H:method(Ctor, <<"clone">>, fun(This, _Args) ->
                 CloneBody = case ?H:obj_state_get(web_body, This, <<>>) of
@@ -3771,6 +3959,8 @@ request_ctor() ->
             Cached
     end.
 
+extract_request_base(UrlBin) when is_binary(UrlBin) ->
+    {UrlBin, <<"GET">>, undefined, undefined, <<"follow">>, undefined};
 extract_request_base(Input) ->
     case ?H:obj_state_get(web_body, Input) of
         BodyBin when is_binary(BodyBin) ->
@@ -3825,7 +4015,7 @@ response_ctor() ->
                     true -> undefined;
                     false -> ?H:get(Init, <<"headers">>)
                 end,
-                HdrsObj = ?H:construct(headers_ctor(), [HdrsInit]),
+                HdrsObj = make_headers_obj_fast(HdrsInit),
                 IsStreamBody = not ?H:is_nullish(BodyArg) andalso ?H:is_callable(?H:get(BodyArg, <<"getReader">>)),
                 {BodyBin, AutoCT} = case IsStreamBody of
                     true -> {<<>>, undefined};
@@ -3839,27 +4029,52 @@ response_ctor() ->
                             true -> ok
                         end
                 end,
-                ?H:set(This, <<"status">>, Status),
-                ?H:set(This, <<"statusText">>, StatusText),
-                ?H:set(This, <<"ok">>, Status >= 200 andalso Status < 300),
-                ?H:set(This, <<"headers">>, HdrsObj),
-                ?H:set(This, <<"url">>, <<>>),
-                ?H:set(This, <<"redirected">>, false),
-                ?H:set(This, <<"type">>, <<"default">>),
-                case IsStreamBody of
+                RespProps0 = #{
+                    <<"status">> => Status,
+                    <<"statusText">> => StatusText,
+                    <<"ok">> => Status >= 200 andalso Status < 300,
+                    <<"headers">> => HdrsObj,
+                    <<"url">> => <<>>,
+                    <<"redirected">> => false,
+                    <<"type">> => <<"default">>,
+                    <<"bodyUsed">> => false
+                },
+                RespProps1 = case IsStreamBody of
                     true ->
-                        ?H:set(This, <<"body">>, BodyArg),
-                        ?H:obj_state_put(web_body, This, {streaming_body, BodyArg, []});
+                        ?H:obj_state_put(web_body, This, {streaming_body, BodyArg, []}),
+                        RespProps0#{<<"body">> => BodyArg};
                     false ->
-                        ?H:set(This, <<"body">>, case ?H:is_nullish(BodyArg) of true -> null; false -> sunbeam_node_stream:new_bytes_readable_stream(BodyBin) end),
-                        ?H:obj_state_put(web_body, This, BodyBin)
+                        case ?H:is_nullish(BodyArg) of
+                            true ->
+                                ?H:obj_state_put(web_body, This, null_body),
+                                RespProps0#{<<"body">> => null};
+                            false ->
+                                ?H:obj_state_put(web_body, This, BodyBin),
+                                RespProps0
+                        end
                 end,
-                ?H:set(This, <<"bodyUsed">>, false),
+                sunbeam_js:set_props_fast(This, RespProps1),
                 This
             end, undefined),
+            RespProto = ?H:get(Ctor, <<"prototype">>),
+            sunbeam_js:define_property(RespProto, <<"body">>, #{
+                get => ?H:fn(fun(This, _) ->
+                    case ?H:obj_state_get(web_body, This, null_body) of
+                        {streaming_body, StreamObj, _} -> StreamObj;
+                        null_body -> null;
+                        BodyBin when is_binary(BodyBin) ->
+                            Stream = sunbeam_node_stream:new_bytes_readable_stream(BodyBin),
+                            sunbeam_js:define_property(This, <<"body">>, #{value => Stream, writable => true, enumerable => true, configurable => true}),
+                            Stream;
+                        _ -> null
+                    end
+                end, <<"get body">>, 0),
+                enumerable => true,
+                configurable => true
+            }),
             attach_body_mixin_methods(Ctor),
             ?H:method(Ctor, <<"clone">>, fun(This, _Args) ->
-                CloneBody = case ?H:obj_state_get(web_body, This, <<>>) of
+                CloneBody = case ?H:obj_state_get(web_body, This, null_body) of
                     {streaming_body, StreamObj, HdrPairs} ->
                         TeeArr = ?H:call_method(StreamObj, <<"tee">>, []),
                         S1 = ?H:get(TeeArr, 0),
@@ -3867,11 +4082,10 @@ response_ctor() ->
                         ?H:set(This, <<"body">>, S1),
                         ?H:obj_state_put(web_body, This, {streaming_body, S1, HdrPairs}),
                         S2;
+                    null_body ->
+                        null;
                     BodyBin ->
-                        case ?H:get(This, <<"body">>) of
-                            null -> null;
-                            _ -> ?H:from_bytes(BodyBin)
-                        end
+                        ?H:from_bytes(BodyBin)
                 end,
                 Init = ?H:new_obj([
                     {<<"status">>, ?H:get(This, <<"status">>)},
@@ -3888,18 +4102,28 @@ response_ctor() ->
                 Init = ?H:arg(Args, 1),
                 JsonObj = sunbeam_rt:get_global(<<"JSON">>),
                 JsonStr = ?H:call_method(JsonObj, <<"stringify">>, [Data]),
+                JsonBin = if is_binary(JsonStr) -> JsonStr; true -> ?H:to_bin(JsonStr) end,
                 Status = case ?H:is_nullish(Init) of true -> 200; false -> ?H:to_int(?H:get(Init, <<"status">>), 200) end,
                 StatusText = case ?H:is_nullish(Init) of true -> status_text_for(Status); false -> ?H:to_bin(?H:get(Init, <<"statusText">>, status_text_for(Status))) end,
-                Hdrs = ?H:construct(headers_ctor(), [case ?H:is_nullish(Init) of true -> undefined; false -> ?H:get(Init, <<"headers">>) end]),
-                case ?H:call_method(Hdrs, <<"has">>, [<<"content-type">>]) of
-                    false -> ?H:call_method(Hdrs, <<"set">>, [<<"content-type">>, <<"application/json">>]);
+                Hdrs = make_headers_obj_fast(case ?H:is_nullish(Init) of true -> undefined; false -> ?H:get(Init, <<"headers">>) end),
+                Entries0 = ?H:obj_state_get(web_headers, Hdrs, []),
+                case lists:keymember(<<"content-type">>, 1, Entries0) of
+                    false -> ?H:obj_state_put(web_headers, Hdrs, Entries0 ++ [{<<"content-type">>, <<"application/json">>}]);
                     true -> ok
                 end,
-                ?H:construct(Ctor, [JsonStr, ?H:new_obj([
-                    {<<"status">>, Status},
-                    {<<"statusText">>, StatusText},
-                    {<<"headers">>, Hdrs}
-                ])])
+                RespObj = sunbeam_js:new_object_with_proto(RespProto),
+                ?H:obj_state_put(web_body, RespObj, JsonBin),
+                sunbeam_js:set_props_fast(RespObj, #{
+                    <<"status">> => Status,
+                    <<"statusText">> => StatusText,
+                    <<"ok">> => Status >= 200 andalso Status < 300,
+                    <<"headers">> => Hdrs,
+                    <<"url">> => <<>>,
+                    <<"redirected">> => false,
+                    <<"type">> => <<"default">>,
+                    <<"bodyUsed">> => false
+                }),
+                RespObj
             end),
             ?H:static_method(Ctor, <<"redirect">>, fun(_Self, Args) ->
                 Url = ?H:to_bin(?H:arg(Args, 0, <<>>)),
@@ -3956,6 +4180,13 @@ attach_body_mixin_methods(Ctor) ->
 consume_web_body_async(This, TransformFun) ->
     ?H:set(This, <<"bodyUsed">>, true),
     case ?H:obj_state_get(web_body, This, <<>>) of
+        null_body ->
+            try
+                ?H:resolved_promise(TransformFun(<<>>))
+            catch
+                throw:{ts_throw, E} -> ?H:rejected_promise(E);
+                _:R -> ?H:rejected_promise(?H:make_error(<<"SyntaxError">>, iolist_to_binary(io_lib:format("~p", [R]))))
+            end;
         {streaming_body, BodyStream, HdrPairs} ->
             sunbeam_rt:async_spawn(fun() ->
                 Reader = ?H:call_method(BodyStream, <<"getReader">>, []),

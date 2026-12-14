@@ -2366,6 +2366,25 @@ sqlite_stmt_proto() ->
                         ?H:throw_error(<<"Error">>, <<"database is not open">>)
                 end
             end),
+            ?H:method(Ctor, <<"runBatch">>, fun(Self, Args) ->
+                {OpenFlag, StmtRef, _Cols, _Order} = sqlite_stmt_fast(Self),
+                case atomics:get(OpenFlag, 1) of
+                    1 ->
+                        BatchArr = ?H:arg(Args, 0),
+                        ParamRows = [build_nif_sql_params(?H:arr_to_list(Row)) || Row <- ?H:arr_to_list(BatchArr)],
+                        case sunbeam_nif:sqlite_exec_batch_tx(StmtRef, ParamRows) of
+                            {ok, Changes, LastId} ->
+                                sunbeam_js:new_object_from_map(
+                                    #{<<"changes">> => {v, Changes}, <<"lastInsertRowid">> => {v, LastId}},
+                                    [<<"changes">>, <<"lastInsertRowid">>]
+                                );
+                            {error, Msg} ->
+                                ?H:throw_error(<<"Error">>, Msg)
+                        end;
+                    _ ->
+                        ?H:throw_error(<<"Error">>, <<"database is not open">>)
+                end
+            end),
             ?H:method(Ctor, <<"get">>, fun(Self, Args) ->
                 {OpenFlag, StmtRef, Cols, Order} = sqlite_stmt_fast(Self),
                 case atomics:get(OpenFlag, 1) of

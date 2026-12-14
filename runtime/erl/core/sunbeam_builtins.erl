@@ -522,7 +522,8 @@ install_promise(GlobalObj) ->
     ok.
 
 promise_new_settled(State, Val) ->
-    Ref = sunbeam_js:alloc_ref(),
+    sunbeam_rt:maybe_escape_val(Val),
+    Ref = sunbeam_rt:alloc_global_ref(),
     Proto = sunbeam_rt:get_state({proto, promise}, undefined),
     Entry = #{
         type => promise,
