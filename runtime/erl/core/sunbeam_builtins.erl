@@ -222,10 +222,7 @@ handle_pmgr({settle, Ref, NewState, Val}) ->
     case sunbeam_js:get_heap(Ref) of
         #{state := pending, reactions := Reactions} = Entry ->
             ets:insert(sunbeam_heap, {Ref, Entry#{state => NewState, value => Val, reactions => []}}),
-            lists:foreach(
-                fun(R) -> trigger_reaction(R, NewState, Val) end,
-                lists:reverse(Reactions)
-            ),
+            trigger_reactions(lists:reverse(Reactions), NewState, Val),
             ok;
         _ ->
             already_settled
@@ -237,7 +234,7 @@ handle_pmgr({add_reaction, Ref, Reaction}) ->
             queued;
         #{state := State, value := Val} = Entry ->
             ets:insert(sunbeam_heap, {Ref, Entry#{handled => true}}),
-            trigger_reaction(Reaction, State, Val),
+            trigger_reactions([Reaction], State, Val),
             settled;
         _ ->
             error
@@ -262,6 +259,11 @@ handle_pmgr({add_waiter, Ref, Pid, WTag}) ->
             pending
     end.
 
+trigger_reactions([], _State, _Val) ->
+    ok;
+trigger_reactions(Reactions, State, Val) ->
+    lists:foreach(fun(R) -> trigger_reaction(R, State, Val) end, Reactions).
+
 trigger_reaction({waiter, Pid, WTag}, State, Val) ->
     sunbeam_event_loop:async_resumed(Pid),
     Pid ! {sunbeam_promise_settled, WTag, State, Val},
@@ -271,11 +273,59 @@ trigger_reaction({erl_cb, CbFun}, State, Val) ->
     ok;
 trigger_reaction({then, OnFulfilled, OnRejected, ChildPromise, AlsCtx}, State, Val) ->
     sunbeam_event_loop:queue_microtask(fun() ->
-        sunbeam_rt:with_als(AlsCtx, fun() ->
-            run_then_reaction(State, Val, OnFulfilled, OnRejected, ChildPromise)
-        end)
+        UseArena = persistent_term:get(sunbeam_ref_base, 0) =:= 1099511627776
+                   andalso erlang:get(sunbeam_arena_active) =:= undefined
+                   andalso erlang:get(sunbeam_init_phase) =/= true,
+        case UseArena of
+            true ->
+                sunbeam_rt:begin_async_arena(),
+                try
+                    sunbeam_rt:with_als(AlsCtx, fun() ->
+                        run_then_reaction_arena(State, Val, OnFulfilled, OnRejected, ChildPromise)
+                    end)
+                after
+                    sunbeam_rt:destroy_req_arena()
+                end;
+            false ->
+                sunbeam_rt:with_als(AlsCtx, fun() ->
+                    run_then_reaction(State, Val, OnFulfilled, OnRejected, ChildPromise)
+                end)
+        end
     end),
     ok.
+
+run_then_reaction_arena(fulfilled, Val, OnFulfilled, _OnRejected, ChildPromise) ->
+    case is_js_fn(OnFulfilled) of
+        true ->
+            try
+                Res = sunbeam_rt:call1(OnFulfilled, undefined, Val),
+                Promoted = sunbeam_rt:promote_async_return_val(Res),
+                promise_resolve(ChildPromise, Promoted)
+            catch
+                throw:{ts_throw, Err} ->
+                    promise_reject(ChildPromise, sunbeam_rt:promote_async_return_val(Err));
+                C:R:S ->
+                    promise_reject(ChildPromise, sunbeam_rt:promote_async_return_val(sunbeam_rt:catch_error(C, R, S)))
+            end;
+        false ->
+            promise_resolve(ChildPromise, Val)
+    end;
+run_then_reaction_arena(rejected, Reason, _OnFulfilled, OnRejected, ChildPromise) ->
+    case is_js_fn(OnRejected) of
+        true ->
+            try
+                Res = sunbeam_rt:call1(OnRejected, undefined, Reason),
+                Promoted = sunbeam_rt:promote_async_return_val(Res),
+                promise_resolve(ChildPromise, Promoted)
+            catch
+                throw:{ts_throw, Err} ->
+                    promise_reject(ChildPromise, sunbeam_rt:promote_async_return_val(Err));
+                C:R:S ->
+                    promise_reject(ChildPromise, sunbeam_rt:promote_async_return_val(sunbeam_rt:catch_error(C, R, S)))
+            end;
+        false ->
+            promise_reject(ChildPromise, Reason)
+    end.
 
 run_then_reaction(fulfilled, Val, OnFulfilled, _OnRejected, ChildPromise) ->
     case is_js_fn(OnFulfilled) of
@@ -1510,6 +1560,14 @@ translate_re_loop(<<"\\u", H1, H2, H3, H4, Rest/binary>>, InClass, Acc) ->
         false ->
             translate_re_loop(<<H1, H2, H3, H4, Rest/binary>>, InClass, [<<"\\u">> | Acc])
     end;
+translate_re_loop(<<"\\", P, "{", Rest/binary>>, InClass, Acc) when P =:= $p; P =:= $P ->
+    case binary:split(Rest, <<"}">>) of
+        [PropName, After] ->
+            Mapped = map_unicode_prop(PropName),
+            translate_re_loop(After, InClass, [<<"}">>, Mapped, <<$\\, P, ${>> | Acc]);
+        _ ->
+            translate_re_loop(Rest, InClass, [<<$\\, P, ${>> | Acc])
+    end;
 translate_re_loop(<<"\\", C, "-", Next, Rest/binary>>, true, Acc)
   when (C =:= $d orelse C =:= $D orelse C =:= $s orelse C =:= $S orelse C =:= $w orelse C =:= $W),
        Next =/= $] ->
@@ -1531,6 +1589,62 @@ translate_re_loop(<<C, Rest/binary>>, InClass, Acc) ->
 
 is_hex(C) ->
     (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) orelse (C >= $A andalso C =< $F).
+
+map_unicode_prop(Prop) ->
+    Raw = case binary:split(Prop, <<"=">>) of
+        [Prefix, Val] when Prefix =:= <<"General_Category">>; Prefix =:= <<"gc">>; Prefix =:= <<"Script">>; Prefix =:= <<"sc">>; Prefix =:= <<"Script_Extensions">>; Prefix =:= <<"scx">> ->
+            Val;
+        _ ->
+            Prop
+    end,
+    case Raw of
+        <<"Surrogate">> -> <<"Cs">>;
+        <<"Control">> -> <<"Cc">>;
+        <<"Format">> -> <<"Cf">>;
+        <<"Private_Use">> -> <<"Co">>;
+        <<"Unassigned">> -> <<"Cn">>;
+        <<"Other">> -> <<"C">>;
+        <<"Letter">> -> <<"L">>;
+        <<"Lowercase_Letter">> -> <<"Ll">>;
+        <<"Modifier_Letter">> -> <<"Lm">>;
+        <<"Other_Letter">> -> <<"Lo">>;
+        <<"Titlecase_Letter">> -> <<"Lt">>;
+        <<"Uppercase_Letter">> -> <<"Lu">>;
+        <<"Cased_Letter">> -> <<"L&">>;
+        <<"Mark">> -> <<"M">>;
+        <<"Spacing_Mark">> -> <<"Mc">>;
+        <<"Enclosing_Mark">> -> <<"Me">>;
+        <<"Nonspacing_Mark">> -> <<"Mn">>;
+        <<"Number">> -> <<"N">>;
+        <<"Decimal_Number">> -> <<"Nd">>;
+        <<"Letter_Number">> -> <<"Nl">>;
+        <<"Other_Number">> -> <<"No">>;
+        <<"Punctuation">> -> <<"P">>;
+        <<"Connector_Punctuation">> -> <<"Pc">>;
+        <<"Dash_Punctuation">> -> <<"Pd">>;
+        <<"Close_Punctuation">> -> <<"Pe">>;
+        <<"Final_Punctuation">> -> <<"Pf">>;
+        <<"Initial_Punctuation">> -> <<"Pi">>;
+        <<"Other_Punctuation">> -> <<"Po">>;
+        <<"Open_Punctuation">> -> <<"Ps">>;
+        <<"Symbol">> -> <<"S">>;
+        <<"Currency_Symbol">> -> <<"Sc">>;
+        <<"Modifier_Symbol">> -> <<"Sk">>;
+        <<"Math_Symbol">> -> <<"Sm">>;
+        <<"Other_Symbol">> -> <<"So">>;
+        <<"Separator">> -> <<"Z">>;
+        <<"Line_Separator">> -> <<"Zl">>;
+        <<"Paragraph_Separator">> -> <<"Zp">>;
+        <<"Space_Separator">> -> <<"Zs">>;
+        <<"White_Space">> -> <<"Xsp">>;
+        <<"ASCII">> -> <<"Any">>;
+        <<"Alphabetic">> -> <<"L">>;
+        <<"Hex_Digit">> -> <<"Xan">>;
+        <<"ASCII_Hex_Digit">> -> <<"Xan">>;
+        <<"ID_Start">> -> <<"L">>;
+        <<"ID_Continue">> -> <<"Xwd">>;
+        _ -> Raw
+    end.
 
 flags_to_re_opts(FlagsBin) ->
     Base = [unicode],
@@ -2784,6 +2898,68 @@ install_collections(GlobalObj) ->
         Ps = [begin V = maps:get(NK, Items), sunbeam_js:new_array([V, V]) end || NK <- Order],
         sunbeam_js:make_array_like_iterator(sunbeam_js:new_array(Ps))
     end),
+    %% ES2025 Set methods (union, intersection, difference, symmetricDifference, isSubsetOf, isSupersetOf, isDisjointFrom)
+    def_fn(SetProto, <<"union">>, 1, fun({ts_set, Ref}, Args) ->
+        Other = arg(Args, 0),
+        Out = new_set(false),
+        #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+        lists:foreach(fun(NK) -> set_add(Out, maps:get(NK, Items)) end, Order),
+        lists:foreach(fun(V) -> set_add(Out, V) end, collect_set_like(Other)),
+        Out
+    end),
+    def_fn(SetProto, <<"intersection">>, 1, fun({ts_set, Ref}, Args) ->
+        Other = arg(Args, 0),
+        Out = new_set(false),
+        #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+        lists:foreach(fun(NK) ->
+            V = maps:get(NK, Items),
+            case set_like_has(Other, V) of
+                true -> set_add(Out, V);
+                false -> ok
+            end
+        end, Order),
+        Out
+    end),
+    def_fn(SetProto, <<"difference">>, 1, fun({ts_set, Ref}, Args) ->
+        Other = arg(Args, 0),
+        Out = new_set(false),
+        #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+        lists:foreach(fun(NK) ->
+            V = maps:get(NK, Items),
+            case set_like_has(Other, V) of
+                true -> ok;
+                false -> set_add(Out, V)
+            end
+        end, Order),
+        Out
+    end),
+    def_fn(SetProto, <<"symmetricDifference">>, 1, fun({ts_set, Ref}, Args) ->
+        Other = arg(Args, 0),
+        Out = new_set(false),
+        #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+        lists:foreach(fun(NK) -> set_add(Out, maps:get(NK, Items)) end, Order),
+        lists:foreach(fun(V) ->
+            case set_has(Out, V) of
+                true -> set_delete(Out, V);
+                false -> set_add(Out, V)
+            end
+        end, collect_set_like(Other)),
+        Out
+    end),
+    def_fn(SetProto, <<"isSubsetOf">>, 1, fun({ts_set, Ref}, Args) ->
+        Other = arg(Args, 0),
+        #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+        lists:all(fun(NK) -> set_like_has(Other, maps:get(NK, Items)) end, Order)
+    end),
+    def_fn(SetProto, <<"isSupersetOf">>, 1, fun({ts_set, _} = This, Args) ->
+        Other = arg(Args, 0),
+        lists:all(fun(V) -> set_has(This, V) end, collect_set_like(Other))
+    end),
+    def_fn(SetProto, <<"isDisjointFrom">>, 1, fun({ts_set, Ref}, Args) ->
+        Other = arg(Args, 0),
+        #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+        not lists:any(fun(NK) -> set_like_has(Other, maps:get(NK, Items)) end, Order)
+    end),
     def_prop(GlobalObj, <<"Set">>, SetCtor),
 
     %% ---- WeakSet ----
@@ -2899,6 +3075,35 @@ set_delete({ts_set, Ref}, V) ->
             }),
             true
     end.
+
+collect_set_like({ts_set, Ref}) ->
+    #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+    [maps:get(NK, Items) || NK <- Order];
+collect_set_like(Other) ->
+    case sunbeam_js:is_object_like(Other) of
+        false -> sunbeam_rt:throw_js(new_error(<<"TypeError">>, <<"Set argument must be an object">>));
+        true ->
+            KeysFn = sunbeam_js:get_prop(Other, <<"keys">>),
+            case is_js_fn(KeysFn) of
+                true ->
+                    Iter = sunbeam_rt:call(KeysFn, Other, []),
+                    drain_js_iter(Iter, []);
+                false ->
+                    collect_iterable(Other)
+            end
+    end.
+
+drain_js_iter(Iter, Acc) ->
+    Step = sunbeam_rt:call_method0(Iter, <<"next">>),
+    case sunbeam_js:to_bool(sunbeam_js:get_prop(Step, <<"done">>)) of
+        true -> lists:reverse(Acc);
+        false -> drain_js_iter(Iter, [sunbeam_js:get_prop(Step, <<"value">>) | Acc])
+    end.
+
+set_like_has({ts_set, _} = S, V) ->
+    set_has(S, V);
+set_like_has(Other, V) ->
+    sunbeam_js:to_bool(sunbeam_rt:call_method1(Other, <<"has">>, V)).
 
 %%====================================================================
 %% ArrayBuffer, SharedArrayBuffer, DataView, TypedArrays & Buffer API
@@ -3107,6 +3312,15 @@ install_binary_data(GlobalObj) ->
     ABProto = sunbeam_js:new_object_with_proto(ObjProto),
     sunbeam_rt:put_state({proto, array_buffer}, ABProto),
     def_const(ABProto, TagSym, <<"ArrayBuffer">>),
+    sunbeam_js:define_getter(ABProto, <<"byteLength">>, sunbeam_rt:make_native_fn(fun
+        ({ts_buf, Ref}, _) ->
+            case sunbeam_js:get_heap(Ref) of
+                #{kind := array_buffer, byte_length := BLen} -> BLen;
+                _ -> sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Method get ArrayBuffer.prototype.byteLength called on incompatible receiver">>))
+            end;
+        (_, _) ->
+            sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Method get ArrayBuffer.prototype.byteLength called on incompatible receiver">>))
+    end, <<"get byteLength">>, 0)),
     def_fn(ABProto, <<"slice">>, 2, fun({ts_buf, Ref}, Args) ->
         Entry = #{byte_offset := Off, byte_length := BLen} = sunbeam_js:get_heap(Ref),
         S = resolve_slice_idx(arg(Args, 0, 0), BLen),
@@ -3144,6 +3358,15 @@ install_binary_data(GlobalObj) ->
     SABProto = sunbeam_js:new_object_with_proto(ObjProto),
     sunbeam_rt:put_state({proto, shared_array_buffer}, SABProto),
     def_const(SABProto, TagSym, <<"SharedArrayBuffer">>),
+    sunbeam_js:define_getter(SABProto, <<"byteLength">>, sunbeam_rt:make_native_fn(fun
+        ({ts_buf, Ref}, _) ->
+            case sunbeam_js:get_heap(Ref) of
+                #{kind := shared_array_buffer, byte_length := BLen} -> BLen;
+                _ -> sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Method get SharedArrayBuffer.prototype.byteLength called on incompatible receiver">>))
+            end;
+        (_, _) ->
+            sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"TypeError">>, <<"Method get SharedArrayBuffer.prototype.byteLength called on incompatible receiver">>))
+    end, <<"get byteLength">>, 0)),
     def_fn(SABProto, <<"slice">>, 2, fun({ts_buf, Ref}, Args) ->
         Entry = #{byte_offset := Off, byte_length := BLen} = sunbeam_js:get_heap(Ref),
         S = resolve_slice_idx(arg(Args, 0, 0), BLen),

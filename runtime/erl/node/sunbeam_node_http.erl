@@ -613,7 +613,7 @@ handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, Rec
             case ?EV:get_listeners(ServerObj, <<"upgrade">>) of
                 [] ->
                     %% No 'upgrade' listener registered: handle as normal HTTP request
-                    case ArenaWarm of true -> ok; false -> sunbeam_rt:begin_req_arena() end,
+                    case ArenaWarm of true -> ok; false -> sunbeam_rt:begin_async_arena() end,
                     ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, <<>>),
                     dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, HeadBin0);
                 [_ | _] ->
@@ -658,7 +658,7 @@ handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, Rec
                     end
             end;
         {ok, Method, Url, Ver, HdrPairs, BodyBin, Trailing, ConnMode} ->
-            case ArenaWarm of true -> ok; false -> sunbeam_rt:begin_req_arena() end,
+            case ArenaWarm of true -> ok; false -> sunbeam_rt:begin_async_arena() end,
             ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
             dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, Trailing);
         {error, invalid_request_line} ->
@@ -4175,6 +4175,164 @@ attach_body_mixin_methods(Ctor) ->
             ?H:construct(BlobCtor, [?H:list_to_arr([?H:from_bytes(BodyBin)]), ?H:new_obj([{<<"type">>, CT}])])
         end)
     end),
+    ?H:method(Ctor, <<"formData">>, fun(This, _Args) ->
+        consume_web_body_async(This, fun(BodyBin) ->
+            Hdrs = ?H:get(This, <<"headers">>),
+            CT = case ?H:is_nullish(Hdrs) of
+                true -> <<>>;
+                false ->
+                    case ?H:call_method(Hdrs, <<"get">>, [<<"content-type">>]) of
+                        null -> <<>>;
+                        V -> ?H:to_bin(V)
+                    end
+            end,
+            parse_body_to_form_data(CT, BodyBin)
+        end)
+    end),
+    ok.
+
+parse_body_to_form_data(CT, BodyBin) ->
+    Fd = ?H:construct(form_data_ctor(), []),
+    LowerCT = string:lowercase(CT),
+    case binary:match(LowerCT, <<"multipart/form-data">>) of
+        {_, _} ->
+            case extract_multipart_boundary(CT) of
+                undefined ->
+                    ?H:throw_type_error(<<"Missing multipart/form-data boundary">>);
+                Boundary ->
+                    parse_multipart_parts(Fd, Boundary, BodyBin),
+                    Fd
+            end;
+        nomatch ->
+            case binary:match(LowerCT, <<"application/x-www-form-urlencoded">>) of
+                {_, _} ->
+                    parse_urlencoded_to_form_data(Fd, BodyBin),
+                    Fd;
+                nomatch when byte_size(CT) =:= 0 ->
+                    parse_urlencoded_to_form_data(Fd, BodyBin),
+                    Fd;
+                nomatch ->
+                    ?H:throw_type_error(<<"Unsupported Content-Type for formData(): ", CT/binary>>)
+            end
+    end.
+
+extract_multipart_boundary(CT) ->
+    Parts = binary:split(CT, <<";">>, [global]),
+    find_boundary_param(Parts).
+
+find_boundary_param([]) -> undefined;
+find_boundary_param([Part | Rest]) ->
+    Trimmed = fast_trim_bin(Part),
+    case binary:split(Trimmed, <<"=">>) of
+        [K, V] ->
+            case string:lowercase(fast_trim_bin(K)) of
+                <<"boundary">> ->
+                    V1 = fast_trim_bin(V),
+                    Sz = byte_size(V1),
+                    case Sz >= 2 andalso binary:first(V1) =:= $" andalso binary:last(V1) =:= $" of
+                        true -> binary:part(V1, 1, Sz - 2);
+                        false -> V1
+                    end;
+                _ -> find_boundary_param(Rest)
+            end;
+        _ -> find_boundary_param(Rest)
+    end.
+
+parse_multipart_parts(Fd, Boundary, BodyBin) ->
+    Delim = <<"--", Boundary/binary>>,
+    Chunks = binary:split(BodyBin, Delim, [global]),
+    lists:foreach(fun(RawPart) ->
+        case RawPart of
+            <<"--", _/binary>> -> ok;
+            <<>> -> ok;
+            _ ->
+                Part0 = case RawPart of
+                    <<"\r\n", R/binary>> -> R;
+                    <<"\n", R/binary>> -> R;
+                    _ -> RawPart
+                end,
+                case binary:split(Part0, <<"\r\n\r\n">>) of
+                    [HdrsBin, ValRaw] ->
+                        ValBin = strip_trailing_crlf(ValRaw),
+                        case extract_cd_name_filename(HdrsBin) of
+                            {Name, undefined} when is_binary(Name) ->
+                                ?H:call_method(Fd, <<"append">>, [Name, ValBin]);
+                            {Name, FileName} when is_binary(Name), is_binary(FileName) ->
+                                PartCT = extract_part_content_type(HdrsBin),
+                                FileCtor = sunbeam_node_buffer:file_ctor(),
+                                FileObj = ?H:construct(FileCtor, [?H:list_to_arr([?H:from_bytes(ValBin)]), FileName, ?H:new_obj([{<<"type">>, PartCT}])]),
+                                ?H:call_method(Fd, <<"append">>, [Name, FileObj]);
+                            _ -> ok
+                        end;
+                    _ -> ok
+                end
+        end
+    end, Chunks).
+
+strip_trailing_crlf(Bin) ->
+    Sz = byte_size(Bin),
+    case Sz >= 2 andalso binary:part(Bin, Sz - 2, 2) =:= <<"\r\n">> of
+        true -> binary:part(Bin, 0, Sz - 2);
+        false ->
+            case Sz >= 1 andalso binary:last(Bin) =:= $\n of
+                true -> binary:part(Bin, 0, Sz - 1);
+                false -> Bin
+            end
+    end.
+
+extract_cd_name_filename(HdrsBin) ->
+    Lines = binary:split(HdrsBin, <<"\r\n">>, [global]),
+    find_cd_line(Lines).
+
+find_cd_line([]) -> none;
+find_cd_line([Line | Rest]) ->
+    case binary:split(Line, <<":">>) of
+        [K, V] ->
+            case fast_lower_hdr(fast_trim_bin(K)) of
+                <<"content-disposition">> ->
+                    {extract_quoted_param(V, <<"name">>), extract_quoted_param(V, <<"filename">>)};
+                _ -> find_cd_line(Rest)
+            end;
+        _ -> find_cd_line(Rest)
+    end.
+
+extract_part_content_type(HdrsBin) ->
+    Lines = binary:split(HdrsBin, <<"\r\n">>, [global]),
+    find_part_ct(Lines).
+
+find_part_ct([]) -> <<"application/octet-stream">>;
+find_part_ct([Line | Rest]) ->
+    case binary:split(Line, <<":">>) of
+        [K, V] ->
+            case fast_lower_hdr(fast_trim_bin(K)) of
+                <<"content-type">> -> fast_trim_bin(V);
+                _ -> find_part_ct(Rest)
+            end;
+        _ -> find_part_ct(Rest)
+    end.
+
+extract_quoted_param(HeaderVal, ParamName) ->
+    Needle = <<ParamName/binary, "=\"">>,
+    case binary:match(HeaderVal, Needle) of
+        {Pos, Len} ->
+            Start = Pos + Len,
+            Rest = binary:part(HeaderVal, Start, byte_size(HeaderVal) - Start),
+            case binary:match(Rest, <<"\"">>) of
+                {End, _} -> binary:part(Rest, 0, End);
+                nomatch -> Rest
+            end;
+        nomatch -> undefined
+    end.
+
+parse_urlencoded_to_form_data(Fd, BodyBin) ->
+    UspCtor = sunbeam_node_url:url_search_params_ctor(),
+    Usp = ?H:construct(UspCtor, [BodyBin]),
+    ?H:call_method(Usp, <<"forEach">>, [?H:fn(fun(_, A) ->
+        Val = ?H:arg(A, 0, <<>>),
+        Key = ?H:arg(A, 1, <<>>),
+        ?H:call_method(Fd, <<"append">>, [Key, Val]),
+        undefined
+    end, <<"forEach">>, 2)]),
     ok.
 
 consume_web_body_async(This, TransformFun) ->
@@ -4476,8 +4634,29 @@ encode_fetch_body(Val) ->
             Body = iolist_to_binary([Parts, <<"--">>, Boundary, <<"--\r\n">>]),
             {Body, <<"multipart/form-data; boundary=", Boundary/binary>>};
         undefined ->
-            {?H:to_bytes(Val), undefined}
+            case ?H:obj_state_get(url_search_params, Val) of
+                undefined ->
+                    %% Also check URLSearchParams via toString / constructor name
+                    case is_url_search_params(Val) of
+                        true ->
+                            Str = ?H:to_bin(?H:call_method(Val, <<"toString">>, [])),
+                            {Str, <<"application/x-www-form-urlencoded;charset=UTF-8">>};
+                        false ->
+                            {?H:to_bytes(Val), undefined}
+                    end;
+                _ ->
+                    Str = ?H:to_bin(?H:call_method(Val, <<"toString">>, [])),
+                    {Str, <<"application/x-www-form-urlencoded;charset=UTF-8">>}
+            end
     end.
+
+is_url_search_params({ts_obj, _} = Obj) ->
+    case ?H:get(Obj, <<"constructor">>) of
+        undefined -> false;
+        Ctor -> ?H:get(Ctor, <<"name">>) =:= <<"URLSearchParams">>
+    end;
+is_url_search_params(_) ->
+    false.
 
 headers_obj_to_req_map(HdrsObj) ->
     lists:foldl(fun({K, V}, Acc) ->

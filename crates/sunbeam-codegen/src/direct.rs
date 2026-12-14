@@ -1618,7 +1618,8 @@ fn qualifies_as_fast_fn_target(
 fn is_unsafe_fast_fn_method(name: &str) -> bool {
     matches!(
         name,
-        "defineProperty"
+        "__name"
+            | "defineProperty"
             | "defineProperties"
             | "setPrototypeOf"
             | "getOwnPropertyDescriptor"
@@ -1994,13 +1995,19 @@ fn collect_inline_callback_fast_fns(
                     IrCallArg::Expr(e) => {
                         if safe_call {
                             if let IrExprKind::MakeClosure { func_id, .. } = &e.kind {
-                                if qualifies_as_fast_fn_target(
-                                    module,
-                                    direct_funcs,
-                                    parent_of,
-                                    func.id,
-                                    *func_id,
-                                ) {
+                                let is_arrow = module
+                                    .functions
+                                    .get(func_id.0 as usize)
+                                    .is_some_and(|f| f.kind == FunctionKind::Arrow);
+                                if is_arrow
+                                    && qualifies_as_fast_fn_target(
+                                        module,
+                                        direct_funcs,
+                                        parent_of,
+                                        func.id,
+                                        *func_id,
+                                    )
+                                {
                                     out.insert(*func_id);
                                 }
                             }
@@ -2043,13 +2050,19 @@ fn collect_inline_callback_fast_fns(
                     IrCallArg::Expr(e) => {
                         if safe_method {
                             if let IrExprKind::MakeClosure { func_id, .. } = &e.kind {
-                                if qualifies_as_fast_fn_target(
-                                    module,
-                                    direct_funcs,
-                                    parent_of,
-                                    func.id,
-                                    *func_id,
-                                ) {
+                                let is_arrow = module
+                                    .functions
+                                    .get(func_id.0 as usize)
+                                    .is_some_and(|f| f.kind == FunctionKind::Arrow);
+                                if is_arrow
+                                    && qualifies_as_fast_fn_target(
+                                        module,
+                                        direct_funcs,
+                                        parent_of,
+                                        func.id,
+                                        *func_id,
+                                    )
+                                {
                                     out.insert(*func_id);
                                 }
                             }

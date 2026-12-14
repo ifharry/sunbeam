@@ -145,6 +145,7 @@
     invalidate_promoted_ro_obj/1,
     invalidate_global_snap/0,
     invalidate_global_key/1,
+    update_global_key/2,
     refresh_global_snap/1,
     promote_ro_obj/2,
     promote_ro_fn_lite/5,
@@ -159,7 +160,12 @@
     als_enable_fast_mode/0,
     begin_req_arena/0,
     begin_async_arena/0,
+    promote_async_return_val/1,
     real_arena_tab/1,
+    spill_new/0,
+    spill_get/2,
+    spill_put/3,
+    spill_free/1,
     reset_req_arena/0,
     end_req_arena/0,
     end_req_arena/1,
@@ -1080,6 +1086,30 @@ invalidate_global_key(Key) ->
             end
     end.
 
+%% Update an existing global_snap entry in place for low-frequency boot polyfills
+%% (e.g. globalThis.Response = PatchedResponse) so hot globals never drop to 30KB ETS copies!
+update_global_key(Key, Val) ->
+    case persistent_term:get({sunbeam_pt, global_snap}, undefined) of
+        undefined -> ok;
+        Snap ->
+            case maps:is_key(Key, Snap) of
+                false -> ok;
+                true ->
+                    case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
+                        undefined ->
+                            persistent_term:put({sunbeam_pt, global_snap}, maps:remove(Key, Snap));
+                        Atomics ->
+                            case atomics:add_get(Atomics, 1, 1) =< 32 of
+                                true ->
+                                    persistent_term:put({sunbeam_pt, global_snap}, Snap#{Key => Val});
+                                false ->
+                                    persistent_term:put({sunbeam_pt, global_snap}, maps:remove(Key, Snap))
+                            end
+                    end,
+                    ok
+            end
+    end.
+
 refresh_global_snap(GProps) when is_map(GProps) ->
     case persistent_term:get({sunbeam_pt, global_snap}, undefined) of
         undefined -> ok;
@@ -1368,6 +1398,20 @@ resolve_fn_call_ets(Ref) ->
 real_arena_tab({esc, _}) -> sunbeam_arena_esc;
 real_arena_tab(Tab) -> Tab.
 
+spill_new() ->
+    ets:new(sunbeam_y_spill, [set, private]).
+
+spill_get(Tab, Slot) ->
+    ets:lookup_element(Tab, Slot, 2, undefined).
+
+spill_put(Tab, Slot, Val) ->
+    ets:insert(Tab, {Slot, Val}),
+    ok.
+
+spill_free(Tab) ->
+    try ets:delete(Tab) catch error:badarg -> ok end,
+    ok.
+
 %% Zero-ets:new arena for short-lived async_spawn processes: uses a disjoint monotonic
 %% ID range [Base+1 .. Base+1048575] in the process dictionary, and if escaped flushes
 %% into the single shared `sunbeam_arena_esc` ETS table (ZERO ETS table leaks ever!).
@@ -1413,8 +1457,9 @@ reset_req_arena() ->
     Escaped = erlang:get(sunbeam_arena_escaped),
     case Tab =/= undefined andalso PdictTab =:= Tab andalso Escaped =/= true of
         true ->
-            Seq = case erlang:get(sunbeam_arena_seq) of undefined -> 0; S -> S end,
-            HWM = case erlang:get(sunbeam_arena_hwm) of undefined -> 0; H -> H end,
+            Base = case erlang:get(sunbeam_arena_base) of undefined -> 0; B -> B end,
+            Seq = case erlang:get(sunbeam_arena_seq) of undefined -> Base; S -> S end,
+            HWM = case erlang:get(sunbeam_arena_hwm) of undefined -> Base; H -> H end,
             NewHWM = case HWM > Seq + 64 of
                 true ->
                     erase_arena_range(Seq + 1, HWM),
@@ -1423,11 +1468,15 @@ reset_req_arena() ->
                     max(Seq, HWM)
             end,
             erlang:put(sunbeam_arena_hwm, NewHWM),
-            erlang:put(sunbeam_arena_seq, 0),
+            erlang:put(sunbeam_arena_seq, Base),
             ok;
         false ->
+            IsShared = case Tab of {esc, _} -> true; _ -> false end,
             if Tab =/= undefined -> end_req_arena(true); true -> ok end,
-            begin_req_arena()
+            case IsShared of
+                true -> begin_async_arena();
+                false -> begin_req_arena()
+            end
     end.
 
 end_req_arena() ->

@@ -60,9 +60,15 @@ exports() ->
 webcrypto_object() ->
     Subtle = ?H:new_obj([
         {<<"digest">>, ?H:fn(fun subtle_digest/2, <<"digest">>, 2)},
+        {<<"generateKey">>, ?H:fn(fun subtle_generate_key/2, <<"generateKey">>, 3)},
         {<<"importKey">>, ?H:fn(fun subtle_import_key/2, <<"importKey">>, 5)},
+        {<<"exportKey">>, ?H:fn(fun subtle_export_key/2, <<"exportKey">>, 2)},
         {<<"sign">>, ?H:fn(fun subtle_sign/2, <<"sign">>, 3)},
-        {<<"verify">>, ?H:fn(fun subtle_verify/2, <<"verify">>, 4)}
+        {<<"verify">>, ?H:fn(fun subtle_verify/2, <<"verify">>, 4)},
+        {<<"encrypt">>, ?H:fn(fun subtle_encrypt/2, <<"encrypt">>, 3)},
+        {<<"decrypt">>, ?H:fn(fun subtle_decrypt/2, <<"decrypt">>, 3)},
+        {<<"deriveBits">>, ?H:fn(fun subtle_derive_bits/2, <<"deriveBits">>, 3)},
+        {<<"deriveKey">>, ?H:fn(fun subtle_derive_key/2, <<"deriveKey">>, 5)}
     ]),
     ?H:new_obj([
         {<<"subtle">>, Subtle},
@@ -1849,58 +1855,643 @@ subtle_digest(_This, Args) ->
         _:R -> ?H:rejected_promise(?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [R]))))
     end.
 
+subtle_alg_name(Alg) when is_binary(Alg) ->
+    string:uppercase(Alg);
+subtle_alg_name(Alg) ->
+    string:uppercase(?H:to_bin(?H:get(Alg, <<"name">>, <<>>))).
+
+make_crypto_key(TypeBin, Extractable, AlgObj, Usages, InternalMap) ->
+    KeyObj = ?H:new_obj([
+        {<<"type">>, TypeBin},
+        {<<"extractable">>, Extractable},
+        {<<"algorithm">>, AlgObj},
+        {<<"usages">>, Usages}
+    ]),
+    ?H:obj_state_put(subtle_key, KeyObj, InternalMap),
+    KeyObj.
+
+subtle_b64url_encode(Bin) ->
+    B64 = base64:encode(Bin),
+    B1 = binary:replace(B64, <<"+">>, <<"-">>, [global]),
+    B2 = binary:replace(B1, <<"/">>, <<"_">>, [global]),
+    binary:replace(B2, <<"=">>, <<>>, [global]).
+
+subtle_b64url_decode(Str) ->
+    B1 = binary:replace(?H:to_bin(Str), <<"-">>, <<"+">>, [global]),
+    B2 = binary:replace(B1, <<"_">>, <<"/">>, [global]),
+    Pad = case byte_size(B2) rem 4 of
+        0 -> <<>>;
+        2 -> <<"==">>;
+        3 -> <<"=">>;
+        _ -> <<>>
+    end,
+    base64:decode(<<B2/binary, Pad/binary>>).
+
+subtle_int_to_b64url(Int) when is_integer(Int), Int >= 0 ->
+    Bin = binary:encode_unsigned(Int, big),
+    subtle_b64url_encode(Bin).
+
+subtle_b64url_to_int(Str) ->
+    binary:decode_unsigned(subtle_b64url_decode(Str), big).
+
+subtle_pad_bin(Bin, Len) when byte_size(Bin) =:= Len -> Bin;
+subtle_pad_bin(Bin, Len) when byte_size(Bin) < Len ->
+    PadBits = (Len - byte_size(Bin)) * 8,
+    <<0:PadBits, Bin/binary>>;
+subtle_pad_bin(Bin, Len) ->
+    binary:part(Bin, byte_size(Bin) - Len, Len).
+
+subtle_ec_curve(<<"P-256">>) -> {secp256r1, 32, <<"P-256">>};
+subtle_ec_curve(<<"p-256">>) -> {secp256r1, 32, <<"P-256">>};
+subtle_ec_curve(<<"P-384">>) -> {secp384r1, 48, <<"P-384">>};
+subtle_ec_curve(<<"p-384">>) -> {secp384r1, 48, <<"P-384">>};
+subtle_ec_curve(<<"P-521">>) -> {secp521r1, 66, <<"P-521">>};
+subtle_ec_curve(<<"p-521">>) -> {secp521r1, 66, <<"P-521">>};
+subtle_ec_curve(Other) -> ?H:throw_error(<<"NotSupportedError">>, <<"Unsupported EC curve: ", Other/binary>>).
+
+subtle_aes_gcm_cipher(16) -> aes_128_gcm;
+subtle_aes_gcm_cipher(24) -> aes_192_gcm;
+subtle_aes_gcm_cipher(32) -> aes_256_gcm;
+subtle_aes_gcm_cipher(_) -> ?H:throw_error(<<"OperationError">>, <<"Invalid AES-GCM key length">>).
+
+subtle_aes_cbc_cipher(16) -> aes_128_cbc;
+subtle_aes_cbc_cipher(24) -> aes_192_cbc;
+subtle_aes_cbc_cipher(32) -> aes_256_cbc;
+subtle_aes_cbc_cipher(_) -> ?H:throw_error(<<"OperationError">>, <<"Invalid AES-CBC key length">>).
+
+subtle_hash_size(sha) -> 20;
+subtle_hash_size(sha256) -> 32;
+subtle_hash_size(sha384) -> 48;
+subtle_hash_size(sha512) -> 64;
+subtle_hash_size(_) -> 32.
+
+subtle_hash_jwk_alg(<<"HMAC">>, sha256) -> <<"HS256">>;
+subtle_hash_jwk_alg(<<"HMAC">>, sha384) -> <<"HS384">>;
+subtle_hash_jwk_alg(<<"HMAC">>, sha512) -> <<"HS512">>;
+subtle_hash_jwk_alg(<<"HMAC">>, sha) -> <<"HS1">>;
+subtle_hash_jwk_alg(<<"RSASSA-PKCS1-V1_5">>, sha256) -> <<"RS256">>;
+subtle_hash_jwk_alg(<<"RSASSA-PKCS1-V1_5">>, sha384) -> <<"RS384">>;
+subtle_hash_jwk_alg(<<"RSASSA-PKCS1-V1_5">>, sha512) -> <<"RS512">>;
+subtle_hash_jwk_alg(<<"RSA-PSS">>, sha256) -> <<"PS256">>;
+subtle_hash_jwk_alg(<<"RSA-PSS">>, sha384) -> <<"PS384">>;
+subtle_hash_jwk_alg(<<"RSA-PSS">>, sha512) -> <<"PS512">>;
+subtle_hash_jwk_alg(_, _) -> undefined.
+
+%% Convert ASN.1 DER ECDSA signature to WebCrypto IEEE P1363 raw r||s
+ecdsa_der_to_raw(DerSig, CoordLen) ->
+    {'ECDSA-Sig-Value', R, S} = public_key:der_decode('ECDSA-Sig-Value', DerSig),
+    RBin = subtle_pad_bin(binary:encode_unsigned(R, big), CoordLen),
+    SBin = subtle_pad_bin(binary:encode_unsigned(S, big), CoordLen),
+    <<RBin/binary, SBin/binary>>.
+
+%% Convert WebCrypto IEEE P1363 raw r||s signature to ASN.1 DER
+ecdsa_raw_to_der(RawSig, CoordLen) when byte_size(RawSig) =:= CoordLen * 2 ->
+    <<RBin:CoordLen/binary, SBin:CoordLen/binary>> = RawSig,
+    R = binary:decode_unsigned(RBin, big),
+    S = binary:decode_unsigned(SBin, big),
+    public_key:der_encode('ECDSA-Sig-Value', {'ECDSA-Sig-Value', R, S});
+ecdsa_raw_to_der(Sig, _) ->
+    Sig.
+
+subtle_generate_key(_This, Args) ->
+    Algorithm = ?H:arg(Args, 0),
+    Extractable = ?H:to_bool(?H:arg(Args, 1, false)),
+    Usages = ?H:arg(Args, 2),
+    try
+        AlgName = subtle_alg_name(Algorithm),
+        Result = case AlgName of
+            <<"HMAC">> ->
+                HashAlg = extract_subtle_hash(Algorithm),
+                LenBits = case ?H:is_nullish(?H:get(Algorithm, <<"length">>)) of
+                    true -> subtle_hash_size(HashAlg) * 8;
+                    false -> ?H:to_int(?H:get(Algorithm, <<"length">>), subtle_hash_size(HashAlg) * 8)
+                end,
+                KeyBin = crypto:strong_rand_bytes(max(1, LenBits div 8)),
+                make_crypto_key(<<"secret">>, Extractable, Algorithm, Usages, #{
+                    kind => hmac, raw => KeyBin, hash => HashAlg, alg => Algorithm
+                });
+            A when A =:= <<"AES-GCM">>; A =:= <<"AES-CBC">>; A =:= <<"AES-CTR">> ->
+                LenBits = ?H:to_int(?H:get(Algorithm, <<"length">>), 256),
+                KeyBin = crypto:strong_rand_bytes(LenBits div 8),
+                Kind = case A of
+                    <<"AES-GCM">> -> aes_gcm;
+                    <<"AES-CBC">> -> aes_cbc;
+                    _ -> aes_ctr
+                end,
+                make_crypto_key(<<"secret">>, Extractable, Algorithm, Usages, #{
+                    kind => Kind, raw => KeyBin, alg => Algorithm
+                });
+            <<"ECDSA">> ->
+                CurveName = ?H:to_bin(?H:get(Algorithm, <<"namedCurve">>, <<"P-256">>)),
+                {ErlCurve, CoordLen, NormCurve} = subtle_ec_curve(CurveName),
+                {PubBin, PrivBin} = crypto:generate_key(ecdh, ErlCurve),
+                PubKey = make_crypto_key(<<"public">>, true, Algorithm, ?H:list_to_arr([<<"verify">>]), #{
+                    kind => ecdsa_pub, pub => PubBin, curve => ErlCurve, curve_name => NormCurve, coord_len => CoordLen, alg => Algorithm
+                }),
+                PrivKey = make_crypto_key(<<"private">>, Extractable, Algorithm, ?H:list_to_arr([<<"sign">>]), #{
+                    kind => ecdsa_priv, pub => PubBin, priv => PrivBin, curve => ErlCurve, curve_name => NormCurve, coord_len => CoordLen, alg => Algorithm
+                }),
+                ?H:new_obj([{<<"publicKey">>, PubKey}, {<<"privateKey">>, PrivKey}]);
+            A when A =:= <<"RSASSA-PKCS1-V1_5">>; A =:= <<"RSA-PSS">> ->
+                ModLen = ?H:to_int(?H:get(Algorithm, <<"modulusLength">>), 2048),
+                Exp = case ?H:get(Algorithm, <<"publicExponent">>) of
+                    undefined -> 65537;
+                    ExpVal ->
+                        ExpBytes = ?H:to_bytes(ExpVal),
+                        case byte_size(ExpBytes) of
+                            0 -> 65537;
+                            _ -> binary:decode_unsigned(ExpBytes, big)
+                        end
+                end,
+                HashAlg = extract_subtle_hash(Algorithm),
+                RsaPriv = public_key:generate_key({rsa, ModLen, Exp}),
+                N = element(3, RsaPriv),
+                E = element(4, RsaPriv),
+                RsaPub = {'RSAPublicKey', N, E},
+                RsaMode = case A of <<"RSA-PSS">> -> rsa_pss; _ -> rsa_pkcs1 end,
+                PubKey = make_crypto_key(<<"public">>, true, Algorithm, ?H:list_to_arr([<<"verify">>]), #{
+                    kind => rsa_pub, rsa_mode => RsaMode, key => RsaPub, hash => HashAlg, alg => Algorithm
+                }),
+                PrivKey = make_crypto_key(<<"private">>, Extractable, Algorithm, ?H:list_to_arr([<<"sign">>]), #{
+                    kind => rsa_priv, rsa_mode => RsaMode, key => RsaPriv, pub => RsaPub, hash => HashAlg, alg => Algorithm
+                }),
+                ?H:new_obj([{<<"publicKey">>, PubKey}, {<<"privateKey">>, PrivKey}]);
+            <<"ED25519">> ->
+                {PubBin, PrivBin} = crypto:generate_key(eddsa, ed25519),
+                AlgObj = case is_binary(Algorithm) of true -> ?H:new_obj([{<<"name">>, <<"Ed25519">>}]); false -> Algorithm end,
+                PubKey = make_crypto_key(<<"public">>, true, AlgObj, ?H:list_to_arr([<<"verify">>]), #{
+                    kind => ed25519_pub, pub => PubBin, alg => AlgObj
+                }),
+                PrivKey = make_crypto_key(<<"private">>, Extractable, AlgObj, ?H:list_to_arr([<<"sign">>]), #{
+                    kind => ed25519_priv, pub => PubBin, priv => PrivBin, alg => AlgObj
+                }),
+                ?H:new_obj([{<<"publicKey">>, PubKey}, {<<"privateKey">>, PrivKey}]);
+            Other ->
+                ?H:throw_error(<<"NotSupportedError">>, <<"generateKey unsupported algorithm: ", Other/binary>>)
+        end,
+        ?H:resolved_promise(Result)
+    catch
+        throw:{ts_throw, Err} -> ?H:rejected_promise(Err);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"OperationError">>, iolist_to_binary(io_lib:format("~p", [R]))))
+    end.
+
 subtle_import_key(_This, Args) ->
-    Format = ?H:to_bin(?H:arg(Args, 0)),
+    Format = string:lowercase(?H:to_bin(?H:arg(Args, 0))),
     KeyData = ?H:arg(Args, 1),
     Algorithm = ?H:arg(Args, 2),
     Extractable = ?H:to_bool(?H:arg(Args, 3, false)),
     Usages = ?H:arg(Args, 4),
     try
-        KeyBin = case Format of
-            <<"raw">> -> ?H:to_bytes(KeyData);
-            _ -> ?H:to_bytes(KeyData)
+        AlgName = subtle_alg_name(Algorithm),
+        AlgObj = case is_binary(Algorithm) of true -> ?H:new_obj([{<<"name">>, Algorithm}]); false -> Algorithm end,
+        KeyObj = case {Format, AlgName} of
+            {<<"raw">>, <<"HMAC">>} ->
+                HashAlg = extract_subtle_hash(Algorithm),
+                make_crypto_key(<<"secret">>, Extractable, AlgObj, Usages, #{
+                    kind => hmac, raw => ?H:to_bytes(KeyData), hash => HashAlg, alg => AlgObj
+                });
+            {<<"jwk">>, <<"HMAC">>} ->
+                HashAlg = extract_subtle_hash(Algorithm),
+                KeyBin = subtle_b64url_decode(?H:get(KeyData, <<"k">>)),
+                make_crypto_key(<<"secret">>, Extractable, AlgObj, Usages, #{
+                    kind => hmac, raw => KeyBin, hash => HashAlg, alg => AlgObj
+                });
+            {<<"raw">>, A} when A =:= <<"AES-GCM">>; A =:= <<"AES-CBC">>; A =:= <<"AES-CTR">> ->
+                Kind = case A of <<"AES-GCM">> -> aes_gcm; <<"AES-CBC">> -> aes_cbc; _ -> aes_ctr end,
+                make_crypto_key(<<"secret">>, Extractable, AlgObj, Usages, #{
+                    kind => Kind, raw => ?H:to_bytes(KeyData), alg => AlgObj
+                });
+            {<<"jwk">>, A} when A =:= <<"AES-GCM">>; A =:= <<"AES-CBC">>; A =:= <<"AES-CTR">> ->
+                Kind = case A of <<"AES-GCM">> -> aes_gcm; <<"AES-CBC">> -> aes_cbc; _ -> aes_ctr end,
+                KeyBin = subtle_b64url_decode(?H:get(KeyData, <<"k">>)),
+                make_crypto_key(<<"secret">>, Extractable, AlgObj, Usages, #{
+                    kind => Kind, raw => KeyBin, alg => AlgObj
+                });
+            {<<"raw">>, <<"PBKDF2">>} ->
+                make_crypto_key(<<"secret">>, false, AlgObj, Usages, #{
+                    kind => pbkdf2, raw => ?H:to_bytes(KeyData), alg => AlgObj
+                });
+            {<<"raw">>, <<"HKDF">>} ->
+                make_crypto_key(<<"secret">>, false, AlgObj, Usages, #{
+                    kind => hkdf, raw => ?H:to_bytes(KeyData), alg => AlgObj
+                });
+            {<<"jwk">>, <<"ECDSA">>} ->
+                CurveName = case ?H:get(KeyData, <<"crv">>) of
+                    undefined -> ?H:to_bin(?H:get(AlgObj, <<"namedCurve">>, <<"P-256">>));
+                    C -> ?H:to_bin(C)
+                end,
+                {ErlCurve, CoordLen, NormCurve} = subtle_ec_curve(CurveName),
+                XBin = subtle_pad_bin(subtle_b64url_decode(?H:get(KeyData, <<"x">>)), CoordLen),
+                YBin = subtle_pad_bin(subtle_b64url_decode(?H:get(KeyData, <<"y">>)), CoordLen),
+                PubBin = <<4, XBin/binary, YBin/binary>>,
+                case ?H:get(KeyData, <<"d">>) of
+                    undefined ->
+                        make_crypto_key(<<"public">>, Extractable, AlgObj, Usages, #{
+                            kind => ecdsa_pub, pub => PubBin, curve => ErlCurve, curve_name => NormCurve, coord_len => CoordLen, alg => AlgObj
+                        });
+                    DVal ->
+                        DBin = subtle_pad_bin(subtle_b64url_decode(DVal), CoordLen),
+                        make_crypto_key(<<"private">>, Extractable, AlgObj, Usages, #{
+                            kind => ecdsa_priv, pub => PubBin, priv => DBin, curve => ErlCurve, curve_name => NormCurve, coord_len => CoordLen, alg => AlgObj
+                        })
+                end;
+            {<<"jwk">>, A} when A =:= <<"RSASSA-PKCS1-V1_5">>; A =:= <<"RSA-PSS">> ->
+                HashAlg = extract_subtle_hash(Algorithm),
+                RsaMode = case A of <<"RSA-PSS">> -> rsa_pss; _ -> rsa_pkcs1 end,
+                N = subtle_b64url_to_int(?H:get(KeyData, <<"n">>)),
+                E = subtle_b64url_to_int(?H:get(KeyData, <<"e">>)),
+                RsaPub = {'RSAPublicKey', N, E},
+                case ?H:get(KeyData, <<"d">>) of
+                    undefined ->
+                        make_crypto_key(<<"public">>, Extractable, AlgObj, Usages, #{
+                            kind => rsa_pub, rsa_mode => RsaMode, key => RsaPub, hash => HashAlg, alg => AlgObj
+                        });
+                    DVal ->
+                        D = subtle_b64url_to_int(DVal),
+                        P = subtle_b64url_to_int(?H:get(KeyData, <<"p">>)),
+                        Q = subtle_b64url_to_int(?H:get(KeyData, <<"q">>)),
+                        DP = subtle_b64url_to_int(?H:get(KeyData, <<"dp">>)),
+                        DQ = subtle_b64url_to_int(?H:get(KeyData, <<"dq">>)),
+                        QI = subtle_b64url_to_int(?H:get(KeyData, <<"qi">>)),
+                        RsaPriv = {'RSAPrivateKey', 'two-prime', N, E, D, P, Q, DP, DQ, QI, asn1_NOVALUE},
+                        make_crypto_key(<<"private">>, Extractable, AlgObj, Usages, #{
+                            kind => rsa_priv, rsa_mode => RsaMode, key => RsaPriv, pub => RsaPub, hash => HashAlg, alg => AlgObj
+                        })
+                end;
+            {<<"raw">>, <<"ED25519">>} ->
+                make_crypto_key(<<"public">>, Extractable, AlgObj, Usages, #{
+                    kind => ed25519_pub, pub => ?H:to_bytes(KeyData), alg => AlgObj
+                });
+            {<<"jwk">>, <<"ED25519">>} ->
+                PubBin = subtle_b64url_decode(?H:get(KeyData, <<"x">>)),
+                case ?H:get(KeyData, <<"d">>) of
+                    undefined ->
+                        make_crypto_key(<<"public">>, Extractable, AlgObj, Usages, #{
+                            kind => ed25519_pub, pub => PubBin, alg => AlgObj
+                        });
+                    DVal ->
+                        PrivBin = subtle_b64url_decode(DVal),
+                        make_crypto_key(<<"private">>, Extractable, AlgObj, Usages, #{
+                            kind => ed25519_priv, pub => PubBin, priv => PrivBin, alg => AlgObj
+                        })
+                end;
+            {<<"spki">>, A} when A =:= <<"RSASSA-PKCS1-V1_5">>; A =:= <<"RSA-PSS">> ->
+                DerBin = ?H:to_bytes(KeyData),
+                {'SubjectPublicKeyInfo', _, PubBitStr} = public_key:der_decode('SubjectPublicKeyInfo', DerBin),
+                RsaPub = public_key:der_decode('RSAPublicKey', PubBitStr),
+                HashAlg = extract_subtle_hash(Algorithm),
+                RsaMode = case A of <<"RSA-PSS">> -> rsa_pss; _ -> rsa_pkcs1 end,
+                make_crypto_key(<<"public">>, Extractable, AlgObj, Usages, #{
+                    kind => rsa_pub, rsa_mode => RsaMode, key => RsaPub, hash => HashAlg, alg => AlgObj
+                });
+            {<<"pkcs8">>, A} when A =:= <<"RSASSA-PKCS1-V1_5">>; A =:= <<"RSA-PSS">> ->
+                DerBin = ?H:to_bytes(KeyData),
+                PrivInfo = public_key:der_decode('PrivateKeyInfo', DerBin),
+                RsaPriv = public_key:der_decode('RSAPrivateKey', element(4, PrivInfo)),
+                RsaPub = {'RSAPublicKey', element(3, RsaPriv), element(4, RsaPriv)},
+                HashAlg = extract_subtle_hash(Algorithm),
+                RsaMode = case A of <<"RSA-PSS">> -> rsa_pss; _ -> rsa_pkcs1 end,
+                make_crypto_key(<<"private">>, Extractable, AlgObj, Usages, #{
+                    kind => rsa_priv, rsa_mode => RsaMode, key => RsaPriv, pub => RsaPub, hash => HashAlg, alg => AlgObj
+                });
+            _ ->
+                %% Fallback raw HMAC/secret import
+                make_crypto_key(<<"secret">>, Extractable, AlgObj, Usages, #{
+                    kind => hmac, raw => ?H:to_bytes(KeyData), hash => extract_subtle_hash(Algorithm), alg => AlgObj
+                })
         end,
-        KeyObj = ?H:new_obj([
-            {<<"type">>, <<"secret">>},
-            {<<"extractable">>, Extractable},
-            {<<"algorithm">>, Algorithm},
-            {<<"usages">>, Usages}
-        ]),
-        ?H:obj_state_put(subtle_key, KeyObj, #{raw => KeyBin, alg => Algorithm}),
         ?H:resolved_promise(KeyObj)
     catch
-        throw:{ts_throw, E} -> ?H:rejected_promise(E);
-        _:R -> ?H:rejected_promise(?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [R]))))
+        throw:{ts_throw, Err} -> ?H:rejected_promise(Err);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"DataError">>, iolist_to_binary(io_lib:format("~p", [R]))))
+    end.
+
+subtle_export_key(_This, Args) ->
+    Format = string:lowercase(?H:to_bin(?H:arg(Args, 0))),
+    KeyObj = ?H:arg(Args, 1),
+    try
+        St = ?H:obj_state_get(subtle_key, KeyObj),
+        Out = case {Format, maps:get(kind, St, hmac)} of
+            {<<"raw">>, K} when K =:= hmac; K =:= aes_gcm; K =:= aes_cbc; K =:= aes_ctr ->
+                binary_to_array_buffer(maps:get(raw, St));
+            {<<"raw">>, ed25519_pub} ->
+                binary_to_array_buffer(maps:get(pub, St));
+            {<<"raw">>, ecdsa_pub} ->
+                binary_to_array_buffer(maps:get(pub, St));
+            {<<"jwk">>, hmac} ->
+                Raw = maps:get(raw, St),
+                Hash = maps:get(hash, St, sha256),
+                Base = [{<<"kty">>, <<"oct">>}, {<<"k">>, subtle_b64url_encode(Raw)}, {<<"ext">>, true}],
+                Pairs = case subtle_hash_jwk_alg(<<"HMAC">>, Hash) of
+                    undefined -> Base;
+                    JAlg -> [{<<"alg">>, JAlg} | Base]
+                end,
+                ?H:new_obj(Pairs);
+            {<<"jwk">>, K} when K =:= aes_gcm; K =:= aes_cbc; K =:= aes_ctr ->
+                Raw = maps:get(raw, St),
+                ?H:new_obj([{<<"kty">>, <<"oct">>}, {<<"k">>, subtle_b64url_encode(Raw)}, {<<"ext">>, true}]);
+            {<<"jwk">>, ecdsa_pub} ->
+                CoordLen = maps:get(coord_len, St),
+                <<4, X:CoordLen/binary, Y:CoordLen/binary>> = maps:get(pub, St),
+                ?H:new_obj([
+                    {<<"kty">>, <<"EC">>},
+                    {<<"crv">>, maps:get(curve_name, St)},
+                    {<<"x">>, subtle_b64url_encode(X)},
+                    {<<"y">>, subtle_b64url_encode(Y)},
+                    {<<"ext">>, true}
+                ]);
+            {<<"jwk">>, ecdsa_priv} ->
+                CoordLen = maps:get(coord_len, St),
+                <<4, X:CoordLen/binary, Y:CoordLen/binary>> = maps:get(pub, St),
+                D = maps:get(priv, St),
+                ?H:new_obj([
+                    {<<"kty">>, <<"EC">>},
+                    {<<"crv">>, maps:get(curve_name, St)},
+                    {<<"x">>, subtle_b64url_encode(X)},
+                    {<<"y">>, subtle_b64url_encode(Y)},
+                    {<<"d">>, subtle_b64url_encode(D)},
+                    {<<"ext">>, true}
+                ]);
+            {<<"jwk">>, rsa_pub} ->
+                {'RSAPublicKey', N, E} = maps:get(key, St),
+                ?H:new_obj([
+                    {<<"kty">>, <<"RSA">>},
+                    {<<"n">>, subtle_int_to_b64url(N)},
+                    {<<"e">>, subtle_int_to_b64url(E)},
+                    {<<"ext">>, true}
+                ]);
+            {<<"jwk">>, rsa_priv} ->
+                RsaPriv = maps:get(key, St),
+                ?H:new_obj([
+                    {<<"kty">>, <<"RSA">>},
+                    {<<"n">>, subtle_int_to_b64url(element(3, RsaPriv))},
+                    {<<"e">>, subtle_int_to_b64url(element(4, RsaPriv))},
+                    {<<"d">>, subtle_int_to_b64url(element(5, RsaPriv))},
+                    {<<"p">>, subtle_int_to_b64url(element(6, RsaPriv))},
+                    {<<"q">>, subtle_int_to_b64url(element(7, RsaPriv))},
+                    {<<"dp">>, subtle_int_to_b64url(element(8, RsaPriv))},
+                    {<<"dq">>, subtle_int_to_b64url(element(9, RsaPriv))},
+                    {<<"qi">>, subtle_int_to_b64url(element(10, RsaPriv))},
+                    {<<"ext">>, true}
+                ]);
+            {<<"jwk">>, ed25519_pub} ->
+                ?H:new_obj([
+                    {<<"kty">>, <<"OKP">>},
+                    {<<"crv">>, <<"Ed25519">>},
+                    {<<"x">>, subtle_b64url_encode(maps:get(pub, St))},
+                    {<<"ext">>, true}
+                ]);
+            {<<"jwk">>, ed25519_priv} ->
+                ?H:new_obj([
+                    {<<"kty">>, <<"OKP">>},
+                    {<<"crv">>, <<"Ed25519">>},
+                    {<<"x">>, subtle_b64url_encode(maps:get(pub, St))},
+                    {<<"d">>, subtle_b64url_encode(maps:get(priv, St))},
+                    {<<"ext">>, true}
+                ]);
+            _ ->
+                ?H:throw_error(<<"NotSupportedError">>, <<"exportKey unsupported format: ", Format/binary>>)
+        end,
+        ?H:resolved_promise(Out)
+    catch
+        throw:{ts_throw, Err} -> ?H:rejected_promise(Err);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"OperationError">>, iolist_to_binary(io_lib:format("~p", [R]))))
     end.
 
 subtle_sign(_This, Args) ->
-    _Alg = ?H:arg(Args, 0),
+    AlgArg = ?H:arg(Args, 0),
     KeyObj = ?H:arg(Args, 1),
     Data = ?H:to_bytes(?H:arg(Args, 2)),
     try
-        #{raw := KeyBin, alg := KeyAlg} = ?H:obj_state_get(subtle_key, KeyObj),
-        HashAlg = extract_subtle_hash(KeyAlg),
-        Sig = crypto:mac(hmac, HashAlg, KeyBin, Data),
+        St = ?H:obj_state_get(subtle_key, KeyObj),
+        Sig = case maps:get(kind, St, hmac) of
+            hmac ->
+                HashAlg = maps:get(hash, St, extract_subtle_hash(maps:get(alg, St))),
+                crypto:mac(hmac, HashAlg, maps:get(raw, St), Data);
+            ecdsa_priv ->
+                HashAlg = extract_subtle_hash(AlgArg),
+                DerSig = crypto:sign(ecdsa, HashAlg, Data, [maps:get(priv, St), maps:get(curve, St)]),
+                ecdsa_der_to_raw(DerSig, maps:get(coord_len, St));
+            rsa_priv ->
+                HashAlg = maps:get(hash, St, sha256),
+                RsaPriv = maps:get(key, St),
+                case maps:get(rsa_mode, St, rsa_pkcs1) of
+                    rsa_pss ->
+                        SaltLen = case is_binary(AlgArg) of
+                            true -> subtle_hash_size(HashAlg);
+                            false -> ?H:to_int(?H:get(AlgArg, <<"saltLength">>), subtle_hash_size(HashAlg))
+                        end,
+                        public_key:sign(Data, HashAlg, RsaPriv, [
+                            {rsa_padding, rsa_pkcs1_pss_padding},
+                            {rsa_pss_saltlen, SaltLen},
+                            {rsa_mgf1_md, HashAlg}
+                        ]);
+                    rsa_pkcs1 ->
+                        public_key:sign(Data, HashAlg, RsaPriv)
+                end;
+            ed25519_priv ->
+                crypto:sign(eddsa, none, Data, [maps:get(priv, St), ed25519]);
+            _ ->
+                ?H:throw_error(<<"InvalidAccessError">>, <<"Key does not support sign">>)
+        end,
         ?H:resolved_promise(binary_to_array_buffer(Sig))
     catch
         throw:{ts_throw, E} -> ?H:rejected_promise(E);
-        _:R -> ?H:rejected_promise(?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [R]))))
+        _:R -> ?H:rejected_promise(?H:make_error(<<"OperationError">>, iolist_to_binary(io_lib:format("~p", [R]))))
     end.
 
 subtle_verify(_This, Args) ->
-    _Alg = ?H:arg(Args, 0),
+    AlgArg = ?H:arg(Args, 0),
     KeyObj = ?H:arg(Args, 1),
     Sig = ?H:to_bytes(?H:arg(Args, 2)),
     Data = ?H:to_bytes(?H:arg(Args, 3)),
     try
-        #{raw := KeyBin, alg := KeyAlg} = ?H:obj_state_get(subtle_key, KeyObj),
-        HashAlg = extract_subtle_hash(KeyAlg),
-        Expected = crypto:mac(hmac, HashAlg, KeyBin, Data),
-        Ok = byte_size(Sig) =:= byte_size(Expected) andalso crypto:hash_equals(Sig, Expected),
+        St = ?H:obj_state_get(subtle_key, KeyObj),
+        Ok = case maps:get(kind, St, hmac) of
+            hmac ->
+                HashAlg = maps:get(hash, St, extract_subtle_hash(maps:get(alg, St))),
+                Expected = crypto:mac(hmac, HashAlg, maps:get(raw, St), Data),
+                byte_size(Sig) =:= byte_size(Expected) andalso crypto:hash_equals(Sig, Expected);
+            ecdsa_pub ->
+                HashAlg = extract_subtle_hash(AlgArg),
+                DerSig = ecdsa_raw_to_der(Sig, maps:get(coord_len, St)),
+                crypto:verify(ecdsa, HashAlg, Data, DerSig, [maps:get(pub, St), maps:get(curve, St)]);
+            rsa_pub ->
+                HashAlg = maps:get(hash, St, sha256),
+                RsaPub = maps:get(key, St),
+                case maps:get(rsa_mode, St, rsa_pkcs1) of
+                    rsa_pss ->
+                        SaltLen = case is_binary(AlgArg) of
+                            true -> subtle_hash_size(HashAlg);
+                            false -> ?H:to_int(?H:get(AlgArg, <<"saltLength">>), subtle_hash_size(HashAlg))
+                        end,
+                        public_key:verify(Data, HashAlg, Sig, RsaPub, [
+                            {rsa_padding, rsa_pkcs1_pss_padding},
+                            {rsa_pss_saltlen, SaltLen},
+                            {rsa_mgf1_md, HashAlg}
+                        ]);
+                    rsa_pkcs1 ->
+                        public_key:verify(Data, HashAlg, Sig, RsaPub)
+                end;
+            ed25519_pub ->
+                crypto:verify(eddsa, none, Data, Sig, [maps:get(pub, St), ed25519]);
+            _ ->
+                ?H:throw_error(<<"InvalidAccessError">>, <<"Key does not support verify">>)
+        end,
         ?H:resolved_promise(Ok)
     catch
         throw:{ts_throw, E} -> ?H:rejected_promise(E);
-        _:R -> ?H:rejected_promise(?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [R]))))
+        _:R -> ?H:rejected_promise(?H:make_error(<<"OperationError">>, iolist_to_binary(io_lib:format("~p", [R]))))
+    end.
+
+subtle_encrypt(_This, Args) ->
+    AlgArg = ?H:arg(Args, 0),
+    KeyObj = ?H:arg(Args, 1),
+    Plain = ?H:to_bytes(?H:arg(Args, 2)),
+    try
+        St = ?H:obj_state_get(subtle_key, KeyObj),
+        KeyBin = maps:get(raw, St),
+        AlgName = subtle_alg_name(AlgArg),
+        Out = case AlgName of
+            <<"AES-GCM">> ->
+                IV = ?H:to_bytes(?H:get(AlgArg, <<"iv">>)),
+                AAD = case ?H:is_nullish(?H:get(AlgArg, <<"additionalData">>)) of
+                    true -> <<>>;
+                    false -> ?H:to_bytes(?H:get(AlgArg, <<"additionalData">>))
+                end,
+                TagBits = case ?H:is_nullish(?H:get(AlgArg, <<"tagLength">>)) of
+                    true -> 128;
+                    false -> ?H:to_int(?H:get(AlgArg, <<"tagLength">>), 128)
+                end,
+                TagLen = TagBits div 8,
+                Cipher = subtle_aes_gcm_cipher(byte_size(KeyBin)),
+                {CipherText, Tag} = crypto:crypto_one_time_aead(Cipher, KeyBin, IV, Plain, AAD, TagLen, true),
+                <<CipherText/binary, Tag/binary>>;
+            <<"AES-CBC">> ->
+                IV = ?H:to_bytes(?H:get(AlgArg, <<"iv">>)),
+                Cipher = subtle_aes_cbc_cipher(byte_size(KeyBin)),
+                crypto:crypto_one_time(Cipher, KeyBin, IV, Plain, [{encrypt, true}, {padding, pkcs_padding}]);
+            _ ->
+                ?H:throw_error(<<"NotSupportedError">>, <<"encrypt unsupported algorithm: ", AlgName/binary>>)
+        end,
+        ?H:resolved_promise(binary_to_array_buffer(Out))
+    catch
+        throw:{ts_throw, E} -> ?H:rejected_promise(E);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"OperationError">>, iolist_to_binary(io_lib:format("~p", [R]))))
+    end.
+
+subtle_decrypt(_This, Args) ->
+    AlgArg = ?H:arg(Args, 0),
+    KeyObj = ?H:arg(Args, 1),
+    CipherAll = ?H:to_bytes(?H:arg(Args, 2)),
+    try
+        St = ?H:obj_state_get(subtle_key, KeyObj),
+        KeyBin = maps:get(raw, St),
+        AlgName = subtle_alg_name(AlgArg),
+        Out = case AlgName of
+            <<"AES-GCM">> ->
+                IV = ?H:to_bytes(?H:get(AlgArg, <<"iv">>)),
+                AAD = case ?H:is_nullish(?H:get(AlgArg, <<"additionalData">>)) of
+                    true -> <<>>;
+                    false -> ?H:to_bytes(?H:get(AlgArg, <<"additionalData">>))
+                end,
+                TagBits = case ?H:is_nullish(?H:get(AlgArg, <<"tagLength">>)) of
+                    true -> 128;
+                    false -> ?H:to_int(?H:get(AlgArg, <<"tagLength">>), 128)
+                end,
+                TagLen = TagBits div 8,
+                CTLen = byte_size(CipherAll) - TagLen,
+                <<CT:CTLen/binary, Tag:TagLen/binary>> = CipherAll,
+                Cipher = subtle_aes_gcm_cipher(byte_size(KeyBin)),
+                case crypto:crypto_one_time_aead(Cipher, KeyBin, IV, CT, AAD, Tag, false) of
+                    error -> ?H:throw_error(<<"OperationError">>, <<"AES-GCM authentication failed">>);
+                    Plain -> Plain
+                end;
+            <<"AES-CBC">> ->
+                IV = ?H:to_bytes(?H:get(AlgArg, <<"iv">>)),
+                Cipher = subtle_aes_cbc_cipher(byte_size(KeyBin)),
+                crypto:crypto_one_time(Cipher, KeyBin, IV, CipherAll, [{encrypt, false}, {padding, pkcs_padding}]);
+            _ ->
+                ?H:throw_error(<<"NotSupportedError">>, <<"decrypt unsupported algorithm: ", AlgName/binary>>)
+        end,
+        ?H:resolved_promise(binary_to_array_buffer(Out))
+    catch
+        throw:{ts_throw, E} -> ?H:rejected_promise(E);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"OperationError">>, iolist_to_binary(io_lib:format("~p", [R]))))
+    end.
+
+do_subtle_derive_raw(AlgArg, KeyObj, LengthBits) ->
+    St = ?H:obj_state_get(subtle_key, KeyObj),
+    BaseKey = maps:get(raw, St),
+    ByteLen = LengthBits div 8,
+    AlgName = subtle_alg_name(AlgArg),
+    case AlgName of
+        <<"PBKDF2">> ->
+            Salt = ?H:to_bytes(?H:get(AlgArg, <<"salt">>)),
+            Iter = ?H:to_int(?H:get(AlgArg, <<"iterations">>), 100000),
+            HashAlg = extract_subtle_hash(AlgArg),
+            crypto:pbkdf2_hmac(HashAlg, BaseKey, Salt, Iter, ByteLen);
+        <<"HKDF">> ->
+            HashAlg = extract_subtle_hash(AlgArg),
+            Salt0 = case ?H:is_nullish(?H:get(AlgArg, <<"salt">>)) of
+                true -> <<>>;
+                false -> ?H:to_bytes(?H:get(AlgArg, <<"salt">>))
+            end,
+            Salt = case byte_size(Salt0) of
+                0 -> binary:copy(<<0>>, subtle_hash_size(HashAlg));
+                _ -> Salt0
+            end,
+            Info = case ?H:is_nullish(?H:get(AlgArg, <<"info">>)) of
+                true -> <<>>;
+                false -> ?H:to_bytes(?H:get(AlgArg, <<"info">>))
+            end,
+            PRK = crypto:mac(hmac, HashAlg, Salt, BaseKey),
+            hkdf_expand_subtle(HashAlg, PRK, Info, ByteLen, 1, <<>>, <<>>);
+        _ ->
+            ?H:throw_error(<<"NotSupportedError">>, <<"deriveBits unsupported algorithm: ", AlgName/binary>>)
+    end.
+
+hkdf_expand_subtle(_Hash, _PRK, _Info, TargetLen, _Counter, _Prev, Acc) when byte_size(Acc) >= TargetLen ->
+    binary:part(Acc, 0, TargetLen);
+hkdf_expand_subtle(Hash, PRK, Info, TargetLen, Counter, Prev, Acc) ->
+    Next = crypto:mac(hmac, Hash, PRK, <<Prev/binary, Info/binary, Counter:8>>),
+    hkdf_expand_subtle(Hash, PRK, Info, TargetLen, Counter + 1, Next, <<Acc/binary, Next/binary>>).
+
+subtle_derive_bits(_This, Args) ->
+    AlgArg = ?H:arg(Args, 0),
+    KeyObj = ?H:arg(Args, 1),
+    LengthBits = ?H:to_int(?H:arg(Args, 2), 256),
+    try
+        Derived = do_subtle_derive_raw(AlgArg, KeyObj, LengthBits),
+        ?H:resolved_promise(binary_to_array_buffer(Derived))
+    catch
+        throw:{ts_throw, E} -> ?H:rejected_promise(E);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"OperationError">>, iolist_to_binary(io_lib:format("~p", [R]))))
+    end.
+
+subtle_derive_key(_This, Args) ->
+    AlgArg = ?H:arg(Args, 0),
+    BaseKey = ?H:arg(Args, 1),
+    DerivedKeyType = ?H:arg(Args, 2),
+    Extractable = ?H:to_bool(?H:arg(Args, 3, false)),
+    Usages = ?H:arg(Args, 4),
+    try
+        DName = subtle_alg_name(DerivedKeyType),
+        LenBits = case DName of
+            <<"HMAC">> ->
+                HashAlg = extract_subtle_hash(DerivedKeyType),
+                case ?H:is_nullish(?H:get(DerivedKeyType, <<"length">>)) of
+                    true -> subtle_hash_size(HashAlg) * 8;
+                    false -> ?H:to_int(?H:get(DerivedKeyType, <<"length">>), subtle_hash_size(HashAlg) * 8)
+                end;
+            _ ->
+                ?H:to_int(?H:get(DerivedKeyType, <<"length">>), 256)
+        end,
+        DerivedBin = do_subtle_derive_raw(AlgArg, BaseKey, LenBits),
+        subtle_import_key(undefined, [<<"raw">>, binary_to_array_buffer(DerivedBin), DerivedKeyType, Extractable, Usages])
+    catch
+        throw:{ts_throw, E} -> ?H:rejected_promise(E);
+        _:R -> ?H:rejected_promise(?H:make_error(<<"OperationError">>, iolist_to_binary(io_lib:format("~p", [R]))))
     end.
 
 extract_subtle_hash(AlgObj) ->

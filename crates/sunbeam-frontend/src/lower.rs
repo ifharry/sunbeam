@@ -2663,10 +2663,16 @@ impl<'a> ModuleLowerer<'a> {
                     ClassElement::MethodDefinition(m) if m.r#static => {
                         if let PropertyKey::PrivateIdentifier(pi) = &m.key {
                             let mspan = self.span_of(m.span);
+                            let func_kind = match (m.value.r#async, m.value.generator) {
+                                (true, true) => FunctionKind::AsyncGenerator,
+                                (true, false) => FunctionKind::Async,
+                                (false, true) => FunctionKind::Generator,
+                                (false, false) => FunctionKind::Method,
+                            };
                             let func_expr = self.lower_function(
                                 &m.value,
                                 pi.name.as_str(),
-                                Some(FunctionKind::Method),
+                                Some(func_kind),
                                 false,
                             )?;
                             sbody.push(IrStmt::new(
@@ -2906,10 +2912,16 @@ impl<'a> ModuleLowerer<'a> {
         for m in instance_private_methods {
             if let PropertyKey::PrivateIdentifier(pi) = &m.key {
                 let mspan = self.span_of(m.span);
+                let func_kind = match (m.value.r#async, m.value.generator) {
+                    (true, true) => FunctionKind::AsyncGenerator,
+                    (true, false) => FunctionKind::Async,
+                    (false, true) => FunctionKind::Generator,
+                    (false, false) => FunctionKind::Method,
+                };
                 let func_expr = self.lower_function(
                     &m.value,
                     pi.name.as_str(),
-                    Some(FunctionKind::Method),
+                    Some(func_kind),
                     false,
                 )?;
                 field_init_stmts.push(IrStmt::new(

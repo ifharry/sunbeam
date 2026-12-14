@@ -465,11 +465,14 @@ put_heap(Ref, Entry) ->
 
 put_heap_prop_write({lref, Tab, Id}, Entry, _Key) ->
     put_heap_noscan({lref, Tab, Id}, Entry);
-put_heap_prop_write(Ref, #{watched := true} = Entry, Key) ->
+put_heap_prop_write(Ref, #{watched := true, props := GProps} = Entry, Key) ->
     case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
         true ->
             ets:insert(sunbeam_heap, {Ref, Entry#{mutable => true}}),
-            sunbeam_rt:invalidate_global_key(Key);
+            case maps:find(Key, GProps) of
+                {ok, {v, Val}} -> sunbeam_rt:update_global_key(Key, Val);
+                _ -> sunbeam_rt:invalidate_global_key(Key)
+            end;
         false ->
             invalidate_prop_write(Ref, Key),
             Entry1 = promote_split_props(Ref, strip_watched_mark_mutable(Entry)),
@@ -3508,6 +3511,13 @@ keys_has_bin([_ | T]) -> keys_has_bin(T).
 split_str_sym_keys(Order) ->
     lists:partition(fun(K) -> is_binary(K) end, Order).
 
+prevent_extensions({ts_fast_fn, _, _, _, _} = Fn) ->
+    Entry = case fast_fn_get_entry(Fn) of
+        undefined -> #{props => #{}, proto => default_proto(function)};
+        E -> E
+    end,
+    fast_fn_put_entry(Fn, Entry#{extensible => false}),
+    Fn;
 prevent_extensions(Obj) ->
     case is_object_like(Obj) of
         false -> Obj;
@@ -3519,6 +3529,21 @@ prevent_extensions(Obj) ->
             Obj
     end.
 
+seal({ts_fast_fn, _, _, _, _} = Fn) ->
+    Entry = case fast_fn_get_entry(Fn) of
+        undefined -> #{props => #{}, proto => default_proto(function)};
+        E -> E
+    end,
+    Props = maps:get(props, Entry, #{}),
+    NewProps = maps:map(
+        fun(_K, Desc) ->
+            M = normalize_desc(Desc),
+            {desc, M#{configurable => false}}
+        end,
+        Props
+    ),
+    fast_fn_put_entry(Fn, Entry#{props => NewProps, extensible => false, sealed => true}),
+    Fn;
 seal(Obj) ->
     case is_object_like(Obj) of
         false -> Obj;
@@ -3542,6 +3567,26 @@ seal(Obj) ->
             Obj
     end.
 
+freeze({ts_fast_fn, _, _, _, _} = Fn) ->
+    Entry = case fast_fn_get_entry(Fn) of
+        undefined -> #{props => #{}, proto => default_proto(function)};
+        E -> E
+    end,
+    Props = maps:get(props, Entry, #{}),
+    NewProps = maps:map(
+        fun(_K, Desc) ->
+            M = normalize_desc(Desc),
+            M1 = M#{configurable => false},
+            M2 = case maps:is_key(get, M1) orelse maps:is_key(set, M1) of
+                true -> M1;
+                false -> M1#{writable => false}
+            end,
+            {desc, M2}
+        end,
+        Props
+    ),
+    fast_fn_put_entry(Fn, Entry#{props => NewProps, extensible => false, frozen => true}),
+    Fn;
 freeze(Obj) ->
     case is_object_like(Obj) of
         false -> Obj;
@@ -3570,6 +3615,11 @@ freeze(Obj) ->
             Obj
     end.
 
+is_extensible({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{extensible := Ext} -> Ext;
+        _ -> true
+    end;
 is_extensible(Obj) ->
     case is_object_like(Obj) of
         false -> false;
@@ -3578,6 +3628,15 @@ is_extensible(Obj) ->
             Ext
     end.
 
+is_sealed({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{extensible := false, props := Props} ->
+            lists:all(
+                fun(D) -> not maps:get(configurable, normalize_desc(D), true) end,
+                maps:values(Props)
+            );
+        _ -> false
+    end;
 is_sealed(Obj) ->
     case is_object_like(Obj) of
         false -> true;
@@ -3589,6 +3648,19 @@ is_sealed(Obj) ->
             )
     end.
 
+is_frozen({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{extensible := false, props := Props} ->
+            lists:all(
+                fun(D) ->
+                    M = normalize_desc(D),
+                    (not maps:get(configurable, M, true)) andalso
+                    (maps:is_key(get, M) orelse maps:is_key(set, M) orelse not maps:get(writable, M, true))
+                end,
+                maps:values(Props)
+            );
+        _ -> false
+    end;
 is_frozen(Obj) ->
     case is_object_like(Obj) of
         false -> true;

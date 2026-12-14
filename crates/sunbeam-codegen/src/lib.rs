@@ -13,6 +13,7 @@ mod direct;
 mod expr;
 mod func;
 mod stmt;
+mod y_spill;
 
 #[cfg(test)]
 mod tests;

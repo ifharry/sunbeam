@@ -1357,6 +1357,7 @@ wrap_accepted_socket(CSock, Transport, ReaderPid, ServerObj) ->
     SockObj.
 
 net_socket_connect(This, Args) ->
+    sunbeam_rt:escape_req_arena(),
     {Port, Host, Cb} = parse_connect_args(Args),
     case ?H:is_callable(Cb) of
         true -> ?H:call_method(This, <<"once">>, [<<"connect">>, Cb]);

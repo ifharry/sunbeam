@@ -803,6 +803,8 @@ impl<'a> FuncCompiler<'a> {
     /// Emit final patched function (prologue + body) into `BeamModuleBuilder`.
     pub(crate) fn finish(self, decl: &FuncDecl) {
         let total_y = self.max_y_slots;
+        let use_spill = total_y > crate::y_spill::MAX_DIRECT_Y;
+        let real_y = if use_spill { crate::y_spill::REAL_FRAME_Y } else { total_y };
         let num_caps = self.func.captures.len() as u32;
         let cap_base = self.cap_base;
         let y_this = self.y_this;
@@ -825,9 +827,11 @@ impl<'a> FuncCompiler<'a> {
                 fb.test_arity(func_info_label, Operand::X(env_x), num_caps);
             }
 
-            fb.allocate(total_y, dinfo.direct_arity);
+            fb.allocate(real_y, dinfo.direct_arity);
 
             let mut initialized_ys: HashSet<u32> = HashSet::new();
+            let mut spilled_init_params: Vec<(u32, u32)> = Vec::new();
+            let mut spilled_init_caps: Vec<(u32, u32)> = Vec::new();
             if dinfo.uses_this {
                 fb.move_op(Operand::X(0), Reg::Y(y_this));
                 initialized_ys.insert(y_this);
@@ -839,21 +843,55 @@ impl<'a> FuncCompiler<'a> {
                 }
                 for i in 0..num_caps {
                     let y = cap_base + i;
-                    fb.get_tuple_element(Operand::X(env_x), i, Reg::Y(y));
-                    initialized_ys.insert(y);
+                    if use_spill && y >= crate::y_spill::MAX_DIRECT_Y {
+                        spilled_init_caps.push((i, y));
+                    } else {
+                        fb.get_tuple_element(Operand::X(env_x), i, Reg::Y(y));
+                        initialized_ys.insert(y);
+                    }
                 }
             }
             for (idx, param) in self.func.params.iter().enumerate() {
                 let y = self.local_base + param.local.0;
-                fb.move_op(Operand::X(arg_offset + idx as u32), Reg::Y(y));
-                initialized_ys.insert(y);
+                if use_spill && y >= crate::y_spill::MAX_DIRECT_Y {
+                    spilled_init_params.push((arg_offset + idx as u32, y));
+                } else {
+                    fb.move_op(Operand::X(arg_offset + idx as u32), Reg::Y(y));
+                    initialized_ys.insert(y);
+                }
             }
 
-            let uninit: Vec<u32> = (0..total_y)
+            let uninit: Vec<u32> = (0..real_y)
                 .filter(|y| !initialized_ys.contains(y))
                 .collect();
             if !uninit.is_empty() {
                 fb.init_yregs(&uninit);
+            }
+
+            if use_spill {
+                // Save env_x if needed before spill_new
+                let saved_env_y = crate::y_spill::Y_SPILL_TAB + 1;
+                if !spilled_init_caps.is_empty() {
+                    fb.move_op(Operand::X(env_x), Reg::Y(saved_env_y));
+                }
+                // Save spilled param X regs into temporary save slots
+                for (si, &(xr, _)) in spilled_init_params.iter().enumerate() {
+                    fb.move_op(Operand::X(xr), Reg::Y(crate::y_spill::Y_SPILL_TAB + 2 + si as u32));
+                }
+                fb.call_ext("sunbeam_rt", "spill_new", 0);
+                fb.move_op(Operand::X(0), Reg::Y(crate::y_spill::Y_SPILL_TAB));
+                for (ci, y) in spilled_init_caps {
+                    fb.get_tuple_element(Operand::Y(saved_env_y), ci, Reg::X(2));
+                    fb.move_op(Operand::Y(crate::y_spill::Y_SPILL_TAB), Reg::X(0));
+                    fb.move_op(Operand::Int(y as i64), Reg::X(1));
+                    fb.call_ext("sunbeam_rt", "spill_put", 3);
+                }
+                for (si, &(_, y)) in spilled_init_params.iter().enumerate() {
+                    fb.move_op(Operand::Y(crate::y_spill::Y_SPILL_TAB + 2 + si as u32), Reg::X(2));
+                    fb.move_op(Operand::Y(crate::y_spill::Y_SPILL_TAB), Reg::X(0));
+                    fb.move_op(Operand::Int(y as i64), Reg::X(1));
+                    fb.call_ext("sunbeam_rt", "spill_put", 3);
+                }
             }
         } else {
             // Guard EnvTuple arity BEFORE `allocate` so failure cleanly jumps to `func_info_label`
@@ -864,29 +902,56 @@ impl<'a> FuncCompiler<'a> {
             }
 
             // Allocate stack frame preserving all 3 incoming registers (x0=This, x1=Args, x2=Env)
-            fb.allocate(total_y, 3);
+            fb.allocate(real_y, 3);
             fb.move_op(Operand::X(0), Reg::Y(y_this));
             fb.move_op(Operand::X(1), Reg::Y(y_args));
 
             // Unpack all captures from x2 into dedicated Y slots
+            let mut spilled_init_caps: Vec<(u32, u32)> = Vec::new();
             for i in 0..num_caps {
-                fb.get_tuple_element(Operand::X(2), i, Reg::Y(cap_base + i));
+                let y = cap_base + i;
+                if use_spill && y >= crate::y_spill::MAX_DIRECT_Y {
+                    spilled_init_caps.push((i, y));
+                } else {
+                    fb.get_tuple_element(Operand::X(2), i, Reg::Y(y));
+                }
             }
 
             // Initialize all remaining Y slots (after y_this, y_args, captures) to `nil`
             // so every Y register is initialized on every path for `beam_validator`.
-            let first_uninit = cap_base + num_caps;
-            if first_uninit < total_y {
-                let yregs: Vec<u32> = (first_uninit..total_y).collect();
+            let first_uninit = (cap_base + num_caps).min(crate::y_spill::MAX_DIRECT_Y);
+            if first_uninit < real_y {
+                let yregs: Vec<u32> = (first_uninit..real_y).collect();
                 fb.init_yregs(&yregs);
+            }
+
+            if use_spill {
+                let saved_env_y = crate::y_spill::Y_SPILL_TAB + 1;
+                if !spilled_init_caps.is_empty() {
+                    fb.move_op(Operand::X(2), Reg::Y(saved_env_y));
+                }
+                fb.call_ext("sunbeam_rt", "spill_new", 0);
+                fb.move_op(Operand::X(0), Reg::Y(crate::y_spill::Y_SPILL_TAB));
+                for (ci, y) in spilled_init_caps {
+                    fb.get_tuple_element(Operand::Y(saved_env_y), ci, Reg::X(2));
+                    fb.move_op(Operand::Y(crate::y_spill::Y_SPILL_TAB), Reg::X(0));
+                    fb.move_op(Operand::Int(y as i64), Reg::X(1));
+                    fb.call_ext("sunbeam_rt", "spill_put", 3);
+                }
             }
         }
 
-        // Emit body instructions, patching placeholder deallocate sizes
-        for instr in self.body {
+        // Emit body instructions, patching placeholder deallocate sizes (and spilling Y >= 850 if needed)
+        let final_body = if use_spill {
+            crate::y_spill::rewrite_body_with_spills(self.body, DEALLOC_PLACEHOLDER)
+        } else {
+            self.body
+        };
+
+        for instr in final_body {
             match instr {
                 Instruction::Deallocate(DEALLOC_PLACEHOLDER) => {
-                    fb.deallocate(total_y);
+                    fb.deallocate(real_y);
                 }
                 other => {
                     fb.emit(other);
