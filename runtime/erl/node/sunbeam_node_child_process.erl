@@ -448,6 +448,7 @@ spawn_async_port(CmdBin, CmdArgs, Opts) ->
             PortOpts = [binary, exit_status, use_stdio, {args, ShArgs} | PortBaseOpts],
             Timeout = maps:get(timeout, Opts, infinity),
             ParentSelf = self(),
+            sunbeam_rt:escape_req_arena(),
             Worker = spawn(fun() ->
                 try
                     Port = open_port({spawn_executable, "/bin/sh"}, PortOpts),

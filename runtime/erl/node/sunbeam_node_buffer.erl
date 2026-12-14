@@ -1899,7 +1899,7 @@ blob_ctor() ->
             end),
             ?H:method(Ctor, <<"stream">>, fun(This, _Args) ->
                 Bin = ?H:obj_state_get(blob_bytes, This, <<>>),
-                sunbeam_node_stream:new_readable(#{chunks => [from_binary(Bin)]})
+                sunbeam_node_stream:new_bytes_readable_stream(Bin)
             end),
             ?H:state_put(ctor_blob, Ctor),
             Ctor;

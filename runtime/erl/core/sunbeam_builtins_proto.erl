@@ -1567,6 +1567,22 @@ wtf8_to_utf16_slow(<<B, Rest/binary>>, Acc) ->
 utf16_len(Bin) ->
     sunbeam_js:string_utf16_len(Bin).
 
+utf16_char_code_at(_Bin, Idx) when Idx < 0 ->
+    {ts_num, nan};
+utf16_char_code_at(Bin, Idx) when byte_size(Bin) >= 64 ->
+    case cached_utf16_rep(Bin) of
+        ascii ->
+            if Idx >= byte_size(Bin) -> {ts_num, nan};
+               true -> binary:at(Bin, Idx)
+            end;
+        {utf16, U16} ->
+            Len = byte_size(U16) div 2,
+            if Idx >= Len -> {ts_num, nan};
+               true ->
+                   <<_:Idx/unit:16, CU:16/big-unsigned-integer, _/binary>> = U16,
+                   CU
+            end
+    end;
 utf16_char_code_at(Bin, Idx) ->
     try sunbeam_nif:utf16_char_code_at(Bin, Idx) of
         undefined -> {ts_num, nan};
@@ -1610,6 +1626,32 @@ cached_utf16_rep(Bin) ->
         false -> {utf16, wtf8_to_utf16(Bin)}
     end.
 
+utf16_slice(Bin, Start, End) when byte_size(Bin) >= 64 ->
+    case cached_utf16_rep(Bin) of
+        ascii ->
+            Len = byte_size(Bin),
+            S = max(0, min(Len, Start)),
+            E = max(S, min(Len, End)),
+            if S =:= 0, E =:= Len -> Bin;
+               S >= E -> <<>>;
+               true -> binary:part(Bin, S, E - S)
+            end;
+        {utf16, U16} ->
+            Len = byte_size(U16) div 2,
+            S = max(0, min(Len, Start)),
+            E = max(S, min(Len, End)),
+            Count = E - S,
+            if Count =< 0 -> <<>>;
+               true ->
+                   Slice16 = binary:part(U16, S * 2, Count * 2),
+                   case unicode:characters_to_binary(Slice16, {utf16, big}, utf8) of
+                       Out when is_binary(Out) -> Out;
+                       _ ->
+                           Units = [U || <<U:16/big-unsigned-integer>> <= Slice16],
+                           encode_utf16_units_wtf8(Units, [])
+                   end
+            end
+    end;
 utf16_slice(Bin, Start, End) ->
     try sunbeam_nif:utf16_slice(Bin, Start, End)
     catch

@@ -216,6 +216,7 @@ promise_op(Op, Args) ->
     InputBin = ?H:to_bytes(?H:arg(Args, 0, <<>>)),
     ParsedOpts = parse_opts(?H:arg(Args, 1)),
     Prom = sunbeam_builtins:promise_new(),
+    sunbeam_rt:escape_req_arena(),
     sunbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
         try
@@ -242,6 +243,7 @@ async_op(Op, Args) ->
         false -> {A1, A2}
     end,
     ParsedOpts = parse_opts(Opts),
+    sunbeam_rt:escape_req_arena(),
     sunbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
         Res = try

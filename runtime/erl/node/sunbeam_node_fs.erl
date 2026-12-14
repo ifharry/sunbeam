@@ -400,6 +400,7 @@ run_promise_inline(Thunk) ->
     end.
 
 run_promise(Thunk) ->
+    sunbeam_rt:escape_req_arena(),
     Promise = sunbeam_builtins:promise_new(),
     sunbeam_event_loop:enter_active_proc(),
     spawn(fun() ->
@@ -439,6 +440,7 @@ run_cb_void(Thunk, Cb) ->
     end, Cb).
 
 spawn_async_cb(Thunk, Cb) ->
+    sunbeam_rt:escape_req_arena(),
     Ref = erlang:unique_integer([positive]),
     ?H:event_loop_ref(Ref),
     spawn(fun() ->
@@ -1821,6 +1823,7 @@ do_watch(FilenameVal, OptsOrListener, MaybeListener) ->
     end,
     BaseName = ?PATH:posix_basename(PathBin),
     InitSnap = take_watch_snapshot(PathStr),
+    sunbeam_rt:escape_req_arena(),
     Pid = spawn(fun() ->
         watch_loop(Watcher, PathStr, BaseName, InitSnap, 150)
     end),
@@ -1923,6 +1926,7 @@ do_watch_file(FilenameVal, OptsOrListener, MaybeListener) ->
         false -> ok
     end,
     InitInfo = read_stat_or_zero(PathStr),
+    sunbeam_rt:escape_req_arena(),
     Pid = spawn(fun() ->
         watch_file_loop(PathStr, InitInfo, Listener, Interval)
     end),

@@ -98,6 +98,7 @@
     sqlite_run/2,
     sqlite_run_vals/2,
     sqlite_exec_batch/2,
+    sqlite_exec_batch_tx/2,
     sqlite_stmt_columns/1,
     sqlite_get/2,
     sqlite_all/2,
@@ -311,6 +312,7 @@ sqlite_finalize(_StmtRef) -> erlang:nif_error(nif_not_loaded).
 sqlite_run(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
 sqlite_run_vals(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
 sqlite_exec_batch(_StmtRef, _ParamsList) -> erlang:nif_error(nif_not_loaded).
+sqlite_exec_batch_tx(_StmtRef, _ParamsList) -> erlang:nif_error(nif_not_loaded).
 sqlite_stmt_columns(_StmtRef) -> erlang:nif_error(nif_not_loaded).
 sqlite_get(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).
 sqlite_all(_StmtRef, _Params) -> erlang:nif_error(nif_not_loaded).

@@ -137,10 +137,13 @@ js_start_dynamic_supervisor(Mode, Opts) ->
     end.
 
 do_sup_start(start_link, unnamed, InitArg) ->
+    sunbeam_rt:escape_req_arena(),
     supervisor:start_link(?MODULE, InitArg);
 do_sup_start(start_link, RegSpec, InitArg) ->
+    sunbeam_rt:escape_req_arena(),
     supervisor:start_link(RegSpec, ?MODULE, InitArg);
 do_sup_start(start, RegSpec, InitArg) ->
+    sunbeam_rt:escape_req_arena(),
     Self = self(),
     Tag = make_ref(),
     spawn(fun() ->

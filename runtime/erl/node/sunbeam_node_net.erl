@@ -1357,6 +1357,7 @@ wrap_accepted_socket(CSock, Transport, ReaderPid, ServerObj) ->
     SockObj.
 
 net_socket_connect(This, Args) ->
+    sunbeam_rt:escape_req_arena(),
     {Port, Host, Cb} = parse_connect_args(Args),
     case ?H:is_callable(Cb) of
         true -> ?H:call_method(This, <<"once">>, [<<"connect">>, Cb]);
@@ -2907,6 +2908,7 @@ dns_dispatch_promise(Host, RrType) ->
     Prom.
 
 run_dns_async(WorkFun, OnDone) ->
+    sunbeam_rt:escape_req_arena(),
     HandleId = {dns_op, erlang:unique_integer([positive])},
     ?H:event_loop_ref(HandleId),
     spawn(fun() ->
@@ -3127,6 +3129,7 @@ tls_connect(_This, Args) ->
     ?H:set(SockObj, <<"connecting">>, true),
     HostStr = ?H:to_str(Host),
     SslOpts = build_tls_client_opts(HostStr, Opts),
+    sunbeam_rt:escape_req_arena(),
     spawn(fun() ->
         case ssl:connect(HostStr, Port, SslOpts, 15000) of
             {ok, SslSock} ->

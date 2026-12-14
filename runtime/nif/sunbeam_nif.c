@@ -4230,6 +4230,8 @@ static void init_sqlite3_dl(void) {
     if (S3.loaded) return;
     void *h = dlopen("libsqlite3.so.0", RTLD_LAZY | RTLD_LOCAL);
     if (!h) h = dlopen("libsqlite3.so", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("libsqlite3.dylib", RTLD_LAZY | RTLD_LOCAL);
+    if (!h) h = dlopen("/usr/lib/libsqlite3.dylib", RTLD_LAZY | RTLD_LOCAL);
     if (!h) return;
 
 #define LOAD_SYM(field, sym) \
@@ -4800,6 +4802,86 @@ static ERL_NIF_TERM nif_sqlite_exec_batch(ErlNifEnv *env, int argc, const ERL_NI
     if (any_static) {
         S3.clear_bindings(sr->stmt);
         sr->needs_clear = false;
+    }
+    pthread_mutex_unlock(&db_res->mu);
+    return enif_make_tuple3(
+        env, A.ok,
+        enif_make_int64(env, (ErlNifSInt64)total_changes),
+        enif_make_int64(env, (ErlNifSInt64)last_id)
+    );
+}
+
+static ERL_NIF_TERM nif_sqlite_exec_batch_tx(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    (void)argc;
+    SqliteStmtRes *sr = NULL;
+    if (!enif_get_resource(env, argv[0], g_sqlite_stmt_rt, (void **)&sr) ||
+        !enif_is_list(env, argv[1])) {
+        return enif_make_badarg(env);
+    }
+    SqliteDbRes *db_res = sr->db_res;
+    pthread_mutex_lock(&db_res->mu);
+    if (!db_res->open || !db_res->db || sr->finalized || !sr->stmt) {
+        pthread_mutex_unlock(&db_res->mu);
+        return sqlite_make_err_str(env, "database or statement is closed");
+    }
+
+    char *tx_err = NULL;
+    int begin_rc = S3.exec(db_res->db, "BEGIN", NULL, NULL, &tx_err);
+    if (begin_rc != SQLITE_OK) {
+        ERL_NIF_TERM err = sqlite_make_err_str(env, tx_err ? tx_err : S3.errmsg(db_res->db));
+        if (tx_err) S3.sfree(tx_err);
+        pthread_mutex_unlock(&db_res->mu);
+        return err;
+    }
+
+    int64_t total_changes = 0;
+    int64_t last_id = 0;
+    bool any_static = false;
+    ERL_NIF_TERM cur = argv[1], head, tail;
+    while (enif_get_list_cell(env, cur, &head, &tail)) {
+        bool bound_static = false;
+        int brc = sqlite_bind_params(env, sr, head, &bound_static);
+        if (bound_static) any_static = true;
+        if (brc != SQLITE_OK) {
+            ERL_NIF_TERM err = (brc < 0) ? enif_make_badarg(env) : sqlite_make_err_str(env, S3.errmsg(db_res->db));
+            sqlite_stmt_finish_call(sr, true);
+            S3.exec(db_res->db, "ROLLBACK", NULL, NULL, NULL);
+            pthread_mutex_unlock(&db_res->mu);
+            return err;
+        }
+        int rc;
+        do {
+            rc = S3.step(sr->stmt);
+        } while (rc == SQLITE_ROW);
+        if (rc != SQLITE_DONE) {
+            ERL_NIF_TERM err = sqlite_make_err_str(env, S3.errmsg(db_res->db));
+            sqlite_stmt_finish_call(sr, true);
+            S3.exec(db_res->db, "ROLLBACK", NULL, NULL, NULL);
+            pthread_mutex_unlock(&db_res->mu);
+            return err;
+        }
+        total_changes += S3.changes(db_res->db);
+        last_id = S3.last_insert_rowid(db_res->db);
+        S3.reset(sr->stmt);
+        cur = tail;
+    }
+    if (!enif_is_empty_list(env, cur)) {
+        sqlite_stmt_finish_call(sr, true);
+        S3.exec(db_res->db, "ROLLBACK", NULL, NULL, NULL);
+        pthread_mutex_unlock(&db_res->mu);
+        return enif_make_badarg(env);
+    }
+    if (any_static) {
+        S3.clear_bindings(sr->stmt);
+        sr->needs_clear = false;
+    }
+    int commit_rc = S3.exec(db_res->db, "COMMIT", NULL, NULL, &tx_err);
+    if (commit_rc != SQLITE_OK) {
+        ERL_NIF_TERM err = sqlite_make_err_str(env, tx_err ? tx_err : S3.errmsg(db_res->db));
+        if (tx_err) S3.sfree(tx_err);
+        S3.exec(db_res->db, "ROLLBACK", NULL, NULL, NULL);
+        pthread_mutex_unlock(&db_res->mu);
+        return err;
     }
     pthread_mutex_unlock(&db_res->mu);
     return enif_make_tuple3(
@@ -8164,6 +8246,7 @@ static ErlNifFunc nif_funcs[] = {
     {"sqlite_run",           2, nif_sqlite_run,           0},
     {"sqlite_run_vals",      2, nif_sqlite_run,           0},
     {"sqlite_exec_batch",    2, nif_sqlite_exec_batch,    0},
+    {"sqlite_exec_batch_tx", 2, nif_sqlite_exec_batch_tx, 0},
     {"sqlite_stmt_columns",  1, nif_sqlite_stmt_columns,  0},
     {"sqlite_get",           2, nif_sqlite_get,           0},
     {"sqlite_all",           2, nif_sqlite_all,           0},

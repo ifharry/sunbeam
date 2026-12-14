@@ -162,12 +162,16 @@ make_ets_table_obj(Tid, Type, NameVal) ->
     ?H:add_fn(Obj, <<"set">>, 2, fun(_, Args) ->
         K = sunbeam_rt:arg_at(Args, 0),
         V = sunbeam_rt:arg_at(Args, 1),
+        sunbeam_rt:maybe_escape_val(K),
+        sunbeam_rt:maybe_escape_val(V),
         ets:insert(Tid, {K, V}),
         undefined
     end),
     ?H:add_fn(Obj, <<"put">>, 2, fun(_, Args) ->
         K = sunbeam_rt:arg_at(Args, 0),
         V = sunbeam_rt:arg_at(Args, 1),
+        sunbeam_rt:maybe_escape_val(K),
+        sunbeam_rt:maybe_escape_val(V),
         ets:insert(Tid, {K, V}),
         undefined
     end),
@@ -550,6 +554,7 @@ process_exports() ->
         self()
     end),
     ?H:add_fn(Obj, <<"spawn">>, 1, fun(_, Args) ->
+        sunbeam_rt:escape_req_arena(),
         Fn = sunbeam_rt:arg_at(Args, 0),
         Als = sunbeam_rt:capture_als(),
         spawn(fun() ->
@@ -558,6 +563,7 @@ process_exports() ->
         end)
     end),
     ?H:add_fn(Obj, <<"spawnLink">>, 1, fun(_, Args) ->
+        sunbeam_rt:escape_req_arena(),
         Fn = sunbeam_rt:arg_at(Args, 0),
         Als = sunbeam_rt:capture_als(),
         spawn_link(fun() ->
@@ -673,6 +679,7 @@ resolve_pid_or_throw(Val, FnName) ->
 js_process_send(Target, Msg) ->
     case resolve_send_dest(Target) of
         {local_pid, Pid} ->
+            sunbeam_rt:maybe_escape_val(Msg),
             Pid ! {sunbeam_local, Msg},
             undefined;
         {local_name, NameAtom} ->
@@ -681,6 +688,7 @@ js_process_send(Target, Msg) ->
                     ?H:throw_error(<<"Error">>,
                         <<"Process.send: no process registered as '", (atom_to_binary(NameAtom, utf8))/binary, "'">>);
                 Pid ->
+                    sunbeam_rt:maybe_escape_val(Msg),
                     Pid ! {sunbeam_local, Msg},
                     undefined
             end;

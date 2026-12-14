@@ -141,35 +141,73 @@ web_exports() ->
                 ])])
             end, undefined),
             CompStream = ?H:ctor(<<"CompressionStream">>, fun(_This, Args) ->
-                Fmt = ?H:to_bin(?H:arg(Args, 0, <<"gzip">>)),
+                Fmt = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<"gzip">>))),
+                WBits = case Fmt of
+                    <<"gzip">> -> 31;
+                    <<"deflate">> -> 15;
+                    <<"deflate-raw">> -> -15;
+                    _ -> ?H:throw_type_error(<<"Unsupported compression format: ", Fmt/binary>>)
+                end,
+                BufRef = ?H:state_new([]),
                 ?H:construct(TS, [?H:new_obj([
                     {<<"transform">>, ?H:fn(fun(_, A) ->
                         Bytes = ?H:to_bytes(?H:arg(A, 0, <<>>)),
-                        Ctrl = ?H:arg(A, 1),
-                        Out = case Fmt of
-                            <<"gzip">> -> zlib:gzip(Bytes);
-                            <<"deflate">> -> zlib:compress(Bytes);
-                            _ -> Bytes
-                        end,
-                        ?H:call_method(Ctrl, <<"enqueue">>, [sunbeam_builtins:typed_array_new(uint8, Out)]),
+                        ?H:state_put(BufRef, [Bytes | ?H:state_get(BufRef, [])]),
                         undefined
-                    end, <<"transform">>, 2)}
+                    end, <<"transform">>, 2)},
+                    {<<"flush">>, ?H:fn(fun(_, A) ->
+                        Ctrl = ?H:arg(A, 0),
+                        AllIn = iolist_to_binary(lists:reverse(?H:state_get(BufRef, []))),
+                        ?H:state_del(BufRef),
+                        Z = zlib:open(),
+                        Out = try
+                            ok = zlib:deflateInit(Z, default, deflated, WBits, 8, default),
+                            iolist_to_binary(zlib:deflate(Z, AllIn, finish))
+                        after
+                            _ = (try zlib:deflateEnd(Z) catch _:_ -> ok end),
+                            _ = (try zlib:close(Z) catch _:_ -> ok end)
+                        end,
+                        case byte_size(Out) > 0 of
+                            true -> ?H:call_method(Ctrl, <<"enqueue">>, [sunbeam_builtins:typed_array_new(uint8, Out)]);
+                            false -> ok
+                        end,
+                        undefined
+                    end, <<"flush">>, 1)}
                 ])])
             end, undefined),
             DecompStream = ?H:ctor(<<"DecompressionStream">>, fun(_This, Args) ->
-                Fmt = ?H:to_bin(?H:arg(Args, 0, <<"gzip">>)),
+                Fmt = string:lowercase(?H:to_bin(?H:arg(Args, 0, <<"gzip">>))),
+                WBits = case Fmt of
+                    <<"gzip">> -> 31;
+                    <<"deflate">> -> 15;
+                    <<"deflate-raw">> -> -15;
+                    _ -> ?H:throw_type_error(<<"Unsupported compression format: ", Fmt/binary>>)
+                end,
+                BufRef = ?H:state_new([]),
                 ?H:construct(TS, [?H:new_obj([
                     {<<"transform">>, ?H:fn(fun(_, A) ->
                         Bytes = ?H:to_bytes(?H:arg(A, 0, <<>>)),
-                        Ctrl = ?H:arg(A, 1),
-                        Out = case Fmt of
-                            <<"gzip">> -> zlib:gunzip(Bytes);
-                            <<"deflate">> -> zlib:uncompress(Bytes);
-                            _ -> Bytes
-                        end,
-                        ?H:call_method(Ctrl, <<"enqueue">>, [sunbeam_builtins:typed_array_new(uint8, Out)]),
+                        ?H:state_put(BufRef, [Bytes | ?H:state_get(BufRef, [])]),
                         undefined
-                    end, <<"transform">>, 2)}
+                    end, <<"transform">>, 2)},
+                    {<<"flush">>, ?H:fn(fun(_, A) ->
+                        Ctrl = ?H:arg(A, 0),
+                        AllIn = iolist_to_binary(lists:reverse(?H:state_get(BufRef, []))),
+                        ?H:state_del(BufRef),
+                        Z = zlib:open(),
+                        Out = try
+                            ok = zlib:inflateInit(Z, WBits),
+                            iolist_to_binary(zlib:inflate(Z, AllIn))
+                        after
+                            _ = (try zlib:inflateEnd(Z) catch _:_ -> ok end),
+                            _ = (try zlib:close(Z) catch _:_ -> ok end)
+                        end,
+                        case byte_size(Out) > 0 of
+                            true -> ?H:call_method(Ctrl, <<"enqueue">>, [sunbeam_builtins:typed_array_new(uint8, Out)]);
+                            false -> ok
+                        end,
+                        undefined
+                    end, <<"flush">>, 1)}
                 ])])
             end, undefined),
             Mod = ?H:make_module([
@@ -1982,7 +2020,11 @@ transform_stream_ctor() ->
                             catch
                                 throw:{ts_throw, Err} ->
                                     ?H:call_method(Ctrl, <<"error">>, [Err]),
-                                    sunbeam_rt:throw_js(Err)
+                                    sunbeam_rt:throw_js(Err);
+                                Class:Reason:Stack ->
+                                    Err2 = sunbeam_rt:catch_error(Class, Reason, Stack),
+                                    ?H:call_method(Ctrl, <<"error">>, [Err2]),
+                                    sunbeam_rt:throw_js(Err2)
                             end
                         end),
                         ?H:state_put(ChainRef, Next),
@@ -2006,7 +2048,11 @@ transform_stream_ctor() ->
                             catch
                                 throw:{ts_throw, Err} ->
                                     ?H:call_method(Ctrl, <<"error">>, [Err]),
-                                    sunbeam_rt:throw_js(Err)
+                                    sunbeam_rt:throw_js(Err);
+                                Class:Reason:Stack ->
+                                    Err2 = sunbeam_rt:catch_error(Class, Reason, Stack),
+                                    ?H:call_method(Ctrl, <<"error">>, [Err2]),
+                                    sunbeam_rt:throw_js(Err2)
                             end
                         end),
                         ?H:state_put(ChainRef, Next),

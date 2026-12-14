@@ -238,12 +238,12 @@ get_heap_internal({lref, Tab, Id}) ->
                     Entry
             end;
         _ ->
-            case ets:lookup(Tab, Id) of
+            case ets:lookup(sunbeam_rt:real_arena_tab(Tab), Id) of
                 [{Id, Entry}] -> Entry;
                 [{Id, fn_lite, Kind, CallSpec, Name, Arity}] ->
                     materialize_fn_entry(Kind, CallSpec, Name, Arity);
                 [] ->
-                    case ets:member(Tab, {al, Id}) of
+                    case ets:member(sunbeam_rt:real_arena_tab(Tab), {al, Id}) of
                         true ->
                             #{
                                 type => arr,
@@ -436,7 +436,7 @@ put_heap({lref, Tab, Id}, Entry) ->
             ok;
         _ ->
             sunbeam_rt:maybe_escape_val(Entry),
-            ets:insert(Tab, {Id, Entry}),
+            ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Entry}),
             ok
     end;
 put_heap(Ref, #{resync_split := true, props := Props, proto := Proto} = Entry) when is_integer(Ref) ->
@@ -463,22 +463,47 @@ put_heap(Ref, Entry) ->
     sunbeam_rt:maybe_escape_val(Entry),
     put_heap_noscan(Ref, Entry).
 
+put_heap_prop_write({lref, Tab, Id}, Entry, _Key) ->
+    put_heap_noscan({lref, Tab, Id}, Entry);
+put_heap_prop_write(Ref, #{watched := true, props := GProps} = Entry, Key) ->
+    case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+        true ->
+            ets:insert(sunbeam_heap, {Ref, Entry#{mutable => true}}),
+            case maps:find(Key, GProps) of
+                {ok, {v, Val}} -> sunbeam_rt:update_global_key(Key, Val);
+                _ -> sunbeam_rt:invalidate_global_key(Key)
+            end;
+        false ->
+            invalidate_prop_write(Ref, Key),
+            Entry1 = promote_split_props(Ref, strip_watched_mark_mutable(Entry)),
+            ets:insert(sunbeam_heap, {Ref, Entry1})
+    end,
+    ok;
+put_heap_prop_write(Ref, Entry, _Key) ->
+    put_heap_noscan(Ref, Entry).
+
 put_heap_noscan({lref, Tab, Id}, Entry) ->
     case erlang:get(sunbeam_arena_pdict) of
         Tab ->
             put_arena_pdict_entry(Id, Entry),
             ok;
         _ ->
-            ets:insert(Tab, {Id, Entry}),
+            ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Entry}),
             ok
     end;
 put_heap_noscan(Ref, #{watched := true} = Entry) ->
-    invalidate_proto_cache(Ref),
-    Entry1 = case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
-        true -> Entry#{mutable => true};
-        false -> promote_split_props(Ref, strip_watched_mark_mutable(Entry))
+    case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+        true ->
+            ets:insert(sunbeam_heap, {Ref, Entry#{mutable => true}}),
+            case Entry of
+                #{props := GProps} -> sunbeam_rt:refresh_global_snap(GProps);
+                _ -> sunbeam_rt:invalidate_global_snap()
+            end;
+        false ->
+            invalidate_proto_cache(Ref),
+            Entry1 = promote_split_props(Ref, strip_watched_mark_mutable(Entry)),
+            ets:insert(sunbeam_heap, {Ref, Entry1})
     end,
-    ets:insert(sunbeam_heap, {Ref, Entry1}),
     ok;
 put_heap_noscan(Ref, #{mutable := true} = Entry) ->
     ets:insert(sunbeam_heap, {Ref, Entry}),
@@ -516,7 +541,7 @@ put_heap_new({lref, Tab, Id}, Entry) ->
             ok;
         _ ->
             sunbeam_rt:maybe_escape_val(Entry),
-            ets:insert(Tab, {Id, Entry}),
+            ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Entry}),
             ok
     end;
 put_heap_new(Ref, Entry) ->
@@ -526,14 +551,14 @@ put_heap_new(Ref, Entry) ->
 
 mark_watched({lref, Tab, Id}) ->
     sunbeam_rt:escape_req_arena(),
-    case ets:lookup(Tab, Id) of
+    case ets:lookup(sunbeam_rt:real_arena_tab(Tab), Id) of
         [{Id, #{watched := true}}] -> ok;
         [{Id, Entry}] ->
-            ets:insert(Tab, {Id, Entry#{watched => true}}),
+            ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Entry#{watched => true}}),
             ok;
         [{Id, fn_lite, Kind, CallSpec, Name, Arity}] ->
             Entry = materialize_fn_entry(Kind, CallSpec, Name, Arity),
-            ets:insert(Tab, {Id, Entry#{watched => true}}),
+            ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Entry#{watched => true}}),
             ok;
         [] -> ok
     end;
@@ -602,15 +627,7 @@ invalidate_prop_write(Ref, Key) ->
         false -> ok
     end,
     case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
-        true ->
-            case persistent_term:get({sunbeam_pt, global_snap}, undefined) of
-                undefined -> ok;
-                Snap ->
-                    case maps:is_key(Key, Snap) of
-                        true -> sunbeam_rt:invalidate_global_snap();
-                        false -> ok
-                    end
-            end;
+        true -> sunbeam_rt:invalidate_global_key(Key);
         false -> ok
     end,
     case ets:member(sunbeam_cached_protos, Ref) of
@@ -631,7 +648,7 @@ mark_arr_slow({lref, Tab, Id}) ->
                 _ -> ok
             end;
         _ ->
-            ets:update_element(Tab, {al, Id}, {3, 1})
+            ets:update_element(sunbeam_rt:real_arena_tab(Tab), {al, Id}, {3, 1})
     end,
     ok;
 mark_arr_slow(Ref) ->
@@ -672,7 +689,7 @@ arr_len_lookup({lref, Tab, Id}) ->
                 _ -> []
             end;
         _ ->
-            ets:lookup(Tab, {al, Id})
+            ets:lookup(sunbeam_rt:real_arena_tab(Tab), {al, Id})
     end;
 arr_len_lookup(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
     case const_or_pt_ra(Ref) of
@@ -704,7 +721,7 @@ arr_elems_lookup({lref, Tab, Id}, Idx) ->
                 _ -> []
             end;
         _ ->
-            ets:lookup(Tab, {ae, Id, Idx})
+            ets:lookup(sunbeam_rt:real_arena_tab(Tab), {ae, Id, Idx})
     end;
 arr_elems_lookup(Ref, Idx) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
     case const_or_pt_ra(Ref) of
@@ -732,7 +749,7 @@ arr_elems_member({lref, Tab, Id}, Idx) ->
                 _ -> false
             end;
         _ ->
-            ets:member(Tab, {ae, Id, Idx})
+            ets:member(sunbeam_rt:real_arena_tab(Tab), {ae, Id, Idx})
     end;
 arr_elems_member(Ref, Idx) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
     case const_or_pt_ra(Ref) of
@@ -757,7 +774,7 @@ arr_elems_put({lref, Tab, Id}, Idx, Val) ->
             true;
         _ ->
             sunbeam_rt:maybe_escape_val(Val),
-            ets:insert(Tab, {{ae, Id, Idx}, Val})
+            ets:insert(sunbeam_rt:real_arena_tab(Tab), {{ae, Id, Idx}, Val})
     end;
 arr_elems_put(Ref, Idx, Val) ->
     sunbeam_rt:maybe_escape_val(Val),
@@ -777,7 +794,7 @@ arr_elems_del({lref, Tab, Id}, Idx) ->
             end,
             true;
         _ ->
-            ets:delete(Tab, {ae, Id, Idx})
+            ets:delete(sunbeam_rt:real_arena_tab(Tab), {ae, Id, Idx})
     end;
 arr_elems_del(Ref, Idx) ->
     ets:delete(sunbeam_arr_elems, {Ref, Idx}),
@@ -798,7 +815,7 @@ arr_elems_take({lref, Tab, Id}, Idx) ->
                     []
             end;
         _ ->
-            ets:take(Tab, {ae, Id, Idx})
+            ets:take(sunbeam_rt:real_arena_tab(Tab), {ae, Id, Idx})
     end;
 arr_elems_take(Ref, Idx) ->
     Res = ets:take(sunbeam_arr_elems, {Ref, Idx}),
@@ -820,7 +837,7 @@ arr_len_insert({lref, Tab, Id}, Len, Flags) ->
             end,
             true;
         _ ->
-            ets:insert(Tab, {{al, Id}, Len, Flags})
+            ets:insert(sunbeam_rt:real_arena_tab(Tab), {{al, Id}, Len, Flags})
     end;
 arr_len_insert(Ref, Len, Flags) ->
     case ets:update_element(sunbeam_arr_len, Ref, [{2, Len}, {3, Flags}]) of
@@ -845,7 +862,7 @@ arr_len_incr({lref, Tab, Id}, Delta) ->
                     NewLen
             end;
         _ ->
-            ets:update_counter(Tab, {al, Id}, {2, Delta})
+            ets:update_counter(sunbeam_rt:real_arena_tab(Tab), {al, Id}, {2, Delta})
     end;
 arr_len_incr(Ref, Delta) ->
     NewLen = ets:update_counter(sunbeam_arr_len, Ref, {2, Delta}),
@@ -861,7 +878,7 @@ arr_get_len({lref, Tab, Id}) ->
                 _ -> 0
             end;
         _ ->
-            try ets:lookup_element(Tab, {al, Id}, 2)
+            try ets:lookup_element(sunbeam_rt:real_arena_tab(Tab), {al, Id}, 2)
             catch error:badarg -> 0
             end
     end;
@@ -898,7 +915,7 @@ arr_set_len({lref, Tab, Id}, NewLen) ->
             end,
             ok;
         _ ->
-            ets:update_element(Tab, {al, Id}, {2, NewLen}),
+            ets:update_element(sunbeam_rt:real_arena_tab(Tab), {al, Id}, {2, NewLen}),
             ok
     end;
 arr_set_len(Ref, NewLen) ->
@@ -925,10 +942,10 @@ arr_delete_range({lref, Tab, Id} = Ref, From, To) ->
         _ ->
             case (To - From) > 256 of
                 true ->
-                    ets:select_delete(Tab, [{{{ae, Id, '$1'}, '_'}, [{'>=', '$1', From}], [true]}]),
+                    ets:select_delete(sunbeam_rt:real_arena_tab(Tab), [{{{ae, Id, '$1'}, '_'}, [{'>=', '$1', From}], [true]}]),
                     ok;
                 false ->
-                    ets:delete(Tab, {ae, Id, From}),
+                    ets:delete(sunbeam_rt:real_arena_tab(Tab), {ae, Id, From}),
                     arr_delete_range(Ref, From + 1, To)
             end
     end;
@@ -1146,7 +1163,7 @@ arr_elems_insert_rows({lref, Tab, Id}, Rows) ->
             end,
             true;
         _ ->
-            ets:insert(Tab, Rows)
+            ets:insert(sunbeam_rt:real_arena_tab(Tab), Rows)
     end;
 arr_elems_insert_rows(Ref, Rows) ->
     ets:insert(sunbeam_arr_elems, Rows),
@@ -1513,7 +1530,7 @@ array_push_len({ts_arr, {lref, Tab, Id} = Ref}, Val) ->
                     0
             end;
         _ ->
-            case ets:lookup(Tab, {al, Id}) of
+            case ets:lookup(sunbeam_rt:real_arena_tab(Tab), {al, Id}) of
                 [{_, _Len, 0}] ->
                     NewLen = arr_len_incr(Ref, 1),
                     arr_elems_put(Ref, NewLen - 1, Val),
@@ -1584,7 +1601,7 @@ array_pop({ts_arr, {lref, Tab, Id} = Ref}) ->
                 _ -> undefined
             end;
         _ ->
-            case ets:lookup(Tab, {al, Id}) of
+            case ets:lookup(sunbeam_rt:real_arena_tab(Tab), {al, Id}) of
                 [{_, 0, _}] -> undefined;
                 [{_, Len, Flags}] ->
                     LastIdx = Len - 1,
@@ -1762,7 +1779,7 @@ get_prop({ts_obj, {lref, Tab, Id}} = Obj, Key) when is_binary(Key) ->
                     undefined
             end;
         _ ->
-            case ets:lookup(Tab, Id) of
+            case ets:lookup(sunbeam_rt:real_arena_tab(Tab), Id) of
                 [{Id, #{props := Props} = Entry}] ->
                     case maps:find(Key, Props) of
                         {ok, {v, Val}} -> Val;
@@ -2015,7 +2032,7 @@ get_fn_prop_ets(Fn, Ref, Key) ->
     get_fn_prop_tab(Fn, sunbeam_heap, Ref, Ref, Key).
 
 get_fn_prop_tab(Fn, Tab, KeyId, Ref, Key) ->
-    case ets:lookup(Tab, KeyId) of
+    case ets:lookup(sunbeam_rt:real_arena_tab(Tab), KeyId) of
         [{_, fn_lite, Kind, CallSpec, Name, Arity}] ->
             case Key of
                 <<"length">> ->
@@ -2448,12 +2465,12 @@ set_prop({ts_obj, {lref, Tab, Id}} = Obj, Key, Val) when is_binary(Key) ->
                     Val
             end;
         _ ->
-            case ets:lookup(Tab, Id) of
+            case ets:lookup(sunbeam_rt:real_arena_tab(Tab), Id) of
                 [{Id, #{props := Props} = Entry}] ->
                     case maps:find(Key, Props) of
                         {ok, {v, _}} ->
                             sunbeam_rt:maybe_escape_val(Val),
-                            ets:insert(Tab, {Id, Entry#{props => Props#{Key => {v, Val}}}}),
+                            ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Entry#{props => Props#{Key => {v, Val}}}}),
                             Val;
                         _ ->
                             set_heap_prop(Obj, {lref, Tab, Id}, Entry, Key, Val, Obj)
@@ -2688,7 +2705,7 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
                             Val;
                         _ ->
                             sunbeam_rt:maybe_escape_for_target(Ref, Val),
-                            put_heap_noscan(Ref, Entry#{props => Props#{PropKey => {v, Val}}}),
+                            put_heap_prop_write(Ref, Entry#{props => Props#{PropKey => {v, Val}}}, PropKey),
                             Val
                     end;
                 false ->
@@ -2707,7 +2724,7 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
             case Recv =:= Obj of
                 true ->
                     sunbeam_rt:maybe_escape_for_target(Ref, Val),
-                    put_heap_noscan(Ref, Entry#{props => Props#{PropKey => {desc, DescMap#{value => Val}}}}),
+                    put_heap_prop_write(Ref, Entry#{props => Props#{PropKey => {desc, DescMap#{value => Val}}}}, PropKey),
                     Val;
                 false ->
                     set_own_on_receiver(Recv, PropKey, Val)
@@ -2750,7 +2767,7 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
                                                     put_arena_pdict_entry(Id, Updated);
                                                 _ ->
                                                     sunbeam_rt:maybe_escape_val(Val),
-                                                    ets:insert(Tab, {Id, Updated})
+                                                    ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Updated})
                                             end;
                                         _ ->
                                             sunbeam_rt:maybe_escape_val(Val),
@@ -3354,7 +3371,7 @@ arr_present_idx_keys({lref, Tab, Id}, _Len) ->
                 _ -> []
             end;
         _ ->
-            lists:sort(ets:select(Tab, [{{{ae, Id, '$1'}, '_'}, [], ['$1']}]))
+            lists:sort(ets:select(sunbeam_rt:real_arena_tab(Tab), [{{{ae, Id, '$1'}, '_'}, [], ['$1']}]))
     end,
     [integer_to_binary(I) || I <- Idxs];
 arr_present_idx_keys(Ref, _Len) ->
@@ -3494,6 +3511,13 @@ keys_has_bin([_ | T]) -> keys_has_bin(T).
 split_str_sym_keys(Order) ->
     lists:partition(fun(K) -> is_binary(K) end, Order).
 
+prevent_extensions({ts_fast_fn, _, _, _, _} = Fn) ->
+    Entry = case fast_fn_get_entry(Fn) of
+        undefined -> #{props => #{}, proto => default_proto(function)};
+        E -> E
+    end,
+    fast_fn_put_entry(Fn, Entry#{extensible => false}),
+    Fn;
 prevent_extensions(Obj) ->
     case is_object_like(Obj) of
         false -> Obj;
@@ -3505,6 +3529,21 @@ prevent_extensions(Obj) ->
             Obj
     end.
 
+seal({ts_fast_fn, _, _, _, _} = Fn) ->
+    Entry = case fast_fn_get_entry(Fn) of
+        undefined -> #{props => #{}, proto => default_proto(function)};
+        E -> E
+    end,
+    Props = maps:get(props, Entry, #{}),
+    NewProps = maps:map(
+        fun(_K, Desc) ->
+            M = normalize_desc(Desc),
+            {desc, M#{configurable => false}}
+        end,
+        Props
+    ),
+    fast_fn_put_entry(Fn, Entry#{props => NewProps, extensible => false, sealed => true}),
+    Fn;
 seal(Obj) ->
     case is_object_like(Obj) of
         false -> Obj;
@@ -3528,6 +3567,26 @@ seal(Obj) ->
             Obj
     end.
 
+freeze({ts_fast_fn, _, _, _, _} = Fn) ->
+    Entry = case fast_fn_get_entry(Fn) of
+        undefined -> #{props => #{}, proto => default_proto(function)};
+        E -> E
+    end,
+    Props = maps:get(props, Entry, #{}),
+    NewProps = maps:map(
+        fun(_K, Desc) ->
+            M = normalize_desc(Desc),
+            M1 = M#{configurable => false},
+            M2 = case maps:is_key(get, M1) orelse maps:is_key(set, M1) of
+                true -> M1;
+                false -> M1#{writable => false}
+            end,
+            {desc, M2}
+        end,
+        Props
+    ),
+    fast_fn_put_entry(Fn, Entry#{props => NewProps, extensible => false, frozen => true}),
+    Fn;
 freeze(Obj) ->
     case is_object_like(Obj) of
         false -> Obj;
@@ -3556,6 +3615,11 @@ freeze(Obj) ->
             Obj
     end.
 
+is_extensible({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{extensible := Ext} -> Ext;
+        _ -> true
+    end;
 is_extensible(Obj) ->
     case is_object_like(Obj) of
         false -> false;
@@ -3564,6 +3628,15 @@ is_extensible(Obj) ->
             Ext
     end.
 
+is_sealed({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{extensible := false, props := Props} ->
+            lists:all(
+                fun(D) -> not maps:get(configurable, normalize_desc(D), true) end,
+                maps:values(Props)
+            );
+        _ -> false
+    end;
 is_sealed(Obj) ->
     case is_object_like(Obj) of
         false -> true;
@@ -3575,6 +3648,19 @@ is_sealed(Obj) ->
             )
     end.
 
+is_frozen({ts_fast_fn, _, _, _, _} = Fn) ->
+    case fast_fn_get_entry(Fn) of
+        #{extensible := false, props := Props} ->
+            lists:all(
+                fun(D) ->
+                    M = normalize_desc(D),
+                    (not maps:get(configurable, M, true)) andalso
+                    (maps:is_key(get, M) orelse maps:is_key(set, M) orelse not maps:get(writable, M, true))
+                end,
+                maps:values(Props)
+            );
+        _ -> false
+    end;
 is_frozen(Obj) ->
     case is_object_like(Obj) of
         false -> true;

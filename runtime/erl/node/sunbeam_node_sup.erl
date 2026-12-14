@@ -121,6 +121,7 @@ lsock_holder_loop(CloseFun) ->
 %% OTP's one_for_one supervisor automatically restarts it. When the listen
 %% socket closes, the acceptor exits normally and is not restarted.
 start_acceptor_pool(PoolTag, Count, AcceptFun) ->
+    sunbeam_rt:escape_req_arena(),
     {ok, _} = ensure_started(),
     inc_supervised_servers(),
     PoolRef = erlang:unique_integer([positive]),
@@ -149,6 +150,7 @@ stop_pool(_) ->
     ok.
 
 start_worker(WorkerTag, Fun) ->
+    sunbeam_rt:escape_req_arena(),
     {ok, _} = ensure_started(),
     ChildId = {worker, WorkerTag, erlang:unique_integer([positive])},
     ChildSpec = #{
