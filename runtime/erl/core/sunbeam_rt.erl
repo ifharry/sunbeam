@@ -144,6 +144,8 @@
     invalidate_promoted_static/1,
     invalidate_promoted_ro_obj/1,
     invalidate_global_snap/0,
+    invalidate_global_key/1,
+    refresh_global_snap/1,
     promote_ro_obj/2,
     promote_ro_fn_lite/5,
     promote_ro_arr/2,
@@ -388,7 +390,10 @@ mark_server_started() ->
     end.
 
 alloc_global_ref() ->
-    erlang:unique_integer([positive, monotonic]) + persistent_term:get(sunbeam_ref_base, 0).
+    case erlang:get(sunbeam_init_phase) of
+        true -> erlang:unique_integer([positive, monotonic]);
+        _ -> erlang:unique_integer([positive, monotonic]) + persistent_term:get(sunbeam_ref_base, 0)
+    end.
 
 snapshot_init_caches({ts_obj, GlobalRef}) ->
     CacheAtomics = atomics:new(12, [{signed, false}]),
@@ -895,15 +900,20 @@ build_const_stub_forms() ->
         {function, 1, compiled, 0, [{clause, 1, [], [], [{atom, 1, false}]}]}
     ].
 
+can_promote_ro() ->
+    erlang:get(sunbeam_arena_active) =/= undefined orelse
+        (persistent_term:get(sunbeam_ref_base, 0) =:= ?POST_INIT_REF_BASE andalso
+         erlang:get(sunbeam_init_phase) =/= true).
+
 promote_ro_obj(_Ref, #{mutable := true}) ->
     ok;
 promote_ro_obj(_Ref, #{ro_promoted := true}) ->
     ok;
 promote_ro_obj(Ref, #{type := Type} = _Entry)
   when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, (Type =:= obj orelse Type =:= fn orelse Type =:= regexp) ->
-    case erlang:get(sunbeam_arena_active) of
-        undefined -> ok;
-        _ ->
+    case can_promote_ro() of
+        false -> ok;
+        true ->
             case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
                 true -> ok;
                 false ->
@@ -941,9 +951,9 @@ promote_ro_obj(_, _) ->
     ok.
 
 promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case erlang:get(sunbeam_arena_active) of
-        undefined -> ok;
-        _ ->
+    case can_promote_ro() of
+        false -> ok;
+        true ->
             case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
                 undefined -> ok;
                 Atomics ->
@@ -974,9 +984,9 @@ promote_ro_fn_lite(_, _, _, _, _) ->
     ok.
 
 promote_ro_arr(Ref, Len) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, is_integer(Len), Len >= 0, Len =< 256 ->
-    case erlang:get(sunbeam_arena_active) of
-        undefined -> ok;
-        _ ->
+    case can_promote_ro() of
+        false -> ok;
+        true ->
             case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
                 undefined -> ok;
                 Atomics ->
@@ -1047,6 +1057,46 @@ invalidate_global_snap() ->
                     persistent_term:erase({sunbeam_pt, global_snap}),
                     ok;
                 _ ->
+                    ok
+            end
+    end.
+
+%% Selective per-key eviction from global_snap so polyfilling or deleting one global
+%% (e.g. globalThis.Response or globalThis.fetch) keeps all other 200+ built-ins hot in PT!
+invalidate_global_key(Key) ->
+    case persistent_term:get({sunbeam_pt, global_snap}, undefined) of
+        undefined -> ok;
+        Snap ->
+            case maps:is_key(Key, Snap) of
+                true ->
+                    persistent_term:put({sunbeam_pt, global_snap}, maps:remove(Key, Snap)),
+                    ok;
+                false ->
+                    ok
+            end
+    end.
+
+refresh_global_snap(GProps) when is_map(GProps) ->
+    case persistent_term:get({sunbeam_pt, global_snap}, undefined) of
+        undefined -> ok;
+        Snap ->
+            %% Only evict keys whose value actually changed or was deleted.
+            %% Untouched built-ins (Object, Array, Date, Map, Set, Promise, JSON, ...)
+            %% stay 100% hot in persistent_term forever with zero churn on unrelated writes!
+            Changed = maps:fold(
+                fun(K, OldV, Acc) ->
+                    case maps:find(K, GProps) of
+                        {ok, {v, OldV}} -> Acc;
+                        _ -> [K | Acc]
+                    end
+                end,
+                [],
+                Snap
+            ),
+            case Changed of
+                [] -> ok;
+                _ ->
+                    persistent_term:put({sunbeam_pt, global_snap}, maps:without(Changed, Snap)),
                     ok
             end
     end.
@@ -2143,17 +2193,27 @@ reload_module(ModAtom) when is_atom(ModAtom) ->
             case OldExports of
                 {_, OldRef} -> invalidate_promoted_static(OldRef);
                 _ -> ok
-            end;
+            end,
+            invalidate_promoted_protos(),
+            invalidate_const_cache();
         _ ->
+            %% First load of a brand-new (e.g. versioned) module: nothing was overwritten,
+            %% so keep all promoted prototype & JIT const caches hot!
             ok
     end,
-    invalidate_promoted_protos(),
-    invalidate_const_cache(),
     {_ExportsObj, _ModuleObj} = ensure_module_slot(ModAtom),
     case code:ensure_loaded(ModAtom) of
         {module, ModAtom} ->
-            _ = ModAtom:'__sunbeam_init'(),
-            cjs_finish(ModAtom);
+            PrevInitPhase = erlang:put(sunbeam_init_phase, true),
+            try
+                _ = ModAtom:'__sunbeam_init'(),
+                cjs_finish(ModAtom)
+            after
+                case PrevInitPhase of
+                    undefined -> erlang:erase(sunbeam_init_phase);
+                    _ -> erlang:put(sunbeam_init_phase, PrevInitPhase)
+                end
+            end;
         {error, Reason} ->
             ets:delete(sunbeam_modules, ModAtom),
             Err = make_error(<<"Error">>, iolist_to_binary(
@@ -2437,9 +2497,9 @@ cell_get({ts_cell, Ref}) ->
 %% Uses atomic ets:select_replace (clean -> watched) + Dekker post-check so concurrent
 %% cell_set/cell_*_incr can NEVER leave a stale value in persistent_term.
 maybe_promote_ro_cell(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case erlang:get(sunbeam_arena_active) of
-        undefined -> ok;
-        _ ->
+    case can_promote_ro() of
+        false -> ok;
+        true ->
             case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
                 undefined -> ok;
                 Atomics ->

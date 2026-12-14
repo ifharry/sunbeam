@@ -284,21 +284,26 @@ refresh_js_modules(LoadedMods, LiveModSet) ->
     ),
     %% Clear all entries in this batch from sunbeam_modules FIRST so cross-module
     %% imports during reload pick up the freshly loaded sibling modules!
-    lists:foreach(
-        fun(Mod) ->
+    HadExisting = lists:foldl(
+        fun(Mod, Acc) ->
             case ets:take(sunbeam_modules, Mod) of
                 [{Mod, _, OldExports, _}] ->
                     case OldExports of
                         {_, OldRef} -> sunbeam_rt:invalidate_promoted_static(OldRef);
                         _ -> ok
-                    end;
+                    end,
+                    true;
                 _ ->
-                    ok
+                    Acc
             end
         end,
+        false,
         ToRefresh
     ),
-    sunbeam_rt:invalidate_promoted_protos(),
+    case HadExisting of
+        true -> sunbeam_rt:invalidate_promoted_protos();
+        false -> ok
+    end,
     %% Re-initialize each module in the batch safely
     lists:foreach(
         fun(Mod) ->

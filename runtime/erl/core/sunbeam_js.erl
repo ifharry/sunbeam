@@ -463,6 +463,22 @@ put_heap(Ref, Entry) ->
     sunbeam_rt:maybe_escape_val(Entry),
     put_heap_noscan(Ref, Entry).
 
+put_heap_prop_write({lref, Tab, Id}, Entry, _Key) ->
+    put_heap_noscan({lref, Tab, Id}, Entry);
+put_heap_prop_write(Ref, #{watched := true} = Entry, Key) ->
+    case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+        true ->
+            ets:insert(sunbeam_heap, {Ref, Entry#{mutable => true}}),
+            sunbeam_rt:invalidate_global_key(Key);
+        false ->
+            invalidate_prop_write(Ref, Key),
+            Entry1 = promote_split_props(Ref, strip_watched_mark_mutable(Entry)),
+            ets:insert(sunbeam_heap, {Ref, Entry1})
+    end,
+    ok;
+put_heap_prop_write(Ref, Entry, _Key) ->
+    put_heap_noscan(Ref, Entry).
+
 put_heap_noscan({lref, Tab, Id}, Entry) ->
     case erlang:get(sunbeam_arena_pdict) of
         Tab ->
@@ -473,12 +489,18 @@ put_heap_noscan({lref, Tab, Id}, Entry) ->
             ok
     end;
 put_heap_noscan(Ref, #{watched := true} = Entry) ->
-    invalidate_proto_cache(Ref),
-    Entry1 = case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
-        true -> Entry#{mutable => true};
-        false -> promote_split_props(Ref, strip_watched_mark_mutable(Entry))
+    case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+        true ->
+            ets:insert(sunbeam_heap, {Ref, Entry#{mutable => true}}),
+            case Entry of
+                #{props := GProps} -> sunbeam_rt:refresh_global_snap(GProps);
+                _ -> sunbeam_rt:invalidate_global_snap()
+            end;
+        false ->
+            invalidate_proto_cache(Ref),
+            Entry1 = promote_split_props(Ref, strip_watched_mark_mutable(Entry)),
+            ets:insert(sunbeam_heap, {Ref, Entry1})
     end,
-    ets:insert(sunbeam_heap, {Ref, Entry1}),
     ok;
 put_heap_noscan(Ref, #{mutable := true} = Entry) ->
     ets:insert(sunbeam_heap, {Ref, Entry}),
@@ -602,15 +624,7 @@ invalidate_prop_write(Ref, Key) ->
         false -> ok
     end,
     case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
-        true ->
-            case persistent_term:get({sunbeam_pt, global_snap}, undefined) of
-                undefined -> ok;
-                Snap ->
-                    case maps:is_key(Key, Snap) of
-                        true -> sunbeam_rt:invalidate_global_snap();
-                        false -> ok
-                    end
-            end;
+        true -> sunbeam_rt:invalidate_global_key(Key);
         false -> ok
     end,
     case ets:member(sunbeam_cached_protos, Ref) of
@@ -2688,7 +2702,7 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
                             Val;
                         _ ->
                             sunbeam_rt:maybe_escape_for_target(Ref, Val),
-                            put_heap_noscan(Ref, Entry#{props => Props#{PropKey => {v, Val}}}),
+                            put_heap_prop_write(Ref, Entry#{props => Props#{PropKey => {v, Val}}}, PropKey),
                             Val
                     end;
                 false ->
@@ -2707,7 +2721,7 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
             case Recv =:= Obj of
                 true ->
                     sunbeam_rt:maybe_escape_for_target(Ref, Val),
-                    put_heap_noscan(Ref, Entry#{props => Props#{PropKey => {desc, DescMap#{value => Val}}}}),
+                    put_heap_prop_write(Ref, Entry#{props => Props#{PropKey => {desc, DescMap#{value => Val}}}}, PropKey),
                     Val;
                 false ->
                     set_own_on_receiver(Recv, PropKey, Val)
