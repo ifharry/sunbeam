@@ -611,7 +611,28 @@ normalize_delay(_) -> 0.
 
 wrap_als(Fun) ->
     sunbeam_rt:escape_req_arena(),
-    case sunbeam_rt:capture_als() of
-        [] -> Fun;
-        Als -> fun() -> sunbeam_rt:with_als(Als, Fun) end
+    Als = sunbeam_rt:capture_als(),
+    IsoG = erlang:get(sunbeam_iso_g),
+    IsoLoop = erlang:get(sunbeam_iso_loop),
+    ModTab = erlang:get(sunbeam_mod_tab),
+    case Als =:= [] andalso IsoG =:= undefined andalso IsoLoop =:= undefined andalso ModTab =:= undefined of
+        true ->
+            Fun;
+        false ->
+            fun() ->
+                PrevG = case IsoG of undefined -> undefined; _ -> erlang:put(sunbeam_iso_g, IsoG) end,
+                PrevL = case IsoLoop of undefined -> undefined; _ -> erlang:put(sunbeam_iso_loop, IsoLoop) end,
+                PrevM = case ModTab of undefined -> undefined; _ -> erlang:put(sunbeam_mod_tab, ModTab) end,
+                try
+                    sunbeam_rt:with_als(Als, Fun)
+                after
+                    restore_iso_pdict(ModTab, PrevM, sunbeam_mod_tab),
+                    restore_iso_pdict(IsoLoop, PrevL, sunbeam_iso_loop),
+                    restore_iso_pdict(IsoG, PrevG, sunbeam_iso_g)
+                end
+            end
     end.
+
+restore_iso_pdict(undefined, _Prev, _Key) -> ok;
+restore_iso_pdict(_Val, undefined, Key) -> erlang:erase(Key), ok;
+restore_iso_pdict(_Val, Prev, Key) -> erlang:put(Key, Prev), ok.

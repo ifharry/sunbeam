@@ -79,7 +79,51 @@ net_exports() ->
                     ?H:set(Err, <<"code">>, <<"ERR_INVALID_ARG_TYPE">>),
                     sunbeam_rt:throw_js(Err)
             end
-        end, <<"setDefaultAutoSelectFamilyAttemptTimeout">>, 1)}
+        end, <<"setDefaultAutoSelectFamilyAttemptTimeout">>, 1)},
+        {<<"__wsSendFrame">>, ?H:fn(fun(_, Args) ->
+            SockObj = ?H:arg(Args, 0),
+            Op = trunc(?H:to_int(?H:arg(Args, 1, 1), 1)),
+            Payload = ?H:arg(Args, 2, <<>>),
+            Bin = if is_binary(Payload) -> Payload; true -> sunbeam_node_buffer:get_bytes(Payload) end,
+            Frame = sunbeam_nif:ws_frame_encode(Op, Bin),
+            case erlang:get({net_sock_fast, SockObj}) of
+                {WriterPid, _} when is_pid(WriterPid) ->
+                    WriterPid ! {sock_send, Frame},
+                    true;
+                _ ->
+                    case ?H:obj_state_get(net_socket, SockObj) of
+                        #{writer := WriterPid} when is_pid(WriterPid) ->
+                            erlang:put({net_sock_fast, SockObj}, {WriterPid, undefined}),
+                            WriterPid ! {sock_send, Frame},
+                            true;
+                        _ ->
+                            net_socket_write(SockObj, [sunbeam_node_buffer:from_binary(Frame)])
+                    end
+            end
+        end, <<"__wsSendFrame">>, 3)},
+        {<<"__wsParseFrames">>, ?H:fn(fun(_, Args) ->
+            Pend = ?H:arg(Args, 0, <<>>),
+            Chunk = ?H:arg(Args, 1, <<>>),
+            CBin = if is_binary(Chunk) -> Chunk; true -> sunbeam_node_buffer:get_bytes(Chunk) end,
+            Raw = case Pend of
+                <<>> -> CBin;
+                undefined -> CBin;
+                P when is_binary(P) -> <<P/binary, CBin/binary>>;
+                P -> <<(sunbeam_node_buffer:get_bytes(P))/binary, CBin/binary>>
+            end,
+            {Frames, Rest} = sunbeam_nif:ws_parse_frames(Raw),
+            JsFrames = [
+                begin
+                    PayVal = case Op of
+                        1 -> PayBin;
+                        _ -> sunbeam_node_buffer:from_binary(PayBin)
+                    end,
+                    sunbeam_js:new_array([Op, PayVal])
+                end
+                || {_Fin, Op, PayBin} <- Frames
+            ],
+            sunbeam_js:new_array([sunbeam_js:new_array(JsFrames), Rest])
+        end, <<"__wsParseFrames">>, 2)}
     ]).
 
 net_is_ip(_This, Args) ->
@@ -770,15 +814,12 @@ upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingByt
             upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes);
         {sock_send, IoData} ->
             Sz0 = PendingBytes + fast_chunks_size(IoData),
-            {Rev1, Bytes1, NextCtrl} = drain_raw_sock_fifo([IoData | PendingRev], Sz0, ?WS_COALESCE_MAX_MSGS - 1),
+            {Rev1, _Bytes1, NextCtrl} = drain_raw_sock_fifo([IoData | PendingRev], Sz0, ?WS_COALESCE_MAX_MSGS - 1),
+            flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
             case NextCtrl of
-                none when Bytes1 < ?WS_COALESCE_BYTES ->
-                    upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, Rev1, Bytes1);
                 none ->
-                    flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
                     upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
                 Ctrl ->
-                    flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
                     handle_writer_next(Ctrl, Sock, Transport, SockObj, ReaderPid)
             end;
         Other ->
@@ -805,15 +846,12 @@ process_ws_send_fast(OrigInv, SenderObj, Data, FlagsInt,
         sunbeam_rt:end_req_arena(false)
     end,
     Rev1 = erlang:erase(sunbeam_ws_writer_buf),
-    Bytes1 = erlang:erase(sunbeam_ws_writer_bytes),
+    _Bytes1 = erlang:erase(sunbeam_ws_writer_bytes),
+    flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
     case NextCtrl of
-        none when Bytes1 < ?WS_COALESCE_BYTES ->
-            upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, Rev1, Bytes1);
         none ->
-            flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
             upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0);
         Ctrl ->
-            flush_writer_sends(Transport, Sock, ReaderPid, Rev1),
             handle_writer_next(Ctrl, Sock, Transport, SockObj, ReaderPid)
     end.
 

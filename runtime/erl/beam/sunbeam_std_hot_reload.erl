@@ -47,6 +47,29 @@ exports() ->
             sunbeam_rt:arg_at(Args, 1)
         )
     end),
+    ?H:add_fn(Obj, <<"instantiateIsolated">>, 1, fun(_, Args) ->
+        ModAtom = ?H:to_atom(sunbeam_rt:arg_at(Args, 0)),
+        IsoLoop = sunbeam_rt:arg_at(Args, 1),
+        sunbeam_rt:instantiate_isolated(ModAtom, IsoLoop)
+    end),
+    ?H:add_fn(Obj, <<"createIsolateLoop">>, 0, fun(_, Args) ->
+        IsoG = sunbeam_rt:arg_at(Args, 0) =:= true,
+        sunbeam_rt:start_iso_loop(IsoG)
+    end),
+    ?H:add_fn(Obj, <<"withIsolatedTurn">>, 2, fun(_, Args) ->
+        A0 = sunbeam_rt:arg_at(Args, 0),
+        A1 = sunbeam_rt:arg_at(Args, 1),
+        case A1 of
+            undefined ->
+                sunbeam_rt:with_deferred_escape(fun() ->
+                    sunbeam_rt:call0(A0, undefined)
+                end);
+            Fn ->
+                sunbeam_rt:with_iso_turn(A0, fun() ->
+                    sunbeam_rt:call0(Fn, undefined)
+                end)
+        end
+    end),
     Obj.
 
 %%====================================================================

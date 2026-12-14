@@ -271,6 +271,15 @@ trigger_reaction({waiter, Pid, WTag}, State, Val) ->
 trigger_reaction({erl_cb, CbFun}, State, Val) ->
     sunbeam_event_loop:queue_microtask(fun() -> CbFun(State, Val) end),
     ok;
+trigger_reaction({then, OnFulfilled, OnRejected, ChildPromise, AlsCtx, IsoLoop}, State, Val) when is_pid(IsoLoop) ->
+    sunbeam_rt:iso_enqueue_microtask(IsoLoop, fun() ->
+        sunbeam_rt:with_als(AlsCtx, fun() ->
+            run_then_reaction_arena(State, Val, OnFulfilled, OnRejected, ChildPromise)
+        end)
+    end),
+    ok;
+trigger_reaction({then, OnFulfilled, OnRejected, ChildPromise, AlsCtx, _}, State, Val) ->
+    trigger_reaction({then, OnFulfilled, OnRejected, ChildPromise, AlsCtx}, State, Val);
 trigger_reaction({then, OnFulfilled, OnRejected, ChildPromise, AlsCtx}, State, Val) ->
     sunbeam_event_loop:queue_microtask(fun() ->
         UseArena = persistent_term:get(sunbeam_ref_base, 0) =:= 1099511627776
@@ -299,12 +308,15 @@ run_then_reaction_arena(fulfilled, Val, OnFulfilled, _OnRejected, ChildPromise) 
         true ->
             try
                 Res = sunbeam_rt:call1(OnFulfilled, undefined, Val),
+                sunbeam_rt:flush_deferred_escapes(),
                 Promoted = sunbeam_rt:promote_async_return_val(Res),
                 promise_resolve(ChildPromise, Promoted)
             catch
                 throw:{ts_throw, Err} ->
+                    sunbeam_rt:flush_deferred_escapes(),
                     promise_reject(ChildPromise, sunbeam_rt:promote_async_return_val(Err));
                 C:R:S ->
+                    sunbeam_rt:flush_deferred_escapes(),
                     promise_reject(ChildPromise, sunbeam_rt:promote_async_return_val(sunbeam_rt:catch_error(C, R, S)))
             end;
         false ->
@@ -315,12 +327,15 @@ run_then_reaction_arena(rejected, Reason, _OnFulfilled, OnRejected, ChildPromise
         true ->
             try
                 Res = sunbeam_rt:call1(OnRejected, undefined, Reason),
+                sunbeam_rt:flush_deferred_escapes(),
                 Promoted = sunbeam_rt:promote_async_return_val(Res),
                 promise_resolve(ChildPromise, Promoted)
             catch
                 throw:{ts_throw, Err} ->
+                    sunbeam_rt:flush_deferred_escapes(),
                     promise_reject(ChildPromise, sunbeam_rt:promote_async_return_val(Err));
                 C:R:S ->
+                    sunbeam_rt:flush_deferred_escapes(),
                     promise_reject(ChildPromise, sunbeam_rt:promote_async_return_val(sunbeam_rt:catch_error(C, R, S)))
             end;
         false ->
@@ -426,13 +441,15 @@ promise_then({ts_promise, Ref}, OnFulfilled, OnRejected) ->
     sunbeam_rt:escape_req_arena(),
     Child = promise_new(),
     AlsCtx = sunbeam_rt:capture_als(),
+    IsoLoop = erlang:get(sunbeam_iso_loop),
+    Reaction = {then, OnFulfilled, OnRejected, Child, AlsCtx, IsoLoop},
     %% Fast lock-free path when promise is already settled!
     case ets:lookup(sunbeam_heap, Ref) of
         [{Ref, #{state := State, value := Val}}] when State =/= pending ->
-            trigger_reaction({then, OnFulfilled, OnRejected, Child, AlsCtx}, State, Val),
+            trigger_reaction(Reaction, State, Val),
             Child;
         _ ->
-            _ = promise_mgr_call(Ref, {add_reaction, Ref, {then, OnFulfilled, OnRejected, Child, AlsCtx}}),
+            _ = promise_mgr_call(Ref, {add_reaction, Ref, Reaction}),
             Child
     end.
 
@@ -442,14 +459,25 @@ promise_await({ts_promise, Ref}) ->
         [{Ref, #{state := State, value := Val}}] when State =/= pending ->
             case get(sunbeam_in_async_proc) of
                 true ->
-                    WTag = make_ref(),
-                    Self = self(),
-                    sunbeam_event_loop:async_yield_microtask(Self, fun() ->
-                        Self ! {sunbeam_promise_settled, WTag, State, Val}
-                    end),
-                    receive
-                        {sunbeam_promise_settled, WTag, fulfilled, V} -> V;
-                        {sunbeam_promise_settled, WTag, rejected, R} -> sunbeam_rt:throw_js(R)
+                    case erlang:get(sunbeam_iso_loop) of
+                        IsoLoop when is_pid(IsoLoop) ->
+                            %% Caller (`sunbeam_rt:await/1`) released & re-acquires `IsoLoop`,
+                            %% which drains any queued isolate microtasks in strict FIFO order
+                            %% with zero global `sunbeam_event_loop` serialization!
+                            case State of
+                                fulfilled -> Val;
+                                rejected -> sunbeam_rt:throw_js(Val)
+                            end;
+                        _ ->
+                            WTag = make_ref(),
+                            Self = self(),
+                            sunbeam_event_loop:async_yield_microtask(Self, fun() ->
+                                Self ! {sunbeam_promise_settled, WTag, State, Val}
+                            end),
+                            receive
+                                {sunbeam_promise_settled, WTag, fulfilled, V} -> V;
+                                {sunbeam_promise_settled, WTag, rejected, R} -> sunbeam_rt:throw_js(R)
+                            end
                     end;
                 _ ->
                     sunbeam_event_loop:drain_microtasks(),
@@ -2840,10 +2868,10 @@ install_collections(GlobalObj) ->
     end, <<"WeakMap">>, 0),
     def_const(WeakMapCtor, <<"prototype">>, WeakMapProto),
     def_prop(WeakMapProto, <<"constructor">>, WeakMapCtor),
-    def_fn(WeakMapProto, <<"set">>, 2, fun(This, Args) -> map_set(This, arg(Args, 0), arg(Args, 1)) end),
-    def_fn(WeakMapProto, <<"get">>, 1, fun(This, Args) -> map_get(This, arg(Args, 0)) end),
-    def_fn(WeakMapProto, <<"has">>, 1, fun(This, Args) -> map_has(This, arg(Args, 0)) end),
-    def_fn(WeakMapProto, <<"delete">>, 1, fun(This, Args) -> map_delete(This, arg(Args, 0)) end),
+    def_fn(WeakMapProto, <<"set">>, 2, fun(This, Args) -> weak_map_set(This, arg(Args, 0), arg(Args, 1)) end),
+    def_fn(WeakMapProto, <<"get">>, 1, fun(This, Args) -> weak_map_get(This, arg(Args, 0)) end),
+    def_fn(WeakMapProto, <<"has">>, 1, fun(This, Args) -> weak_map_has(This, arg(Args, 0)) end),
+    def_fn(WeakMapProto, <<"delete">>, 1, fun(This, Args) -> weak_map_delete(This, arg(Args, 0)) end),
     def_prop(GlobalObj, <<"WeakMap">>, WeakMapCtor),
 
     %% ---- Set ----
@@ -2978,9 +3006,9 @@ install_collections(GlobalObj) ->
     end, <<"WeakSet">>, 0),
     def_const(WeakSetCtor, <<"prototype">>, WeakSetProto),
     def_prop(WeakSetProto, <<"constructor">>, WeakSetCtor),
-    def_fn(WeakSetProto, <<"add">>, 1, fun(This, Args) -> set_add(This, arg(Args, 0)) end),
-    def_fn(WeakSetProto, <<"has">>, 1, fun(This, Args) -> set_has(This, arg(Args, 0)) end),
-    def_fn(WeakSetProto, <<"delete">>, 1, fun(This, Args) -> set_delete(This, arg(Args, 0)) end),
+    def_fn(WeakSetProto, <<"add">>, 1, fun(This, Args) -> weak_set_add(This, arg(Args, 0)) end),
+    def_fn(WeakSetProto, <<"has">>, 1, fun(This, Args) -> weak_set_has(This, arg(Args, 0)) end),
+    def_fn(WeakSetProto, <<"delete">>, 1, fun(This, Args) -> weak_set_delete(This, arg(Args, 0)) end),
     def_prop(GlobalObj, <<"WeakSet">>, WeakSetCtor),
     ok.
 
@@ -3048,6 +3076,123 @@ new_set(IsWeak) ->
     },
     sunbeam_js:put_heap(Ref, Entry),
     {ts_set, Ref}.
+
+%% Arena-aware WeakMap / WeakSet:
+%% Local `{lref, Tab, Id}` keys live in the owning process's pdict (zero ETS,
+%% zero arena escape, automatic GC when the request arena ends!) and are flushed
+%% into the WeakMap/WeakSet's ETS entry only if `escape_req_arena/0` fires.
+weak_map_set({ts_map, WRef} = M, {_, {lref, Tab, Id}} = K, V) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab ->
+            PKey = {weak_map, WRef, Id},
+            case erlang:put(PKey, {K, V}) of
+                undefined -> sunbeam_rt:track_arena_weak_key(PKey);
+                _ -> ok
+            end,
+            M;
+        _ ->
+            Entry = #{items := Items} = sunbeam_js:get_heap(WRef),
+            sunbeam_js:put_heap(WRef, Entry#{items => Items#{norm_key(K) => {K, V}}}),
+            M
+    end;
+weak_map_set({ts_map, WRef} = M, K, V) ->
+    Entry = #{items := Items} = sunbeam_js:get_heap(WRef),
+    sunbeam_js:put_heap(WRef, Entry#{items => Items#{norm_key(K) => {K, V}}}),
+    M.
+
+weak_map_get({ts_map, WRef}, {_, {lref, Tab, Id}} = K) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({weak_map, WRef, Id}) of
+                {_, V} -> V;
+                undefined -> map_get({ts_map, WRef}, K)
+            end;
+        _ ->
+            map_get({ts_map, WRef}, K)
+    end;
+weak_map_get(M, K) ->
+    map_get(M, K).
+
+weak_map_has({ts_map, WRef}, {_, {lref, Tab, Id}} = K) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({weak_map, WRef, Id}) of
+                {_, _} -> true;
+                undefined -> map_has({ts_map, WRef}, K)
+            end;
+        _ ->
+            map_has({ts_map, WRef}, K)
+    end;
+weak_map_has(M, K) ->
+    map_has(M, K).
+
+weak_map_delete({ts_map, WRef}, {_, {lref, Tab, Id}} = K) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab ->
+            case erlang:erase({weak_map, WRef, Id}) of
+                {_, _} -> true;
+                undefined -> map_delete({ts_map, WRef}, K)
+            end;
+        _ ->
+            map_delete({ts_map, WRef}, K)
+    end;
+weak_map_delete(M, K) ->
+    map_delete(M, K).
+
+weak_set_add({ts_set, WRef} = S, {_, {lref, Tab, Id}} = V) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab ->
+            PKey = {weak_set, WRef, Id},
+            case erlang:put(PKey, V) of
+                undefined -> sunbeam_rt:track_arena_weak_key(PKey);
+                _ -> ok
+            end,
+            S;
+        _ ->
+            Entry = #{items := Items} = sunbeam_js:get_heap(WRef),
+            NK = norm_key(V),
+            case maps:is_key(NK, Items) of
+                true -> S;
+                false ->
+                    sunbeam_js:put_heap(WRef, Entry#{items => Items#{NK => V}}),
+                    S
+            end
+    end;
+weak_set_add({ts_set, WRef} = S, V) ->
+    Entry = #{items := Items} = sunbeam_js:get_heap(WRef),
+    NK = norm_key(V),
+    case maps:is_key(NK, Items) of
+        true -> S;
+        false ->
+            sunbeam_js:put_heap(WRef, Entry#{items => Items#{NK => V}}),
+            S
+    end.
+
+weak_set_has({ts_set, WRef}, {_, {lref, Tab, Id}} = V) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab ->
+            case erlang:get({weak_set, WRef, Id}) of
+                undefined -> set_has({ts_set, WRef}, V);
+                _ -> true
+            end;
+        _ ->
+            set_has({ts_set, WRef}, V)
+    end;
+weak_set_has(S, V) ->
+    set_has(S, V).
+
+weak_set_delete({ts_set, WRef}, {_, {lref, Tab, Id}} = V) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab ->
+            case erlang:erase({weak_set, WRef, Id}) of
+                undefined -> set_delete({ts_set, WRef}, V);
+                _ -> true
+            end;
+        _ ->
+            set_delete({ts_set, WRef}, V)
+    end;
+weak_set_delete(S, V) ->
+    set_delete(S, V).
 
 set_add({ts_set, Ref} = S, V) ->
     Entry = #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),

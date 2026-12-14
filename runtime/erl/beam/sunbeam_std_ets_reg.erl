@@ -167,6 +167,13 @@ make_ets_table_obj(Tid, Type, NameVal) ->
         ets:insert(Tid, {K, V}),
         undefined
     end),
+    ?H:add_fn(Obj, <<"insertNew">>, 2, fun(_, Args) ->
+        K = sunbeam_rt:arg_at(Args, 0),
+        V = sunbeam_rt:arg_at(Args, 1),
+        sunbeam_rt:maybe_escape_val(K),
+        sunbeam_rt:maybe_escape_val(V),
+        ets:insert_new(Tid, {K, V})
+    end),
     ?H:add_fn(Obj, <<"put">>, 2, fun(_, Args) ->
         K = sunbeam_rt:arg_at(Args, 0),
         V = sunbeam_rt:arg_at(Args, 1),
