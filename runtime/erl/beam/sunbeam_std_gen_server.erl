@@ -201,12 +201,16 @@ js_start(StartMode, Args) ->
     end.
 
 do_gen_server_start(start_link, unnamed, Payload, Opts) ->
+    sunbeam_rt:escape_req_arena(),
     gen_server:start_link(?MODULE, Payload, Opts);
 do_gen_server_start(start_link, RegSpec, Payload, Opts) ->
+    sunbeam_rt:escape_req_arena(),
     gen_server:start_link(RegSpec, ?MODULE, Payload, Opts);
 do_gen_server_start(start, unnamed, Payload, Opts) ->
+    sunbeam_rt:escape_req_arena(),
     gen_server:start(?MODULE, Payload, Opts);
 do_gen_server_start(start, RegSpec, Payload, Opts) ->
+    sunbeam_rt:escape_req_arena(),
     gen_server:start(RegSpec, ?MODULE, Payload, Opts).
 
 parse_start_opts(RawHandler, Opts) ->
@@ -361,7 +365,9 @@ call_target(Target, Msg, Timeout) ->
     ErlTarget = resolve_target(Target),
     Envelope = case ?H:is_remote_target(ErlTarget) of
         true -> {sunbeam_wire, ?H:to_wire(Msg)};
-        false -> {sunbeam_local, Msg}
+        false ->
+            sunbeam_rt:maybe_escape_val(Msg),
+            {sunbeam_local, Msg}
     end,
     try gen_server:call(ErlTarget, Envelope, Timeout) of
         {sunbeam_local, JsReply} -> JsReply;
@@ -459,6 +465,7 @@ js_reply({ts_obj, _} = FromObj, ReplyVal) ->
             case ?H:get_meta({gs_from, Id}) of
                 {From, EnvKind} ->
                     ?H:del_meta({gs_from, Id}),
+                    sunbeam_rt:maybe_escape_val(ReplyVal),
                     gen_server:reply(From, wrap_reply(EnvKind, From, ReplyVal)),
                     undefined;
                 undefined ->
@@ -474,6 +481,7 @@ js_reply(_, _) ->
     ?H:throw_error(<<"TypeError">>, <<"GenServer.reply: invalid 'from' handle">>).
 
 js_child_spec(Args) ->
+    sunbeam_rt:escape_req_arena(),
     RawHandler = sunbeam_rt:arg_at(Args, 0),
     InitArg = sunbeam_rt:arg_at(Args, 1),
     Opts = sunbeam_rt:arg_at(Args, 2),

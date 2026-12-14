@@ -158,6 +158,8 @@
     als_erase/1,
     als_enable_fast_mode/0,
     begin_req_arena/0,
+    begin_async_arena/0,
+    real_arena_tab/1,
     reset_req_arena/0,
     end_req_arena/0,
     end_req_arena/1,
@@ -215,6 +217,7 @@ reset() ->
     ets:delete_all_objects(sunbeam_promoted_protos),
     ets:delete_all_objects(sunbeam_promoted_refs),
     ets:delete_all_objects(sunbeam_promoted_fns),
+    ets:delete_all_objects(sunbeam_arena_esc),
     lists:foreach(
         fun
             ({{Tag, _} = K, _})
@@ -265,6 +268,7 @@ ets_owner_loop(Caller, Tag) ->
             _ = ets:new(sunbeam_promoted_protos, Opts),
             _ = ets:new(sunbeam_promoted_refs, Opts),
             _ = ets:new(sunbeam_promoted_fns, Opts),
+            _ = ets:new(sunbeam_arena_esc, Opts),
             Caller ! {ets_ready, Tag},
             ets_owner_wait()
     catch
@@ -1312,7 +1316,7 @@ resolve_fn_call({lref, Tab, Id}) ->
                 _ -> error
             end;
         _ ->
-            case ets:lookup(Tab, Id) of
+            case ets:lookup(real_arena_tab(Tab), Id) of
                 [{Id, fn_lite, Kind, CallSpec, _, _}] -> {ok, Kind, CallSpec};
                 [{Id, #{kind := Kind, call := CallSpec}}] -> {ok, Kind, CallSpec};
                 _ -> error
@@ -1361,6 +1365,26 @@ resolve_fn_call_ets(Ref) ->
 %% Per-Process Request Arena (Zero-Copy Pdict + ETS Escape Fallback)
 %%====================================================================
 
+real_arena_tab({esc, _}) -> sunbeam_arena_esc;
+real_arena_tab(Tab) -> Tab.
+
+%% Zero-ets:new arena for short-lived async_spawn processes: uses a disjoint monotonic
+%% ID range [Base+1 .. Base+1048575] in the process dictionary, and if escaped flushes
+%% into the single shared `sunbeam_arena_esc` ETS table (ZERO ETS table leaks ever!).
+begin_async_arena() ->
+    case erlang:get(sunbeam_arena_pdict) of
+        undefined -> ok;
+        _ -> end_req_arena(true)
+    end,
+    Base = erlang:unique_integer([positive, monotonic]) bsl 20,
+    Tag = {esc, Base},
+    erlang:put(sunbeam_arena_active, Tag),
+    erlang:put(sunbeam_arena_pdict, Tag),
+    erlang:put(sunbeam_arena_seq, Base),
+    erlang:put(sunbeam_arena_base, Base),
+    erlang:put(sunbeam_arena_escaped, false),
+    ok.
+
 begin_req_arena() ->
     case erlang:get(sunbeam_arena_pdict) of
         undefined -> ok;
@@ -1377,6 +1401,7 @@ begin_req_arena() ->
     erlang:put(sunbeam_arena_active, Tab),
     erlang:put(sunbeam_arena_pdict, Tab),
     erlang:put(sunbeam_arena_seq, 0),
+    erlang:erase(sunbeam_arena_base),
     erlang:put(sunbeam_arena_escaped, false),
     ok.
 
@@ -1411,7 +1436,8 @@ end_req_arena() ->
 end_req_arena(KeepAlive) ->
     Tab = erlang:erase(sunbeam_arena_active),
     PdictTab = erlang:erase(sunbeam_arena_pdict),
-    Seq = case erlang:erase(sunbeam_arena_seq) of undefined -> 0; S -> S end,
+    Base = case erlang:erase(sunbeam_arena_base) of undefined -> 0; B -> B end,
+    Seq = case erlang:erase(sunbeam_arena_seq) of undefined -> Base; S -> S end,
     Escaped = erlang:erase(sunbeam_arena_escaped),
     case Tab of
         undefined ->
@@ -1419,18 +1445,22 @@ end_req_arena(KeepAlive) ->
         _ ->
             case KeepAlive orelse (Escaped =:= true) of
                 true ->
-                    HWM = case erlang:erase(sunbeam_arena_hwm) of undefined -> 0; H -> H end,
+                    HWM = case erlang:erase(sunbeam_arena_hwm) of undefined -> Base; H -> H end,
                     if PdictTab =:= Tab ->
-                        flush_arena_ids(Tab, Seq),
+                        flush_arena_ids_range(real_arena_tab(Tab), Base, Seq),
                         erase_arena_range(Seq + 1, HWM);
                        true -> ok
                     end,
-                    give_arena_to_owner(Tab),
-                    erlang:erase(sunbeam_arena_tab),
+                    case Tab of
+                        {esc, _} -> ok;
+                        _ ->
+                            give_arena_to_owner(Tab),
+                            erlang:erase(sunbeam_arena_tab)
+                    end,
                     ok;
                 false ->
                     if PdictTab =:= Tab ->
-                        HWM = case erlang:get(sunbeam_arena_hwm) of undefined -> 0; H -> H end,
+                        HWM = case erlang:get(sunbeam_arena_hwm) of undefined -> Base; H -> H end,
                         NewHWM = case HWM > Seq + 64 of
                             true ->
                                 erase_arena_range(Seq + 1, HWM),
@@ -1441,7 +1471,10 @@ end_req_arena(KeepAlive) ->
                         erlang:put(sunbeam_arena_hwm, NewHWM),
                         ok;
                        true ->
-                        ets:delete_all_objects(Tab),
+                        case Tab of
+                            {esc, _} -> ok;
+                            _ -> ets:delete_all_objects(Tab)
+                        end,
                         ok
                     end
             end
@@ -1451,21 +1484,27 @@ end_req_arena(KeepAlive) ->
 destroy_req_arena() ->
     Tab = erlang:erase(sunbeam_arena_active),
     PdictTab = erlang:erase(sunbeam_arena_pdict),
-    Seq = case erlang:erase(sunbeam_arena_seq) of undefined -> 0; S -> S end,
-    HWM = case erlang:erase(sunbeam_arena_hwm) of undefined -> 0; H -> H end,
+    Base = case erlang:erase(sunbeam_arena_base) of undefined -> 0; B -> B end,
+    Seq = case erlang:erase(sunbeam_arena_seq) of undefined -> Base; S -> S end,
+    HWM = case erlang:erase(sunbeam_arena_hwm) of undefined -> Base; H -> H end,
     Escaped = erlang:erase(sunbeam_arena_escaped),
     case Tab =/= undefined andalso Escaped =:= true of
         true ->
             if PdictTab =:= Tab ->
-                flush_arena_ids(Tab, Seq),
+                flush_arena_ids_range(real_arena_tab(Tab), Base, Seq),
                 erase_arena_range(Seq + 1, HWM);
                true -> ok
             end,
-            give_arena_to_owner(Tab),
-            erlang:erase(sunbeam_arena_tab),
+            case Tab of
+                {esc, _} -> ok;
+                _ ->
+                    give_arena_to_owner(Tab),
+                    erlang:erase(sunbeam_arena_tab)
+            end,
             ok;
         false ->
-            erase_arena_range(1, max(Seq, HWM)),
+            erase_arena_range(Base + 1, max(Seq, HWM)),
+            erase_arena_node_pdict(),
             case erlang:erase(sunbeam_arena_tab) of
                 undefined -> ok;
                 SavedTab ->
@@ -1474,24 +1513,48 @@ destroy_req_arena() ->
             ok
     end.
 
+erase_arena_node_pdict() ->
+    erlang:erase(sunbeam_node_pdict_tab),
+    case erlang:erase(sunbeam_node_pdict_keys) of
+        undefined -> ok;
+        [] -> ok;
+        Keys -> lists:foreach(fun(K) -> erlang:erase(K) end, Keys)
+    end.
+
 escape_req_arena() ->
-    case erlang:erase(sunbeam_arena_active) of
+    case erlang:get(sunbeam_arena_active) of
         undefined ->
             ok;
         Tab ->
-            PdictTab = erlang:erase(sunbeam_arena_pdict),
-            Seq = case erlang:erase(sunbeam_arena_seq) of undefined -> 0; S -> S end,
-            HWM = case erlang:erase(sunbeam_arena_hwm) of undefined -> 0; H -> H end,
-            erlang:put(sunbeam_arena_escaped, true),
-            if PdictTab =:= Tab ->
-                flush_arena_ids(Tab, Seq),
-                erase_arena_range(Seq + 1, HWM);
-               true -> ok
-            end,
-            flush_escaped_node_pdict(),
-            give_arena_to_owner(Tab),
-            erlang:erase(sunbeam_arena_tab),
-            ok
+            Base = case erlang:get(sunbeam_arena_base) of undefined -> 0; B -> B end,
+            Seq = case erlang:get(sunbeam_arena_seq) of undefined -> Base; S -> S end,
+            NodeKeys = erlang:get(sunbeam_node_pdict_keys),
+            case Seq =:= Base andalso (NodeKeys =:= undefined orelse NodeKeys =:= []) of
+                true ->
+                    %% Empty arena: nothing has been allocated yet — no need to flush or leak ETS table!
+                    ok;
+                false ->
+                    erlang:erase(sunbeam_arena_active),
+                    PdictTab = erlang:erase(sunbeam_arena_pdict),
+                    erlang:erase(sunbeam_arena_seq),
+                    erlang:erase(sunbeam_arena_base),
+                    HWM = case erlang:erase(sunbeam_arena_hwm) of undefined -> Base; H -> H end,
+                    erlang:put(sunbeam_arena_escaped, true),
+                    RealTab = real_arena_tab(Tab),
+                    if PdictTab =:= Tab ->
+                        flush_arena_ids_range(RealTab, Base, Seq),
+                        erase_arena_range(Seq + 1, HWM);
+                       true -> ok
+                    end,
+                    flush_escaped_node_pdict(),
+                    case Tab of
+                        {esc, _} -> ok;
+                        _ ->
+                            give_arena_to_owner(Tab),
+                            erlang:erase(sunbeam_arena_tab)
+                    end,
+                    ok
+            end
     end.
 
 flush_escaped_node_pdict() ->
@@ -1502,8 +1565,13 @@ flush_escaped_node_pdict() ->
         [] ->
             ok;
         Keys ->
-            if NodeTab =/= undefined -> erlang:put(sunbeam_node_tab_dirty, NodeTab); true -> ok end,
-            flush_escaped_node_keys(Keys, NodeTab)
+            RealTab = case NodeTab of
+                undefined -> undefined;
+                _ ->
+                    erlang:put(sunbeam_node_tab_dirty, NodeTab),
+                    real_arena_tab(NodeTab)
+            end,
+            flush_escaped_node_keys(Keys, RealTab)
     end.
 
 flush_escaped_node_keys([], _Tab) ->
@@ -1526,8 +1594,8 @@ erase_arena_range(From, To) ->
     erlang:erase(-From),
     erase_arena_range(From + 1, To).
 
-flush_arena_ids(_Tab, 0) -> ok;
-flush_arena_ids(Tab, Id) ->
+flush_arena_ids_range(_Tab, Base, Id) when Id =< Base -> ok;
+flush_arena_ids_range(Tab, Base, Id) ->
     case erlang:erase(-Id) of
         undefined -> ok;
         {arr, Len, Flags, ElemMap} ->
@@ -1538,19 +1606,19 @@ flush_arena_ids(Tab, Id) ->
             flush_arr_elem_map(Tab, Id, ElemMap),
             ets:insert(Tab, {Id, Entry});
         {fn_lite, Kind, CallSpec, Name, Arity} ->
-            ets:insert(Tab, {Id, fn_lite, Kind, CallSpec, Name, Arity});
+            ets:insert(real_arena_tab(Tab), {Id, fn_lite, Kind, CallSpec, Name, Arity});
         {cell, Val} ->
-            ets:insert(Tab, {Id, cell, Val});
+            ets:insert(real_arena_tab(Tab), {Id, cell, Val});
         Entry ->
-            ets:insert(Tab, {Id, Entry})
+            ets:insert(real_arena_tab(Tab), {Id, Entry})
     end,
-    flush_arena_ids(Tab, Id - 1).
+    flush_arena_ids_range(Tab, Base, Id - 1).
 
 flush_arr_elem_map(Tab, Id, ElemMap) ->
     Rows = maps:fold(fun(Idx, V, Acc) -> [{{ae, Id, Idx}, V} | Acc] end, [], ElemMap),
     case Rows of
         [] -> ok;
-        _ -> ets:insert(Tab, Rows)
+        _ -> ets:insert(real_arena_tab(Tab), Rows)
     end.
 
 give_arena_to_owner(Tab) ->
@@ -1625,7 +1693,7 @@ heap_lookup({lref, Tab, Id}) ->
                 Entry -> [{Id, Entry}]
             end;
         _ ->
-            ets:lookup(Tab, Id)
+            ets:lookup(real_arena_tab(Tab), Id)
     end;
 heap_lookup(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
     case const_or_pt_ro(Ref) of
@@ -1644,7 +1712,7 @@ heap_insert({lref, Tab, Id}, Entry) ->
             true;
         _ ->
             maybe_escape_val(Entry),
-            ets:insert(Tab, {Id, Entry})
+            ets:insert(real_arena_tab(Tab), {Id, Entry})
     end;
 heap_insert(Ref, Entry) ->
     maybe_escape_val(Entry),
@@ -2463,7 +2531,7 @@ cell_get({ts_cell, {lref, Tab, Id}}) ->
             {cell, V} = erlang:get(-Id),
             V;
         _ ->
-            ets:lookup_element(Tab, Id, 3)
+            ets:lookup_element(real_arena_tab(Tab), Id, 3)
     end;
 cell_get({ts_cell, Ref}) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
     case sunbeam_const:rc(Ref) of
@@ -2648,7 +2716,7 @@ cell_set({ts_cell, {lref, Tab, Id}}, Val) ->
             Val;
         _ ->
             maybe_escape_val(Val),
-            ets:update_element(Tab, Id, {3, Val}),
+            ets:update_element(real_arena_tab(Tab), Id, {3, Val}),
             Val
     end;
 cell_set({ts_cell, Ref}, Val) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
@@ -2753,22 +2821,22 @@ cell_pre_incr_global_ets(Ref, Delta) ->
     end.
 
 cell_pre_incr_tab(Tab, Key, Delta) when is_integer(Delta) ->
-    try ets:update_counter(Tab, Key, {3, Delta}) of
+    try ets:update_counter(real_arena_tab(Tab), Key, {3, Delta}) of
         NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
             NewVal;
         BigVal ->
             Safe = sunbeam_js:add(BigVal - Delta, Delta),
-            ets:update_element(Tab, Key, {3, Safe}),
+            ets:update_element(real_arena_tab(Tab), Key, {3, Safe}),
             Safe
     catch
         error:badarg ->
-            OldVal = ets:lookup_element(Tab, Key, 3),
+            OldVal = ets:lookup_element(real_arena_tab(Tab), Key, 3),
             NewVal = cell_incr_js(OldVal, Delta),
-            ets:update_element(Tab, Key, {3, NewVal}),
+            ets:update_element(real_arena_tab(Tab), Key, {3, NewVal}),
             NewVal
     end;
 cell_pre_incr_tab(Tab, Key, Delta) ->
-    case ets:lookup_element(Tab, Key, 3) of
+    case ets:lookup_element(real_arena_tab(Tab), Key, 3) of
         {atomic, ARef} ->
             OldVal = atomics:get(ARef, 1),
             NewVal = cell_incr_js(OldVal, Delta),
@@ -2776,7 +2844,7 @@ cell_pre_incr_tab(Tab, Key, Delta) ->
             NewVal;
         OldVal ->
             NewVal = cell_incr_js(OldVal, Delta),
-            ets:update_element(Tab, Key, {3, NewVal}),
+            ets:update_element(real_arena_tab(Tab), Key, {3, NewVal}),
             NewVal
     end.
 
@@ -2852,42 +2920,42 @@ cell_post_incr_global_ets(Ref, Delta) ->
     end.
 
 cell_post_incr_tab(Tab, Key, Delta) when is_integer(Delta) ->
-    try ets:update_counter(Tab, Key, {3, Delta}) of
+    try ets:update_counter(real_arena_tab(Tab), Key, {3, Delta}) of
         NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
             NewVal - Delta;
         BigVal ->
             OldVal = BigVal - Delta,
             Safe = sunbeam_js:add(OldVal, Delta),
-            ets:update_element(Tab, Key, {3, Safe}),
+            ets:update_element(real_arena_tab(Tab), Key, {3, Safe}),
             sunbeam_js:to_number(OldVal)
     catch
         error:badarg ->
-            OldVal = ets:lookup_element(Tab, Key, 3),
+            OldVal = ets:lookup_element(real_arena_tab(Tab), Key, 3),
             case OldVal of
                 {ts_bigint, I} ->
-                    ets:update_element(Tab, Key, {3, {ts_bigint, I + Delta}}),
+                    ets:update_element(real_arena_tab(Tab), Key, {3, {ts_bigint, I + Delta}}),
                     OldVal;
                 _ ->
                     OldNum = sunbeam_js:to_number(OldVal),
                     NewVal = sunbeam_js:add(OldNum, Delta),
-                    ets:update_element(Tab, Key, {3, NewVal}),
+                    ets:update_element(real_arena_tab(Tab), Key, {3, NewVal}),
                     OldNum
             end
     end;
 cell_post_incr_tab(Tab, Key, Delta) ->
-    case ets:lookup_element(Tab, Key, 3) of
+    case ets:lookup_element(real_arena_tab(Tab), Key, 3) of
         {atomic, ARef} ->
             OldVal = atomics:get(ARef, 1),
             NewVal = sunbeam_js:add(OldVal, Delta),
             retire_atomic_cell(Key, NewVal),
             OldVal;
         {ts_bigint, I} = OldVal ->
-            ets:update_element(Tab, Key, {3, {ts_bigint, I + trunc(Delta)}}),
+            ets:update_element(real_arena_tab(Tab), Key, {3, {ts_bigint, I + trunc(Delta)}}),
             OldVal;
         OldVal ->
             OldNum = sunbeam_js:to_number(OldVal),
             NewVal = sunbeam_js:add(OldNum, Delta),
-            ets:update_element(Tab, Key, {3, NewVal}),
+            ets:update_element(real_arena_tab(Tab), Key, {3, NewVal}),
             OldNum
     end.
 
@@ -2957,22 +3025,22 @@ cell_add_assign_global_ets(Ref, Val) ->
     end.
 
 cell_add_assign_tab(Tab, Key, Val) when is_integer(Val) ->
-    try ets:update_counter(Tab, Key, {3, Val}) of
+    try ets:update_counter(real_arena_tab(Tab), Key, {3, Val}) of
         NewVal when NewVal >= -9007199254740991, NewVal =< 9007199254740991 ->
             NewVal;
         BigVal ->
             Safe = sunbeam_js:add(BigVal - Val, Val),
-            ets:update_element(Tab, Key, {3, Safe}),
+            ets:update_element(real_arena_tab(Tab), Key, {3, Safe}),
             Safe
     catch
         error:badarg ->
-            OldVal = ets:lookup_element(Tab, Key, 3),
+            OldVal = ets:lookup_element(real_arena_tab(Tab), Key, 3),
             NewVal = sunbeam_js:add(OldVal, Val),
-            ets:update_element(Tab, Key, {3, NewVal}),
+            ets:update_element(real_arena_tab(Tab), Key, {3, NewVal}),
             NewVal
     end;
 cell_add_assign_tab(Tab, Key, Val) ->
-    case ets:lookup_element(Tab, Key, 3) of
+    case ets:lookup_element(real_arena_tab(Tab), Key, 3) of
         {atomic, ARef} ->
             OldVal = atomics:get(ARef, 1),
             NewVal = sunbeam_js:add(OldVal, Val),
@@ -2980,7 +3048,7 @@ cell_add_assign_tab(Tab, Key, Val) ->
             NewVal;
         OldVal ->
             NewVal = sunbeam_js:add(OldVal, Val),
-            ets:update_element(Tab, Key, {3, NewVal}),
+            ets:update_element(real_arena_tab(Tab), Key, {3, NewVal}),
             NewVal
     end.
 
@@ -3221,7 +3289,7 @@ resolve_arena_fn(Tab, Id) ->
                 _ -> error
             end;
         _ ->
-            case ets:lookup(Tab, Id) of
+            case ets:lookup(real_arena_tab(Tab), Id) of
                 [{Id, fn_lite, Kind, CallSpec, _, _}] -> {ok, Kind, CallSpec};
                 [{Id, #{kind := Kind, call := CallSpec}}] -> {ok, Kind, CallSpec};
                 [{Id, Entry}] -> {entry, Entry};
@@ -3577,7 +3645,7 @@ call_method({ts_obj, {lref, Tab, Id}} = Obj, Key, Args) when is_binary(Key), is_
                     call(undefined, Obj, Args)
             end;
         _ ->
-            case ets:lookup(Tab, Id) of
+            case ets:lookup(real_arena_tab(Tab), Id) of
                 [{Id, #{props := Props, proto := Proto}}] ->
                     case maps:find(Key, Props) of
                         {ok, {v, FnVal}} -> call(FnVal, Obj, Args);
@@ -3637,7 +3705,7 @@ call_method({ts_fn, {lref, Tab, Id}} = FnObj, Key, Args) when is_binary(Key), is
                     call(sunbeam_js:get_prop(FnObj, Key), FnObj, Args)
             end;
         _ ->
-            case ets:lookup(Tab, Id) of
+            case ets:lookup(real_arena_tab(Tab), Id) of
                 [{Id, fn_lite, _, _, _, _}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
                     call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
                 _ ->
@@ -4151,7 +4219,7 @@ lookup_lref_method(Tab, Id, Key, Obj) ->
                     {val, undefined}
             end;
         _ ->
-            case ets:lookup(Tab, Id) of
+            case ets:lookup(real_arena_tab(Tab), Id) of
                 [{Id, #{props := Props, proto := Proto}}] ->
                     case maps:find(Key, Props) of
                         {ok, {v, FnVal}} -> {val, FnVal};
@@ -4255,7 +4323,7 @@ lookup_fn_lref_method(Tab, Id, Key, FnObj) ->
                     {val, sunbeam_js:get_prop(FnObj, Key)}
             end;
         _ ->
-            case ets:lookup(Tab, Id) of
+            case ets:lookup(real_arena_tab(Tab), Id) of
                 [{Id, fn_lite, _, _, _, _}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
                     lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj);
                 _ ->
@@ -4708,12 +4776,16 @@ format_exception(Val) ->
 
 %% Executes Thunk inside a lightweight BEAM process, running synchronously
 %% until the first await (or completion) so JS sync-prefix ordering holds!
+%% Uses a per-async-process pdict arena post-init so temporary objects/arrays
+%% stay zero-ETS and die on exit, promoting only the reachable return value.
 async_spawn(Thunk) when is_function(Thunk, 0) ->
     escape_req_arena(),
     Promise = sunbeam_builtins:promise_new(),
     Caller = self(),
     Tag = make_ref(),
     AlsEntries = capture_als(),
+    UseArena = persistent_term:get(sunbeam_ref_base, 0) =:= ?POST_INIT_REF_BASE
+               andalso erlang:get(sunbeam_init_phase) =/= true,
     _Pid = spawn(fun() ->
         sunbeam_event_loop:async_started(self()),
         put(sunbeam_in_async_proc, true),
@@ -4722,24 +4794,202 @@ async_spawn(Thunk) when is_function(Thunk, 0) ->
             _ -> install_als(AlsEntries)
         end,
         put(sunbeam_async_caller, {Caller, Tag}),
+        case UseArena of
+            true -> begin_async_arena();
+            false -> ok
+        end,
         try
             Val = Thunk(),
             notify_async_caller(),
-            sunbeam_builtins:promise_resolve(Promise, Val)
+            PromotedVal = promote_async_return_val(Val),
+            sunbeam_builtins:promise_resolve(Promise, PromotedVal)
         catch
             throw:{ts_throw, Err} ->
                 notify_async_caller(),
-                sunbeam_builtins:promise_reject(Promise, Err);
+                PromotedErr = promote_async_return_val(Err),
+                sunbeam_builtins:promise_reject(Promise, PromotedErr);
             Class:Reason:Stack ->
                 notify_async_caller(),
-                sunbeam_builtins:promise_reject(Promise, catch_error(Class, Reason, Stack))
+                Caught = catch_error(Class, Reason, Stack),
+                PromotedCaught = promote_async_return_val(Caught),
+                sunbeam_builtins:promise_reject(Promise, PromotedCaught)
         after
+            destroy_req_arena(),
             sunbeam_event_loop:async_finished(self())
         end
     end),
     receive
         {sunbeam_async_yielded, Tag} ->
             Promise
+    end.
+
+%% Selectively promote only the reachable local arena graph of an exiting async
+%% process's return value into global ETS, so all dead intermediate temporaries
+%% and the arena ETS table itself are freed immediately by destroy_req_arena/0!
+promote_async_return_val(Val) when is_integer(Val); is_float(Val); is_binary(Val); is_atom(Val) ->
+    Val;
+promote_async_return_val(Val) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        undefined ->
+            Val;
+        Tab ->
+            case erlang:get(sunbeam_arena_escaped) of
+                true ->
+                    Val;
+                _ ->
+                    NodeIdx = index_local_node_pdict(Tab),
+                    case clone_arena_val(Val, Tab, NodeIdx, #{}, 0) of
+                        {ok, NewVal, _Seen, _Cnt} ->
+                            NewVal;
+                        bail ->
+                            Val
+                    end
+            end
+    end.
+
+index_local_node_pdict(Tab) ->
+    case erlang:get(sunbeam_node_pdict_tab) of
+        Tab ->
+            case erlang:get(sunbeam_node_pdict_keys) of
+                Keys when is_list(Keys), Keys =/= [] ->
+                    lists:foldl(
+                        fun({node_st, Tag, Id} = K, Acc) ->
+                            case erlang:get(K) of
+                                undefined -> Acc;
+                                V -> maps:update_with(Id, fun(L) -> [{Tag, V} | L] end, [{Tag, V}], Acc)
+                            end;
+                           (_, Acc) -> Acc
+                        end,
+                        #{},
+                        Keys
+                    );
+                _ ->
+                    #{}
+            end;
+        _ ->
+            #{}
+    end.
+
+clone_arena_val(_Val, _Tab, _NodeIdx, _Seen, Cnt) when Cnt > 256 ->
+    bail;
+clone_arena_val(Val, _Tab, _NodeIdx, Seen, Cnt)
+  when is_integer(Val); is_float(Val); is_binary(Val); is_atom(Val) ->
+    {ok, Val, Seen, Cnt};
+clone_arena_val({Tag, {lref, Tab, Id}}, Tab, NodeIdx, Seen, Cnt)
+  when Tag =:= ts_obj; Tag =:= ts_err ->
+    case maps:find(Id, Seen) of
+        {ok, GRef} ->
+            {ok, {Tag, GRef}, Seen, Cnt};
+        error ->
+            case erlang:get(-Id) of
+                #{type := EType, props := Props} = Entry when EType =:= obj; EType =:= err ->
+                    case maps:is_key(private, Entry) of
+                        true -> bail;
+                        false ->
+                            case check_cloneable_node_st(maps:get(Id, NodeIdx, []), Tab) of
+                                bail -> bail;
+                                {ok, NodeEntries} ->
+                                    GRef = alloc_global_ref(),
+                                    Seen1 = Seen#{Id => GRef},
+                                    case clone_props_map(Props, Tab, NodeIdx, Seen1, Cnt + 1) of
+                                        {ok, NewProps, Seen2, Cnt2} ->
+                                            Proto0 = maps:get(proto, Entry, null),
+                                            case clone_arena_val(Proto0, Tab, NodeIdx, Seen2, Cnt2) of
+                                                {ok, NewProto, Seen3, Cnt3} ->
+                                                    NewEntry = Entry#{props => NewProps, proto => NewProto},
+                                                    ets:insert(sunbeam_heap, {GRef, NewEntry}),
+                                                    NewObj = {Tag, GRef},
+                                                    lists:foreach(
+                                                        fun({NTag, NVal}) ->
+                                                            ets:insert(sunbeam_node_state, {{NTag, NewObj}, NVal})
+                                                        end,
+                                                        NodeEntries
+                                                    ),
+                                                    {ok, NewObj, Seen3, Cnt3};
+                                                bail -> bail
+                                            end;
+                                        bail -> bail
+                                    end
+                            end
+                    end;
+                _ ->
+                    bail
+            end
+    end;
+clone_arena_val({ts_arr, {lref, Tab, Id}}, Tab, NodeIdx, Seen, Cnt) ->
+    case maps:find(Id, Seen) of
+        {ok, GRef} ->
+            {ok, {ts_arr, GRef}, Seen, Cnt};
+        error ->
+            case erlang:get(-Id) of
+                {arr, Len, Flags, ElemMap} when Len =< 256, not is_map_key(Id, NodeIdx) ->
+                    GRef = alloc_global_ref(),
+                    Seen1 = Seen#{Id => GRef},
+                    case clone_arr_elems(maps:to_list(ElemMap), Tab, NodeIdx, Seen1, Cnt + 1, []) of
+                        {ok, Rows, Seen2, Cnt2} ->
+                            ets:insert(sunbeam_arr_len, {GRef, Len, Flags, mutable}),
+                            case Rows of
+                                [] -> ok;
+                                _ -> ets:insert(sunbeam_arr_elems, [{{GRef, K}, V} || {K, V} <- Rows])
+                            end,
+                            {ok, {ts_arr, GRef}, Seen2, Cnt2};
+                        bail -> bail
+                    end;
+                _ ->
+                    bail
+            end
+    end;
+clone_arena_val({_, {lref, Tab, _}}, Tab, _NodeIdx, _Seen, _Cnt) ->
+    bail;
+clone_arena_val(Other, _Tab, _NodeIdx, Seen, Cnt) ->
+    {ok, Other, Seen, Cnt}.
+
+check_cloneable_node_st([], _Tab) ->
+    {ok, []};
+check_cloneable_node_st([{web_body, Body} | Rest], Tab) when is_binary(Body); Body =:= null_body ->
+    case check_cloneable_node_st(Rest, Tab) of
+        {ok, Acc} -> {ok, [{web_body, Body} | Acc]};
+        bail -> bail
+    end;
+check_cloneable_node_st([{web_headers, Entries} | Rest], Tab) when is_list(Entries) ->
+    case check_cloneable_node_st(Rest, Tab) of
+        {ok, Acc} -> {ok, [{web_headers, Entries} | Acc]};
+        bail -> bail
+    end;
+check_cloneable_node_st(_, _Tab) ->
+    bail.
+
+clone_props_map(Props, Tab, NodeIdx, Seen, Cnt) ->
+    clone_props_list(maps:to_list(Props), Tab, NodeIdx, Seen, Cnt, #{}).
+
+clone_props_list([], _Tab, _NodeIdx, Seen, Cnt, Acc) ->
+    {ok, Acc, Seen, Cnt};
+clone_props_list([{K, {v, V}} | Rest], Tab, NodeIdx, Seen, Cnt, Acc) ->
+    case clone_arena_val(V, Tab, NodeIdx, Seen, Cnt) of
+        {ok, NV, Seen1, Cnt1} ->
+            clone_props_list(Rest, Tab, NodeIdx, Seen1, Cnt1, Acc#{K => {v, NV}});
+        bail ->
+            bail
+    end;
+clone_props_list([{K, {desc, #{value := V} = DM}} | Rest], Tab, NodeIdx, Seen, Cnt, Acc)
+  when not is_map_key(get, DM), not is_map_key(set, DM) ->
+    case clone_arena_val(V, Tab, NodeIdx, Seen, Cnt) of
+        {ok, NV, Seen1, Cnt1} ->
+            clone_props_list(Rest, Tab, NodeIdx, Seen1, Cnt1, Acc#{K => {desc, DM#{value => NV}}});
+        bail ->
+            bail
+    end;
+clone_props_list(_, _Tab, _NodeIdx, _Seen, _Cnt, _Acc) ->
+    bail.
+
+clone_arr_elems([], _Tab, _NodeIdx, Seen, Cnt, Acc) ->
+    {ok, Acc, Seen, Cnt};
+clone_arr_elems([{Idx, V} | Rest], Tab, NodeIdx, Seen, Cnt, Acc) ->
+    case clone_arena_val(V, Tab, NodeIdx, Seen, Cnt) of
+        {ok, NV, Seen1, Cnt1} ->
+            clone_arr_elems(Rest, Tab, NodeIdx, Seen1, Cnt1, [{Idx, NV} | Acc]);
+        bail ->
+            bail
     end.
 
 notify_async_caller() ->
@@ -4751,11 +5001,30 @@ notify_async_caller() ->
             ok
     end.
 
+maybe_rearm_async_arena() ->
+    case erlang:get(sunbeam_in_async_proc) of
+        true ->
+            case erlang:get(sunbeam_arena_active) of
+                undefined ->
+                    case persistent_term:get(sunbeam_ref_base, 0) =:= ?POST_INIT_REF_BASE
+                         andalso erlang:get(sunbeam_init_phase) =/= true of
+                        true -> begin_async_arena();
+                        false -> ok
+                    end;
+                _ ->
+                    ok
+            end;
+        _ ->
+            ok
+    end.
+
 await({ts_promise, _} = Promise) ->
     %% If this is the first await in an async function, yield control back to caller
     %% and schedule a microtask tick if already settled, or park until settled.
     notify_async_caller(),
-    sunbeam_builtins:promise_await(Promise);
+    Res = sunbeam_builtins:promise_await(Promise),
+    maybe_rearm_async_arena(),
+    Res;
 await(Val) ->
     notify_async_caller(),
     case sunbeam_js:is_object_like(Val) of

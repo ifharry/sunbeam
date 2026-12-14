@@ -241,7 +241,7 @@ obj_state_get(Tag, {_, {lref, Tab, Id}}, Default) ->
                 undefined ->
                     case erlang:get(sunbeam_arena_escaped) =:= true orelse erlang:get(sunbeam_node_tab_dirty) =:= Tab of
                         true ->
-                            try ets:lookup(Tab, {node_st, Tag, Id}) of
+                            try ets:lookup(sunbeam_rt:real_arena_tab(Tab), {node_st, Tag, Id}) of
                                 [{_, Val}] -> Val;
                                 [] -> Default
                             catch
@@ -254,7 +254,7 @@ obj_state_get(Tag, {_, {lref, Tab, Id}}, Default) ->
                     Val
             end;
         _ ->
-            try ets:lookup(Tab, {node_st, Tag, Id}) of
+            try ets:lookup(sunbeam_rt:real_arena_tab(Tab), {node_st, Tag, Id}) of
                 [{_, Val}] -> Val;
                 [] -> Default
             catch
@@ -270,7 +270,7 @@ obj_state_put(Tag, {_, {lref, Tab, Id}}, Val) ->
             case erlang:get(sunbeam_arena_escaped) =:= true orelse erlang:get(sunbeam_node_tab_dirty) =:= Tab of
                 true ->
                     flush_arena_node_state(),
-                    try ets:insert(Tab, {{node_st, Tag, Id}, Val}) catch error:badarg -> ok end;
+                    try ets:insert(sunbeam_rt:real_arena_tab(Tab), {{node_st, Tag, Id}, Val}) catch error:badarg -> ok end;
                 false ->
                     Key = {node_st, Tag, Id},
                     case erlang:put(Key, Val) of
@@ -288,7 +288,7 @@ obj_state_put(Tag, {_, {lref, Tab, Id}}, Val) ->
         _ ->
             flush_arena_node_state(),
             erlang:put(sunbeam_node_tab_dirty, Tab),
-            try ets:insert(Tab, {{node_st, Tag, Id}, Val}) catch error:badarg -> ok end
+            try ets:insert(sunbeam_rt:real_arena_tab(Tab), {{node_st, Tag, Id}, Val}) catch error:badarg -> ok end
     end,
     ok;
 obj_state_put(Tag, Obj, Val) ->
@@ -301,11 +301,11 @@ obj_state_del(Tag, {_, {lref, Tab, Id}}) ->
         Tab ->
             erlang:erase({node_st, Tag, Id}),
             case erlang:get(sunbeam_arena_escaped) =:= true orelse erlang:get(sunbeam_node_tab_dirty) =:= Tab of
-                true -> try ets:delete(Tab, {node_st, Tag, Id}) catch error:badarg -> ok end;
+                true -> try ets:delete(sunbeam_rt:real_arena_tab(Tab), {node_st, Tag, Id}) catch error:badarg -> ok end;
                 false -> ok
             end;
         _ ->
-            try ets:delete(Tab, {node_st, Tag, Id}) catch error:badarg -> ok end
+            try ets:delete(sunbeam_rt:real_arena_tab(Tab), {node_st, Tag, Id}) catch error:badarg -> ok end
     end,
     ok;
 obj_state_del(Tag, Obj) ->
@@ -321,8 +321,13 @@ flush_arena_node_state() ->
         [] ->
             ok;
         Keys ->
-            if Tab =/= undefined -> erlang:put(sunbeam_node_tab_dirty, Tab); true -> ok end,
-            flush_node_pdict_keys(Keys, Tab)
+            RealTab = case Tab of
+                undefined -> undefined;
+                _ ->
+                    erlang:put(sunbeam_node_tab_dirty, Tab),
+                    sunbeam_rt:real_arena_tab(Tab)
+            end,
+            flush_node_pdict_keys(Keys, RealTab)
     end.
 
 flush_node_pdict_keys([], _Tab) ->

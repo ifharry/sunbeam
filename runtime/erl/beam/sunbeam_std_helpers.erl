@@ -103,6 +103,7 @@ ets_owner_wait() ->
 
 put_meta(Key, Val) ->
     ensure_tables(),
+    sunbeam_rt:escape_req_arena(),
     ets:insert(sunbeam_std_meta, {Key, Val}),
     ok.
 
