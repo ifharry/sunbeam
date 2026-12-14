@@ -165,13 +165,18 @@
 %%====================================================================
 
 alloc_ref() ->
-    case erlang:get(sunbeam_arena_active) of
-        undefined ->
-            erlang:unique_integer([positive, monotonic]) + persistent_term:get(sunbeam_ref_base, 0);
-        Tab ->
-            Id = erlang:get(sunbeam_arena_seq) + 1,
-            erlang:put(sunbeam_arena_seq, Id),
-            {lref, Tab, Id}
+    case erlang:get(sunbeam_init_phase) of
+        true ->
+            erlang:unique_integer([positive, monotonic]);
+        _ ->
+            case erlang:get(sunbeam_arena_active) of
+                undefined ->
+                    erlang:unique_integer([positive, monotonic]) + persistent_term:get(sunbeam_ref_base, 0);
+                Tab ->
+                    Id = erlang:get(sunbeam_arena_seq) + 1,
+                    erlang:put(sunbeam_arena_seq, Id),
+                    {lref, Tab, Id}
+            end
     end.
 
 const_or_pt_ro(Ref) ->
@@ -1328,6 +1333,30 @@ define_property({ts_regexp, Ref} = ReObj, <<"lastIndex">>, DescMap) when is_map(
     ReObj;
 define_property(Obj, Key, DescMap) when is_map(DescMap) ->
     PropKey = to_prop_key(Key),
+    case Obj of
+        {ts_obj, Ref} when is_integer(Ref) ->
+            case erlang:get(sunbeam_iso_g) of
+                IsoG when is_pid(IsoG) ->
+                    case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+                        true ->
+                            sunbeam_rt:maybe_escape_val(DescMap),
+                            Stored = case maps:is_key(get, DescMap) orelse maps:is_key(set, DescMap) of
+                                true -> {iso_desc, DescMap};
+                                false -> maps:get(value, DescMap, undefined)
+                            end,
+                            ets:insert(sunbeam_state, {{iso_g, IsoG, PropKey}, Stored}),
+                            Obj;
+                        false ->
+                            define_property_global_real(Obj, PropKey, DescMap)
+                    end;
+                _ ->
+                    define_property_global_real(Obj, PropKey, DescMap)
+            end;
+        _ ->
+            define_property_global_real(Obj, PropKey, DescMap)
+    end.
+
+define_property_global_real(Obj, PropKey, DescMap) ->
     Ref = heap_ref(Obj),
     Entry = #{props := Props, extensible := Ext} = get_heap_internal(Ref),
     Exists = maps:is_key(PropKey, Props),
@@ -1466,6 +1495,29 @@ get_own_property_descriptor({ts_fast_fn, _, _, Name, Arity} = Fn, Key) ->
             end
     end;
 get_own_property_descriptor(Obj, Key) ->
+    case Obj of
+        {ts_obj, Ref} when is_integer(Ref) ->
+            case erlang:get(sunbeam_iso_g) of
+                IsoG when is_pid(IsoG) ->
+                    case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+                        true ->
+                            PropKey = to_prop_key(Key),
+                            case ets:lookup_element(sunbeam_state, {iso_g, IsoG, PropKey}, 2, '$sunbeam_iso_miss') of
+                                '$sunbeam_iso_miss' -> get_own_property_descriptor_real(Obj, PropKey);
+                                {iso_desc, DM} -> desc_map_to_js(DM);
+                                Val -> desc_map_to_js(#{value => Val, writable => true, enumerable => true, configurable => true})
+                            end;
+                        false ->
+                            get_own_property_descriptor_real(Obj, Key)
+                    end;
+                _ ->
+                    get_own_property_descriptor_real(Obj, Key)
+            end;
+        _ ->
+            get_own_property_descriptor_real(Obj, Key)
+    end.
+
+get_own_property_descriptor_real(Obj, Key) ->
     case is_object_like(Obj) of
         false -> undefined;
         true ->
@@ -1897,6 +1949,25 @@ get_prop(Obj, Key) ->
     get_prop_with_receiver(Obj, Key, Obj).
 
 get_obj_prop_ets(Obj, Ref, Key) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case erlang:get(sunbeam_iso_g) of
+        IsoG when is_pid(IsoG) ->
+            case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+                true ->
+                    case ets:lookup_element(sunbeam_state, {iso_g, IsoG, Key}, 2, '$sunbeam_iso_miss') of
+                        '$sunbeam_iso_miss' -> get_obj_prop_ets_real(Obj, Ref, Key);
+                        {iso_desc, DM} -> eval_desc_get({desc, DM}, Obj);
+                        IsoVal -> IsoVal
+                    end;
+                false ->
+                    get_obj_prop_ets_real(Obj, Ref, Key)
+            end;
+        _ ->
+            get_obj_prop_ets_real(Obj, Ref, Key)
+    end;
+get_obj_prop_ets(Obj, Ref, Key) ->
+    get_obj_prop_split_or_heap(Obj, Ref, Key).
+
+get_obj_prop_ets_real(Obj, Ref, Key) ->
     case const_or_pt_ro(Ref) of
         {static, StaticMap, Entry} ->
             case maps:find(Key, StaticMap) of
@@ -1917,9 +1988,7 @@ get_obj_prop_ets(Obj, Ref, Key) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE 
             end;
         undefined ->
             get_obj_prop_split_or_heap(Obj, Ref, Key)
-    end;
-get_obj_prop_ets(Obj, Ref, Key) ->
-    get_obj_prop_split_or_heap(Obj, Ref, Key).
+    end.
 
 get_obj_prop_split_or_heap(Obj, Ref, Key) ->
     case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
@@ -2194,11 +2263,35 @@ get_prop_with_receiver({Tag, Ref} = Obj, Key, Recv) when
     Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
     Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     PropKey = to_prop_key(Key),
-    case get_heap_internal(Ref) of
-        undefined ->
-            undefined;
-        Entry ->
-            get_heap_prop(Obj, Ref, Entry, PropKey, Recv)
+    case Tag =:= ts_obj andalso is_integer(Ref) andalso erlang:get(sunbeam_iso_g) =/= undefined of
+        true ->
+            IsoG = erlang:get(sunbeam_iso_g),
+            case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+                true ->
+                    case ets:lookup_element(sunbeam_state, {iso_g, IsoG, PropKey}, 2, '$sunbeam_iso_miss') of
+                        '$sunbeam_iso_miss' ->
+                            case get_heap_internal(Ref) of
+                                undefined -> undefined;
+                                Entry -> get_heap_prop(Obj, Ref, Entry, PropKey, Recv)
+                            end;
+                        {iso_desc, DM} ->
+                            eval_desc_get({desc, DM}, Recv);
+                        IsoVal ->
+                            IsoVal
+                    end;
+                false ->
+                    case get_heap_internal(Ref) of
+                        undefined -> undefined;
+                        Entry -> get_heap_prop(Obj, Ref, Entry, PropKey, Recv)
+                    end
+            end;
+        false ->
+            case get_heap_internal(Ref) of
+                undefined ->
+                    undefined;
+                Entry ->
+                    get_heap_prop(Obj, Ref, Entry, PropKey, Recv)
+            end
     end;
 get_prop_with_receiver(_Opaque, Key, Recv) ->
     %% Native pid(), reference(), port()
@@ -2480,13 +2573,32 @@ set_prop({ts_obj, {lref, Tab, Id}} = Obj, Key, Val) when is_binary(Key) ->
             end
     end;
 set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
-    case ets:member(sunbeam_props, {Ref, Key}) of
-        true ->
-            sunbeam_rt:maybe_escape_val(Val),
-            ets:insert(sunbeam_props, {{Ref, Key}, Val}),
-            Val;
-        false ->
-            set_prop_global_heap(Obj, Ref, Key, Val)
+    case erlang:get(sunbeam_iso_g) of
+        IsoG when is_pid(IsoG) ->
+            case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+                true ->
+                    sunbeam_rt:maybe_escape_val(Val),
+                    ets:insert(sunbeam_state, {{iso_g, IsoG, Key}, Val}),
+                    Val;
+                false ->
+                    case ets:member(sunbeam_props, {Ref, Key}) of
+                        true ->
+                            sunbeam_rt:maybe_defer_escape_obj(Ref, Key, Val),
+                            ets:insert(sunbeam_props, {{Ref, Key}, Val}),
+                            Val;
+                        false ->
+                            set_prop_global_heap(Obj, Ref, Key, Val)
+                    end
+            end;
+        _ ->
+            case ets:member(sunbeam_props, {Ref, Key}) of
+                true ->
+                    sunbeam_rt:maybe_defer_escape_obj(Ref, Key, Val),
+                    ets:insert(sunbeam_props, {{Ref, Key}, Val}),
+                    Val;
+                false ->
+                    set_prop_global_heap(Obj, Ref, Key, Val)
+            end
     end;
 set_prop({ts_arr, Ref}, Idx, Val) when is_integer(Idx), Idx >= 0, Idx < 4294967295 ->
     case arr_len_lookup(Ref) of
@@ -2538,7 +2650,7 @@ set_prop_global_heap(Obj, Ref, Key, Val) ->
         [{Ref, #{props := Props} = Entry}] ->
             case maps:find(Key, Props) of
                 {ok, {v, _}} ->
-                    sunbeam_rt:maybe_escape_val(Val),
+                    sunbeam_rt:maybe_defer_escape_obj(Ref, Key, Val),
                     Updated = Entry#{props => Props#{Key => {v, Val}}},
                     FinalEntry = case Entry of
                         #{watched := true} ->
@@ -2683,9 +2795,25 @@ set_prop_with_receiver({Tag, Ref} = Obj, Key, Val, Recv) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise; Tag =:= ts_map;
     Tag =:= ts_set; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     PropKey = to_prop_key(Key),
-    case get_heap_internal(Ref) of
-        undefined -> Val;
-        Entry -> set_heap_prop(Obj, Ref, Entry, PropKey, Val, Recv)
+    case Tag =:= ts_obj andalso is_integer(Ref) andalso erlang:get(sunbeam_iso_g) =/= undefined of
+        true ->
+            IsoG = erlang:get(sunbeam_iso_g),
+            case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+                true ->
+                    sunbeam_rt:maybe_escape_val(Val),
+                    ets:insert(sunbeam_state, {{iso_g, IsoG, PropKey}, Val}),
+                    Val;
+                false ->
+                    case get_heap_internal(Ref) of
+                        undefined -> Val;
+                        Entry -> set_heap_prop(Obj, Ref, Entry, PropKey, Val, Recv)
+                    end
+            end;
+        false ->
+            case get_heap_internal(Ref) of
+                undefined -> Val;
+                Entry -> set_heap_prop(Obj, Ref, Entry, PropKey, Val, Recv)
+            end
     end;
 set_prop_with_receiver({ts_fast_fn, _, _, _, _} = Fn, Key, Val, Recv) ->
     fast_fn_set_prop(Fn, to_prop_key(Key), Val, Recv),
@@ -2700,11 +2828,11 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
                 true ->
                     case Entry of
                         #{split_props := true} when is_integer(Ref) ->
-                            sunbeam_rt:maybe_escape_val(Val),
+                            sunbeam_rt:maybe_defer_escape_obj(Ref, PropKey, Val),
                             ets:insert(sunbeam_props, {{Ref, PropKey}, Val}),
                             Val;
                         _ ->
-                            sunbeam_rt:maybe_escape_for_target(Ref, Val),
+                            sunbeam_rt:maybe_defer_escape_obj(Ref, PropKey, Val),
                             put_heap_prop_write(Ref, Entry#{props => Props#{PropKey => {v, Val}}}, PropKey),
                             Val
                     end;
@@ -2723,7 +2851,7 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
         {ok, {desc, DescMap}} ->
             case Recv =:= Obj of
                 true ->
-                    sunbeam_rt:maybe_escape_for_target(Ref, Val),
+                    sunbeam_rt:maybe_defer_escape_obj(Ref, PropKey, Val),
                     put_heap_prop_write(Ref, Entry#{props => Props#{PropKey => {desc, DescMap#{value => Val}}}}, PropKey),
                     Val;
                 false ->
@@ -2770,7 +2898,7 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
                                                     ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Updated})
                                             end;
                                         _ ->
-                                            sunbeam_rt:maybe_escape_val(Val),
+                                            sunbeam_rt:maybe_defer_escape_obj(Ref, PropKey, Val),
                                             FinalEntry = case Entry of
                                                 #{watched := true} ->
                                                     invalidate_prop_write(Ref, PropKey),
@@ -3169,9 +3297,21 @@ has_own_prop({Tag, Ref}, Key) when
     Tag =:= ts_obj; Tag =:= ts_promise; Tag =:= ts_map; Tag =:= ts_set;
     Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     PropKey = to_prop_key(Key),
-    case get_heap_internal(Ref) of
-        #{props := Props} -> maps:is_key(PropKey, Props);
-        _ -> false
+    IsoHit = case Tag =:= ts_obj andalso is_integer(Ref) andalso erlang:get(sunbeam_iso_g) =/= undefined of
+        true ->
+            IsoG = erlang:get(sunbeam_iso_g),
+            Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1)
+                andalso ets:member(sunbeam_state, {iso_g, IsoG, PropKey});
+        false ->
+            false
+    end,
+    case IsoHit of
+        true -> true;
+        false ->
+            case get_heap_internal(Ref) of
+                #{props := Props} -> maps:is_key(PropKey, Props);
+                _ -> false
+            end
     end;
 has_own_prop(Str, Key) when is_binary(Str) ->
     PropKey = to_prop_key(Key),
@@ -3430,7 +3570,8 @@ own_enumerable_keys({Tag, Ref}) when
     Tag =:= ts_obj; Tag =:= ts_fn; Tag =:= ts_promise;
     Tag =:= ts_regexp; Tag =:= ts_date;
     Tag =:= ts_gen; Tag =:= ts_err ->
-    #{props := Props} = Entry = get_heap_internal(Ref),
+    Entry = get_heap_keys_entry(Ref),
+    #{props := Props} = Entry,
     Order = entry_order(Entry),
     Keys = [K || K <- Order, is_binary(K), is_desc_enumerable(maps:get(K, Props))],
     sort_js_own_keys(Keys);
@@ -3439,6 +3580,27 @@ own_enumerable_keys(Str) when is_binary(Str) ->
     [integer_to_binary(I) || I <- lists:seq(0, Len - 1)];
 own_enumerable_keys(_) ->
     [].
+
+get_heap_keys_entry(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case const_or_pt_ro(Ref) of
+        {ro, Entry} -> Entry;
+        {static, _Flat, Entry} -> Entry;
+        {fn_lite, Kind, CallSpec, Name, Arity} -> materialize_fn_entry(Kind, CallSpec, Name, Arity);
+        undefined ->
+            case ets:lookup(sunbeam_heap, Ref) of
+                [{Ref, Entry}] -> Entry;
+                [{Ref, fn_lite, Kind, CallSpec, Name, Arity}] -> materialize_fn_entry(Kind, CallSpec, Name, Arity);
+                _ -> #{props => #{}, rorder => []}
+            end
+    end;
+get_heap_keys_entry(Ref) when is_integer(Ref) ->
+    case ets:lookup(sunbeam_heap, Ref) of
+        [{Ref, Entry}] -> Entry;
+        [{Ref, fn_lite, Kind, CallSpec, Name, Arity}] -> materialize_fn_entry(Kind, CallSpec, Name, Arity);
+        _ -> #{props => #{}, rorder => []}
+    end;
+get_heap_keys_entry(Ref) ->
+    get_heap_internal(Ref).
 
 own_enumerable_symbols({ts_fast_fn, _, _, _, _} = Fn) ->
     case fast_fn_get_entry(Fn) of
