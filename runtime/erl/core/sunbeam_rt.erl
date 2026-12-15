@@ -17,7 +17,8 @@
     mark_server_started/0,
     alloc_global_ref/0,
     compile_const_cache/0,
-    reset_const_cache/0
+    reset_const_cache/0,
+    const_cache_info/0
 ]).
 
 %% Module system
@@ -245,6 +246,14 @@ init() ->
 %% Reset runtime state (primarily for tests)
 reset() ->
     ensure_ets_tables(),
+    case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
+        undefined ->
+            ok;
+        OldAtomics ->
+            _ = atomics:add_get(OldAtomics, 13, 1),
+            atomics:put(OldAtomics, 4, 3),
+            ok
+    end,
     sunbeam_event_loop:reset(),
     sunbeam_gc:reset(),
     ets:delete_all_objects(sunbeam_heap),
@@ -437,21 +446,31 @@ put_state(Key, Val) ->
 %% 1: global_dirty (0/1)
 %% 2: static_dirty (0/1)
 %% 3: proto_dirty  (0/1)
-%% 4: const_cache_state (0=idle, 1=compiling, 2=compiled, 3=invalidated)
+%% 4: const_cache_state (0=idle, 1=compiling/scheduled, 2=compiled, 3=disabled_after_cap)
 %% 5: max_static_ref
 %% 6: max_fn_ref
-%% 7: promoted_proto_count  (cap 1024)
+%% 7: promoted_proto_count  (cap 8192)
 %% 8: promoted_fn_count     (cap 16384)
-%% 9: promoted_ro_obj_count (cap 4096)
+%% 9: promoted_ro_obj_count (cap 16384)
 %% 10: promoted_ro_cell_count (cap 1024)
 %% 11: promoted_ro_arr_count (cap 512)
 %% 12: promoted_atomics_cell_count (cap 1024)
+%% 13: const_gen (monotonic generation bumped on every invalidation & reset)
+%% 14: const_invalidation_count (post-compile invalidations, for backoff + thrash cap)
+%% 15: const_last_compile_ms (system_time(millisecond) of last load)
+%% 16: const_compiled_promo_total (sum of slots 7..11 at last compile)
+%% 17: const_auto_compile_count (total automatic compiles in this VM session)
+%% 18: const_last_compile_us (wall time in microseconds of last compile + load)
 
 mark_server_started() ->
     case persistent_term:get(sunbeam_ref_base, 0) of
         ?POST_INIT_REF_BASE -> ok;
         _ ->
             persistent_term:put(sunbeam_ref_base, ?POST_INIT_REF_BASE),
+            case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
+                undefined -> ok;
+                Atomics -> maybe_schedule_const_compile(Atomics)
+            end,
             ok
     end.
 
@@ -462,7 +481,7 @@ alloc_global_ref() ->
     end.
 
 snapshot_init_caches({ts_obj, GlobalRef}) ->
-    CacheAtomics = atomics:new(12, [{signed, false}]),
+    CacheAtomics = atomics:new(18, [{signed, false}]),
     persistent_term:put({sunbeam_pt, cache_atomics}, CacheAtomics),
 
     %% 1. Snapshot plain globalThis data properties into persistent_term
@@ -680,6 +699,7 @@ invalidate_promoted_protos() ->
                     persistent_term:erase({sunbeam_pt, str_proto_pc}),
                     persistent_term:erase({sunbeam_pt, re_proto}),
                     persistent_term:erase({sunbeam_pt, buf_fast_dispatch}),
+                    invalidate_const_cache(),
                     ok;
                 _ ->
                     ok
@@ -735,21 +755,349 @@ invalidate_promoted_ro_obj(Ref) ->
 %% JIT-Compiled BEAM Constants Module (sunbeam_const)
 %%====================================================================
 
+-define(CONST_COMPILE_OPTS, [from_core, no_line_info, no_copt, no_ssa_opt, no_postopt]).
+-define(CONST_INITIAL_SETTLE_MS, 200).
+-define(CONST_DEPLOY_SETTLE_MS, 250).
+-define(CONST_DEPLOY_COOLDOWN_MS, 3000).
+-define(CONST_DEBOUNCE_STEP_MS, 200).
+-define(CONST_MAX_INVALIDATIONS, 8).
+-define(CONST_MAX_AUTO_COMPILES, 12).
+-define(CONST_RECOMPILE_PROMO_DELTA, 128).
+
+%% Bounded clause + literal-pool byte caps (guarantees compile+load < 50ms even with 40k+ PT entries)
+-define(CONST_CAP_RO, 512).
+-define(CONST_CAP_PC, 256).
+-define(CONST_CAP_RC, 512).
+-define(CONST_CAP_RA, 384).
+-define(CONST_CAP_FC, 3072).
+-define(CONST_CAP_PROTO, 256).
+-define(CONST_CAP_CTOR, 256).
+
+-define(CONST_MAX_ENTRY_BYTES_PC, 16384).
+-define(CONST_MAX_ENTRY_BYTES_RO, 8192).
+-define(CONST_MAX_ENTRY_BYTES_RC, 4096).
+-define(CONST_MAX_ENTRY_BYTES_RA, 4096).
+
+-define(CONST_MAX_TOTAL_BYTES_PC, 393216).
+-define(CONST_MAX_TOTAL_BYTES_RO, 262144).
+-define(CONST_MAX_TOTAL_BYTES_RC, 131072).
+-define(CONST_MAX_TOTAL_BYTES_RA, 131072).
+
+const_invalidation_backoff_ms(1) -> 500;
+const_invalidation_backoff_ms(2) -> 1500;
+const_invalidation_backoff_ms(3) -> 3000;
+const_invalidation_backoff_ms(_) -> 5000.
+
+const_promo_total(Atomics) ->
+    atomics:get(Atomics, 7) +
+    atomics:get(Atomics, 8) +
+    atomics:get(Atomics, 9) +
+    atomics:get(Atomics, 10) +
+    atomics:get(Atomics, 11).
+
+const_cache_info() ->
+    case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
+        undefined ->
+            #{compiled => sunbeam_const:compiled(), state => 0};
+        Atomics ->
+            #{
+                compiled => sunbeam_const:compiled(),
+                state => atomics:get(Atomics, 4),
+                gen => atomics:get(Atomics, 13),
+                invalidations => atomics:get(Atomics, 14),
+                last_compile_ms => atomics:get(Atomics, 15),
+                compiled_promo_total => atomics:get(Atomics, 16),
+                auto_compiles => atomics:get(Atomics, 17),
+                last_compile_us => atomics:get(Atomics, 18)
+            }
+    end.
+
+ensure_const_mgr() ->
+    case whereis(sunbeam_const_mgr) of
+        undefined ->
+            Self = self(),
+            Tag = make_ref(),
+            _Pid = spawn(fun() -> const_mgr_start(Self, Tag) end),
+            receive
+                {const_mgr_ready, Tag} -> ok
+            after 5000 ->
+                error(sunbeam_const_mgr_init_timeout)
+            end;
+        _Pid ->
+            ok
+    end.
+
+const_mgr_start(Caller, Tag) ->
+    try register(sunbeam_const_mgr, self()) of
+        true ->
+            StubBin = compile_const_stub_bin(),
+            Caller ! {const_mgr_ready, Tag},
+            const_mgr_loop(StubBin)
+    catch
+        error:badarg ->
+            wait_for_const_mgr(50),
+            Caller ! {const_mgr_ready, Tag}
+    end.
+
+wait_for_const_mgr(0) -> ok;
+wait_for_const_mgr(N) ->
+    case whereis(sunbeam_const_mgr) of
+        undefined ->
+            timer:sleep(1),
+            wait_for_const_mgr(N - 1);
+        _ ->
+            ok
+    end.
+
+compile_const_stub_bin() ->
+    CoreMod = build_const_stub_core(),
+    {ok, sunbeam_const, Bin} = compile:forms(CoreMod, ?CONST_COMPILE_OPTS),
+    Bin.
+
+try_soft_purge(_Mod, 0) ->
+    false;
+try_soft_purge(Mod, Attempts) ->
+    case code:soft_purge(Mod) of
+        true ->
+            true;
+        false ->
+            if Attempts > 40 -> erlang:yield();
+               true -> timer:sleep(1)
+            end,
+            try_soft_purge(Mod, Attempts - 1)
+    end.
+
+const_mgr_loop(StubBin) ->
+    receive
+        {load, From, Tag, Atomics, Gen0, Bin, PromoTotal, CompileUs, Mode} ->
+            Res = handle_const_mgr_load(Atomics, Gen0, Bin, PromoTotal, CompileUs, Mode),
+            From ! {Tag, Res},
+            const_mgr_loop(StubBin);
+        {invalidate, From, Tag, Atomics} ->
+            Res = handle_const_mgr_invalidate(Atomics, StubBin),
+            From ! {Tag, Res},
+            const_mgr_loop(StubBin);
+        {reset, From, Tag} ->
+            _ = load_const_stub_now(StubBin),
+            From ! {Tag, ok},
+            const_mgr_loop(StubBin);
+        _ ->
+            const_mgr_loop(StubBin)
+    end.
+
+handle_const_mgr_load(Atomics, Gen0, Bin, PromoTotal, CompileUs, Mode) ->
+    IsCurrent = persistent_term:get({sunbeam_pt, cache_atomics}, undefined) =:= Atomics,
+    CurGen = case IsCurrent of
+        true -> atomics:get(Atomics, 13);
+        false -> -1
+    end,
+    case IsCurrent andalso CurGen =:= Gen0 of
+        false ->
+            %% Generation changed (concurrent invalidation or reset/0): NEVER load stale binary!
+            case IsCurrent of
+                true ->
+                    InvCount = atomics:get(Atomics, 14),
+                    ShouldRetry = (Mode =:= auto)
+                        andalso (InvCount =< ?CONST_MAX_INVALIDATIONS)
+                        andalso (atomics:get(Atomics, 17) < ?CONST_MAX_AUTO_COMPILES),
+                    NextState = case InvCount > ?CONST_MAX_INVALIDATIONS of
+                        true -> 3;
+                        false -> 0
+                    end,
+                    _ = atomics:compare_exchange(Atomics, 4, 1, NextState),
+                    {stale, ShouldRetry};
+                false ->
+                    {stale, false}
+            end;
+        true ->
+            TLoad0 = erlang:monotonic_time(microsecond),
+            case try_soft_purge(sunbeam_const, 5) of
+                true ->
+                    {module, sunbeam_const} = code:load_binary(sunbeam_const, "sunbeam_const.erl", Bin),
+                    TotalUs = CompileUs + (erlang:monotonic_time(microsecond) - TLoad0),
+                    atomics:put(Atomics, 15, erlang:system_time(millisecond)),
+                    atomics:put(Atomics, 16, PromoTotal),
+                    atomics:put(Atomics, 18, TotalUs),
+                    case Mode of
+                        auto -> _ = atomics:add_get(Atomics, 17, 1);
+                        force -> ok
+                    end,
+                    atomics:put(Atomics, 4, 2),
+                    ok;
+                false ->
+                    _ = atomics:compare_exchange(Atomics, 4, 1, 0),
+                    purge_busy
+            end
+    end.
+
+handle_const_mgr_invalidate(Atomics, StubBin) ->
+    WasCompiled = sunbeam_const:compiled(),
+    case WasCompiled of
+        true -> _ = load_const_stub_now(StubBin);
+        false -> ok
+    end,
+    case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) =:= Atomics of
+        false ->
+            {ok, false, 0};
+        true ->
+            case WasCompiled of
+                true ->
+                    InvCount = atomics:add_get(Atomics, 14, 1),
+                    case InvCount > ?CONST_MAX_INVALIDATIONS of
+                        true ->
+                            atomics:put(Atomics, 4, 3),
+                            {ok, false, InvCount};
+                        false ->
+                            atomics:put(Atomics, 4, 0),
+                            {ok, true, InvCount}
+                    end;
+                false ->
+                    %% Already stub (in-flight compile will see bumped Gen and drop Bin).
+                    %% Do not consume invalidation quota on bursts before compile completes.
+                    {ok, false, atomics:get(Atomics, 14)}
+            end
+    end.
+
+load_const_stub_now(StubBin) ->
+    case sunbeam_const:compiled() of
+        false ->
+            ok;
+        true ->
+            case try_soft_purge(sunbeam_const, 50) of
+                true ->
+                    {module, sunbeam_const} = code:load_binary(sunbeam_const, "sunbeam_const.erl", StubBin),
+                    ok;
+                false ->
+                    ok
+            end
+    end.
+
+call_const_mgr(Req) ->
+    ensure_const_mgr(),
+    Pid = whereis(sunbeam_const_mgr),
+    Mon = erlang:monitor(process, Pid),
+    Tag = make_ref(),
+    Msg = case Req of
+        {load, Atomics, Gen0, Bin, PromoTotal, CompileUs, Mode} ->
+            {load, self(), Tag, Atomics, Gen0, Bin, PromoTotal, CompileUs, Mode};
+        {invalidate, Atomics} ->
+            {invalidate, self(), Tag, Atomics};
+        reset ->
+            {reset, self(), Tag}
+    end,
+    Pid ! Msg,
+    receive
+        {Tag, Res} ->
+            erlang:demonitor(Mon, [flush]),
+            Res;
+        {'DOWN', Mon, process, Pid, _Reason} ->
+            error
+    after 5000 ->
+        erlang:demonitor(Mon, [flush]),
+        timeout
+    end.
+
 maybe_schedule_const_compile(Atomics) ->
+    maybe_schedule_const_compile(Atomics, ?CONST_INITIAL_SETTLE_MS).
+
+maybe_schedule_const_compile(Atomics, DelayMs) ->
     case persistent_term:get(sunbeam_ref_base, 0) of
         ?POST_INIT_REF_BASE ->
-            case atomics:compare_exchange(Atomics, 4, 0, 1) of
-                ok ->
-                    spawn(fun() ->
-                        timer:sleep(150),
-                        do_compile_const_cache(Atomics, 1)
-                    end),
-                    ok;
+            case atomics:get(Atomics, 4) of
+                0 ->
+                    case atomics:get(Atomics, 17) < ?CONST_MAX_AUTO_COMPILES
+                         andalso atomics:get(Atomics, 14) =< ?CONST_MAX_INVALIDATIONS of
+                        true ->
+                            case atomics:compare_exchange(Atomics, 4, 0, 1) of
+                                ok ->
+                                    spawn_const_compiler(Atomics, DelayMs);
+                                _ ->
+                                    ok
+                            end;
+                        false ->
+                            ok
+                    end;
+                2 ->
+                    %% Already compiled: if a newly deployed app promoted >= delta new entries
+                    %% and cooldown has elapsed, schedule one debounced refresh while keeping
+                    %% the current valid sunbeam_const active during compilation.
+                    CurTotal = const_promo_total(Atomics),
+                    LastTotal = atomics:get(Atomics, 16),
+                    case (CurTotal - LastTotal) >= ?CONST_RECOMPILE_PROMO_DELTA
+                         andalso atomics:get(Atomics, 17) < ?CONST_MAX_AUTO_COMPILES
+                         andalso atomics:get(Atomics, 14) =< ?CONST_MAX_INVALIDATIONS of
+                        true ->
+                            NowMs = erlang:system_time(millisecond),
+                            LastMs = atomics:get(Atomics, 15),
+                            case (NowMs - LastMs) >= ?CONST_DEPLOY_COOLDOWN_MS of
+                                true ->
+                                    case atomics:compare_exchange(Atomics, 4, 2, 1) of
+                                        ok ->
+                                            spawn_const_compiler(Atomics, ?CONST_DEPLOY_SETTLE_MS);
+                                        _ ->
+                                            ok
+                                    end;
+                                false ->
+                                    ok
+                            end;
+                        false ->
+                            ok
+                    end;
                 _ ->
                     ok
             end;
         _ ->
             ok
+    end.
+
+maybe_schedule_const_compile_current() ->
+    case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
+        undefined -> ok;
+        Atomics -> maybe_schedule_const_compile(Atomics, ?CONST_DEPLOY_SETTLE_MS)
+    end.
+
+spawn_const_compiler(Atomics, DelayMs) ->
+    spawn(fun() ->
+        sunbeam_gc:mark_quiescent([]),
+        try
+            settle_wait(Atomics, DelayMs, 3),
+            case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) =:= Atomics
+                 andalso atomics:get(Atomics, 4) =:= 1 of
+                true ->
+                    case do_compile_const_cache(Atomics, auto) of
+                        {stale, true} ->
+                            Inv = max(1, atomics:get(Atomics, 14)),
+                            maybe_schedule_const_compile(Atomics, const_invalidation_backoff_ms(Inv));
+                        _ ->
+                            ok
+                    end;
+                false ->
+                    ok
+            end
+        catch
+            _:_ ->
+                _ = atomics:compare_exchange(Atomics, 4, 1, 0),
+                ok
+        end
+    end),
+    ok.
+
+settle_wait(_Atomics, _DelayMs, 0) ->
+    ok;
+settle_wait(Atomics, DelayMs, Retries) ->
+    GenBefore = atomics:get(Atomics, 13),
+    timer:sleep(DelayMs),
+    case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) =:= Atomics
+         andalso atomics:get(Atomics, 4) =:= 1 of
+        false ->
+            ok;
+        true ->
+            case atomics:get(Atomics, 13) of
+                GenBefore ->
+                    ok;
+                _Changed ->
+                    settle_wait(Atomics, ?CONST_DEBOUNCE_STEP_MS, Retries - 1)
+            end
     end.
 
 compile_const_cache() ->
@@ -758,34 +1106,30 @@ compile_const_cache() ->
             ok;
         Atomics ->
             atomics:put(Atomics, 4, 1),
-            do_compile_const_cache(Atomics, 1)
+            _ = do_compile_const_cache(Atomics, force),
+            ok
     end.
 
-do_compile_const_cache(Atomics, ExpectedState) ->
+do_compile_const_cache(Atomics, Mode) ->
     try
-        case atomics:get(Atomics, 4) of
-            ExpectedState ->
-                Entries = persistent_term:get(),
-                {Ro, Pc, Rc, Ra, Fc, Proto, Ctor} = partition_const_entries(Entries, [], [], [], [], [], [], []),
-                Forms = build_const_forms(Ro, Pc, Rc, Ra, Fc, Proto, Ctor),
-                case compile:forms(Forms, [no_line_info]) of
-                    {ok, sunbeam_const, Bin} ->
-                        case atomics:compare_exchange(Atomics, 4, ExpectedState, 2) of
-                            ok ->
-                                _ = code:soft_purge(sunbeam_const),
-                                {module, sunbeam_const} = code:load_binary(sunbeam_const, "sunbeam_const.erl", Bin),
-                                ok;
-                            _ ->
-                                ok
-                        end;
-                    _ ->
-                        ok
-                end;
+        Gen0 = atomics:get(Atomics, 13),
+        PromoTotal = const_promo_total(Atomics),
+        T0 = erlang:monotonic_time(microsecond),
+        Entries = persistent_term:get(),
+        {Ro, Pc, Rc, Ra, Fc, Proto, Ctor} = select_const_entries(Entries),
+        CoreMod = build_const_core(Ro, Pc, Rc, Ra, Fc, Proto, Ctor),
+        case compile:forms(CoreMod, ?CONST_COMPILE_OPTS) of
+            {ok, sunbeam_const, Bin} ->
+                CompileUs = erlang:monotonic_time(microsecond) - T0,
+                call_const_mgr({load, Atomics, Gen0, Bin, PromoTotal, CompileUs, Mode});
             _ ->
-                ok
+                _ = atomics:compare_exchange(Atomics, 4, 1, 0),
+                error
         end
     catch
-        _:_ -> ok
+        _:_ ->
+            _ = atomics:compare_exchange(Atomics, 4, 1, 0),
+            error
     end.
 
 invalidate_const_cache() ->
@@ -793,80 +1137,142 @@ invalidate_const_cache() ->
         undefined ->
             ok;
         Atomics ->
+            %% Bump generation FIRST so any in-flight compiler cannot commit a stale snapshot!
+            _ = atomics:add_get(Atomics, 13, 1),
             case atomics:get(Atomics, 4) of
-                0 -> ok;
-                3 -> ok;
+                0 ->
+                    ok;
+                3 ->
+                    ok;
                 _ ->
-                    atomics:put(Atomics, 4, 3),
-                    reset_const_cache()
+                    case call_const_mgr({invalidate, Atomics}) of
+                        {ok, true, InvCount} ->
+                            DelayMs = const_invalidation_backoff_ms(InvCount),
+                            maybe_schedule_const_compile(Atomics, DelayMs);
+                        _ ->
+                            ok
+                    end
             end
     end.
 
 reset_const_cache() ->
-    case sunbeam_const:compiled() of
-        false ->
-            ok;
+    _ = call_const_mgr(reset),
+    ok.
+
+select_const_entries(Entries) ->
+    {RoRaw, PcRaw, RcRaw, RaRaw, FcRaw, ProtoRaw, CtorRaw} =
+        partition_const_raw(Entries, [], [], [], [], [], [], []),
+    {
+        select_bounded_sized(RoRaw, ?CONST_CAP_RO, ?CONST_MAX_ENTRY_BYTES_RO, ?CONST_MAX_TOTAL_BYTES_RO, fun sanitize_ro_val/1),
+        select_bounded_sized(PcRaw, ?CONST_CAP_PC, ?CONST_MAX_ENTRY_BYTES_PC, ?CONST_MAX_TOTAL_BYTES_PC, fun sanitize_chain_map/1),
+        select_bounded_sized(RcRaw, ?CONST_CAP_RC, ?CONST_MAX_ENTRY_BYTES_RC, ?CONST_MAX_TOTAL_BYTES_RC, fun sanitize_const_safe/1),
+        select_bounded_sized(RaRaw, ?CONST_CAP_RA, ?CONST_MAX_ENTRY_BYTES_RA, ?CONST_MAX_TOTAL_BYTES_RA, fun sanitize_const_safe/1),
+        select_bounded_fc(FcRaw, ?CONST_CAP_FC),
+        select_safe_atoms(ProtoRaw, ?CONST_CAP_PROTO),
+        select_safe_atoms(CtorRaw, ?CONST_CAP_CTOR)
+    }.
+
+%% O(N) first pass: bucket raw persistent_term tuples by tag WITHOUT deep-walking all 40k+ values!
+%% Deep external_size + sanitize_*/is_const_safe only runs on the bounded candidate window.
+partition_const_raw([], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
+    {Ro, Pc, Rc, Ra, Fc, Proto, Ctor};
+partition_const_raw([{{sunbeam_ro, Ref}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor)
+  when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    partition_const_raw(Rest, [{Ref, Val} | Ro], Pc, Rc, Ra, Fc, Proto, Ctor);
+partition_const_raw([{{sunbeam_pc, Ref}, ChainMap} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor)
+  when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, is_map(ChainMap) ->
+    partition_const_raw(Rest, Ro, [{Ref, ChainMap} | Pc], Rc, Ra, Fc, Proto, Ctor);
+partition_const_raw([{{sunbeam_rc, Ref}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor)
+  when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    partition_const_raw(Rest, Ro, Pc, [{Ref, Val} | Rc], Ra, Fc, Proto, Ctor);
+partition_const_raw([{{sunbeam_ra, Ref}, Snap} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor)
+  when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    partition_const_raw(Rest, Ro, Pc, Rc, [{Ref, Snap} | Ra], Fc, Proto, Ctor);
+partition_const_raw([{{sunbeam_fc, Ref}, Slot} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor)
+  when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    partition_const_raw(Rest, Ro, Pc, Rc, Ra, [{Ref, Slot} | Fc], Proto, Ctor);
+partition_const_raw([{{sunbeam_proto, Name}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor)
+  when is_atom(Name) ->
+    partition_const_raw(Rest, Ro, Pc, Rc, Ra, Fc, [{Name, Val} | Proto], Ctor);
+partition_const_raw([{{sunbeam_ctor, Name}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor)
+  when is_atom(Name) ->
+    partition_const_raw(Rest, Ro, Pc, Rc, Ra, Fc, Proto, [{Name, Val} | Ctor]);
+partition_const_raw([_ | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
+    partition_const_raw(Rest, Ro, Pc, Rc, Ra, Fc, Proto, Ctor).
+
+sanitize_const_safe(Val) ->
+    case is_const_safe(Val) of
+        true -> {ok, Val};
+        false -> error
+    end.
+
+%% Keep core boot built-ins (lowest Refs) + hottest recently-deployed app entries (highest Refs)
+%% within both clause count and total literal-pool byte budget. Only sanitizes candidates we inspect!
+select_bounded_sized(Items, MaxCount, MaxEntryBytes, MaxTotalBytes, SanitizeFun) ->
+    Sorted = lists:keysort(1, Items),
+    N = length(Sorted),
+    case N =< MaxCount of
         true ->
-            Forms = build_const_stub_forms(),
-            case compile:forms(Forms, [no_line_info]) of
-                {ok, sunbeam_const, Bin} ->
-                    _ = code:soft_purge(sunbeam_const),
-                    {module, sunbeam_const} = code:load_binary(sunbeam_const, "sunbeam_const.erl", Bin),
-                    ok;
-                _ ->
-                    ok
+            {Kept, _Used} = filter_sized(Sorted, MaxCount, MaxEntryBytes, MaxTotalBytes, SanitizeFun, 0, []),
+            Kept;
+        false ->
+            BootQuota = MaxCount div 3,
+            AppQuota = MaxCount - BootQuota,
+            BootCandLimit = min(N, BootQuota * 2),
+            {BootCand, Rest} = lists:split(BootCandLimit, Sorted),
+            {BootKept, BootUsed} = filter_sized(BootCand, BootQuota, MaxEntryBytes, MaxTotalBytes div 2, SanitizeFun, 0, []),
+            AppCandRev = lists:sublist(lists:reverse(Rest), AppQuota * 2),
+            {AppKept, _AppUsed} = filter_sized(AppCandRev, AppQuota, MaxEntryBytes, MaxTotalBytes - BootUsed, SanitizeFun, 0, []),
+            lists:keysort(1, BootKept ++ AppKept)
+    end.
+
+filter_sized([], _RemCount, _MaxEntry, _RemBytes, _SanitizeFun, Used, Acc) ->
+    {lists:reverse(Acc), Used};
+filter_sized(_List, 0, _MaxEntry, _RemBytes, _SanitizeFun, Used, Acc) ->
+    {lists:reverse(Acc), Used};
+filter_sized([{K, V} | Rest], RemCount, MaxEntry, RemBytes, SanitizeFun, Used, Acc) ->
+    Sz = erlang:external_size(V),
+    case Sz =< MaxEntry andalso Sz =< RemBytes of
+        false ->
+            filter_sized(Rest, RemCount, MaxEntry, RemBytes, SanitizeFun, Used, Acc);
+        true ->
+            case SanitizeFun(V) of
+                {ok, Safe} ->
+                    filter_sized(Rest, RemCount - 1, MaxEntry, RemBytes - Sz, SanitizeFun, Used + Sz, [{K, Safe} | Acc]);
+                error ->
+                    filter_sized(Rest, RemCount, MaxEntry, RemBytes, SanitizeFun, Used, Acc)
             end
     end.
 
-partition_const_entries([], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
-    {lists:sublist(Ro, 1024), lists:sublist(Pc, 512), lists:sublist(Rc, 1024),
-     lists:sublist(Ra, 512), lists:sublist(Fc, 2048), lists:sublist(Proto, 256),
-     lists:sublist(Ctor, 256)};
-partition_const_entries([{{sunbeam_ro, Ref}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) when is_integer(Ref) ->
-    Ro1 = case sanitize_ro_val(Val) of
-        {ok, Safe} -> [{Ref, Safe} | Ro];
-        error -> Ro
-    end,
-    partition_const_entries(Rest, Ro1, Pc, Rc, Ra, Fc, Proto, Ctor);
-partition_const_entries([{{sunbeam_pc, Ref}, ChainMap} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor)
-  when is_integer(Ref), is_map(ChainMap) ->
-    Pc1 = case sanitize_chain_map(ChainMap) of
-        {ok, SafeMap} -> [{Ref, SafeMap} | Pc];
-        error -> Pc
-    end,
-    partition_const_entries(Rest, Ro, Pc1, Rc, Ra, Fc, Proto, Ctor);
-partition_const_entries([{{sunbeam_rc, Ref}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) when is_integer(Ref) ->
-    Rc1 = case is_const_safe(Val) of
-        true -> [{Ref, Val} | Rc];
-        false -> Rc
-    end,
-    partition_const_entries(Rest, Ro, Pc, Rc1, Ra, Fc, Proto, Ctor);
-partition_const_entries([{{sunbeam_ra, Ref}, Snap} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) when is_integer(Ref) ->
-    Ra1 = case is_const_safe(Snap) of
-        true -> [{Ref, Snap} | Ra];
-        false -> Ra
-    end,
-    partition_const_entries(Rest, Ro, Pc, Rc, Ra1, Fc, Proto, Ctor);
-partition_const_entries([{{sunbeam_fc, Ref}, Slot} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) when is_integer(Ref) ->
-    Fc1 = case is_const_safe(Slot) of
-        true -> [{Ref, Slot} | Fc];
-        false -> Fc
-    end,
-    partition_const_entries(Rest, Ro, Pc, Rc, Ra, Fc1, Proto, Ctor);
-partition_const_entries([{{sunbeam_proto, Name}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
-    Proto1 = case is_const_safe(Name) andalso is_const_safe(Val) of
-        true -> [{Name, Val} | Proto];
-        false -> Proto
-    end,
-    partition_const_entries(Rest, Ro, Pc, Rc, Ra, Fc, Proto1, Ctor);
-partition_const_entries([{{sunbeam_ctor, Name}, Val} | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
-    Ctor1 = case is_const_safe(Name) andalso is_const_safe(Val) of
-        true -> [{Name, Val} | Ctor];
-        false -> Ctor
-    end,
-    partition_const_entries(Rest, Ro, Pc, Rc, Ra, Fc, Proto, Ctor1);
-partition_const_entries([_ | Rest], Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
-    partition_const_entries(Rest, Ro, Pc, Rc, Ra, Fc, Proto, Ctor).
+select_bounded_fc(Items, MaxCount) ->
+    Sorted = lists:keysort(1, Items),
+    N = length(Sorted),
+    case N =< MaxCount of
+        true ->
+            filter_safe_count(Sorted, MaxCount, []);
+        false ->
+            BootQuota = MaxCount div 3,
+            AppQuota = MaxCount - BootQuota,
+            BootCandLimit = min(N, BootQuota * 2),
+            {BootCand, Rest} = lists:split(BootCandLimit, Sorted),
+            BootKept = filter_safe_count(BootCand, BootQuota, []),
+            AppCandRev = lists:sublist(lists:reverse(Rest), AppQuota * 2),
+            AppKept = filter_safe_count(AppCandRev, AppQuota, []),
+            lists:keysort(1, BootKept ++ AppKept)
+    end.
+
+filter_safe_count([], _Rem, Acc) ->
+    lists:reverse(Acc);
+filter_safe_count(_List, 0, Acc) ->
+    lists:reverse(Acc);
+filter_safe_count([{K, V} | Rest], Rem, Acc) ->
+    case is_const_safe(V) of
+        true -> filter_safe_count(Rest, Rem - 1, [{K, V} | Acc]);
+        false -> filter_safe_count(Rest, Rem, Acc)
+    end.
+
+select_safe_atoms(Items, MaxCount) ->
+    filter_safe_count(lists:keysort(1, Items), MaxCount, []).
 
 sanitize_ro_val({static, StaticMap, Entry}) ->
     case is_const_safe(Entry) of
@@ -938,54 +1344,58 @@ is_const_safe_iter(none) -> true;
 is_const_safe_iter({K, V, Iter}) ->
     is_const_safe(K) andalso is_const_safe(V) andalso is_const_safe_iter(maps:next(Iter)).
 
-term_to_abs(T) when is_integer(T); is_float(T); is_atom(T); is_binary(T) ->
-    erl_parse:abstract(T);
-term_to_abs([]) ->
-    {nil, 1};
-term_to_abs([H | T]) ->
-    {cons, 1, term_to_abs(H), term_to_abs(T)};
-term_to_abs(T) when is_tuple(T) ->
-    {tuple, 1, [term_to_abs(E) || E <- tuple_to_list(T)]};
-term_to_abs(M) when is_map(M) ->
-    {map, 1, [{map_field_assoc, 1, term_to_abs(K), term_to_abs(V)} || {K, V} <- maps:to_list(M)]};
-term_to_abs(F) when is_function(F) ->
-    {module, M} = erlang:fun_info(F, module),
-    {name, N} = erlang:fun_info(F, name),
-    {arity, A} = erlang:fun_info(F, arity),
-    {'fun', 1, {function, {atom, 1, M}, {atom, 1, N}, {integer, 1, A}}}.
+build_core_lookup_fn(Name, Pairs, DefaultAtom) ->
+    Var = cerl:c_var('K'),
+    Clauses = [cerl:c_clause([cerl:abstract(K)], cerl:abstract(V)) || {K, V} <- Pairs]
+              ++ [cerl:c_clause([cerl:c_var('_')], cerl:c_atom(DefaultAtom))],
+    {cerl:c_fname(Name, 1), cerl:c_fun([Var], cerl:c_case(Var, Clauses))}.
 
-build_lookup_fn(Name, Pairs, DefaultAtom) ->
-    Clauses = [{clause, 1, [term_to_abs(K)], [], [term_to_abs(V)]} || {K, V} <- Pairs]
-              ++ [{clause, 1, [{var, 1, '_'}], [], [{atom, 1, DefaultAtom}]}],
-    {function, 1, Name, 1, Clauses}.
-
-build_const_forms(Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
+build_core_module_info_defs() ->
+    KeyVar = cerl:c_var('Key'),
     [
-        {attribute, 1, module, sunbeam_const},
-        {attribute, 1, export, [{ro, 1}, {pc, 1}, {rc, 1}, {ra, 1}, {fc, 1}, {proto, 1}, {ctor, 1}, {compiled, 0}]},
-        build_lookup_fn(ro, Ro, undefined),
-        build_lookup_fn(pc, Pc, undefined),
-        build_lookup_fn(rc, Rc, '$sunbeam_cell_miss'),
-        build_lookup_fn(ra, Ra, undefined),
-        build_lookup_fn(fc, Fc, undefined),
-        build_lookup_fn(proto, Proto, undefined),
-        build_lookup_fn(ctor, Ctor, undefined),
-        {function, 1, compiled, 0, [{clause, 1, [], [], [{atom, 1, true}]}]}
+        {cerl:c_fname(module_info, 0),
+         cerl:c_fun([], cerl:c_call(cerl:c_atom(erlang), cerl:c_atom(get_module_info), [cerl:c_atom(sunbeam_const)]))},
+        {cerl:c_fname(module_info, 1),
+         cerl:c_fun([KeyVar], cerl:c_call(cerl:c_atom(erlang), cerl:c_atom(get_module_info), [cerl:c_atom(sunbeam_const), KeyVar]))}
     ].
 
-build_const_stub_forms() ->
-    [
-        {attribute, 1, module, sunbeam_const},
-        {attribute, 1, export, [{ro, 1}, {pc, 1}, {rc, 1}, {ra, 1}, {fc, 1}, {proto, 1}, {ctor, 1}, {compiled, 0}]},
-        build_lookup_fn(ro, [], undefined),
-        build_lookup_fn(pc, [], undefined),
-        build_lookup_fn(rc, [], '$sunbeam_cell_miss'),
-        build_lookup_fn(ra, [], undefined),
-        build_lookup_fn(fc, [], undefined),
-        build_lookup_fn(proto, [], undefined),
-        build_lookup_fn(ctor, [], undefined),
-        {function, 1, compiled, 0, [{clause, 1, [], [], [{atom, 1, false}]}]}
-    ].
+build_const_core(Ro, Pc, Rc, Ra, Fc, Proto, Ctor) ->
+    Exports = [
+        cerl:c_fname(ro, 1), cerl:c_fname(pc, 1), cerl:c_fname(rc, 1),
+        cerl:c_fname(ra, 1), cerl:c_fname(fc, 1), cerl:c_fname(proto, 1),
+        cerl:c_fname(ctor, 1), cerl:c_fname(compiled, 0),
+        cerl:c_fname(module_info, 0), cerl:c_fname(module_info, 1)
+    ],
+    Defs = [
+        build_core_lookup_fn(ro, Ro, undefined),
+        build_core_lookup_fn(pc, Pc, undefined),
+        build_core_lookup_fn(rc, Rc, '$sunbeam_cell_miss'),
+        build_core_lookup_fn(ra, Ra, undefined),
+        build_core_lookup_fn(fc, Fc, undefined),
+        build_core_lookup_fn(proto, Proto, undefined),
+        build_core_lookup_fn(ctor, Ctor, undefined),
+        {cerl:c_fname(compiled, 0), cerl:c_fun([], cerl:c_atom(true))}
+    ] ++ build_core_module_info_defs(),
+    cerl:c_module(cerl:c_atom(sunbeam_const), Exports, [], Defs).
+
+build_const_stub_core() ->
+    Exports = [
+        cerl:c_fname(ro, 1), cerl:c_fname(pc, 1), cerl:c_fname(rc, 1),
+        cerl:c_fname(ra, 1), cerl:c_fname(fc, 1), cerl:c_fname(proto, 1),
+        cerl:c_fname(ctor, 1), cerl:c_fname(compiled, 0),
+        cerl:c_fname(module_info, 0), cerl:c_fname(module_info, 1)
+    ],
+    Defs = [
+        build_core_lookup_fn(ro, [], undefined),
+        build_core_lookup_fn(pc, [], undefined),
+        build_core_lookup_fn(rc, [], '$sunbeam_cell_miss'),
+        build_core_lookup_fn(ra, [], undefined),
+        build_core_lookup_fn(fc, [], undefined),
+        build_core_lookup_fn(proto, [], undefined),
+        build_core_lookup_fn(ctor, [], undefined),
+        {cerl:c_fname(compiled, 0), cerl:c_fun([], cerl:c_atom(false))}
+    ] ++ build_core_module_info_defs(),
+    cerl:c_module(cerl:c_atom(sunbeam_const), Exports, [], Defs).
 
 can_promote_ro() ->
     erlang:get(sunbeam_arena_active) =/= undefined orelse
@@ -1057,7 +1467,9 @@ promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity) when is_integer(Ref), Ref <
                                             persistent_term:put({sunbeam_ro, Ref}, {fn_lite, Kind, CallSpec, Name, Arity}),
                                             %% Dekker post-check: abort if materialized/mutated concurrently!
                                             case ets:lookup(sunbeam_heap, Ref) of
-                                                [{Ref, fn_lite, _, _, _, _}] -> ok;
+                                                [{Ref, fn_lite, _, _, _, _}] ->
+                                                    maybe_schedule_const_compile(Atomics),
+                                                    ok;
                                                 _ -> invalidate_promoted_ro_obj(Ref)
                                             end;
                                         _ ->
@@ -1244,7 +1656,7 @@ promote_static({_, {lref, _, _}}) -> ok;
 promote_static({Tag, Ref}) when (Tag =:= ts_obj orelse Tag =:= ts_fn), is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
     case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
         undefined -> ok;
-        _Atomics ->
+        Atomics ->
             case ets:insert_new(sunbeam_promoted_protos, {{ro, Ref}, true}) of
                 true ->
                     case sunbeam_js:get_heap(Ref) of
@@ -1261,6 +1673,10 @@ promote_static({Tag, Ref}) when (Tag =:= ts_obj orelse Tag =:= ts_fn), is_intege
                                 end,
                                 Flat
                             ),
+                            case can_promote_ro() of
+                                true -> maybe_schedule_const_compile(Atomics);
+                                false -> ok
+                            end,
                             ok;
                         _ -> ok
                     end;
@@ -1305,6 +1721,10 @@ promote_proto({Tag, PRef}) when (Tag =:= ts_obj orelse Tag =:= ts_fn), is_intege
                                         end,
                                         ChainMap
                                     ),
+                                    case can_promote_ro() of
+                                        true -> maybe_schedule_const_compile(Atomics);
+                                        false -> ok
+                                    end,
                                     ok;
                                 uncacheable ->
                                     ets:delete(sunbeam_promoted_protos, {pc, PRef}),
@@ -2918,12 +3338,14 @@ reload_module(ModAtom) when is_atom(ModAtom) ->
             PrevInitPhase = erlang:put(sunbeam_init_phase, true),
             try
                 _ = ModAtom:'__sunbeam_init'(),
-                cjs_finish(ModAtom)
+                Res = cjs_finish(ModAtom),
+                Res
             after
                 case PrevInitPhase of
                     undefined -> erlang:erase(sunbeam_init_phase);
                     _ -> erlang:put(sunbeam_init_phase, PrevInitPhase)
-                end
+                end,
+                maybe_schedule_const_compile_current()
             end;
         {error, Reason} ->
             ets:delete(sunbeam_modules, ModAtom),

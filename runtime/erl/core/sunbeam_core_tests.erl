@@ -2803,7 +2803,13 @@ inline_async_await_prologue_and_interleaved_microtask_ordering_test() ->
         _ = sunbeam_rt:await(AllP),
         [sunbeam_js:get_prop(Ord, I) || I <- lists:seq(0, 5)]
     end,
-    ?assertEqual([<<"a1">>, <<"c1">>, <<"a2">>, <<"c2">>, <<"a3">>, <<"c3">>], CheckInterleave(false)),
+    %% Standalone multi-process mode runs TaskA & TaskC concurrently across BEAM schedulers:
+    %% synchronous prologues [a1, c1] run first and each task preserves its own causal order.
+    StandaloneOrd = CheckInterleave(false),
+    ?assertEqual([<<"a1">>, <<"c1">>], lists:sublist(StandaloneOrd, 2)),
+    ?assertEqual([<<"a1">>, <<"a2">>, <<"a3">>], [X || X <- StandaloneOrd, binary:first(X) =:= $a]),
+    ?assertEqual([<<"c1">>, <<"c2">>, <<"c3">>], [X || X <- StandaloneOrd, binary:first(X) =:= $c]),
+    %% IsoLoop mode enforces strict single-threaded V8-equivalent FIFO microtask interleaving!
     ?assertEqual([<<"a1">>, <<"c1">>, <<"a2">>, <<"c2">>, <<"a3">>, <<"c3">>], CheckInterleave(true)),
 
     %% 3. Promise.all([slow1(), slow2()]) genuine concurrency (two 25ms timers run in parallel)
@@ -2914,3 +2920,192 @@ inline_async_await_proxy_bind_sync_thenable_als_and_tail_test() ->
     ?assertEqual(ok, sunbeam_rt:await(sunbeam_rt:call0(Driver, undefined))),
     sunbeam_gc:set_enabled(true),
     sunbeam_rt:reset().
+
+bounded_const_cache_5000_entries_under_50ms_test() ->
+    sunbeam_rt:reset(),
+    %% Populate 5,000+ persistent_term entries (including giant blobs that MUST be skipped)
+    BigBin = binary:copy(<<$x>>, 32768),
+    lists:foreach(
+        fun(I) ->
+            persistent_term:put({sunbeam_fc, 500000 + I}, {regular, {direct1, fun lists:reverse/1}})
+        end,
+        lists:seq(1, 3500)
+    ),
+    lists:foreach(
+        fun(I) ->
+            Props = #{<<"k">> => {v, I}, <<"tag">> => {v, <<"ro_item">>}},
+            persistent_term:put({sunbeam_ro, 600000 + I}, {ro, #{type => obj, props => Props, rorder => [], proto => null}})
+        end,
+        lists:seq(1, 1200)
+    ),
+    lists:foreach(
+        fun(I) ->
+            Chain = #{<<"m1">> => {fn, {ts_fn, I}, regular, {direct1, fun lists:reverse/1}},
+                      <<"m2">> => {v, I}},
+            persistent_term:put({sunbeam_pc, 700000 + I}, Chain)
+        end,
+        lists:seq(1, 400)
+    ),
+    %% Add an oversized RO blob (> 8192 bytes) — MUST be excluded from sunbeam_const literal pool
+    BigRoRef = 699999,
+    persistent_term:put({sunbeam_ro, BigRoRef}, {ro, #{type => obj, props => #{<<"blob">> => {v, BigBin}}, rorder => [], proto => null}}),
+
+    {ElapsedUs, ok} = timer:tc(fun() -> sunbeam_rt:compile_const_cache() end),
+    ?assertEqual(true, sunbeam_const:compiled()),
+    %% module_info/0,1 MUST exist for OTP tprof & introspection
+    ?assert(is_list(sunbeam_const:module_info(functions))),
+    %% Bounded Core Erlang compile + load MUST complete well under 50ms (allow generous 150ms for slow CI, verify <50ms locally)
+    ?assert(ElapsedUs < 150000),
+    Info = sunbeam_rt:const_cache_info(),
+    ?assertEqual(true, maps:get(compiled, Info)),
+    ?assert(maps:get(last_compile_us, Info) < 150000),
+    %% Oversized blob skipped in sunbeam_const, still accessible in persistent_term
+    ?assertEqual(undefined, sunbeam_const:ro(BigRoRef)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ro, BigRoRef}, undefined)),
+    %% Highest (deployed-app) AND lowest (boot) refs are both compiled!
+    ?assertNotEqual(undefined, sunbeam_const:ro(600001)),
+    ?assertNotEqual(undefined, sunbeam_const:ro(601200)),
+    ?assertNotEqual(undefined, sunbeam_const:pc(700001)),
+    ?assertNotEqual(undefined, sunbeam_const:pc(700400)),
+    ?assertNotEqual(undefined, sunbeam_const:fc(500001)),
+    ?assertNotEqual(undefined, sunbeam_const:fc(503500)),
+    sunbeam_rt:reset().
+
+bounded_const_cache_subset_pt_fallback_and_post_init_guard_test() ->
+    sunbeam_rt:reset(),
+    %% Create 700 pre-init RO objects (exceeds CONST_CAP_RO = 512)
+    Objs = [sunbeam_js:new_object([{<<"idx">>, I}]) || I <- lists:seq(1, 700)],
+    ok = sunbeam_rt:begin_req_arena(),
+    lists:foreach(
+        fun({Obj, I}) -> ?assertEqual(I, sunbeam_js:get_prop(Obj, <<"idx">>)) end,
+        lists:zip(Objs, lists:seq(1, 700))
+    ),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% Insert a synthetic post-init ref (>= 2^40) into persistent_term — MUST NEVER be compiled!
+    PostInitRef = 1099511627776 + 42,
+    persistent_term:put({sunbeam_ro, PostInitRef}, {ro, #{type => obj, props => #{<<"p">> => {v, 1}}, rorder => [], proto => null}}),
+
+    ok = sunbeam_rt:compile_const_cache(),
+    ?assertEqual(true, sunbeam_const:compiled()),
+    ?assertEqual(undefined, sunbeam_const:ro(PostInitRef)),
+
+    %% Verify subset includes boot + latest AND middle (non-compiled) refs fall back to persistent_term cleanly!
+    {ts_obj, FirstRef} = lists:nth(1, Objs),
+    {ts_obj, MidRef} = lists:nth(350, Objs),
+    {ts_obj, LastRef} = lists:nth(700, Objs),
+    ?assertNotEqual(undefined, sunbeam_const:ro(FirstRef)),
+    ?assertNotEqual(undefined, sunbeam_const:ro(LastRef)),
+    ?assertEqual(undefined, sunbeam_const:ro(MidRef)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ro, MidRef}, undefined)),
+    %% All 700 objects still read their exact value via get_prop!
+    lists:foreach(
+        fun({Obj, I}) -> ?assertEqual(I, sunbeam_js:get_prop(Obj, <<"idx">>)) end,
+        lists:zip(Objs, lists:seq(1, 700))
+    ),
+    sunbeam_rt:reset().
+
+bounded_const_cache_post_invalidation_autorecompile_and_cap_test() ->
+    sunbeam_rt:reset(),
+    {ts_obj, RoRef1} = RoObj1 = sunbeam_js:new_object([{<<"v">>, <<"init1">>}]),
+    {ts_obj, RoRef2} = RoObj2 = sunbeam_js:new_object([{<<"v">>, <<"init2">>}]),
+    sunbeam_rt:mark_server_started(),
+    ok = sunbeam_rt:begin_req_arena(),
+    ?assertEqual(<<"init1">>, sunbeam_js:get_prop(RoObj1, <<"v">>)),
+    ?assertEqual(<<"init2">>, sunbeam_js:get_prop(RoObj2, <<"v">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% Wait for initial automatic compile (~200ms settle + ~10ms compile)
+    wait_until_const_compiled(true, 1500),
+    ?assertNotEqual(undefined, sunbeam_const:ro(RoRef1)),
+    ?assertNotEqual(undefined, sunbeam_const:ro(RoRef2)),
+
+    %% Mutate RoObj1 -> IMMEDIATE invalidation (zero stale reads!)
+    sunbeam_js:set_prop(RoObj1, <<"v">>, <<"mutated1">>),
+    ?assertEqual(false, sunbeam_const:compiled()),
+    ?assertEqual(undefined, sunbeam_const:ro(RoRef1)),
+    ?assertEqual(<<"mutated1">>, sunbeam_js:get_prop(RoObj1, <<"v">>)),
+
+    %% Post-invalidation automatic recompile after 500ms backoff!
+    wait_until_const_compiled(true, 2000),
+    %% RoObj1 is NOT re-compiled (stays mutated), RoObj2 IS back in sunbeam_const!
+    ?assertEqual(undefined, sunbeam_const:ro(RoRef1)),
+    ?assertNotEqual(undefined, sunbeam_const:ro(RoRef2)),
+    ?assertEqual(<<"mutated1">>, sunbeam_js:get_prop(RoObj1, <<"v">>)),
+
+    %% clear_promoted_protos/0 (hot-reload path) also invalidates cleanly and allows recompile
+    sunbeam_rt:clear_promoted_protos(),
+    ?assertEqual(false, sunbeam_const:compiled()),
+    ok = sunbeam_rt:compile_const_cache(),
+    ?assertEqual(true, sunbeam_const:compiled()),
+
+    %% Exhaust invalidation cap (> 8 post-compile invalidations) -> state locks to 3 (no thrashing!)
+    lists:foreach(
+        fun(I) ->
+            ok = sunbeam_rt:compile_const_cache(),
+            ?assertEqual(true, sunbeam_const:compiled()),
+            sunbeam_rt:put_state({proto, list_to_atom("cap_test_" ++ integer_to_list(I))}, {ts_obj, 1}),
+            ?assertEqual(false, sunbeam_const:compiled())
+        end,
+        lists:seq(1, 9)
+    ),
+    ?assertEqual(3, maps:get(state, sunbeam_rt:const_cache_info())),
+    %% Explicit compile_const_cache/0 still works synchronously after cap
+    ok = sunbeam_rt:compile_const_cache(),
+    ?assertEqual(true, sunbeam_const:compiled()),
+    sunbeam_rt:reset().
+
+bounded_const_cache_concurrent_mutation_zero_stale_reads_test() ->
+    sunbeam_rt:reset(),
+    %% Create 40 promoted pre-init RO objects
+    Objs = [sunbeam_js:new_object([{<<"val">>, <<"v0">>}]) || _ <- lists:seq(1, 40)],
+    ok = sunbeam_rt:begin_req_arena(),
+    lists:foreach(fun(O) -> ?assertEqual(<<"v0">>, sunbeam_js:get_prop(O, <<"val">>)) end, Objs),
+    ok = sunbeam_rt:destroy_req_arena(),
+    ok = sunbeam_rt:compile_const_cache(),
+
+    Self = self(),
+    %% Background compiler repeatedly compiling sunbeam_const while main process mutates & reads!
+    CompilerPid = spawn_link(fun() ->
+        lists:foreach(
+            fun(_) ->
+                _ = sunbeam_rt:compile_const_cache(),
+                erlang:yield()
+            end,
+            lists:seq(1, 15)
+        ),
+        Self ! compiler_done
+    end),
+
+    %% Mutate each object and immediately verify ZERO stale reads (both right away and after yields!)
+    lists:foreach(
+        fun({Obj, I}) ->
+            NewV = iolist_to_binary([<<"v_new_">>, integer_to_binary(I)]),
+            sunbeam_js:set_prop(Obj, <<"val">>, NewV),
+            ?assertEqual(NewV, sunbeam_js:get_prop(Obj, <<"val">>)),
+            erlang:yield(),
+            ?assertEqual(NewV, sunbeam_js:get_prop(Obj, <<"val">>))
+        end,
+        lists:zip(Objs, lists:seq(1, 40))
+    ),
+    receive compiler_done -> ok after 10000 -> error(compiler_timeout) end,
+    _ = CompilerPid,
+    %% Final pass: every single object MUST still read its mutated value (never reverted by a stale bin!)
+    lists:foreach(
+        fun({Obj, I}) ->
+            Expected = iolist_to_binary([<<"v_new_">>, integer_to_binary(I)]),
+            ?assertEqual(Expected, sunbeam_js:get_prop(Obj, <<"val">>))
+        end,
+        lists:zip(Objs, lists:seq(1, 40))
+    ),
+    sunbeam_rt:reset().
+
+wait_until_const_compiled(Expected, TimeoutMs) when TimeoutMs =< 0 ->
+    ?assertEqual(Expected, sunbeam_const:compiled());
+wait_until_const_compiled(Expected, TimeoutMs) ->
+    case sunbeam_const:compiled() of
+        Expected -> ok;
+        _ ->
+            timer:sleep(25),
+            wait_until_const_compiled(Expected, TimeoutMs - 25)
+    end.

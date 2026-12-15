@@ -765,6 +765,7 @@ is_pure_system_reg(RegName) when is_atom(RegName), RegName =/= [] ->
         inets_sup -> true;
         httpc_manager -> true;
         sunbeam_ets_owner -> true;
+        sunbeam_const_mgr -> true;
         sunbeam_beam_ets_owner -> true;
         sunbeam_promise_mgr -> true;
         sunbeam_node_sup -> true;
@@ -813,7 +814,7 @@ is_pure_system_cur({Mod, Fun, _Arity}, _Dict) ->
         dtls_connection -> true;
         sunbeam_gc -> true;
         sunbeam_builtins when Fun =:= promise_mgr_loop; Fun =:= pmgr_supervisor_wait -> true;
-        sunbeam_rt when Fun =:= ets_owner_wait -> true;
+        sunbeam_rt when Fun =:= ets_owner_wait; Fun =:= const_mgr_loop; Fun =:= settle_wait -> true;
         sunbeam_std_helpers when Fun =:= ets_owner_wait; Fun =:= '-track_process/1-fun-0-' -> true;
         sunbeam_node_helpers when Fun =:= '-ensure_table/0-fun-0-' -> true;
         sunbeam_node_sup when Fun =:= lsock_holder_loop -> true;
