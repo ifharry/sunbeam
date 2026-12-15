@@ -221,13 +221,16 @@ promise_mgr_loop() ->
 handle_pmgr({settle, Ref, NewState, Val}) ->
     case sunbeam_js:get_heap(Ref) of
         #{state := pending, reactions := Reactions} = Entry ->
+            sunbeam_gc:barrier({Reactions, Val}),
             ets:insert(sunbeam_heap, {Ref, Entry#{state => NewState, value => Val, reactions => []}}),
+            sunbeam_gc:barrier_write(Ref, Val),
             trigger_reactions(lists:reverse(Reactions), NewState, Val),
             ok;
         _ ->
             already_settled
     end;
 handle_pmgr({add_reaction, Ref, Reaction}) ->
+    sunbeam_gc:barrier_write(Ref, Reaction),
     case sunbeam_js:get_heap(Ref) of
         #{state := pending, reactions := Reactions} = Entry ->
             ets:insert(sunbeam_heap, {Ref, Entry#{reactions => [Reaction | Reactions], handled => true}}),
@@ -471,12 +474,17 @@ promise_await({ts_promise, Ref}) ->
                         _ ->
                             WTag = make_ref(),
                             Self = self(),
+                            sunbeam_gc:mark_parked({ts_promise, Ref}),
                             sunbeam_event_loop:async_yield_microtask(Self, fun() ->
                                 Self ! {sunbeam_promise_settled, WTag, State, Val}
                             end),
                             receive
-                                {sunbeam_promise_settled, WTag, fulfilled, V} -> V;
-                                {sunbeam_promise_settled, WTag, rejected, R} -> sunbeam_rt:throw_js(R)
+                                {sunbeam_promise_settled, WTag, fulfilled, V} ->
+                                    sunbeam_gc:mark_active(),
+                                    V;
+                                {sunbeam_promise_settled, WTag, rejected, R} ->
+                                    sunbeam_gc:mark_active(),
+                                    sunbeam_rt:throw_js(R)
                             end
                     end;
                 _ ->
@@ -489,11 +497,17 @@ promise_await({ts_promise, Ref}) ->
         _ ->
             WTag = make_ref(),
             Self = self(),
+            case get(sunbeam_in_async_proc) of
+                true -> sunbeam_gc:mark_parked({ts_promise, Ref});
+                _ -> ok
+            end,
             pending = promise_mgr_call(Ref, {add_waiter, Ref, Self, WTag}),
             {State, Res} = case get(sunbeam_in_async_proc) of
                 true ->
                     receive
-                        {sunbeam_promise_settled, WTag, S, V} -> {S, V}
+                        {sunbeam_promise_settled, WTag, S, V} ->
+                            sunbeam_gc:mark_active(),
+                            {S, V}
                     end;
                 _ ->
                     %% Top-level `await` (or await on main/non-async process): pump event loop!
@@ -651,6 +665,7 @@ promise_all(Iterable) ->
                     promise_attach_erl(P, fun
                         (fulfilled, Val) ->
                             ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Val}),
+                            sunbeam_gc:barrier_write(ResRef, Val),
                             case atomics:sub_get(RemRef, 1, 1) of
                                 0 -> promise_resolve(Out, ResArr);
                                 _ -> ok
@@ -700,6 +715,7 @@ promise_all_settled(Iterable) ->
                         (fulfilled, Val) ->
                             Obj = sunbeam_js:new_object([{<<"status">>, <<"fulfilled">>}, {<<"value">>, Val}]),
                             ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Obj}),
+                            sunbeam_gc:barrier_write(ResRef, Obj),
                             case atomics:sub_get(RemRef, 1, 1) of
                                 0 -> promise_resolve(Out, ResArr);
                                 _ -> ok
@@ -707,6 +723,7 @@ promise_all_settled(Iterable) ->
                         (rejected, Reason) ->
                             Obj = sunbeam_js:new_object([{<<"status">>, <<"rejected">>}, {<<"reason">>, Reason}]),
                             ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Obj}),
+                            sunbeam_gc:barrier_write(ResRef, Obj),
                             case atomics:sub_get(RemRef, 1, 1) of
                                 0 -> promise_resolve(Out, ResArr);
                                 _ -> ok
@@ -741,6 +758,7 @@ promise_any(Iterable) ->
                             promise_resolve(Out, Val);
                         (rejected, Reason) ->
                             ets:insert(sunbeam_arr_elems, {{ErrsRef, Idx}, Reason}),
+                            sunbeam_gc:barrier_write(ErrsRef, Reason),
                             case atomics:sub_get(RemRef, 1, 1) of
                                 0 -> promise_reject(Out, make_aggregate_error(ErrsArr, <<"All promises were rejected">>));
                                 _ -> ok

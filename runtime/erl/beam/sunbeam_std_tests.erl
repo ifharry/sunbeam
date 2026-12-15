@@ -1408,3 +1408,55 @@ ts_fast_fn_beam_stdlib_test() ->
     ]),
     js_call(App, <<"stop">>, [FakeApp]),
     ?assertEqual(true, sunbeam_rt:cell_get(StopFlag)).
+
+gc_preserves_gen_server_state_and_no_gs_from_leak_test() ->
+    setup(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    Sun = sunbeam_rt:import_sunbeam(<<"sunbeam">>),
+    GS = sunbeam_js:get_prop(Sun, <<"GenServer">>),
+    Handler = sunbeam_js:new_object([
+        {<<"init">>, sunbeam_rt:make_native_fn(fun(_, Args) ->
+            InitVal = sunbeam_rt:arg_at(Args, 0),
+            sunbeam_js:new_object([{<<"items">>, sunbeam_js:new_array([InitVal])}])
+        end, <<"init">>, 1)},
+        {<<"handleCall">>, sunbeam_rt:make_native_fn(fun(_, Args) ->
+            Msg = sunbeam_rt:arg_at(Args, 0),
+            StateObj = sunbeam_rt:arg_at(Args, 2),
+            Arr = sunbeam_js:get_prop(StateObj, <<"items">>),
+            case Msg of
+                <<"get">> ->
+                    sunbeam_js:new_array([sunbeam_js:array_len(Arr), StateObj]);
+                _ ->
+                    %% Allocate temporary dead object on every call + append to live state
+                    _ = sunbeam_js:new_object([{<<"tmp">>, Msg}]),
+                    sunbeam_js:array_push(Arr, Msg),
+                    sunbeam_js:new_array([sunbeam_js:array_len(Arr), StateObj])
+            end
+        end, <<"handleCall">>, 3)}
+    ]),
+    SrvRef = js_call(GS, <<"startLink">>, [Handler, <<"boot">>]),
+    sunbeam_rt:set_global(<<"__gc_gs_ref">>, SrvRef),
+
+    MetaBefore = ets:info(sunbeam_std_meta, size),
+    lists:foreach(
+        fun(I) ->
+            Len = js_call(SrvRef, <<"call">>, [sunbeam_js:new_object([{<<"n">>, I}])]),
+            ?assertEqual(I + 1, Len)
+        end,
+        lists:seq(1, 50)
+    ),
+    %% Synchronous handleCall MUST clean up {gs_from, Id} so sunbeam_std_meta never leaks!
+    ?assertEqual(MetaBefore, ets:info(sunbeam_std_meta, size)),
+
+    %% Allocate extra dead objects and run GC while GenServer is alive!
+    lists:foreach(fun(I) -> _ = sunbeam_js:new_object([{<<"dead">>, I}]) end, lists:seq(1, 200)),
+    GcRes = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, GcRes)),
+    ?assert(maps:get(freed_heap, GcRes) >= 200),
+
+    %% GenServer state MUST be 100% intact after GC!
+    ?assertEqual(51, js_call(SrvRef, <<"call">>, [<<"get">>])),
+    js_call(SrvRef, <<"stop">>, []),
+    sunbeam_rt:reset().

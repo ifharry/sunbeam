@@ -796,12 +796,14 @@ upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid) ->
     upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, [], 0).
 
 upgraded_writer_loop(Sock, Transport, SockObj, ReaderPid, PendingRev, PendingBytes) ->
+    sunbeam_gc:mark_quiescent(SockObj),
     EffTimeout = case PendingBytes > 0 of
         true -> 1;
         false -> infinity
     end,
     receive
         {ws_send_fast, Data, FlagsInt} ->
+            sunbeam_gc:mark_active(),
             case erlang:get(sunbeam_ws_sender) of
                 {OrigInv, SenderObj} ->
                     process_ws_send_fast(OrigInv, SenderObj, Data, FlagsInt,
@@ -1224,16 +1226,19 @@ deliver_upgraded_data(SockObj, Transport, Sock, Data, true) ->
     end.
 
 upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena) ->
+    sunbeam_gc:mark_quiescent(SockObj),
     receive
         {tls_send, IoData} ->
             _ = send_direct_raw(Transport, Sock, IoData),
             upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena);
         {unshift_data, Bin} ->
+            sunbeam_gc:mark_active(),
             case deliver_upgraded_data(SockObj, Transport, Sock, Bin, UseRecvArena) of
                 ok -> upgraded_reader_loop(Sock, Transport, SockObj, DispPid, WriterPid, Paused, Timeout, UseRecvArena);
                 crashed -> stop_writer_pid(WriterPid), sunbeam_rt:destroy_req_arena(), ok
             end;
         {tcp, Sock, Data} ->
+            sunbeam_gc:mark_active(),
             case Transport of
                 {nif_tls, SslRes} ->
                     case sunbeam_nif:tls_feed_and_read(SslRes, Data) of

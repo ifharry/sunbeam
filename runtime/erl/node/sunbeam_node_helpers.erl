@@ -213,6 +213,7 @@ state_put(Key, Val) ->
     state_put_raw(Key, Val).
 
 state_put_raw(Key, Val) ->
+    sunbeam_gc:barrier_ets_old(?NODE_STATE_TAB, Key),
     try
         ets:insert(?NODE_STATE_TAB, {Key, Val})
     catch
@@ -220,9 +221,11 @@ state_put_raw(Key, Val) ->
             ensure_table(),
             ets:insert(?NODE_STATE_TAB, {Key, Val})
     end,
+    sunbeam_gc:barrier(Val),
     ok.
 
 state_del(Key) ->
+    sunbeam_gc:barrier_ets_old(?NODE_STATE_TAB, Key),
     try
         ets:delete(?NODE_STATE_TAB, Key)
     catch
@@ -270,7 +273,7 @@ obj_state_put(Tag, {_, {lref, Tab, Id}}, Val) ->
             case erlang:get(sunbeam_arena_escaped) =:= true orelse erlang:get(sunbeam_node_tab_dirty) =:= Tab of
                 true ->
                     flush_arena_node_state(),
-                    try ets:insert(sunbeam_rt:real_arena_tab(Tab), {{node_st, Tag, Id}, Val}) catch error:badarg -> ok end;
+                    try ets:insert(sunbeam_rt:real_arena_tab(Tab), {{node_st, Tag, Id}, Val}), sunbeam_gc:barrier(Val) catch error:badarg -> ok end;
                 false ->
                     Key = {node_st, Tag, Id},
                     case erlang:put(Key, Val) of
@@ -288,7 +291,7 @@ obj_state_put(Tag, {_, {lref, Tab, Id}}, Val) ->
         _ ->
             flush_arena_node_state(),
             erlang:put(sunbeam_node_tab_dirty, Tab),
-            try ets:insert(sunbeam_rt:real_arena_tab(Tab), {{node_st, Tag, Id}, Val}) catch error:badarg -> ok end
+            try ets:insert(sunbeam_rt:real_arena_tab(Tab), {{node_st, Tag, Id}, Val}), sunbeam_gc:barrier(Val) catch error:badarg -> ok end
     end,
     ok;
 obj_state_put(Tag, Obj, Val) ->

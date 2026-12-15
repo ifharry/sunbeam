@@ -90,10 +90,14 @@ reset() ->
 set_timeout(Fun, Ms) when is_function(Fun, 0) ->
     Delay = normalize_delay(Ms),
     Id = erlang:unique_integer([positive]),
+    sunbeam_gc:barrier(Fun),
     case erlang:get(sunbeam_iso_loop) of
         IsoLoop when is_pid(IsoLoop), Delay =:= 0 ->
+            ensure_started(),
+            ets:insert(sunbeam_el_active_timers, {Id, iso}),
             Wrapped = wrap_als(Fun),
             IsoLoop ! {iso_microtask, fun() ->
+                ets:delete(sunbeam_el_active_timers, Id),
                 case ets:take(sunbeam_el_cancelled, Id) of
                     [{_, true}] -> ok;
                     [] -> Wrapped()
@@ -112,6 +116,7 @@ set_timeout(Fun, Ms) when is_function(Fun, 0) ->
 
 set_interval(Fun, Ms) when is_function(Fun, 0) ->
     ensure_started(),
+    sunbeam_gc:barrier(Fun),
     Delay = max(1, normalize_delay(Ms)),
     Id = erlang:unique_integer([positive]),
     Cb = case erlang:get(sunbeam_iso_loop) of
@@ -126,10 +131,14 @@ set_interval(Fun, Ms) when is_function(Fun, 0) ->
 %% Lock-free setImmediate — zero gen_server round-trip!
 set_immediate(Fun) when is_function(Fun, 0) ->
     Id = erlang:unique_integer([positive]),
+    sunbeam_gc:barrier(Fun),
     case erlang:get(sunbeam_iso_loop) of
         IsoLoop when is_pid(IsoLoop) ->
+            ensure_started(),
+            ets:insert(sunbeam_el_active_timers, {Id, iso}),
             Wrapped = wrap_als(Fun),
             IsoLoop ! {iso_microtask, fun() ->
+                ets:delete(sunbeam_el_active_timers, Id),
                 case ets:take(sunbeam_el_cancelled, Id) of
                     [{_, true}] -> ok;
                     [] -> Wrapped()
@@ -138,20 +147,32 @@ set_immediate(Fun) when is_function(Fun, 0) ->
             Id;
         _ ->
             A = get_atomics(),
+            ets:insert(sunbeam_el_active_timers, {Id, imm}),
             Seq = erlang:unique_integer([monotonic, positive]),
             atomics:add(A, ?IDX_PENDING, 1),
-            ets:insert(sunbeam_el_callbacks, {Seq, {timer_cb, Id, wrap_als(Fun)}}),
+            Wrapped = wrap_als(Fun),
+            ets:insert(sunbeam_el_callbacks, {Seq, {timer_cb, Id, Wrapped}}),
+            sunbeam_gc:barrier(Wrapped),
             wake_waiter(),
             Id
     end.
 
 clear_timer(TimerId) when is_integer(TimerId) ->
     ensure_started(),
-    ets:insert(sunbeam_el_cancelled, {TimerId, true}),
-    case ets:member(sunbeam_el_active_timers, TimerId) of
-        true ->
+    case ets:lookup(sunbeam_el_active_timers, TimerId) of
+        [{TimerId, true}] ->
+            ets:insert(sunbeam_el_cancelled, {TimerId, true}),
             gen_server:call(?MODULE, {clear_timer, TimerId});
-        false ->
+        [{TimerId, _}] ->
+            %% Pending 0ms IsoLoop timeout or setImmediate: mark cancelled so it skips on run
+            ets:insert(sunbeam_el_cancelled, {TimerId, true}),
+            ok;
+        [] ->
+            %% Already fired or unknown; only insert tombstone if callbacks are queued
+            case ets:info(sunbeam_el_callbacks, size) > 0 of
+                true -> ets:insert(sunbeam_el_cancelled, {TimerId, true});
+                false -> ok
+            end,
             ok
     end;
 clear_timer(_) ->
@@ -179,6 +200,7 @@ unref_timer(_) ->
 %% Increment ?IDX_PENDING BEFORE inserting into ETS so concurrent drainers
 %% can never observe a popped item before its counter increment.
 queue_microtask(Fun) when is_function(Fun, 0) ->
+    sunbeam_gc:barrier(Fun),
     case erlang:get(sunbeam_iso_loop) of
         IsoLoop when is_pid(IsoLoop) ->
             IsoLoop ! {iso_microtask, wrap_als(Fun)},
@@ -187,12 +209,15 @@ queue_microtask(Fun) when is_function(Fun, 0) ->
             A = get_atomics(),
             Seq = erlang:unique_integer([monotonic, positive]),
             atomics:add(A, ?IDX_PENDING, 1),
-            ets:insert(sunbeam_el_microtasks, {Seq, wrap_als(Fun)}),
+            Wrapped = wrap_als(Fun),
+            ets:insert(sunbeam_el_microtasks, {Seq, Wrapped}),
+            sunbeam_gc:barrier(Wrapped),
             wake_waiter(),
             ok
     end.
 
 next_tick(Fun) when is_function(Fun, 0) ->
+    sunbeam_gc:barrier(Fun),
     case erlang:get(sunbeam_iso_loop) of
         IsoLoop when is_pid(IsoLoop) ->
             IsoLoop ! {iso_microtask, wrap_als(Fun)},
@@ -201,16 +226,21 @@ next_tick(Fun) when is_function(Fun, 0) ->
             A = get_atomics(),
             Seq = erlang:unique_integer([monotonic, positive]),
             atomics:add(A, ?IDX_PENDING, 1),
-            ets:insert(sunbeam_el_next_ticks, {Seq, wrap_als(Fun)}),
+            Wrapped = wrap_als(Fun),
+            ets:insert(sunbeam_el_next_ticks, {Seq, Wrapped}),
+            sunbeam_gc:barrier(Wrapped),
             wake_waiter(),
             ok
     end.
 
 post_callback(Fun) when is_function(Fun, 0) ->
+    sunbeam_gc:barrier(Fun),
     A = get_atomics(),
     Seq = erlang:unique_integer([monotonic, positive]),
     atomics:add(A, ?IDX_PENDING, 1),
-    ets:insert(sunbeam_el_callbacks, {Seq, wrap_als(Fun)}),
+    Wrapped = wrap_als(Fun),
+    ets:insert(sunbeam_el_callbacks, {Seq, Wrapped}),
+    sunbeam_gc:barrier(Wrapped),
     wake_waiter(),
     ok.
 
@@ -318,6 +348,8 @@ drain_microtasks() ->
 drain_microtasks_loop(A) ->
     case pop_ordered(sunbeam_el_next_ticks) of
         {ok, Fun} ->
+            sunbeam_gc:mark_active(),
+            sunbeam_gc:barrier(Fun),
             atomics:sub(A, ?IDX_PENDING, 1),
             Fun(),
             drain_microtasks_loop(A);
@@ -325,11 +357,14 @@ drain_microtasks_loop(A) ->
             case pop_ordered(sunbeam_el_microtasks) of
                 {ok, {async_wake, Pid, WakeFun}} ->
                     %% Resume Pid BEFORE decrementing pending so active count never dips to 0!
+                    sunbeam_gc:barrier(WakeFun),
                     async_resumed(Pid),
                     atomics:sub(A, ?IDX_PENDING, 1),
                     WakeFun(),
                     drain_microtasks_loop(A);
                 {ok, Fun} ->
+                    sunbeam_gc:mark_active(),
+                    sunbeam_gc:barrier(Fun),
                     atomics:sub(A, ?IDX_PENDING, 1),
                     Fun(),
                     drain_microtasks_loop(A);
@@ -348,6 +383,8 @@ drain_loop(A) ->
     drain_microtasks_loop(A),
     case pop_live_callback(A) of
         {ok, Fun} ->
+            sunbeam_gc:mark_active(),
+            sunbeam_gc:barrier(Fun),
             Fun(),
             drain_loop(A);
         empty ->
@@ -361,6 +398,7 @@ drain_loop(A) ->
                 false ->
                     case is_active_atomics(A) of
                         true ->
+                            sunbeam_gc:mark_quiescent(undefined),
                             receive
                                 sunbeam_loop_wake ->
                                     unregister_waiter(A, Self),
@@ -441,6 +479,7 @@ init([]) ->
     ensure_tab(sunbeam_el_waiter, SetOpts),
     A = atomics:new(6, [{signed, true}]),
     persistent_term:put(?PT_ATOMICS, A),
+    sunbeam_gc:mark_quiescent(#{}),
     {ok, #state{}}.
 
 ensure_tab(Name, Opts) ->
@@ -474,6 +513,7 @@ handle_call(reset, _From, State) ->
     atomics:put(A, ?IDX_PENDING, 0),
     atomics:put(A, ?IDX_ACTIVE_PROCS, 0),
     atomics:put(A, ?IDX_WAITERS, 0),
+    sunbeam_gc:mark_quiescent(#{}),
     {reply, ok, #state{}};
 
 handle_call({set_timer, Id, Kind, Fun, Delay}, _From, State = #state{timers = Timers}) ->
@@ -489,12 +529,16 @@ handle_call({set_timer, Id, Kind, Fun, Delay}, _From, State = #state{timers = Ti
     ets:insert(sunbeam_el_active_timers, {Id, true}),
     A = persistent_term:get(?PT_ATOMICS),
     atomics:add(A, ?IDX_TIMERS, 1),
-    {reply, Id, State#state{timers = Timers#{Id => Entry}}};
+    Timers1 = Timers#{Id => Entry},
+    sunbeam_gc:mark_quiescent(Timers1),
+    {reply, Id, State#state{timers = Timers1}};
 
 handle_call({clear_timer, TimerId}, _From, State = #state{timers = Timers}) ->
     ets:delete(sunbeam_el_active_timers, TimerId),
     State1 = case maps:take(TimerId, Timers) of
         {#{tref := TRef, refed := Refed}, Rest} ->
+            %% Timer was cancelled before firing; delete its cancelled marker so sunbeam_el_cancelled stays flat.
+            ets:delete(sunbeam_el_cancelled, TimerId),
             case TRef of
                 undefined -> ok;
                 _ -> erlang:cancel_timer(TRef)
@@ -508,6 +552,7 @@ handle_call({clear_timer, TimerId}, _From, State = #state{timers = Timers}) ->
                     end;
                 false -> ok
             end,
+            sunbeam_gc:mark_quiescent(Rest),
             State#state{timers = Rest};
         error ->
             State
@@ -545,19 +590,23 @@ handle_info({timer_fired, TimerId}, State = #state{timers = Timers}) ->
         {ok, Entry = #{kind := interval, cb := Fun, delay := Delay}} ->
             NewTRef = erlang:send_after(Delay, self(), {timer_fired, TimerId}),
             Timers1 = Timers#{TimerId => Entry#{tref => NewTRef}},
+            sunbeam_gc:mark_quiescent(Timers1),
             A = persistent_term:get(?PT_ATOMICS),
             Seq = erlang:unique_integer([monotonic, positive]),
             atomics:add(A, ?IDX_PENDING, 1),
             ets:insert(sunbeam_el_callbacks, {Seq, {timer_cb, TimerId, Fun}}),
+            sunbeam_gc:barrier(Fun),
             wake_waiter(),
             {noreply, State#state{timers = Timers1}};
         {ok, #{cb := Fun, refed := Refed}} ->
             ets:delete(sunbeam_el_active_timers, TimerId),
             Timers1 = maps:remove(TimerId, Timers),
+            sunbeam_gc:mark_quiescent(Timers1),
             A = persistent_term:get(?PT_ATOMICS),
             Seq = erlang:unique_integer([monotonic, positive]),
             atomics:add(A, ?IDX_PENDING, 1),
             ets:insert(sunbeam_el_callbacks, {Seq, {timer_cb, TimerId, Fun}}),
+            sunbeam_gc:barrier(Fun),
             case Refed of
                 true -> atomics:sub(A, ?IDX_TIMERS, 1);
                 false -> ok
@@ -639,6 +688,7 @@ pop_ordered(Tab) ->
 pop_live_callback(A) ->
     case pop_ordered(sunbeam_el_callbacks) of
         {ok, {timer_cb, TimerId, Fun}} ->
+            ets:delete(sunbeam_el_active_timers, TimerId),
             atomics:sub(A, ?IDX_PENDING, 1),
             case ets:take(sunbeam_el_cancelled, TimerId) of
                 [{TimerId, true}] ->

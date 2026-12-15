@@ -2392,3 +2392,256 @@ weak_ref_and_escaped_weak_map_test() ->
     ?assertEqual(true, sunbeam_rt:call_method1(WM, <<"has">>, EscKey)),
     ?assertEqual(<<"priv_val">>, sunbeam_rt:call_method1(WM, <<"get">>, EscKey)),
     ?assertEqual(true, sunbeam_rt:call_method1(WS, <<"has">>, EscKey)).
+
+%%====================================================================
+%% ETS Garbage Collector (sunbeam_gc) Reclamation & Zero-UAF Tests
+%%====================================================================
+
+gc_reclaims_dead_heap_props_arrays_and_esc_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% Allocate a live root graph anchored in globalThis
+    LiveChild = sunbeam_js:new_object([{<<"tag">>, <<"alive_child">>}]),
+    LiveArr = sunbeam_js:new_array([LiveChild, 99]),
+    LiveRoot = sunbeam_js:new_object([{<<"child">>, LiveChild}, {<<"arr">>, LiveArr}]),
+    sunbeam_rt:set_global(<<"__gc_live_root">>, LiveRoot),
+
+    %% Allocate a TypedArray (bare buf_ref) anchored in LiveRoot
+    TA = sunbeam_builtins:typed_array_new(uint8, <<10, 20, 30, 40>>),
+    sunbeam_js:set_prop(LiveRoot, <<"ta">>, TA),
+
+    %% Allocate 500 dead post-init objects (with split props), arrays, functions, cells
+    lists:foreach(
+        fun(I) ->
+            Obj = sunbeam_js:new_object([{<<"a">>, I}, {<<"b">>, <<"dead">>}]),
+            _ = sunbeam_js:get_prop(Obj, <<"a">>), %% triggers split_props into sunbeam_props
+            _ = sunbeam_js:new_array([Obj, I, I + 1]),
+            _ = sunbeam_rt:cell_new(Obj),
+            _ = sunbeam_rt:make_native_fn(fun(_, _) -> Obj end, <<"deadFn">>, 0)
+        end,
+        lists:seq(1, 500)
+    ),
+
+    %% Also allocate & escape an async arena whose objects become dead
+    ok = sunbeam_rt:begin_async_arena(),
+    _DeadEscObj = sunbeam_js:new_object([{<<"esc">>, <<"dead">>}]),
+    _DeadEscArr = sunbeam_js:new_array([1, 2, 3]),
+    ok = sunbeam_rt:escape_req_arena(),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    HeapBefore = ets:info(sunbeam_heap, size),
+    PropsBefore = ets:info(sunbeam_props, size),
+    ArrLenBefore = ets:info(sunbeam_arr_len, size),
+    ArrElemsBefore = ets:info(sunbeam_arr_elems, size),
+
+    Res = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, Res)),
+    ?assert(maps:get(freed_heap, Res) >= 1500),
+    ?assert(maps:get(freed_props, Res) >= 500),
+    ?assert(maps:get(freed_arr_len, Res) >= 500),
+    ?assert(maps:get(freed_arr_elems, Res) >= 1500),
+    ?assert(maps:get(freed_esc, Res) >= 2),
+
+    ?assert(ets:info(sunbeam_heap, size) =< HeapBefore - 1500),
+    ?assert(ets:info(sunbeam_props, size) =< PropsBefore - 500),
+    ?assert(ets:info(sunbeam_arr_len, size) =< ArrLenBefore - 500),
+    ?assert(ets:info(sunbeam_arr_elems, size) =< ArrElemsBefore - 1500),
+
+    %% Live root graph & TypedArray underlying ArrayBuffer MUST remain 100% intact!
+    FetchedRoot = sunbeam_rt:get_global(<<"__gc_live_root">>),
+    FetchedChild = sunbeam_js:get_prop(FetchedRoot, <<"child">>),
+    ?assertEqual(<<"alive_child">>, sunbeam_js:get_prop(FetchedChild, <<"tag">>)),
+    FetchedArr = sunbeam_js:get_prop(FetchedRoot, <<"arr">>),
+    ?assertEqual(99, sunbeam_js:get_prop(FetchedArr, 1)),
+    FetchedTA = sunbeam_js:get_prop(FetchedRoot, <<"ta">>),
+    ?assertEqual(30, sunbeam_js:get_prop(FetchedTA, 2)),
+    sunbeam_gc:set_enabled(true).
+
+gc_preserves_closures_modules_promises_and_timers_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% 1. Closure capturing a post-init mutable cell + object, anchored in a module export
+    Cell = sunbeam_rt:cell_new(sunbeam_js:new_object([{<<"count">>, 7}])),
+    IncrFn = sunbeam_rt:make_native_fn(fun(_, _) ->
+        Cur = sunbeam_rt:cell_get(Cell),
+        N = sunbeam_js:get_prop(Cur, <<"count">>) + 1,
+        sunbeam_js:set_prop(Cur, <<"count">>, N),
+        N
+    end, <<"incr">>, 0),
+    ModExp = sunbeam_rt:module_exports(gc_test_mod),
+    sunbeam_js:set_prop(ModExp, <<"incr">>, IncrFn),
+
+    %% 2. Pending Promise with .then() reaction holding a post-init payload
+    P = sunbeam_builtins:promise_new(),
+    Payload = sunbeam_js:new_object([{<<"secret">>, <<"ok_promise">>}]),
+    sunbeam_rt:set_global(<<"__gc_payload">>, Payload),
+    ResCell = sunbeam_rt:cell_new(undefined),
+    sunbeam_rt:set_global(<<"__gc_res_cell">>, ResCell),
+    OnFulfill = sunbeam_rt:make_native_fn(fun(_, Args) ->
+        Val = sunbeam_rt:arg_at(Args, 0),
+        sunbeam_rt:cell_set(ResCell, sunbeam_js:get_prop(Val, <<"secret">>)),
+        undefined
+    end, <<"onF">>, 1),
+    _ChildP = sunbeam_builtins:promise_then(P, OnFulfill, undefined),
+    sunbeam_rt:set_global(<<"__gc_pending_p">>, P),
+
+    %% 3. Pending setTimeout timer holding a post-init object
+    TimerObj = sunbeam_js:new_object([{<<"msg">>, <<"timer_alive">>}]),
+    TimerCell = sunbeam_rt:cell_new(undefined),
+    sunbeam_rt:set_global(<<"__gc_timer_cell">>, TimerCell),
+    _TId = sunbeam_event_loop:set_timeout(fun() ->
+        sunbeam_rt:cell_set(TimerCell, sunbeam_js:get_prop(TimerObj, <<"msg">>))
+    end, 25),
+
+    %% Force GC while closure, pending Promise, and pending timer are all live!
+    Res = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, Res)),
+
+    %% Verify module closure still works
+    ?assertEqual(8, sunbeam_rt:call0(sunbeam_js:get_prop(ModExp, <<"incr">>), undefined)),
+    ?assertEqual(9, sunbeam_rt:call0(sunbeam_js:get_prop(ModExp, <<"incr">>), undefined)),
+
+    %% Settle Promise & drain event loop -> verify both Promise reaction & Timer survived GC!
+    sunbeam_builtins:promise_resolve(P, Payload),
+    sunbeam_event_loop:drain(),
+    ?assertEqual(<<"ok_promise">>, sunbeam_rt:cell_get(ResCell)),
+    ?assertEqual(<<"timer_alive">>, sunbeam_rt:cell_get(TimerCell)),
+    sunbeam_gc:set_enabled(true).
+
+gc_ephemeron_weakmap_weakset_weakref_cleanup_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    WeakMapCtor = sunbeam_rt:get_global(<<"WeakMap">>),
+    WeakSetCtor = sunbeam_rt:get_global(<<"WeakSet">>),
+    WeakRefCtor = sunbeam_rt:get_global(<<"WeakRef">>),
+
+    WM = sunbeam_rt:construct(WeakMapCtor, []),
+    WS = sunbeam_rt:construct(WeakSetCtor, []),
+    sunbeam_rt:set_global(<<"__gc_wm">>, WM),
+    sunbeam_rt:set_global(<<"__gc_ws">>, WS),
+
+    %% Live key -> value MUST survive (ephemeron semantics)
+    LiveKey = sunbeam_js:new_object([{<<"k">>, <<"live">>}]),
+    LiveVal = sunbeam_js:new_object([{<<"v">>, <<"kept_by_ephemeron">>}]),
+    sunbeam_rt:set_global(<<"__gc_live_wk">>, LiveKey),
+    _ = sunbeam_rt:call_method2(WM, <<"set">>, LiveKey, LiveVal),
+    _ = sunbeam_rt:call_method1(WS, <<"add">>, LiveKey),
+    LiveWR = sunbeam_rt:construct(WeakRefCtor, [LiveKey]),
+    sunbeam_rt:set_global(<<"__gc_live_wr">>, LiveWR),
+
+    %% Dead keys -> keys, values, and WeakRef target MUST be collected and cleaned!
+    DeadTarget = sunbeam_js:new_object([{<<"k">>, <<"dead_wr">>}]),
+    DeadWR = sunbeam_rt:construct(WeakRefCtor, [DeadTarget]),
+    sunbeam_rt:set_global(<<"__gc_dead_wr">>, DeadWR),
+    lists:foreach(
+        fun(I) ->
+            DK = sunbeam_js:new_object([{<<"dk">>, I}]),
+            DV = sunbeam_js:new_object([{<<"dv">>, I}]),
+            _ = sunbeam_rt:call_method2(WM, <<"set">>, DK, DV),
+            _ = sunbeam_rt:call_method1(WS, <<"add">>, DK)
+        end,
+        lists:seq(1, 50)
+    ),
+
+    Res = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, Res)),
+    ?assert(maps:get(cleaned_weak, Res) >= 101), %% 50 WM + 50 WS + 1 WeakRef
+
+    %% Live WeakMap/WeakSet/WeakRef intact!
+    ?assertEqual(true, sunbeam_rt:call_method1(WM, <<"has">>, LiveKey)),
+    GotVal = sunbeam_rt:call_method1(WM, <<"get">>, LiveKey),
+    ?assertEqual(<<"kept_by_ephemeron">>, sunbeam_js:get_prop(GotVal, <<"v">>)),
+    ?assertEqual(true, sunbeam_rt:call_method1(WS, <<"has">>, LiveKey)),
+    ?assertEqual(LiveKey, sunbeam_rt:call_method0(LiveWR, <<"deref">>)),
+
+    %% Dead WeakRef deref() now returns undefined!
+    ?assertEqual(undefined, sunbeam_rt:call_method0(DeadWR, <<"deref">>)),
+
+    %% WeakMap ETS entry actually shrank down to 1 live item!
+    {ts_map, WMRef} = WM,
+    #{items := WMItems} = sunbeam_js:get_heap(WMRef),
+    ?assertEqual(1, map_size(WMItems)),
+    sunbeam_gc:set_enabled(true).
+
+gc_preserves_suspended_generator_stack_and_reclaims_after_done_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% Post-init generator holding a local JS object ONLY on its Erlang stack across yield!
+    Gen = sunbeam_rt:gen_create(fun() ->
+        LocalObj = sunbeam_js:new_object([{<<"secret">>, 12345}]),
+        _ = sunbeam_rt:gen_yield(<<"step1">>),
+        sunbeam_js:get_prop(LocalObj, <<"secret">>)
+    end),
+    sunbeam_rt:set_global(<<"__gc_gen">>, Gen),
+
+    Step1 = sunbeam_rt:gen_next(Gen, undefined),
+    ?assertEqual(<<"step1">>, sunbeam_js:get_prop(Step1, <<"value">>)),
+    ?assertEqual(false, sunbeam_js:get_prop(Step1, <<"done">>)),
+
+    %% Allocate dead garbage & run GC while generator is suspended at yield!
+    lists:foreach(fun(I) -> _ = sunbeam_js:new_object([{<<"g">>, I}]) end, lists:seq(1, 200)),
+    Res1 = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, Res1)),
+    ?assert(maps:get(freed_heap, Res1) >= 150),
+
+    %% Resume generator -> LocalObj on its stack MUST still be intact!
+    Step2 = sunbeam_rt:gen_next(Gen, undefined),
+    ?assertEqual(12345, sunbeam_js:get_prop(Step2, <<"value">>)),
+    ?assertEqual(true, sunbeam_js:get_prop(Step2, <<"done">>)),
+    sunbeam_gc:set_enabled(true).
+
+gc_concurrent_satb_stress_zero_uaf_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% Shared container mutated concurrently while GC runs repeatedly
+    Shared = sunbeam_js:new_object([{<<"slot">>, undefined}]),
+    sunbeam_rt:set_global(<<"__gc_shared_stress">>, Shared),
+
+    Self = self(),
+    Workers = [spawn_link(fun() ->
+        lists:foreach(
+            fun(I) ->
+                P = sunbeam_rt:async_spawn(fun() ->
+                    Tmp = sunbeam_js:new_object([{<<"w">>, W}, {<<"i">>, I}]),
+                    _ = sunbeam_js:new_array([Tmp, I]),
+                    sunbeam_js:set_prop(Shared, <<"slot">>, Tmp),
+                    %% Brief microtask yield
+                    _ = sunbeam_rt:await(Tmp),
+                    sunbeam_js:get_prop(Tmp, <<"i">>)
+                end),
+                Val = sunbeam_rt:await(P),
+                ?assertEqual(I, Val)
+            end,
+            lists:seq(1, 40)
+        ),
+        Self ! {worker_done, W}
+    end) || W <- lists:seq(1, 4)],
+    _ = Workers,
+
+    %% Trigger 5 concurrent GC cycles while all 4 worker processes run!
+    lists:foreach(
+        fun(_) ->
+            timer:sleep(3),
+            _ = sunbeam_gc:collect()
+        end,
+        lists:seq(1, 5)
+    ),
+
+    lists:foreach(fun(W) -> receive {worker_done, W} -> ok after 10000 -> error(timeout) end end, lists:seq(1, 4)),
+
+    %% Final GC reclaims all temporary objects while preserving Shared.slot!
+    FinalRes = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, FinalRes)),
+    LastSlot = sunbeam_js:get_prop(Shared, <<"slot">>),
+    ?assert(is_integer(sunbeam_js:get_prop(LastSlot, <<"i">>))),
+    sunbeam_rt:reset().
