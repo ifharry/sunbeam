@@ -43,6 +43,8 @@
     reload_module/1,
     instantiate_isolated/1,
     instantiate_isolated/2,
+    instantiate_isolated_async/1,
+    instantiate_isolated_async/2,
     iso_turn_leave_if_held/0,
     iso_turn_enter_if_iso/0,
     get_mod_atom_for_fn/1,
@@ -213,6 +215,7 @@
     track_arena_weak_key/1,
     start_iso_loop/0,
     start_iso_loop/1,
+    stop_iso_loop/1,
     with_iso_turn/2,
     iso_enqueue_microtask/2,
     heap_lookup/1,
@@ -1440,6 +1443,13 @@ promote_ro_obj(_Ref, #{mutable := true}) ->
     ok;
 promote_ro_obj(_Ref, #{ro_promoted := true}) ->
     ok;
+promote_ro_obj(_Ref, #{type := obj, props := Props}) when map_size(Props) =:= 0 ->
+    ok;
+promote_ro_obj(_Ref, #{type := Type, items := Items})
+  when (Type =:= map orelse Type =:= set), map_size(Items) =:= 0 ->
+    ok;
+promote_ro_obj(_Ref, #{type := fn, kind := regular, props := Props}) when not is_map_key(<<"prototype">>, Props) ->
+    ok;
 promote_ro_obj(Ref, #{type := Type} = Entry)
   when is_integer(Ref), Ref < ?POST_INIT_REF_BASE,
        (Type =:= obj orelse Type =:= fn orelse Type =:= regexp orelse Type =:= set orelse Type =:= map) ->
@@ -2367,6 +2377,26 @@ start_iso_loop(IsolateGlobals) ->
     ets:insert(sunbeam_state, {{iso_pending, Pid}, PendingRef}),
     Pid.
 
+stop_iso_loop(IsoLoop) when is_pid(IsoLoop) ->
+    IsoLoop ! iso_stop,
+    ok;
+stop_iso_loop(_) ->
+    ok.
+
+cleanup_iso_loop() ->
+    Self = self(),
+    ets:delete(sunbeam_state, {iso_pending, Self}),
+    ets:delete(sunbeam_state, {iso_g_enabled, Self}),
+    case ets:take(sunbeam_state, {iso_mod_tab, Self}) of
+        [{_, IsoTab}] ->
+            try ets:delete(IsoTab) catch _:_ -> ok end;
+        [] ->
+            ok
+    end,
+    try ets:match_delete(sunbeam_state, {{iso_g, Self, '_'}, '_'}) catch _:_ -> ok end,
+    sunbeam_gc:mark_quiescent(undefined),
+    ok.
+
 iso_pending_ref(IsoLoop) when is_pid(IsoLoop) ->
     case erlang:get(sunbeam_iso_loop) of
         IsoLoop ->
@@ -2498,19 +2528,26 @@ iso_loop_idle(PendingRef, Micros, Waiters) ->
                             iso_loop_idle(PendingRef, Micros, Waiters1)
                     end;
                 {empty, _} ->
-                    sunbeam_gc:mark_quiescent(undefined),
-                    receive
-                        {iso_microtask, Fun} ->
-                            atomics:sub(PendingRef, 1, 1),
-                            sunbeam_gc:mark_active(),
-                            sunbeam_gc:barrier(Fun),
-                            run_iso_microtask(Fun),
-                            iso_loop_idle(PendingRef, Micros, Waiters);
-                        {iso_turn_enter, Pid, Ref} ->
-                            atomics:sub(PendingRef, 1, 1),
-                            MonRef = erlang:monitor(process, Pid),
-                            Pid ! {iso_turn_granted, Ref},
-                            iso_loop_busy(PendingRef, Pid, MonRef, Micros, Waiters)
+                    case erlang:get(sunbeam_iso_stopping) of
+                        true ->
+                            cleanup_iso_loop();
+                        _ ->
+                            sunbeam_gc:mark_quiescent(undefined),
+                            receive
+                                iso_stop ->
+                                    cleanup_iso_loop();
+                                {iso_microtask, Fun} ->
+                                    atomics:sub(PendingRef, 1, 1),
+                                    sunbeam_gc:mark_active(),
+                                    sunbeam_gc:barrier(Fun),
+                                    run_iso_microtask(Fun),
+                                    iso_loop_idle(PendingRef, Micros, Waiters);
+                                {iso_turn_enter, Pid, Ref} ->
+                                    atomics:sub(PendingRef, 1, 1),
+                                    MonRef = erlang:monitor(process, Pid),
+                                    Pid ! {iso_turn_granted, Ref},
+                                    iso_loop_busy(PendingRef, Pid, MonRef, Micros, Waiters)
+                            end
                     end
             end
     end.
@@ -2526,7 +2563,10 @@ iso_loop_busy(PendingRef, Holder, MonRef, Micros, Waiters) ->
         {iso_microtask, Fun} ->
             iso_loop_busy(PendingRef, Holder, MonRef, queue:in(Fun, Micros), Waiters);
         {iso_turn_enter, Pid, Ref} ->
-            iso_loop_busy(PendingRef, Holder, MonRef, Micros, queue:in({Pid, Ref}, Waiters))
+            iso_loop_busy(PendingRef, Holder, MonRef, Micros, queue:in({Pid, Ref}, Waiters));
+        iso_stop ->
+            erlang:put(sunbeam_iso_stopping, true),
+            iso_loop_busy(PendingRef, Holder, MonRef, Micros, Waiters)
     end.
 
 run_iso_microtask(Fun) ->
@@ -3573,6 +3613,77 @@ instantiate_isolated(ModAtom, IsoLoop) when is_atom(ModAtom) ->
                 io_lib:format("Isolate init crashed for '~p': ~p", [ModAtom, Reason])
             )))
     end.
+
+%% Non-blocking asynchronous isolate instantiation: spawns the isolated module
+%% loader on a dedicated BEAM process and immediately returns a JS Promise so
+%% background pre-warming never blocks `sunbeam_event_loop` or HTTP handlers.
+instantiate_isolated_async(Mod) ->
+    instantiate_isolated_async(Mod, undefined).
+
+instantiate_isolated_async(ModBin, IsoLoop) when is_binary(ModBin) ->
+    instantiate_isolated_async(binary_to_atom(ModBin, utf8), IsoLoop);
+instantiate_isolated_async(ModAtom, IsoLoop) when is_atom(ModAtom) ->
+    Promise = sunbeam_builtins:promise_new(),
+    sunbeam_gc:barrier(Promise),
+    spawn(fun() ->
+        IsoTab = ets:new(sunbeam_iso_mods, [set, public, {read_concurrency, true}]),
+        erlang:put(sunbeam_mod_tab, IsoTab),
+        erlang:put(sunbeam_init_phase, true),
+        case IsoLoop of
+            P when is_pid(P) ->
+                erlang:put(sunbeam_iso_loop, P),
+                erlang:put(sunbeam_iso_g, P),
+                ets:insert(sunbeam_state, {{iso_g_enabled, P}, true}),
+                ets:insert(sunbeam_state, {{iso_mod_tab, P}, IsoTab});
+            _ -> ok
+        end,
+        try
+            Exports = import_mod(ModAtom),
+            case IsoLoop of
+                P2 when is_pid(P2) ->
+                    case is_process_alive(P2) of
+                        true ->
+                            case whereis(sunbeam_ets_owner) of
+                                Owner when is_pid(Owner) ->
+                                    try ets:give_away(IsoTab, Owner, iso_mods) catch _:_ -> ok end;
+                                _ -> ok
+                            end,
+                            %% Dekker check: if IsoLoop stopped concurrently before give_away, clean up.
+                            case is_process_alive(P2) of
+                                true -> ok;
+                                false ->
+                                    ets:delete(sunbeam_state, {iso_mod_tab, P2}),
+                                    ets:delete(sunbeam_state, {iso_g_enabled, P2}),
+                                    try ets:match_delete(sunbeam_state, {{iso_g, P2, '_'}, '_'}) catch _:_ -> ok end,
+                                    try ets:delete(IsoTab) catch _:_ -> ok end
+                            end;
+                        false ->
+                            ets:delete(sunbeam_state, {iso_mod_tab, P2}),
+                            ets:delete(sunbeam_state, {iso_g_enabled, P2}),
+                            try ets:match_delete(sunbeam_state, {{iso_g, P2, '_'}, '_'}) catch _:_ -> ok end,
+                            try ets:delete(IsoTab) catch _:_ -> ok end
+                    end;
+                _ ->
+                    try ets:delete(IsoTab) catch _:_ -> ok end
+            end,
+            sunbeam_gc:barrier(Exports),
+            sunbeam_builtins:promise_resolve(Promise, Exports)
+        catch
+            throw:{ts_throw, Err} ->
+                try ets:delete(IsoTab) catch _:_ -> ok end,
+                sunbeam_builtins:promise_reject(Promise, Err);
+            Class:Reason:Stack ->
+                try ets:delete(IsoTab) catch _:_ -> ok end,
+                Caught = catch_error(Class, Reason, Stack),
+                sunbeam_builtins:promise_reject(Promise, Caught)
+        after
+            erlang:erase(sunbeam_iso_g),
+            erlang:erase(sunbeam_iso_loop),
+            erlang:erase(sunbeam_init_phase),
+            erlang:erase(sunbeam_mod_tab)
+        end
+    end),
+    Promise.
 
 %% Re-evaluate a freshly hot-loaded BEAM module so its updated exports &
 %% classes are immediately visible to live GenServer code_change / callers.

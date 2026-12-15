@@ -3329,3 +3329,137 @@ ro_set_map_and_arena_regexp_cache_test() ->
     ?assertEqual(true, sunbeam_rt:call_method1(Re2, <<"test">>, <<"12345">>)),
     ok = sunbeam_rt:destroy_req_arena(),
     sunbeam_rt:reset().
+
+instantiate_isolated_async_and_stop_iso_loop_test() ->
+    sunbeam_rt:reset(),
+    ok = sunbeam_rt:mark_server_started(),
+
+    %% Dynamically compile a tiny Sunbeam JS module with per-isolate counter + globalThis write
+    ModAtom = 'sunbeam_test_iso_async_mod',
+    Forms = [
+        {attribute, 1, module, ModAtom},
+        {attribute, 2, export, [{'__sunbeam_init', 0}]},
+        {function, 3, '__sunbeam_init', 0, [
+            {clause, 3, [], [], [
+                {match, 4, {var, 4, 'Cell'},
+                    {call, 4, {remote, 4, {atom, 4, sunbeam_rt}, {atom, 4, cell_new}}, [{integer, 4, 0}]}},
+                {call, 5, {remote, 5, {atom, 5, sunbeam_rt}, {atom, 5, set_global}},
+                    [{bin, 5, [{bin_element, 5, {string, 5, "__iso_async_marker"}, default, default}]},
+                     {var, 5, 'Cell'}]},
+                {match, 6, {var, 6, 'IncFn'},
+                    {call, 6, {remote, 6, {atom, 6, sunbeam_rt}, {atom, 6, make_fn}}, [
+                        {'fun', 6, {clauses, [{clause, 6, [{var, 6, '_'}, {var, 6, '_'}], [], [
+                            {call, 6, {remote, 6, {atom, 6, sunbeam_rt}, {atom, 6, cell_pre_incr}},
+                                [{var, 6, 'Cell'}, {integer, 6, 1}]}
+                        ]}]}},
+                        {bin, 6, [{bin_element, 6, {string, 6, "inc"}, default, default}]}
+                    ]}},
+                {match, 7, {var, 7, 'Exp'},
+                    {call, 7, {remote, 7, {atom, 7, sunbeam_rt}, {atom, 7, module_exports}}, [{atom, 7, ModAtom}]}},
+                {call, 8, {remote, 8, {atom, 8, sunbeam_js}, {atom, 8, set_prop}},
+                    [{var, 8, 'Exp'},
+                     {bin, 8, [{bin_element, 8, {string, 8, "inc"}, default, default}]},
+                     {var, 8, 'IncFn'}]},
+                {var, 9, 'Exp'}
+            ]}
+        ]}
+    ],
+    {ok, ModAtom, Bin} = compile:forms(Forms),
+    {module, ModAtom} = code:load_binary(ModAtom, "sunbeam_test_iso_async_mod.beam", Bin),
+
+    %% 1. Instantiate two independent isolates asynchronously via Promise
+    Loop1 = sunbeam_rt:start_iso_loop(true),
+    Loop2 = sunbeam_rt:start_iso_loop(true),
+    P1 = sunbeam_rt:instantiate_isolated_async(ModAtom, Loop1),
+    P2 = sunbeam_rt:instantiate_isolated_async(ModAtom, Loop2),
+    Exp1 = sunbeam_builtins:promise_await(P1),
+    Exp2 = sunbeam_builtins:promise_await(P2),
+
+    %% Independent state across isolates
+    ?assertEqual(1, sunbeam_rt:with_iso_turn(Loop1, fun() -> sunbeam_rt:call_method(Exp1, <<"inc">>, []) end)),
+    ?assertEqual(2, sunbeam_rt:with_iso_turn(Loop1, fun() -> sunbeam_rt:call_method(Exp1, <<"inc">>, []) end)),
+    ?assertEqual(1, sunbeam_rt:with_iso_turn(Loop2, fun() -> sunbeam_rt:call_method(Exp2, <<"inc">>, []) end)),
+
+    %% 2. Stopping an idle IsoLoop deletes its IsoTab & sunbeam_state entries and terminates cleanly
+    [{_, IsoTab1}] = ets:lookup(sunbeam_state, {iso_mod_tab, Loop1}),
+    ?assertNotEqual(undefined, ets:info(IsoTab1)),
+    Mon1 = erlang:monitor(process, Loop1),
+    ok = sunbeam_rt:stop_iso_loop(Loop1),
+    receive {'DOWN', Mon1, process, Loop1, normal} -> ok after 2000 -> ?assert(false) end,
+    ?assertEqual(undefined, ets:info(IsoTab1)),
+    ?assertEqual([], ets:lookup(sunbeam_state, {iso_pending, Loop1})),
+    ?assertEqual([], ets:lookup(sunbeam_state, {iso_mod_tab, Loop1})),
+    ?assertEqual([], ets:lookup(sunbeam_state, {iso_g_enabled, Loop1})),
+    ?assertEqual([], ets:match_object(sunbeam_state, {{iso_g, Loop1, '_'}, '_'})),
+
+    %% 3. Stopping a BUSY IsoLoop waits for the in-flight turn + microtask to finish before cleanup!
+    [{_, IsoTab2}] = ets:lookup(sunbeam_state, {iso_mod_tab, Loop2}),
+    Mon2 = erlang:monitor(process, Loop2),
+    Self = self(),
+    Res = sunbeam_rt:with_iso_turn(Loop2, fun() ->
+        sunbeam_rt:iso_enqueue_microtask(Loop2, fun() -> Self ! micro_ran end),
+        ok = sunbeam_rt:stop_iso_loop(Loop2),
+        ?assert(is_process_alive(Loop2)),
+        sunbeam_rt:call_method(Exp2, <<"inc">>, [])
+    end),
+    ?assertEqual(2, Res),
+    receive micro_ran -> ok after 2000 -> ?assert(false) end,
+    receive {'DOWN', Mon2, process, Loop2, normal} -> ok after 2000 -> ?assert(false) end,
+    ?assertEqual(undefined, ets:info(IsoTab2)),
+    ?assertEqual([], ets:lookup(sunbeam_state, {iso_pending, Loop2})),
+
+    code:purge(ModAtom),
+    code:delete(ModAtom),
+    sunbeam_rt:reset().
+
+get_heap_for_write_no_ro_promotion_test() ->
+    sunbeam_rt:reset(),
+    %% Create fresh pre-init fn_lite, plain object, and empty Map before server start
+    {ts_fn, FnRef} = Fn = sunbeam_rt:make_fn_direct(fun(X) -> X end, direct1, <<"lazyFn">>, 1, regular),
+    {ts_obj, ObjRef} = Obj = sunbeam_js:new_object([{<<"a">>, 1}]),
+    {ts_obj, EmptyRef} = EmptyObj = sunbeam_js:new_object(),
+    MapCtor = sunbeam_rt:get_global(<<"Map">>),
+    {ts_map, MapRef} = EmptyMap = sunbeam_rt:construct(MapCtor, []),
+    ok = sunbeam_rt:mark_server_started(),
+    ok = sunbeam_rt:begin_req_arena(),
+
+    %% Reading an empty object or empty Map must NOT prematurely promote to persistent_term!
+    ?assertEqual(undefined, sunbeam_js:get_prop(EmptyObj, <<"missing">>)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, EmptyRef}, undefined)),
+    ?assertEqual(undefined, sunbeam_rt:call_method1(EmptyMap, <<"get">>, <<"k">>)),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, MapRef}, undefined)),
+
+    %% Mutating an unpromoted fn_lite / obj / Map via write paths must NOT promote-then-erase!
+    sunbeam_js:define_property(Fn, <<"tag">>, #{value => <<"v1">>, writable => true, enumerable => true, configurable => true}),
+    ?assertEqual(false, ets:member(sunbeam_promoted_refs, {ro_obj, FnRef})),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, FnRef}, undefined)),
+    ?assertEqual(<<"v1">>, sunbeam_js:get_prop(Fn, <<"tag">>)),
+
+    sunbeam_js:set_prop(Obj, <<"b">>, 2),
+    ?assertEqual(false, ets:member(sunbeam_promoted_refs, {ro_obj, ObjRef})),
+    ?assertEqual(undefined, persistent_term:get({sunbeam_ro, ObjRef}, undefined)),
+    ?assertEqual(2, sunbeam_js:get_prop(Obj, <<"b">>)),
+
+    _ = sunbeam_rt:call_method2(EmptyMap, <<"set">>, <<"k">>, 42),
+    ?assertEqual(false, ets:member(sunbeam_promoted_refs, {ro_obj, MapRef})),
+    ?assertEqual(42, sunbeam_rt:call_method1(EmptyMap, <<"get">>, <<"k">>)),
+
+    ok = sunbeam_rt:destroy_req_arena(),
+    sunbeam_rt:reset().
+
+post_init_mut_no_eager_split_outside_arena_test() ->
+    sunbeam_rt:reset(),
+    {ts_obj, PreRef} = PreObj = sunbeam_js:new_object([{<<"x">>, 1}]),
+    ok = sunbeam_rt:mark_server_started(),
+    %% Outside any request arena (e.g. post-escape IsoLoop SSR turn):
+    %% 1. Transient post-init object writes must NOT eagerly split into sunbeam_props!
+    {ts_obj, PostRef} = PostObj = sunbeam_js:new_object([{<<"a">>, 1}]),
+    ?assert(PostRef >= 1099511627776),
+    sunbeam_js:set_prop(PostObj, <<"a">>, 2),
+    sunbeam_js:set_prop(PostObj, <<"b">>, 3),
+    ?assertEqual(false, ets:member(sunbeam_props, {PostRef, '$proto'})),
+    %% 2. Pre-init global object mutated outside arena STILL splits & marks mutable!
+    sunbeam_js:set_prop(PreObj, <<"x">>, 99),
+    ?assertEqual(true, ets:member(sunbeam_props, {PreRef, '$proto'})),
+    ?assertEqual(99, sunbeam_js:get_prop(PreObj, <<"x">>)),
+    sunbeam_rt:reset().

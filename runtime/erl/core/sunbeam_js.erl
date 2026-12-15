@@ -143,6 +143,7 @@
     alloc_ref/0,
     get_heap/1,
     get_heap_raw/1,
+    get_heap_for_write/1,
     put_heap/2,
     put_heap_noscan/2,
     put_heap_new/2,
@@ -306,6 +307,45 @@ get_heap_ets(Ref) ->
                true -> ok
             end,
             materialize_fn_entry(Kind, CallSpec, Name, Arity);
+        [] ->
+            case ets:member(sunbeam_arr_len, Ref) of
+                true ->
+                    #{
+                        type => arr,
+                        props => #{},
+                        rorder => [],
+                        proto => default_proto(array),
+                        extensible => true
+                    };
+                false ->
+                    undefined
+            end
+    end.
+
+%% Read heap entry for an upcoming write/mutation without triggering RO promotion
+%% (avoids promoting an object or fn_lite into persistent_term only to immediately erase it!).
+get_heap_for_write({lref, _, _} = Ref) ->
+    get_heap_internal(Ref);
+get_heap_for_write(Ref) ->
+    Entry = get_heap_ets_nopromote(Ref),
+    case erlang:get(sunbeam_overlay) of
+        undefined -> Entry;
+        _ -> sunbeam_rt:overlay_patch_entry(Ref, Entry)
+    end.
+
+get_heap_ets_nopromote(Ref) ->
+    case ets:lookup(sunbeam_heap, Ref) of
+        [{Ref, #{split_props := true} = Entry}] ->
+            hydrate_split_props(Ref, Entry);
+        [{Ref, Entry}] ->
+            Entry;
+        [{Ref, fn_lite, Kind, CallSpec, Name, Arity}] ->
+            E = materialize_fn_entry(Kind, CallSpec, Name, Arity),
+            case is_integer(Ref) andalso Ref < ?POST_INIT_REF_BASE
+                 andalso ets:member(sunbeam_promoted_refs, {ro_obj, Ref}) of
+                true -> E#{watched => true};
+                false -> E
+            end;
         [] ->
             case ets:member(sunbeam_arr_len, Ref) of
                 true ->
@@ -563,7 +603,7 @@ put_heap_noscan(Ref, #{mutable := true} = Entry) ->
     ok;
 put_heap_noscan(Ref, Entry) ->
     sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
-    case is_post_init_mut() of
+    case is_post_init_mut(Ref) of
         false ->
             ets:insert(sunbeam_heap, {Ref, Entry});
         true ->
@@ -573,9 +613,10 @@ put_heap_noscan(Ref, Entry) ->
     sunbeam_gc:barrier_write(Ref, Entry),
     ok.
 
-is_post_init_mut() ->
+is_post_init_mut(Ref) ->
     erlang:get(sunbeam_arena_active) =/= undefined orelse
-        (persistent_term:get(sunbeam_ref_base, 0) =:= ?POST_INIT_REF_BASE
+        (is_integer(Ref) andalso Ref < ?POST_INIT_REF_BASE
+         andalso persistent_term:get(sunbeam_ref_base, 0) =:= ?POST_INIT_REF_BASE
          andalso erlang:get(sunbeam_init_phase) =/= true).
 
 put_arena_pdict_entry(Id, #{type := arr} = Entry) ->
@@ -1444,7 +1485,7 @@ define_property_global_real(Obj, PropKey, DescMap) ->
            end;
        true -> ok
     end,
-    Entry = #{props := Props, extensible := Ext} = get_heap_internal(Ref),
+    Entry = #{props := Props, extensible := Ext} = get_heap_for_write(Ref),
     Exists = maps:is_key(PropKey, Props),
     case (not Exists) andalso (not Ext) of
         true ->
@@ -3104,7 +3145,7 @@ set_prop_global_heap(Obj, Ref, Key, Val) ->
                                 #{mutable := true} ->
                                     promote_split_props(Ref, Updated);
                                 _ ->
-                                    case is_post_init_mut() of
+                                    case is_post_init_mut(Ref) of
                                         false ->
                                             Updated;
                                         true ->
@@ -3147,7 +3188,7 @@ set_prop_with_receiver({ts_proxy, PRef}, Key, Val, Recv) ->
 set_prop_with_receiver({ts_arr, Ref} = Arr, Key, Val, Recv) ->
     PropKey = to_prop_key(Key),
     Len = arr_get_len(Ref),
-    Entry = get_heap_internal(Ref),
+    Entry = get_heap_for_write(Ref),
     case PropKey of
         <<"length">> ->
             case maps:get(frozen, Entry, false) of
@@ -3196,11 +3237,11 @@ set_prop_with_receiver({ts_typed_arr, _} = TAObj, Key, Val, Recv) ->
             Val;
         false ->
             Ref = heap_ref(TAObj),
-            set_heap_prop(TAObj, Ref, get_heap_internal(Ref), PropKey, Val, Recv)
+            set_heap_prop(TAObj, Ref, get_heap_for_write(Ref), PropKey, Val, Recv)
     end;
 set_prop_with_receiver({ts_buf, Ref} = BufObj, Key, Val, Recv) ->
     PropKey = to_prop_key(Key),
-    Entry = #{byte_offset := Off, byte_length := BLen} = get_heap_internal(Ref),
+    Entry = #{byte_offset := Off, byte_length := BLen} = get_heap_for_write(Ref),
     case is_array_index(PropKey) of
         {ok, Idx} when Idx < BLen ->
             ByteVal = (if is_integer(Val) -> Val; true -> to_int32(Val) end) band 16#FF,
@@ -3230,7 +3271,7 @@ set_prop_with_receiver({ts_regexp, Ref} = ReObj, Key, Val, Recv) ->
         <<"lastIndex">> ->
             set_regexp_last_index(Ref, Val);
         _ ->
-            Entry = get_heap_internal(Ref),
+            Entry = get_heap_for_write(Ref),
             set_heap_prop(ReObj, Ref, Entry, PropKey, Val, Recv)
     end;
 set_prop_with_receiver({Tag, Ref} = Obj, Key, Val, Recv) when
@@ -3248,13 +3289,13 @@ set_prop_with_receiver({Tag, Ref} = Obj, Key, Val, Recv) when
                     sunbeam_gc:barrier(Val),
                     Val;
                 false ->
-                    case get_heap_internal(Ref) of
+                    case get_heap_for_write(Ref) of
                         undefined -> Val;
                         Entry -> set_heap_prop(Obj, Ref, Entry, PropKey, Val, Recv)
                     end
             end;
         false ->
-            case get_heap_internal(Ref) of
+            case get_heap_for_write(Ref) of
                 undefined -> Val;
                 Entry -> set_heap_prop(Obj, Ref, Entry, PropKey, Val, Recv)
             end
@@ -3380,7 +3421,7 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
                                                 #{mutable := true} ->
                                                     promote_split_props(Ref, Updated);
                                                 _ ->
-                                                    case is_post_init_mut() of
+                                                    case is_post_init_mut(Ref) of
                                                         false ->
                                                             Updated;
                                                         true ->
@@ -3479,7 +3520,7 @@ set_own_on_receiver(Recv, PropKey, Val) ->
         false -> Val;
         true ->
             RRef = heap_ref(Recv),
-            case get_heap_internal(RRef) of
+            case get_heap_for_write(RRef) of
                 #{props := RProps, extensible := RExt} = REntry ->
                     case maps:find(PropKey, RProps) of
                         {ok, {v, _}} ->
@@ -3610,7 +3651,7 @@ del_prop({ts_arr, Ref}, Key) ->
                             arr_elems_del(Ref, Idx),
                             true;
                         _ ->
-                            Entry = get_heap_internal(Ref),
+                            Entry = get_heap_for_write(Ref),
                             case maps:get(sealed, Entry, false) orelse maps:get(frozen, Entry, false) of
                                 true ->
                                     case arr_elems_member(Ref, Idx) of
@@ -3623,7 +3664,7 @@ del_prop({ts_arr, Ref}, Key) ->
                             end
                     end;
                 false ->
-                    del_heap_prop(Ref, get_heap_internal(Ref), PropKey)
+                    del_heap_prop(Ref, get_heap_for_write(Ref), PropKey)
             end
     end;
 del_prop({ts_fast_fn, _, _, _, _} = Fn, Key) ->
@@ -3633,7 +3674,7 @@ del_prop({Tag, Ref}, Key) when
     Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set; Tag =:= ts_regexp;
     Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     PropKey = to_prop_key(Key),
-    case get_heap_internal(Ref) of
+    case get_heap_for_write(Ref) of
         undefined -> true;
         Entry -> del_heap_prop(Ref, Entry, PropKey)
     end;
@@ -3890,7 +3931,7 @@ set_proto({Tag, Ref} = Obj, Proto) when
     Tag =:= ts_buf; Tag =:= ts_typed_arr; Tag =:= ts_map; Tag =:= ts_set;
     Tag =:= ts_regexp; Tag =:= ts_date; Tag =:= ts_gen; Tag =:= ts_err ->
     if Tag =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
-    Entry = get_heap_internal(Ref),
+    Entry = get_heap_for_write(Ref),
     sunbeam_rt:maybe_escape_for_target(Ref, Proto),
     case Entry of
         #{split_props := true} when is_integer(Ref) ->
@@ -4214,7 +4255,7 @@ prevent_extensions(Obj) ->
             Ref = heap_ref(Obj),
             if is_integer(Ref) -> sunbeam_rt:overlay_flush_if_obj(Ref); true -> ok end,
             if element(1, Obj) =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
-            Entry = get_heap_internal(Ref),
+            Entry = get_heap_for_write(Ref),
             put_heap_noscan(Ref, Entry#{extensible => false}),
             Obj
     end.
@@ -4241,7 +4282,7 @@ seal(Obj) ->
             Ref = heap_ref(Obj),
             if is_integer(Ref) -> sunbeam_rt:overlay_flush_if_obj(Ref); true -> ok end,
             if element(1, Obj) =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
-            Entry = #{props := Props} = get_heap_internal(Ref),
+            Entry = #{props := Props} = get_heap_for_write(Ref),
             case Entry of
                 #{split_props := true} -> evict_split_props(Ref, Props);
                 _ -> ok
@@ -4285,7 +4326,7 @@ freeze(Obj) ->
             Ref = heap_ref(Obj),
             if is_integer(Ref) -> sunbeam_rt:overlay_flush_if_obj(Ref); true -> ok end,
             if element(1, Obj) =:= ts_arr -> mark_arr_slow(Ref); true -> ok end,
-            Entry = #{props := Props} = get_heap_internal(Ref),
+            Entry = #{props := Props} = get_heap_for_write(Ref),
             case Entry of
                 #{split_props := true} -> evict_split_props(Ref, Props);
                 _ -> ok

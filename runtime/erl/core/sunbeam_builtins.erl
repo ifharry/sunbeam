@@ -2879,7 +2879,7 @@ install_collections(GlobalObj) ->
     def_fn(MapProto, <<"has">>, 1, fun(This, Args) -> map_has(This, arg(Args, 0)) end),
     def_fn(MapProto, <<"delete">>, 1, fun(This, Args) -> map_delete(This, arg(Args, 0)) end),
     def_fn(MapProto, <<"clear">>, 0, fun({ts_map, Ref}, _) ->
-        Entry = sunbeam_js:get_heap(Ref),
+        Entry = sunbeam_js:get_heap_for_write(Ref),
         sunbeam_js:put_heap(Ref, Entry#{items => #{}, order => []}),
         undefined
     end),
@@ -2987,7 +2987,7 @@ install_collections(GlobalObj) ->
     def_fn(SetProto, <<"has">>, 1, fun(This, Args) -> set_has(This, arg(Args, 0)) end),
     def_fn(SetProto, <<"delete">>, 1, fun(This, Args) -> set_delete(This, arg(Args, 0)) end),
     def_fn(SetProto, <<"clear">>, 0, fun({ts_set, Ref}, _) ->
-        Entry = sunbeam_js:get_heap(Ref),
+        Entry = sunbeam_js:get_heap_for_write(Ref),
         sunbeam_js:put_heap(Ref, Entry#{items => #{}, order => []}),
         undefined
     end),
@@ -3222,7 +3222,7 @@ new_map(IsWeak) ->
     {ts_map, Ref}.
 
 map_set({ts_map, Ref} = M, K, V) ->
-    Entry = #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+    Entry = #{items := Items, order := Order} = sunbeam_js:get_heap_for_write(Ref),
     NK = norm_key(K),
     NewOrder = case maps:is_key(NK, Items) of
         true -> Order;
@@ -3252,7 +3252,7 @@ fast_map_has_items(Items, K) ->
     maps:is_key(norm_key(K), Items).
 
 map_delete({ts_map, Ref}, K) ->
-    Entry = #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+    Entry = #{items := Items, order := Order} = sunbeam_js:get_heap_for_write(Ref),
     NK = norm_key(K),
     case maps:is_key(NK, Items) of
         false -> false;
@@ -3397,7 +3397,7 @@ weak_set_delete(S, V) ->
     set_delete(S, V).
 
 set_add({ts_set, Ref} = S, V) ->
-    Entry = #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+    Entry = #{items := Items, order := Order} = sunbeam_js:get_heap_for_write(Ref),
     NK = norm_key(V),
     case maps:is_key(NK, Items) of
         true -> S;
@@ -3414,7 +3414,7 @@ fast_set_has_items(Items, V) ->
     maps:is_key(norm_key(V), Items).
 
 set_delete({ts_set, Ref}, V) ->
-    Entry = #{items := Items, order := Order} = sunbeam_js:get_heap(Ref),
+    Entry = #{items := Items, order := Order} = sunbeam_js:get_heap_for_write(Ref),
     NK = norm_key(V),
     case maps:is_key(NK, Items) of
         false -> false;
