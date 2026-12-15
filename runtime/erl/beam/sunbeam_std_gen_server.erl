@@ -202,15 +202,19 @@ js_start(StartMode, Args) ->
 
 do_gen_server_start(start_link, unnamed, Payload, Opts) ->
     sunbeam_rt:escape_req_arena(),
+    sunbeam_gc:barrier(Payload),
     gen_server:start_link(?MODULE, Payload, Opts);
 do_gen_server_start(start_link, RegSpec, Payload, Opts) ->
     sunbeam_rt:escape_req_arena(),
+    sunbeam_gc:barrier(Payload),
     gen_server:start_link(RegSpec, ?MODULE, Payload, Opts);
 do_gen_server_start(start, unnamed, Payload, Opts) ->
     sunbeam_rt:escape_req_arena(),
+    sunbeam_gc:barrier(Payload),
     gen_server:start(?MODULE, Payload, Opts);
 do_gen_server_start(start, RegSpec, Payload, Opts) ->
     sunbeam_rt:escape_req_arena(),
+    sunbeam_gc:barrier(Payload),
     gen_server:start(RegSpec, ?MODULE, Payload, Opts).
 
 parse_start_opts(RawHandler, Opts) ->
@@ -367,7 +371,18 @@ call_target(Target, Msg, Timeout) ->
         true -> {sunbeam_wire, ?H:to_wire(Msg)};
         false ->
             sunbeam_rt:maybe_escape_val(Msg),
+            sunbeam_gc:barrier(Msg),
             {sunbeam_local, Msg}
+    end,
+    HadIsoTurn = erlang:get(sunbeam_has_iso_turn) =/= undefined,
+    case HadIsoTurn of
+        true -> sunbeam_rt:iso_turn_leave_if_held();
+        false -> ok
+    end,
+    InAsync = erlang:get(sunbeam_in_async_proc) =:= true,
+    case InAsync of
+        true -> sunbeam_gc:mark_parked(Msg);
+        false -> ok
     end,
     try gen_server:call(ErlTarget, Envelope, Timeout) of
         {sunbeam_local, JsReply} -> JsReply;
@@ -389,13 +404,25 @@ call_target(Target, Msg, Timeout) ->
         exit:Reason ->
             ?H:throw_error(<<"Error">>,
                 <<"GenServer.call failed: ", (?H:format_reason(Reason))/binary>>)
+    after
+        case InAsync of
+            true -> sunbeam_gc:mark_active();
+            false -> ok
+        end,
+        case HadIsoTurn of
+            true -> sunbeam_rt:iso_turn_enter_if_iso();
+            false -> ok
+        end
     end.
 
 cast_target(Target, Msg) ->
     ErlTarget = resolve_target(Target),
     Envelope = case ?H:is_remote_target(ErlTarget) of
         true -> {sunbeam_wire, ?H:to_wire(Msg)};
-        false -> {sunbeam_local, Msg}
+        false ->
+            sunbeam_rt:maybe_escape_val(Msg),
+            sunbeam_gc:barrier(Msg),
+            {sunbeam_local, Msg}
     end,
     ok = gen_server:cast(ErlTarget, Envelope),
     undefined.
@@ -466,6 +493,7 @@ js_reply({ts_obj, _} = FromObj, ReplyVal) ->
                 {From, EnvKind} ->
                     ?H:del_meta({gs_from, Id}),
                     sunbeam_rt:maybe_escape_val(ReplyVal),
+                    sunbeam_gc:barrier(ReplyVal),
                     gen_server:reply(From, wrap_reply(EnvKind, From, ReplyVal)),
                     undefined;
                 undefined ->
@@ -542,6 +570,7 @@ js_child_spec(Args) ->
 %%====================================================================
 
 init({RawHandler, InitArg, ExtraMeta}) ->
+    sunbeam_gc:mark_active(),
     ?H:ensure_tables(),
     HandlerObj = instantiate_handler(RawHandler),
     ModAtom = maps:get(mod, ExtraMeta, undefined),
@@ -562,23 +591,27 @@ init({RawHandler, InitArg, ExtraMeta}) ->
     end,
     case InitRes of
         {ok, UserState} ->
-            {ok, #gs_state{
+            GS = #gs_state{
                 handler = HandlerObj,
                 raw_handler = RawHandler,
                 user_state = UserState,
                 handler_mod = ModAtom,
                 export_key = ExportKey,
                 hint_name = HintName
-            }};
+            },
+            gc_quiesce_gs(GS),
+            {ok, GS};
         {ok, UserState, Extra} ->
-            {ok, #gs_state{
+            GS = #gs_state{
                 handler = HandlerObj,
                 raw_handler = RawHandler,
                 user_state = UserState,
                 handler_mod = ModAtom,
                 export_key = ExportKey,
                 hint_name = HintName
-            }, Extra};
+            },
+            gc_quiesce_gs(GS),
+            {ok, GS, Extra};
         ignore ->
             ?H:untrack_process(self()),
             ignore;
@@ -587,26 +620,70 @@ init({RawHandler, InitArg, ExtraMeta}) ->
             {stop, Reason}
     end.
 
+gc_quiesce_gs(#gs_state{handler = H, raw_handler = R, user_state = U}) ->
+    sunbeam_gc:mark_quiescent({H, R, U}).
+
+gc_quiesce_async_out({noreply, NextState}) ->
+    gc_quiesce_gs(NextState);
+gc_quiesce_async_out({noreply, NextState, _}) ->
+    gc_quiesce_gs(NextState);
+gc_quiesce_async_out({stop, _Reason, NextState}) ->
+    gc_quiesce_gs(NextState);
+gc_quiesce_async_out(_) ->
+    ok.
+
 handle_call(RawRequest, From, State = #gs_state{handler = HandlerObj, user_state = UserState}) ->
+    sunbeam_gc:mark_active(),
     {EnvKind, JsMsg} = unwrap_envelope(RawRequest),
     case find_method(HandlerObj, [<<"handleCall">>, <<"handle_call">>]) of
         undefined ->
+            gc_quiesce_gs(State),
             {reply, wrap_reply(EnvKind, From, sunbeam_js:new_object([{<<"error">>, <<"unhandled_call">>}])), State};
         CallFn ->
-            FromJs = make_from_handle(From, EnvKind),
+            {FromJs, FromId} = make_from_handle(From, EnvKind),
             Res = try
                 sunbeam_rt:call(CallFn, HandlerObj, [JsMsg, FromJs, UserState])
             catch
                 throw:{ts_throw, ErrVal} ->
+                    ?H:del_meta({gs_from, FromId}),
                     exit({js_error, ErrVal})
             end,
-            interpret_call_result(Res, EnvKind, From, State)
+            Out = interpret_call_result(Res, EnvKind, From, State),
+            case Out of
+                {reply, Reply, NextState} ->
+                    ?H:del_meta({gs_from, FromId}),
+                    sunbeam_gc:barrier(Reply),
+                    gc_quiesce_gs(NextState),
+                    Out;
+                {reply, Reply, NextState, _} ->
+                    ?H:del_meta({gs_from, FromId}),
+                    sunbeam_gc:barrier(Reply),
+                    gc_quiesce_gs(NextState),
+                    Out;
+                {noreply, NextState} ->
+                    gc_quiesce_gs(NextState),
+                    Out;
+                {noreply, NextState, _} ->
+                    gc_quiesce_gs(NextState),
+                    Out;
+                {stop, _, Reply, NextState} ->
+                    ?H:del_meta({gs_from, FromId}),
+                    sunbeam_gc:barrier(Reply),
+                    gc_quiesce_gs(NextState),
+                    Out;
+                {stop, _, NextState} ->
+                    ?H:del_meta({gs_from, FromId}),
+                    gc_quiesce_gs(NextState),
+                    Out
+            end
     end.
 
 handle_cast(RawMsg, State = #gs_state{handler = HandlerObj, user_state = UserState}) ->
+    sunbeam_gc:mark_active(),
     {_EnvKind, JsMsg} = unwrap_envelope(RawMsg),
     case find_method(HandlerObj, [<<"handleCast">>, <<"handle_cast">>]) of
         undefined ->
+            gc_quiesce_gs(State),
             {noreply, State};
         CastFn ->
             Res = try
@@ -615,13 +692,17 @@ handle_cast(RawMsg, State = #gs_state{handler = HandlerObj, user_state = UserSta
                 throw:{ts_throw, ErrVal} ->
                     exit({js_error, ErrVal})
             end,
-            interpret_async_result(Res, State)
+            Out = interpret_async_result(Res, State),
+            gc_quiesce_async_out(Out),
+            Out
     end.
 
 handle_info(RawInfo, State = #gs_state{handler = HandlerObj, user_state = UserState}) ->
+    sunbeam_gc:mark_active(),
     {_EnvKind, JsInfo} = unwrap_envelope(RawInfo),
     case find_method(HandlerObj, [<<"handleInfo">>, <<"handle_info">>, <<"info">>]) of
         undefined ->
+            gc_quiesce_gs(State),
             {noreply, State};
         InfoFn ->
             Res = try
@@ -630,12 +711,16 @@ handle_info(RawInfo, State = #gs_state{handler = HandlerObj, user_state = UserSt
                 throw:{ts_throw, ErrVal} ->
                     exit({js_error, ErrVal})
             end,
-            interpret_async_result(Res, State)
+            Out = interpret_async_result(Res, State),
+            gc_quiesce_async_out(Out),
+            Out
     end.
 
 handle_continue(ContinueArg, State = #gs_state{handler = HandlerObj, user_state = UserState}) ->
+    sunbeam_gc:mark_active(),
     case find_method(HandlerObj, [<<"handleContinue">>, <<"handle_continue">>, <<"continue">>]) of
         undefined ->
+            gc_quiesce_gs(State),
             {noreply, State};
         ContFn ->
             Res = try
@@ -644,10 +729,13 @@ handle_continue(ContinueArg, State = #gs_state{handler = HandlerObj, user_state 
                 throw:{ts_throw, ErrVal} ->
                     exit({js_error, ErrVal})
             end,
-            interpret_async_result(Res, State)
+            Out = interpret_async_result(Res, State),
+            gc_quiesce_async_out(Out),
+            Out
     end.
 
 terminate(Reason, #gs_state{handler = HandlerObj, user_state = UserState}) ->
+    sunbeam_gc:mark_active(),
     ?H:untrack_process(self()),
     case find_method(HandlerObj, [<<"terminate">>]) of
         undefined ->
@@ -669,6 +757,7 @@ code_change(OldVsn, State = #gs_state{
     export_key = ExportKey,
     hint_name = HintName
 }, Extra) ->
+    sunbeam_gc:mark_active(),
     {NewRaw, NewHandler} = case ModAtom of
         undefined ->
             {OldRaw, OldHandler};
@@ -691,11 +780,13 @@ code_change(OldVsn, State = #gs_state{
             ]),
             interpret_code_change(Res, UserState)
     end,
-    {ok, State#gs_state{
+    NextState = State#gs_state{
         handler = NewHandler,
         raw_handler = NewRaw,
         user_state = NewUserState
-    }}.
+    },
+    gc_quiesce_gs(NextState),
+    {ok, NextState}.
 
 %%====================================================================
 %% Callback Return Value Interpreters
@@ -878,7 +969,7 @@ make_from_handle({CallerPid, Tag} = From, EnvKind) ->
     sunbeam_js:define_property(Obj, <<"__sunbeam_from_id">>, #{
         value => Id, writable => false, enumerable => false, configurable => true
     }),
-    Obj.
+    {Obj, Id}.
 
 %%====================================================================
 %% Handler Instantiation & Hot-Reload Module Introspection

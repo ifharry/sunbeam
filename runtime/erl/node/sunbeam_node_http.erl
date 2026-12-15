@@ -608,8 +608,10 @@ drain_upgrade_mailbox(Sock, Transport, Acc) ->
     end.
 
 handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, RecvTimeout, ArenaWarm) ->
+    sunbeam_gc:mark_quiescent(ServerObj),
     case read_http_request_or_upgrade(Sock, Transport, InitBuf, RecvTimeout) of
         {upgrade, #{method := Method, url := Url, version := Ver, headers := HdrPairs, head := HeadBin0, conn_mode := ConnMode}} ->
+            sunbeam_gc:mark_active(),
             case ?EV:get_listeners(ServerObj, <<"upgrade">>) of
                 [] ->
                     %% No 'upgrade' listener registered: handle as normal HTTP request
@@ -658,6 +660,7 @@ handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, Rec
                     end
             end;
         {ok, Method, Url, Ver, HdrPairs, BodyBin, Trailing, ConnMode} ->
+            sunbeam_gc:mark_active(),
             case ArenaWarm of true -> ok; false -> sunbeam_rt:begin_async_arena() end,
             ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
             dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, Trailing);
@@ -810,6 +813,7 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
     end.
 
 http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing) ->
+    sunbeam_gc:mark_quiescent({ServerObj, ReqObj, ResObj}),
     receive
         {stream_write, Bytes} ->
             case (try transport_send(Transport, Sock, Bytes) catch _:_ -> {error, closed} end) of
@@ -2778,6 +2782,7 @@ ensure_http_pool() ->
                                 {write_concurrency, auto}
                             ]),
                             Self ! {Tag, ok},
+                            sunbeam_gc:mark_quiescent(undefined),
                             receive stop -> ok end
                         catch
                             error:badarg -> Self ! {Tag, existing}
@@ -5077,12 +5082,12 @@ build_tls_server_opts(Opts) ->
     end.
 
 make_js_iterator(List) ->
-    Ref = ?H:state_new(List),
+    Cell = sunbeam_rt:cell_new(List),
     Iter = ?H:new_obj([]),
     ?H:set(Iter, <<"next">>, ?H:fn(fun(_, _) ->
-        case ?H:state_get(Ref, []) of
+        case sunbeam_rt:cell_get(Cell) of
             [H | T] ->
-                ?H:state_put(Ref, T),
+                sunbeam_rt:cell_set(Cell, T),
                 ?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]);
             [] ->
                 ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}])
