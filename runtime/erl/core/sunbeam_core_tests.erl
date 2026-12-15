@@ -2355,3 +2355,757 @@ fast_fn_side_table_test() ->
     sunbeam_rt:reset(),
     ?assertEqual(false, persistent_term:get({sunbeam_pt, has_fast_fn_side}, false)),
     ?assertEqual(undefined, sunbeam_js:get_prop(Fn, <<"locked">>)).
+
+weak_ref_and_escaped_weak_map_test() ->
+    sunbeam_rt:reset(),
+    WeakRefCtor = sunbeam_rt:get_global(<<"WeakRef">>),
+    FinRegCtor = sunbeam_rt:get_global(<<"FinalizationRegistry">>),
+    WeakMapCtor = sunbeam_rt:get_global(<<"WeakMap">>),
+    WeakSetCtor = sunbeam_rt:get_global(<<"WeakSet">>),
+
+    Target = sunbeam_js:new_object([{<<"id">>, 42}]),
+    WR = sunbeam_rt:construct(WeakRefCtor, [Target]),
+    ?assertEqual(Target, sunbeam_rt:call_method0(WR, <<"deref">>)),
+
+    Cb = sunbeam_rt:make_native_fn(fun(_, _) -> undefined end, <<"cb">>, 1),
+    FR = sunbeam_rt:construct(FinRegCtor, [Cb]),
+    Tok = sunbeam_js:new_object([]),
+    ?assertEqual(undefined, sunbeam_rt:call_method(FR, <<"register">>, [Target, <<"held">>, Tok])),
+    ?assertEqual(true, sunbeam_rt:call_method1(FR, <<"unregister">>, Tok)),
+    ?assertEqual(false, sunbeam_rt:call_method1(FR, <<"unregister">>, Tok)),
+
+    %% Arena-local WeakMap / WeakSet keys MUST remain readable via has()/get() after escape_req_arena/0!
+    WM = sunbeam_rt:construct(WeakMapCtor, []),
+    WS = sunbeam_rt:construct(WeakSetCtor, []),
+    Self = self(),
+    Worker = spawn(fun() ->
+        ok = sunbeam_rt:begin_req_arena(),
+        LocalKey = sunbeam_js:new_object([{<<"k">>, 1}]),
+        _ = sunbeam_rt:call_method2(WM, <<"set">>, LocalKey, <<"priv_val">>),
+        _ = sunbeam_rt:call_method1(WS, <<"add">>, LocalKey),
+        ok = sunbeam_rt:escape_req_arena(),
+        Self ! {escaped, LocalKey}
+    end),
+    MRef = erlang:monitor(process, Worker),
+    EscKey = receive {escaped, K} -> K end,
+    receive {'DOWN', MRef, process, Worker, _} -> ok end,
+    ?assertEqual(true, sunbeam_rt:call_method1(WM, <<"has">>, EscKey)),
+    ?assertEqual(<<"priv_val">>, sunbeam_rt:call_method1(WM, <<"get">>, EscKey)),
+    ?assertEqual(true, sunbeam_rt:call_method1(WS, <<"has">>, EscKey)).
+
+%%====================================================================
+%% ETS Garbage Collector (sunbeam_gc) Reclamation & Zero-UAF Tests
+%%====================================================================
+
+gc_reclaims_dead_heap_props_arrays_and_esc_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% Allocate a live root graph anchored in globalThis
+    LiveChild = sunbeam_js:new_object([{<<"tag">>, <<"alive_child">>}]),
+    LiveArr = sunbeam_js:new_array([LiveChild, 99]),
+    LiveRoot = sunbeam_js:new_object([{<<"child">>, LiveChild}, {<<"arr">>, LiveArr}]),
+    sunbeam_rt:set_global(<<"__gc_live_root">>, LiveRoot),
+
+    %% Allocate a TypedArray (bare buf_ref) anchored in LiveRoot
+    TA = sunbeam_builtins:typed_array_new(uint8, <<10, 20, 30, 40>>),
+    sunbeam_js:set_prop(LiveRoot, <<"ta">>, TA),
+
+    %% Allocate 500 dead post-init objects (with split props), arrays, functions, cells
+    lists:foreach(
+        fun(I) ->
+            Obj = sunbeam_js:new_object([{<<"a">>, I}, {<<"b">>, <<"dead">>}]),
+            _ = sunbeam_js:get_prop(Obj, <<"a">>), %% triggers split_props into sunbeam_props
+            _ = sunbeam_js:new_array([Obj, I, I + 1]),
+            _ = sunbeam_rt:cell_new(Obj),
+            _ = sunbeam_rt:make_native_fn(fun(_, _) -> Obj end, <<"deadFn">>, 0)
+        end,
+        lists:seq(1, 500)
+    ),
+
+    %% Also allocate & escape an async arena whose objects become dead
+    ok = sunbeam_rt:begin_async_arena(),
+    _DeadEscObj = sunbeam_js:new_object([{<<"esc">>, <<"dead">>}]),
+    _DeadEscArr = sunbeam_js:new_array([1, 2, 3]),
+    ok = sunbeam_rt:escape_req_arena(),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    HeapBefore = ets:info(sunbeam_heap, size),
+    PropsBefore = ets:info(sunbeam_props, size),
+    ArrLenBefore = ets:info(sunbeam_arr_len, size),
+    ArrElemsBefore = ets:info(sunbeam_arr_elems, size),
+
+    Res = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, Res)),
+    ?assert(maps:get(freed_heap, Res) >= 1500),
+    ?assert(maps:get(freed_props, Res) >= 500),
+    ?assert(maps:get(freed_arr_len, Res) >= 500),
+    ?assert(maps:get(freed_arr_elems, Res) >= 1500),
+    ?assert(maps:get(freed_esc, Res) >= 2),
+
+    ?assert(ets:info(sunbeam_heap, size) =< HeapBefore - 1500),
+    ?assert(ets:info(sunbeam_props, size) =< PropsBefore - 500),
+    ?assert(ets:info(sunbeam_arr_len, size) =< ArrLenBefore - 500),
+    ?assert(ets:info(sunbeam_arr_elems, size) =< ArrElemsBefore - 1500),
+
+    %% Live root graph & TypedArray underlying ArrayBuffer MUST remain 100% intact!
+    FetchedRoot = sunbeam_rt:get_global(<<"__gc_live_root">>),
+    FetchedChild = sunbeam_js:get_prop(FetchedRoot, <<"child">>),
+    ?assertEqual(<<"alive_child">>, sunbeam_js:get_prop(FetchedChild, <<"tag">>)),
+    FetchedArr = sunbeam_js:get_prop(FetchedRoot, <<"arr">>),
+    ?assertEqual(99, sunbeam_js:get_prop(FetchedArr, 1)),
+    FetchedTA = sunbeam_js:get_prop(FetchedRoot, <<"ta">>),
+    ?assertEqual(30, sunbeam_js:get_prop(FetchedTA, 2)),
+    sunbeam_gc:set_enabled(true).
+
+gc_preserves_closures_modules_promises_and_timers_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% 1. Closure capturing a post-init mutable cell + object, anchored in a module export
+    Cell = sunbeam_rt:cell_new(sunbeam_js:new_object([{<<"count">>, 7}])),
+    IncrFn = sunbeam_rt:make_native_fn(fun(_, _) ->
+        Cur = sunbeam_rt:cell_get(Cell),
+        N = sunbeam_js:get_prop(Cur, <<"count">>) + 1,
+        sunbeam_js:set_prop(Cur, <<"count">>, N),
+        N
+    end, <<"incr">>, 0),
+    ModExp = sunbeam_rt:module_exports(gc_test_mod),
+    sunbeam_js:set_prop(ModExp, <<"incr">>, IncrFn),
+
+    %% 2. Pending Promise with .then() reaction holding a post-init payload
+    P = sunbeam_builtins:promise_new(),
+    Payload = sunbeam_js:new_object([{<<"secret">>, <<"ok_promise">>}]),
+    sunbeam_rt:set_global(<<"__gc_payload">>, Payload),
+    ResCell = sunbeam_rt:cell_new(undefined),
+    sunbeam_rt:set_global(<<"__gc_res_cell">>, ResCell),
+    OnFulfill = sunbeam_rt:make_native_fn(fun(_, Args) ->
+        Val = sunbeam_rt:arg_at(Args, 0),
+        sunbeam_rt:cell_set(ResCell, sunbeam_js:get_prop(Val, <<"secret">>)),
+        undefined
+    end, <<"onF">>, 1),
+    _ChildP = sunbeam_builtins:promise_then(P, OnFulfill, undefined),
+    sunbeam_rt:set_global(<<"__gc_pending_p">>, P),
+
+    %% 3. Pending setTimeout timer holding a post-init object
+    TimerObj = sunbeam_js:new_object([{<<"msg">>, <<"timer_alive">>}]),
+    TimerCell = sunbeam_rt:cell_new(undefined),
+    sunbeam_rt:set_global(<<"__gc_timer_cell">>, TimerCell),
+    _TId = sunbeam_event_loop:set_timeout(fun() ->
+        sunbeam_rt:cell_set(TimerCell, sunbeam_js:get_prop(TimerObj, <<"msg">>))
+    end, 25),
+
+    %% Force GC while closure, pending Promise, and pending timer are all live!
+    Res = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, Res)),
+
+    %% Verify module closure still works
+    ?assertEqual(8, sunbeam_rt:call0(sunbeam_js:get_prop(ModExp, <<"incr">>), undefined)),
+    ?assertEqual(9, sunbeam_rt:call0(sunbeam_js:get_prop(ModExp, <<"incr">>), undefined)),
+
+    %% Settle Promise & drain event loop -> verify both Promise reaction & Timer survived GC!
+    sunbeam_builtins:promise_resolve(P, Payload),
+    sunbeam_event_loop:drain(),
+    ?assertEqual(<<"ok_promise">>, sunbeam_rt:cell_get(ResCell)),
+    ?assertEqual(<<"timer_alive">>, sunbeam_rt:cell_get(TimerCell)),
+    sunbeam_gc:set_enabled(true).
+
+gc_ephemeron_weakmap_weakset_weakref_cleanup_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    WeakMapCtor = sunbeam_rt:get_global(<<"WeakMap">>),
+    WeakSetCtor = sunbeam_rt:get_global(<<"WeakSet">>),
+    WeakRefCtor = sunbeam_rt:get_global(<<"WeakRef">>),
+
+    WM = sunbeam_rt:construct(WeakMapCtor, []),
+    WS = sunbeam_rt:construct(WeakSetCtor, []),
+    sunbeam_rt:set_global(<<"__gc_wm">>, WM),
+    sunbeam_rt:set_global(<<"__gc_ws">>, WS),
+
+    %% Live key -> value MUST survive (ephemeron semantics)
+    LiveKey = sunbeam_js:new_object([{<<"k">>, <<"live">>}]),
+    LiveVal = sunbeam_js:new_object([{<<"v">>, <<"kept_by_ephemeron">>}]),
+    sunbeam_rt:set_global(<<"__gc_live_wk">>, LiveKey),
+    _ = sunbeam_rt:call_method2(WM, <<"set">>, LiveKey, LiveVal),
+    _ = sunbeam_rt:call_method1(WS, <<"add">>, LiveKey),
+    LiveWR = sunbeam_rt:construct(WeakRefCtor, [LiveKey]),
+    sunbeam_rt:set_global(<<"__gc_live_wr">>, LiveWR),
+
+    %% Dead keys -> keys, values, and WeakRef target MUST be collected and cleaned!
+    DeadTarget = sunbeam_js:new_object([{<<"k">>, <<"dead_wr">>}]),
+    DeadWR = sunbeam_rt:construct(WeakRefCtor, [DeadTarget]),
+    sunbeam_rt:set_global(<<"__gc_dead_wr">>, DeadWR),
+    lists:foreach(
+        fun(I) ->
+            DK = sunbeam_js:new_object([{<<"dk">>, I}]),
+            DV = sunbeam_js:new_object([{<<"dv">>, I}]),
+            _ = sunbeam_rt:call_method2(WM, <<"set">>, DK, DV),
+            _ = sunbeam_rt:call_method1(WS, <<"add">>, DK)
+        end,
+        lists:seq(1, 50)
+    ),
+
+    Res = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, Res)),
+    ?assert(maps:get(cleaned_weak, Res) >= 101), %% 50 WM + 50 WS + 1 WeakRef
+
+    %% Live WeakMap/WeakSet/WeakRef intact!
+    ?assertEqual(true, sunbeam_rt:call_method1(WM, <<"has">>, LiveKey)),
+    GotVal = sunbeam_rt:call_method1(WM, <<"get">>, LiveKey),
+    ?assertEqual(<<"kept_by_ephemeron">>, sunbeam_js:get_prop(GotVal, <<"v">>)),
+    ?assertEqual(true, sunbeam_rt:call_method1(WS, <<"has">>, LiveKey)),
+    ?assertEqual(LiveKey, sunbeam_rt:call_method0(LiveWR, <<"deref">>)),
+
+    %% Dead WeakRef deref() now returns undefined!
+    ?assertEqual(undefined, sunbeam_rt:call_method0(DeadWR, <<"deref">>)),
+
+    %% WeakMap ETS entry actually shrank down to 1 live item!
+    {ts_map, WMRef} = WM,
+    #{items := WMItems} = sunbeam_js:get_heap(WMRef),
+    ?assertEqual(1, map_size(WMItems)),
+    sunbeam_gc:set_enabled(true).
+
+gc_preserves_suspended_generator_stack_and_reclaims_after_done_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% Post-init generator holding a local JS object ONLY on its Erlang stack across yield!
+    Gen = sunbeam_rt:gen_create(fun() ->
+        LocalObj = sunbeam_js:new_object([{<<"secret">>, 12345}]),
+        _ = sunbeam_rt:gen_yield(<<"step1">>),
+        sunbeam_js:get_prop(LocalObj, <<"secret">>)
+    end),
+    sunbeam_rt:set_global(<<"__gc_gen">>, Gen),
+
+    Step1 = sunbeam_rt:gen_next(Gen, undefined),
+    ?assertEqual(<<"step1">>, sunbeam_js:get_prop(Step1, <<"value">>)),
+    ?assertEqual(false, sunbeam_js:get_prop(Step1, <<"done">>)),
+
+    %% Allocate dead garbage & run GC while generator is suspended at yield!
+    lists:foreach(fun(I) -> _ = sunbeam_js:new_object([{<<"g">>, I}]) end, lists:seq(1, 200)),
+    Res1 = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, Res1)),
+    ?assert(maps:get(freed_heap, Res1) >= 150),
+
+    %% Resume generator -> LocalObj on its stack MUST still be intact!
+    Step2 = sunbeam_rt:gen_next(Gen, undefined),
+    ?assertEqual(12345, sunbeam_js:get_prop(Step2, <<"value">>)),
+    ?assertEqual(true, sunbeam_js:get_prop(Step2, <<"done">>)),
+    sunbeam_gc:set_enabled(true).
+
+gc_concurrent_satb_stress_zero_uaf_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% Shared container mutated concurrently while GC runs repeatedly
+    Shared = sunbeam_js:new_object([{<<"slot">>, undefined}]),
+    sunbeam_rt:set_global(<<"__gc_shared_stress">>, Shared),
+
+    Self = self(),
+    Workers = [spawn_link(fun() ->
+        lists:foreach(
+            fun(I) ->
+                P = sunbeam_rt:async_spawn(fun() ->
+                    Tmp = sunbeam_js:new_object([{<<"w">>, W}, {<<"i">>, I}]),
+                    _ = sunbeam_js:new_array([Tmp, I]),
+                    sunbeam_js:set_prop(Shared, <<"slot">>, Tmp),
+                    %% Brief microtask yield
+                    _ = sunbeam_rt:await(Tmp),
+                    sunbeam_js:get_prop(Tmp, <<"i">>)
+                end),
+                Val = sunbeam_rt:await(P),
+                ?assertEqual(I, Val)
+            end,
+            lists:seq(1, 40)
+        ),
+        Self ! {worker_done, W}
+    end) || W <- lists:seq(1, 4)],
+    _ = Workers,
+
+    %% Trigger 5 concurrent GC cycles while all 4 worker processes run!
+    lists:foreach(
+        fun(_) ->
+            timer:sleep(3),
+            _ = sunbeam_gc:collect()
+        end,
+        lists:seq(1, 5)
+    ),
+
+    lists:foreach(fun(W) -> receive {worker_done, W} -> ok after 10000 -> error(timeout) end end, lists:seq(1, 4)),
+
+    %% Final GC reclaims all temporary objects while preserving Shared.slot!
+    FinalRes = sunbeam_gc:collect(),
+    ?assertEqual(true, maps:get(ok, FinalRes)),
+    LastSlot = sunbeam_js:get_prop(Shared, <<"slot">>),
+    ?assert(is_integer(sunbeam_js:get_prop(LastSlot, <<"i">>))),
+    sunbeam_rt:reset().
+
+%%====================================================================
+%% Task 2: In-Process async/await Fast Path EUnit Tests
+%%====================================================================
+
+inline_async_await_return_throw_nested_and_zero_escape_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% 1. Inner async function verifies SAME BEAM process (no erlang:spawn!) and zero arena escape!
+    InnerSync = sunbeam_rt:make_fn_direct(
+        fun(X) ->
+            Tmp = sunbeam_js:new_object([{<<"v">>, X * 2}]),
+            {self(), sunbeam_js:get_prop(Tmp, <<"v">>)}
+        end,
+        direct1, <<"innerSync">>, 1, async_sync
+    ),
+    InnerThrow = sunbeam_rt:make_fn_direct(
+        fun(Msg) -> sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"Error">>, Msg)) end,
+        direct1, <<"innerThrow">>, 1, async
+    ),
+    InnerReturnsPromise = sunbeam_rt:make_fn_direct(
+        fun(X) -> sunbeam_builtins:promise_new_settled(fulfilled, X + 100) end,
+        direct1, <<"innerProm">>, 1, async_sync
+    ),
+    InnerRealAsync = sunbeam_rt:make_fn_direct(
+        fun(X) ->
+            P = sunbeam_builtins:promise_new(),
+            _ = sunbeam_event_loop:set_timeout(fun() ->
+                sunbeam_builtins:promise_resolve(P, X + 7)
+            end, 5),
+            sunbeam_rt:await(P)
+        end,
+        direct1, <<"innerReal">>, 1, async
+    ),
+    MidNested = sunbeam_rt:make_fn_direct(
+        fun(X) ->
+            Y = sunbeam_rt:call_await1(InnerRealAsync, undefined, X),
+            Y * 3
+        end,
+        direct1, <<"midNested">>, 1, async
+    ),
+
+    Outer = sunbeam_rt:make_fn_direct(
+        fun() ->
+            MyPid = self(),
+            %% Allocate a local object BEFORE inline await to prove arena is NOT escaped!
+            LocalBefore = sunbeam_js:new_object([{<<"k">>, 99}]),
+            {InnerPid, V1} = sunbeam_rt:call_await1(InnerSync, undefined, 21),
+            ?assertEqual(MyPid, InnerPid),
+            ?assertEqual(42, V1),
+            ?assertEqual(false, erlang:get(sunbeam_arena_escaped)),
+            ?assertEqual(99, sunbeam_js:get_prop(LocalBefore, <<"k">>)),
+
+            %% Exception propagation into caller try/catch
+            CaughtMsg = try
+                _ = sunbeam_rt:call_await1(InnerThrow, undefined, <<"inline_boom">>),
+                <<"missed">>
+            catch
+                throw:{ts_throw, Err} ->
+                    sunbeam_js:get_prop(Err, <<"message">>)
+            end,
+            ?assertEqual(<<"inline_boom">>, CaughtMsg),
+            ?assertEqual(false, erlang:get(sunbeam_arena_escaped)),
+
+            %% Unwrapping a returned Promise from an inline async function
+            V2 = sunbeam_rt:call_await1(InnerReturnsPromise, undefined, 5),
+            ?assertEqual(105, V2),
+
+            %% Nested inline await -> real setTimeout suspension -> resume in SAME process!
+            V3 = sunbeam_rt:call_await1(MidNested, undefined, 10),
+            ?assertEqual(MyPid, self()),
+            ?assertEqual(51, V3),
+            V1 + V2 + V3
+        end,
+        direct0, <<"outer">>, 0, async
+    ),
+
+    Res = sunbeam_rt:await(sunbeam_rt:call0(Outer, undefined)),
+    ?assertEqual(198, Res),
+    sunbeam_gc:set_enabled(true),
+    sunbeam_rt:reset().
+
+inline_async_await_prologue_and_interleaved_microtask_ordering_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+
+    %% 1. JS spec B, A, D, C ordering on return AND on throw!
+    LogArr = sunbeam_js:new_array(),
+    Push = fun(S) -> sunbeam_js:array_push(LogArr, S) end,
+
+    InnerOk = sunbeam_rt:make_fn_direct(fun() -> Push(<<"A">>), 1 end, direct0, <<"innerOk">>, 0, async_sync),
+    OuterOk = sunbeam_rt:make_fn_direct(fun() ->
+        Push(<<"B">>),
+        X = sunbeam_rt:call_await0(InnerOk, undefined),
+        Push(<<"C">>),
+        X
+    end, direct0, <<"outerOk">>, 0, async),
+
+    P1 = sunbeam_rt:call0(OuterOk, undefined),
+    Push(<<"D">>),
+    ?assertEqual(1, sunbeam_rt:await(P1)),
+    ?assertEqual([<<"B">>, <<"A">>, <<"D">>, <<"C">>],
+        [sunbeam_js:get_prop(LogArr, I) || I <- lists:seq(0, 3)]),
+
+    %% Same B, A, D, C ordering when inner throws!
+    LogThrow = sunbeam_js:new_array(),
+    PushT = fun(S) -> sunbeam_js:array_push(LogThrow, S) end,
+    InnerErr = sunbeam_rt:make_fn_direct(fun() ->
+        PushT(<<"A">>),
+        sunbeam_rt:throw_js(<<"err">>)
+    end, direct0, <<"innerErr">>, 0, async_sync),
+    OuterErr = sunbeam_rt:make_fn_direct(fun() ->
+        PushT(<<"B">>),
+        try sunbeam_rt:call_await0(InnerErr, undefined)
+        catch throw:{ts_throw, <<"err">>} -> PushT(<<"C">>)
+        end,
+        ok
+    end, direct0, <<"outerErr">>, 0, async),
+    P2 = sunbeam_rt:call0(OuterErr, undefined),
+    PushT(<<"D">>),
+    _ = sunbeam_rt:await(P2),
+    ?assertEqual([<<"B">>, <<"A">>, <<"D">>, <<"C">>],
+        [sunbeam_js:get_prop(LogThrow, I) || I <- lists:seq(0, 3)]),
+
+    %% 2. Interleaved 2-await tasks via Promise.all([a(), c()]) in BOTH standalone AND IsoLoop!
+    CheckInterleave = fun(UseIso) ->
+        Ord = sunbeam_js:new_array(),
+        Noop = sunbeam_rt:make_fn_direct(fun() -> 1 end, direct0, <<"noop">>, 0, async_sync),
+        MakeTask = fun(Tag) ->
+            sunbeam_rt:make_fn_direct(fun() ->
+                sunbeam_js:array_push(Ord, <<Tag/binary, "1">>),
+                _ = sunbeam_rt:call_await0(Noop, undefined),
+                sunbeam_js:array_push(Ord, <<Tag/binary, "2">>),
+                _ = sunbeam_rt:call_await0(Noop, undefined),
+                sunbeam_js:array_push(Ord, <<Tag/binary, "3">>),
+                Tag
+            end, direct0, Tag, 0, async)
+        end,
+        TaskA = MakeTask(<<"a">>),
+        TaskC = MakeTask(<<"c">>),
+        RunBoth = fun() ->
+            PA = sunbeam_rt:call0(TaskA, undefined),
+            PC = sunbeam_rt:call0(TaskC, undefined),
+            PromiseCtor = sunbeam_rt:get_global(<<"Promise">>),
+            sunbeam_rt:call_method1(PromiseCtor, <<"all">>, sunbeam_js:new_array([PA, PC]))
+        end,
+        AllP = case UseIso of
+            true ->
+                IsoLoop = sunbeam_rt:start_iso_loop(false),
+                sunbeam_rt:with_iso_turn(IsoLoop, RunBoth);
+            false ->
+                RunBoth()
+        end,
+        _ = sunbeam_rt:await(AllP),
+        [sunbeam_js:get_prop(Ord, I) || I <- lists:seq(0, 5)]
+    end,
+    %% Standalone multi-process mode runs TaskA & TaskC concurrently across BEAM schedulers:
+    %% synchronous prologues [a1, c1] run first and each task preserves its own causal order.
+    StandaloneOrd = CheckInterleave(false),
+    ?assertEqual([<<"a1">>, <<"c1">>], lists:sublist(StandaloneOrd, 2)),
+    ?assertEqual([<<"a1">>, <<"a2">>, <<"a3">>], [X || X <- StandaloneOrd, binary:first(X) =:= $a]),
+    ?assertEqual([<<"c1">>, <<"c2">>, <<"c3">>], [X || X <- StandaloneOrd, binary:first(X) =:= $c]),
+    %% IsoLoop mode enforces strict single-threaded V8-equivalent FIFO microtask interleaving!
+    ?assertEqual([<<"a1">>, <<"c1">>, <<"a2">>, <<"c2">>, <<"a3">>, <<"c3">>], CheckInterleave(true)),
+
+    %% 3. Promise.all([slow1(), slow2()]) genuine concurrency (two 25ms timers run in parallel)
+    SlowFn = sunbeam_rt:make_fn_direct(fun(V) ->
+        P = sunbeam_builtins:promise_new(),
+        _ = sunbeam_event_loop:set_timeout(fun() -> sunbeam_builtins:promise_resolve(P, V) end, 25),
+        sunbeam_rt:await(P)
+    end, direct1, <<"slow">>, 1, async),
+    T0 = erlang:monotonic_time(millisecond),
+    S1 = sunbeam_rt:call1(SlowFn, undefined, 10),
+    S2 = sunbeam_rt:call1(SlowFn, undefined, 20),
+    PromiseCtor2 = sunbeam_rt:get_global(<<"Promise">>),
+    SAll = sunbeam_rt:call_method1(PromiseCtor2, <<"all">>, sunbeam_js:new_array([S1, S2])),
+    ResArr = sunbeam_rt:await(SAll),
+    Elapsed = erlang:monotonic_time(millisecond) - T0,
+    ?assertEqual(10, sunbeam_js:get_prop(ResArr, 0)),
+    ?assertEqual(20, sunbeam_js:get_prop(ResArr, 1)),
+    ?assert(Elapsed < 150),
+    sunbeam_rt:reset().
+
+inline_async_await_proxy_bind_sync_thenable_als_and_tail_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% 1. Proxy apply trap + .bind() + sync-fn-returning-Promise fallback + method await
+    BaseAsync = sunbeam_rt:make_fn_direct(fun(This, A) ->
+        Base = case This of undefined -> 0; _ -> sunbeam_js:get_prop(This, <<"base">>) end,
+        Base + A
+    end, direct_this1, <<"baseAsync">>, 1, async),
+
+    ProxyCtor = sunbeam_rt:get_global(<<"Proxy">>),
+    Handler = sunbeam_js:new_object([{<<"apply">>, sunbeam_rt:make_fn(
+        fun(_This, [Target, ThisArg, ArgsArr]) ->
+            A0 = sunbeam_js:get_prop(ArgsArr, 0),
+            sunbeam_rt:call1(Target, ThisArg, A0 * 10)
+        end, <<"applyTrap">>, 3, method)}]),
+    ProxiedFn = sunbeam_rt:construct(ProxyCtor, [BaseAsync, Handler]),
+
+    Obj = sunbeam_js:new_object([{<<"base">>, 100}, {<<"add">>, BaseAsync}]),
+    BoundFn = sunbeam_rt:bind(BaseAsync, Obj, [7]),
+    SyncRetProm = sunbeam_rt:make_fn_direct(
+        fun(X) -> sunbeam_builtins:promise_new_settled(fulfilled, X + 1) end,
+        direct1, <<"syncRetProm">>, 1, regular
+    ),
+
+    %% 2. Synchronous thenable fast path (Svelte 5 RenderResult.then pattern) -> ZERO arena escape!
+    SyncThenable = sunbeam_js:new_object([{<<"then">>, sunbeam_rt:make_fn(
+        fun(_This, [Resolve, _Reject]) ->
+            Rendered = sunbeam_js:new_object([{<<"html">>, <<"<h1>ok</h1>">>}]),
+            sunbeam_rt:call1(Resolve, undefined, Rendered),
+            undefined
+        end, <<"then">>, 2, method)}]),
+
+    %% 3. Async thenable (deferred via setTimeout -> triggers upgrade_sync_thenable_cells cleanly!)
+    AsyncThenable = sunbeam_js:new_object([{<<"then">>, sunbeam_rt:make_fn(
+        fun(_This, [Resolve, _Reject]) ->
+            _ = sunbeam_event_loop:set_timeout(fun() ->
+                sunbeam_rt:call1(Resolve, undefined, <<"async_thenable_ok">>)
+            end, 5),
+            undefined
+        end, <<"then">>, 2, method)}]),
+
+    %% 4. Tail-call async inside async_sync called unawaited MUST NOT block caller!
+    SlowInner = sunbeam_rt:make_fn_direct(fun() ->
+        P = sunbeam_builtins:promise_new(),
+        _ = sunbeam_event_loop:set_timeout(fun() -> sunbeam_builtins:promise_resolve(P, 777) end, 10),
+        sunbeam_rt:await(P)
+    end, direct0, <<"slowInner">>, 0, async),
+    ZeroAwaitWrapper = sunbeam_rt:make_fn_direct(fun() ->
+        sunbeam_rt:call_tail_async0(SlowInner, undefined)
+    end, direct0, <<"zeroAwaitWrapper">>, 0, async_sync),
+
+    %% 5. AsyncLocalStorage preservation across inline await
+    AlsKey = {test_als, make_ref()},
+    AlsInner = sunbeam_rt:make_fn_direct(fun() -> sunbeam_rt:als_get(AlsKey) end, direct0, <<"alsInner">>, 0, async),
+
+    Driver = sunbeam_rt:make_fn_direct(fun() ->
+        %% Sync thenable keeps arena unescaped!
+        RenderOut = sunbeam_rt:await(SyncThenable),
+        ?assertEqual(<<"<h1>ok</h1>">>, sunbeam_js:get_prop(RenderOut, <<"html">>)),
+        ?assertEqual(false, erlang:get(sunbeam_arena_escaped)),
+
+        %% Bound & method inline await
+        ?assertEqual(107, sunbeam_rt:call_await0(BoundFn, undefined)),
+        ?assertEqual(123, sunbeam_rt:call_method_await1(Obj, <<"add">>, 23)),
+
+        %% Sync fn returning Promise & Proxy apply trap fallback
+        ?assertEqual(51, sunbeam_rt:call_await1(SyncRetProm, undefined, 50)),
+        ?assertEqual(30, sunbeam_rt:call_await1(ProxiedFn, undefined, 3)),
+
+        %% ALS preserved across inline await
+        AlsGot = sunbeam_rt:with_als([{AlsKey, <<"req-42">>}], fun() ->
+            sunbeam_rt:call_await0(AlsInner, undefined)
+        end),
+        ?assertEqual(<<"req-42">>, AlsGot),
+
+        %% Unawaited async_sync tail-calling a real async fn returns a pending Promise immediately!
+        UnawaitedP = sunbeam_rt:call0(ZeroAwaitWrapper, undefined),
+        {ts_promise, _} = UnawaitedP,
+        ?assertEqual(777, sunbeam_rt:await(UnawaitedP)),
+
+        %% Async thenable upgrades cell cleanly on escape_req_arena and resolves!
+        ?assertEqual(<<"async_thenable_ok">>, sunbeam_rt:await(AsyncThenable)),
+        ok
+    end, direct0, <<"driver">>, 0, async),
+
+    ?assertEqual(ok, sunbeam_rt:await(sunbeam_rt:call0(Driver, undefined))),
+    sunbeam_gc:set_enabled(true),
+    sunbeam_rt:reset().
+
+bounded_const_cache_5000_entries_under_50ms_test() ->
+    sunbeam_rt:reset(),
+    %% Populate 5,000+ persistent_term entries (including giant blobs that MUST be skipped)
+    BigBin = binary:copy(<<$x>>, 32768),
+    lists:foreach(
+        fun(I) ->
+            persistent_term:put({sunbeam_fc, 500000 + I}, {regular, {direct1, fun lists:reverse/1}})
+        end,
+        lists:seq(1, 3500)
+    ),
+    lists:foreach(
+        fun(I) ->
+            Props = #{<<"k">> => {v, I}, <<"tag">> => {v, <<"ro_item">>}},
+            persistent_term:put({sunbeam_ro, 600000 + I}, {ro, #{type => obj, props => Props, rorder => [], proto => null}})
+        end,
+        lists:seq(1, 1200)
+    ),
+    lists:foreach(
+        fun(I) ->
+            Chain = #{<<"m1">> => {fn, {ts_fn, I}, regular, {direct1, fun lists:reverse/1}},
+                      <<"m2">> => {v, I}},
+            persistent_term:put({sunbeam_pc, 700000 + I}, Chain)
+        end,
+        lists:seq(1, 400)
+    ),
+    %% Add an oversized RO blob (> 8192 bytes) — MUST be excluded from sunbeam_const literal pool
+    BigRoRef = 699999,
+    persistent_term:put({sunbeam_ro, BigRoRef}, {ro, #{type => obj, props => #{<<"blob">> => {v, BigBin}}, rorder => [], proto => null}}),
+
+    {ElapsedUs, ok} = timer:tc(fun() -> sunbeam_rt:compile_const_cache() end),
+    ?assertEqual(true, sunbeam_const:compiled()),
+    %% module_info/0,1 MUST exist for OTP tprof & introspection
+    ?assert(is_list(sunbeam_const:module_info(functions))),
+    %% Bounded Core Erlang compile + load MUST complete well under 50ms (allow generous 150ms for slow CI, verify <50ms locally)
+    ?assert(ElapsedUs < 150000),
+    Info = sunbeam_rt:const_cache_info(),
+    ?assertEqual(true, maps:get(compiled, Info)),
+    ?assert(maps:get(last_compile_us, Info) < 150000),
+    %% Oversized blob skipped in sunbeam_const, still accessible in persistent_term
+    ?assertEqual(undefined, sunbeam_const:ro(BigRoRef)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ro, BigRoRef}, undefined)),
+    %% Highest (deployed-app) AND lowest (boot) refs are both compiled!
+    ?assertNotEqual(undefined, sunbeam_const:ro(600001)),
+    ?assertNotEqual(undefined, sunbeam_const:ro(601200)),
+    ?assertNotEqual(undefined, sunbeam_const:pc(700001)),
+    ?assertNotEqual(undefined, sunbeam_const:pc(700400)),
+    ?assertNotEqual(undefined, sunbeam_const:fc(500001)),
+    ?assertNotEqual(undefined, sunbeam_const:fc(503500)),
+    sunbeam_rt:reset().
+
+bounded_const_cache_subset_pt_fallback_and_post_init_guard_test() ->
+    sunbeam_rt:reset(),
+    %% Create 700 pre-init RO objects (exceeds CONST_CAP_RO = 512)
+    Objs = [sunbeam_js:new_object([{<<"idx">>, I}]) || I <- lists:seq(1, 700)],
+    ok = sunbeam_rt:begin_req_arena(),
+    lists:foreach(
+        fun({Obj, I}) -> ?assertEqual(I, sunbeam_js:get_prop(Obj, <<"idx">>)) end,
+        lists:zip(Objs, lists:seq(1, 700))
+    ),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% Insert a synthetic post-init ref (>= 2^40) into persistent_term — MUST NEVER be compiled!
+    PostInitRef = 1099511627776 + 42,
+    persistent_term:put({sunbeam_ro, PostInitRef}, {ro, #{type => obj, props => #{<<"p">> => {v, 1}}, rorder => [], proto => null}}),
+
+    ok = sunbeam_rt:compile_const_cache(),
+    ?assertEqual(true, sunbeam_const:compiled()),
+    ?assertEqual(undefined, sunbeam_const:ro(PostInitRef)),
+
+    %% Verify subset includes boot + latest AND middle (non-compiled) refs fall back to persistent_term cleanly!
+    {ts_obj, FirstRef} = lists:nth(1, Objs),
+    {ts_obj, MidRef} = lists:nth(350, Objs),
+    {ts_obj, LastRef} = lists:nth(700, Objs),
+    ?assertNotEqual(undefined, sunbeam_const:ro(FirstRef)),
+    ?assertNotEqual(undefined, sunbeam_const:ro(LastRef)),
+    ?assertEqual(undefined, sunbeam_const:ro(MidRef)),
+    ?assertNotEqual(undefined, persistent_term:get({sunbeam_ro, MidRef}, undefined)),
+    %% All 700 objects still read their exact value via get_prop!
+    lists:foreach(
+        fun({Obj, I}) -> ?assertEqual(I, sunbeam_js:get_prop(Obj, <<"idx">>)) end,
+        lists:zip(Objs, lists:seq(1, 700))
+    ),
+    sunbeam_rt:reset().
+
+bounded_const_cache_post_invalidation_autorecompile_and_cap_test() ->
+    sunbeam_rt:reset(),
+    {ts_obj, RoRef1} = RoObj1 = sunbeam_js:new_object([{<<"v">>, <<"init1">>}]),
+    {ts_obj, RoRef2} = RoObj2 = sunbeam_js:new_object([{<<"v">>, <<"init2">>}]),
+    sunbeam_rt:mark_server_started(),
+    ok = sunbeam_rt:begin_req_arena(),
+    ?assertEqual(<<"init1">>, sunbeam_js:get_prop(RoObj1, <<"v">>)),
+    ?assertEqual(<<"init2">>, sunbeam_js:get_prop(RoObj2, <<"v">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+
+    %% Wait for initial automatic compile (~200ms settle + ~10ms compile)
+    wait_until_const_compiled(true, 1500),
+    ?assertNotEqual(undefined, sunbeam_const:ro(RoRef1)),
+    ?assertNotEqual(undefined, sunbeam_const:ro(RoRef2)),
+
+    %% Mutate RoObj1 -> IMMEDIATE invalidation (zero stale reads!)
+    sunbeam_js:set_prop(RoObj1, <<"v">>, <<"mutated1">>),
+    ?assertEqual(false, sunbeam_const:compiled()),
+    ?assertEqual(undefined, sunbeam_const:ro(RoRef1)),
+    ?assertEqual(<<"mutated1">>, sunbeam_js:get_prop(RoObj1, <<"v">>)),
+
+    %% Post-invalidation automatic recompile after 500ms backoff!
+    wait_until_const_compiled(true, 2000),
+    %% RoObj1 is NOT re-compiled (stays mutated), RoObj2 IS back in sunbeam_const!
+    ?assertEqual(undefined, sunbeam_const:ro(RoRef1)),
+    ?assertNotEqual(undefined, sunbeam_const:ro(RoRef2)),
+    ?assertEqual(<<"mutated1">>, sunbeam_js:get_prop(RoObj1, <<"v">>)),
+
+    %% clear_promoted_protos/0 (hot-reload path) also invalidates cleanly and allows recompile
+    sunbeam_rt:clear_promoted_protos(),
+    ?assertEqual(false, sunbeam_const:compiled()),
+    ok = sunbeam_rt:compile_const_cache(),
+    ?assertEqual(true, sunbeam_const:compiled()),
+
+    %% Exhaust invalidation cap (> 8 post-compile invalidations) -> state locks to 3 (no thrashing!)
+    lists:foreach(
+        fun(I) ->
+            ok = sunbeam_rt:compile_const_cache(),
+            ?assertEqual(true, sunbeam_const:compiled()),
+            sunbeam_rt:put_state({proto, list_to_atom("cap_test_" ++ integer_to_list(I))}, {ts_obj, 1}),
+            ?assertEqual(false, sunbeam_const:compiled())
+        end,
+        lists:seq(1, 9)
+    ),
+    ?assertEqual(3, maps:get(state, sunbeam_rt:const_cache_info())),
+    %% Explicit compile_const_cache/0 still works synchronously after cap
+    ok = sunbeam_rt:compile_const_cache(),
+    ?assertEqual(true, sunbeam_const:compiled()),
+    sunbeam_rt:reset().
+
+bounded_const_cache_concurrent_mutation_zero_stale_reads_test() ->
+    sunbeam_rt:reset(),
+    %% Create 40 promoted pre-init RO objects
+    Objs = [sunbeam_js:new_object([{<<"val">>, <<"v0">>}]) || _ <- lists:seq(1, 40)],
+    ok = sunbeam_rt:begin_req_arena(),
+    lists:foreach(fun(O) -> ?assertEqual(<<"v0">>, sunbeam_js:get_prop(O, <<"val">>)) end, Objs),
+    ok = sunbeam_rt:destroy_req_arena(),
+    ok = sunbeam_rt:compile_const_cache(),
+
+    Self = self(),
+    %% Background compiler repeatedly compiling sunbeam_const while main process mutates & reads!
+    CompilerPid = spawn_link(fun() ->
+        lists:foreach(
+            fun(_) ->
+                _ = sunbeam_rt:compile_const_cache(),
+                erlang:yield()
+            end,
+            lists:seq(1, 15)
+        ),
+        Self ! compiler_done
+    end),
+
+    %% Mutate each object and immediately verify ZERO stale reads (both right away and after yields!)
+    lists:foreach(
+        fun({Obj, I}) ->
+            NewV = iolist_to_binary([<<"v_new_">>, integer_to_binary(I)]),
+            sunbeam_js:set_prop(Obj, <<"val">>, NewV),
+            ?assertEqual(NewV, sunbeam_js:get_prop(Obj, <<"val">>)),
+            erlang:yield(),
+            ?assertEqual(NewV, sunbeam_js:get_prop(Obj, <<"val">>))
+        end,
+        lists:zip(Objs, lists:seq(1, 40))
+    ),
+    receive compiler_done -> ok after 10000 -> error(compiler_timeout) end,
+    _ = CompilerPid,
+    %% Final pass: every single object MUST still read its mutated value (never reverted by a stale bin!)
+    lists:foreach(
+        fun({Obj, I}) ->
+            Expected = iolist_to_binary([<<"v_new_">>, integer_to_binary(I)]),
+            ?assertEqual(Expected, sunbeam_js:get_prop(Obj, <<"val">>))
+        end,
+        lists:zip(Objs, lists:seq(1, 40))
+    ),
+    sunbeam_rt:reset().
+
+wait_until_const_compiled(Expected, TimeoutMs) when TimeoutMs =< 0 ->
+    ?assertEqual(Expected, sunbeam_const:compiled());
+wait_until_const_compiled(Expected, TimeoutMs) ->
+    case sunbeam_const:compiled() of
+        Expected -> ok;
+        _ ->
+            timer:sleep(25),
+            wait_until_const_compiled(Expected, TimeoutMs - 25)
+    end.

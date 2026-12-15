@@ -124,6 +124,7 @@ ensure_port_q() ->
                         {decentralized_counters, true}
                     ]),
                     Self ! {Tag, ok},
+                    sunbeam_gc:mark_quiescent(undefined),
                     receive stop -> ok end
                 catch
                     error:badarg ->

@@ -252,64 +252,86 @@ agent_call(ErlTarget, Req, Timeout) ->
 %%====================================================================
 
 init({agent_init, InitFn}) when is_tuple(InitFn), (element(1, InitFn) =:= ts_fn orelse element(1, InitFn) =:= ts_fast_fn) ->
+    sunbeam_gc:mark_active(),
     try
         State = sunbeam_rt:call(InitFn, undefined, []),
+        sunbeam_gc:mark_quiescent(State),
         {ok, State}
     catch
         throw:{ts_throw, ErrVal} ->
             {stop, {js_error, ErrVal}}
     end;
 init({agent_init, InitVal}) ->
+    sunbeam_gc:mark_quiescent(InitVal),
     {ok, InitVal}.
 
 handle_call({agent_get, Fn}, _From, State) when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
+    sunbeam_gc:mark_active(),
     try
         Res = sunbeam_rt:call(Fn, undefined, [State]),
+        sunbeam_gc:barrier(Res),
+        sunbeam_gc:mark_quiescent(State),
         {reply, {ok, Res}, State}
     catch
         throw:{ts_throw, ErrVal} ->
+            sunbeam_gc:mark_quiescent(State),
             {reply, {js_error, ErrVal}, State}
     end;
 handle_call({agent_get, undefined}, _From, State) ->
+    sunbeam_gc:barrier(State),
+    sunbeam_gc:mark_quiescent(State),
     {reply, {ok, State}, State};
 handle_call({agent_update, Fn}, _From, State) when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
+    sunbeam_gc:mark_active(),
     try
         NewState = sunbeam_rt:call(Fn, undefined, [State]),
+        sunbeam_gc:mark_quiescent(NewState),
         {reply, {ok, undefined}, NewState}
     catch
         throw:{ts_throw, ErrVal} ->
+            sunbeam_gc:mark_quiescent(State),
             {reply, {js_error, ErrVal}, State}
     end;
 handle_call({agent_get_and_update, Fn}, _From, State) when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
+    sunbeam_gc:mark_active(),
     try
         Res = sunbeam_rt:call(Fn, undefined, [State]),
         case interpret_get_and_update(Res) of
             {ok, RetVal, NewState} ->
+                sunbeam_gc:barrier(RetVal),
+                sunbeam_gc:mark_quiescent(NewState),
                 {reply, {ok, RetVal}, NewState};
             error ->
                 Err = sunbeam_rt:make_error(<<"TypeError">>,
                     <<"Agent.getAndUpdate callback must return [value, newState] or { value, state }">>),
+                sunbeam_gc:mark_quiescent(State),
                 {reply, {js_error, Err}, State}
         end
     catch
         throw:{ts_throw, ErrVal} ->
+            sunbeam_gc:mark_quiescent(State),
             {reply, {js_error, ErrVal}, State}
     end;
 handle_call(_Other, _From, State) ->
+    sunbeam_gc:mark_quiescent(State),
     {reply, {ok, State}, State}.
 
 handle_cast({agent_cast, Fn}, State) when is_tuple(Fn), (element(1, Fn) =:= ts_fn orelse element(1, Fn) =:= ts_fast_fn) ->
+    sunbeam_gc:mark_active(),
     try
         NewState = sunbeam_rt:call(Fn, undefined, [State]),
+        sunbeam_gc:mark_quiescent(NewState),
         {noreply, NewState}
     catch
         throw:{ts_throw, ErrVal} ->
             exit({js_error, ErrVal})
     end;
 handle_cast(_Other, State) ->
+    sunbeam_gc:mark_quiescent(State),
     {noreply, State}.
 
 handle_info(_Info, State) ->
+    sunbeam_gc:mark_quiescent(State),
     {noreply, State}.
 
 terminate(_Reason, _State) ->
@@ -317,6 +339,7 @@ terminate(_Reason, _State) ->
     ok.
 
 code_change(_OldVsn, State, _Extra) ->
+    sunbeam_gc:mark_quiescent(State),
     {ok, State}.
 
 interpret_get_and_update({ts_arr, _} = Arr) ->

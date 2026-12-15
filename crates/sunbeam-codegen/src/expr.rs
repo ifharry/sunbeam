@@ -1206,35 +1206,7 @@ impl<'a> FuncCompiler<'a> {
                 if self.try_emit_direct_lexical_call(callee, args)? {
                     return Ok(());
                 }
-                if let Some(fixed_args) = Self::extract_fixed_call_args(args) {
-                    self.emit_call_fixed(callee, &fixed_args)?;
-                } else if let (Some(callee_op), Some(const_args)) = (
-                    self.try_simple_operand(callee),
-                    Self::try_const_call_args(args),
-                ) {
-                    self.emit_move(callee_op, Reg::X(0));
-                    self.emit_move(Operand::atom("undefined"), Reg::X(1));
-                    self.emit_move(const_args, Reg::X(2));
-                    self.emit_call_ext("sunbeam_rt", "call", 3);
-                } else if let (Some(callee_op), Some(arg_ops)) = (
-                    self.try_simple_operand(callee),
-                    self.try_simple_call_args(args),
-                ) {
-                    self.emit_list_from_operands_into(&arg_ops, Reg::X(2));
-                    self.emit_move(callee_op, Reg::X(0));
-                    self.emit_move(Operand::atom("undefined"), Reg::X(1));
-                    self.emit_call_ext("sunbeam_rt", "call", 3);
-                } else {
-                    let y_callee = self.alloc_temp();
-                    self.emit_expr(callee)?;
-                    self.emit_move(Operand::X(0), Reg::Y(y_callee));
-                    self.emit_call_args_into_x0(args)?;
-                    self.emit_move(Operand::X(0), Reg::X(2));
-                    self.emit_move(Operand::Y(y_callee), Reg::X(0));
-                    self.emit_move(Operand::atom("undefined"), Reg::X(1));
-                    self.emit_call_ext("sunbeam_rt", "call", 3);
-                    self.free_temp(y_callee);
-                }
+                self.emit_call_expr_with_prefix(callee, args, "call")?;
             }
             IrExprKind::MethodCall {
                 object,
@@ -1246,59 +1218,7 @@ impl<'a> FuncCompiler<'a> {
                 {
                     return Ok(());
                 }
-                if let Some(fixed_args) = Self::extract_fixed_call_args(args) {
-                    self.emit_method_call_fixed(object, property, &fixed_args)?;
-                } else if let (Some(obj_op), Some(prop_op), Some(const_args)) = (
-                    self.try_simple_operand(object),
-                    self.try_simple_operand(property),
-                    Self::try_const_call_args(args),
-                ) {
-                    self.emit_move(obj_op, Reg::X(0));
-                    self.emit_move(prop_op, Reg::X(1));
-                    self.emit_move(const_args, Reg::X(2));
-                    self.emit_call_ext("sunbeam_rt", "call_method", 3);
-                } else if let (Some(obj_op), Some(prop_op), Some(arg_ops)) = (
-                    self.try_simple_operand(object),
-                    self.try_simple_operand(property),
-                    self.try_simple_call_args(args),
-                ) {
-                    self.emit_list_from_operands_into(&arg_ops, Reg::X(2));
-                    self.emit_move(obj_op, Reg::X(0));
-                    self.emit_move(prop_op, Reg::X(1));
-                    self.emit_call_ext("sunbeam_rt", "call_method", 3);
-                } else if let (Some(prop_op), Some(const_args)) = (
-                    self.try_simple_operand(property),
-                    Self::try_const_call_args(args),
-                ) {
-                    self.emit_expr(object)?;
-                    self.emit_move(prop_op, Reg::X(1));
-                    self.emit_move(const_args, Reg::X(2));
-                    self.emit_call_ext("sunbeam_rt", "call_method", 3);
-                } else if let Some(prop_op) = self.try_simple_operand(property) {
-                    let y_obj = self.alloc_temp();
-                    self.emit_expr(object)?;
-                    self.emit_move(Operand::X(0), Reg::Y(y_obj));
-                    self.emit_call_args_into_x0(args)?;
-                    self.emit_move(Operand::X(0), Reg::X(2));
-                    self.emit_move(Operand::Y(y_obj), Reg::X(0));
-                    self.emit_move(prop_op, Reg::X(1));
-                    self.emit_call_ext("sunbeam_rt", "call_method", 3);
-                    self.free_temp(y_obj);
-                } else {
-                    let y_obj = self.alloc_temp();
-                    let y_prop = self.alloc_temp();
-                    self.emit_expr(object)?;
-                    self.emit_move(Operand::X(0), Reg::Y(y_obj));
-                    self.emit_expr(property)?;
-                    self.emit_move(Operand::X(0), Reg::Y(y_prop));
-                    self.emit_call_args_into_x0(args)?;
-                    self.emit_move(Operand::X(0), Reg::X(2));
-                    self.emit_move(Operand::Y(y_obj), Reg::X(0));
-                    self.emit_move(Operand::Y(y_prop), Reg::X(1));
-                    self.emit_call_ext("sunbeam_rt", "call_method", 3);
-                    self.free_temp(y_prop);
-                    self.free_temp(y_obj);
-                }
+                self.emit_method_call_expr_with_prefix(object, property, args, "call_method")?;
             }
             IrExprKind::SuperCall { super_class, args } => {
                 let y_sup = self.alloc_temp();
@@ -1344,7 +1264,7 @@ impl<'a> FuncCompiler<'a> {
 
             // --- Optional chaining ---
             IrExprKind::OptionalChain { base, chain } => {
-                self.emit_optional_chain(base, chain)?;
+                self.emit_optional_chain(base, chain, false)?;
             }
 
             // --- Operators ---
@@ -1603,10 +1523,32 @@ impl<'a> FuncCompiler<'a> {
             }
 
             // --- Async & generators ---
-            IrExprKind::Await(inner) => {
-                self.emit_expr(inner)?;
-                self.emit_call_ext("sunbeam_rt", "await", 1);
-            }
+            IrExprKind::Await(inner) => match &inner.kind {
+                IrExprKind::Call { callee, args } => {
+                    self.emit_call_expr_with_prefix(callee, args, "call_await")?;
+                }
+                IrExprKind::MethodCall {
+                    object,
+                    property,
+                    args,
+                } => {
+                    self.emit_method_call_expr_with_prefix(
+                        object,
+                        property,
+                        args,
+                        "call_method_await",
+                    )?;
+                }
+                IrExprKind::OptionalChain { base, chain }
+                    if matches!(chain.last(), Some(IrOptionalOp::Call { .. })) =>
+                {
+                    self.emit_optional_chain(base, chain, true)?;
+                }
+                _ => {
+                    self.emit_expr(inner)?;
+                    self.emit_call_ext("sunbeam_rt", "await", 1);
+                }
+            },
             IrExprKind::Yield { value, delegate } => {
                 if let Some(v) = value {
                     self.emit_expr(v)?;
@@ -1727,7 +1669,13 @@ impl<'a> FuncCompiler<'a> {
 
         let js_name = target_fn.js_name.clone();
         let arity = target_fn.arity as i64;
-        let kind_atom = target_fn.kind.abi_atom();
+        let kind_atom = if target_fn.kind == sunbeam_ir::FunctionKind::Async
+            && self.direct_analysis.async_sync_funcs.contains(&func_id)
+        {
+            "async_sync"
+        } else {
+            target_fn.kind.abi_atom()
+        };
 
         // Fast direct-arity closure path (`sunbeam_rt:make_fn_direct/5`):
         // Targets `'__fn_<id>$direct'` directly via `make_fun3` (with `env: []` when 0 captures,
@@ -2378,6 +2326,14 @@ impl<'a> FuncCompiler<'a> {
                 let Some(dinfo) = self.direct_analysis.direct_funcs.get(&binding.func_id) else {
                     return Ok(false);
                 };
+                if self
+                    .module
+                    .functions
+                    .get(binding.func_id.0 as usize)
+                    .is_some_and(|f| f.kind == sunbeam_ir::FunctionKind::Async)
+                {
+                    return Ok(false);
+                }
                 if dinfo.uses_this {
                     return Ok(false);
                 }
@@ -2406,6 +2362,14 @@ impl<'a> FuncCompiler<'a> {
                 let Some(dinfo) = self.direct_analysis.direct_funcs.get(&binding.func_id) else {
                     return Ok(false);
                 };
+                if self
+                    .module
+                    .functions
+                    .get(binding.func_id.0 as usize)
+                    .is_some_and(|f| f.kind == sunbeam_ir::FunctionKind::Async)
+                {
+                    return Ok(false);
+                }
                 if dinfo.uses_this {
                     return Ok(false);
                 }
@@ -2538,7 +2502,7 @@ impl<'a> FuncCompiler<'a> {
             self.emit_jump(done_lbl);
             self.emit_label(slow_lbl);
             if let Some(fixed_args) = Self::extract_fixed_call_args(args) {
-                self.emit_call_fixed(callee, &fixed_args)?;
+                self.emit_call_fixed_with(callee, &fixed_args, "call")?;
             } else {
                 let y_callee = self.alloc_temp();
                 self.emit_expr(callee)?;
@@ -2572,22 +2536,122 @@ impl<'a> FuncCompiler<'a> {
     }
 
     /// Emit a zero-list-allocation call (`sunbeam_rt:call0/2` .. `call3/5`) for 0..=3 fixed args.
-    fn emit_call_fixed(&mut self, callee: &IrExpr, args: &[&IrExpr]) -> Result<(), CodegenError> {
+    pub(crate) fn emit_call_expr_with_prefix(
+        &mut self,
+        callee: &IrExpr,
+        args: &[IrCallArg],
+        prefix: &str,
+    ) -> Result<(), CodegenError> {
+        if let Some(fixed_args) = Self::extract_fixed_call_args(args) {
+            self.emit_call_fixed_with(callee, &fixed_args, prefix)?;
+        } else if let (Some(callee_op), Some(const_args)) = (
+            self.try_simple_operand(callee),
+            Self::try_const_call_args(args),
+        ) {
+            self.emit_move(callee_op, Reg::X(0));
+            self.emit_move(Operand::atom("undefined"), Reg::X(1));
+            self.emit_move(const_args, Reg::X(2));
+            self.emit_call_ext("sunbeam_rt", prefix, 3);
+        } else if let (Some(callee_op), Some(arg_ops)) = (
+            self.try_simple_operand(callee),
+            self.try_simple_call_args(args),
+        ) {
+            self.emit_list_from_operands_into(&arg_ops, Reg::X(2));
+            self.emit_move(callee_op, Reg::X(0));
+            self.emit_move(Operand::atom("undefined"), Reg::X(1));
+            self.emit_call_ext("sunbeam_rt", prefix, 3);
+        } else {
+            let y_callee = self.alloc_temp();
+            self.emit_expr(callee)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_callee));
+            self.emit_call_args_into_x0(args)?;
+            self.emit_move(Operand::X(0), Reg::X(2));
+            self.emit_move(Operand::Y(y_callee), Reg::X(0));
+            self.emit_move(Operand::atom("undefined"), Reg::X(1));
+            self.emit_call_ext("sunbeam_rt", prefix, 3);
+            self.free_temp(y_callee);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn emit_method_call_expr_with_prefix(
+        &mut self,
+        object: &IrExpr,
+        property: &IrExpr,
+        args: &[IrCallArg],
+        prefix: &str,
+    ) -> Result<(), CodegenError> {
+        if let Some(fixed_args) = Self::extract_fixed_call_args(args) {
+            self.emit_method_call_fixed_with(object, property, &fixed_args, prefix)?;
+        } else if let (Some(obj_op), Some(prop_op), Some(const_args)) = (
+            self.try_simple_operand(object),
+            self.try_simple_operand(property),
+            Self::try_const_call_args(args),
+        ) {
+            self.emit_move(obj_op, Reg::X(0));
+            self.emit_move(prop_op, Reg::X(1));
+            self.emit_move(const_args, Reg::X(2));
+            self.emit_call_ext("sunbeam_rt", prefix, 3);
+        } else if let (Some(obj_op), Some(prop_op), Some(arg_ops)) = (
+            self.try_simple_operand(object),
+            self.try_simple_operand(property),
+            self.try_simple_call_args(args),
+        ) {
+            self.emit_list_from_operands_into(&arg_ops, Reg::X(2));
+            self.emit_move(obj_op, Reg::X(0));
+            self.emit_move(prop_op, Reg::X(1));
+            self.emit_call_ext("sunbeam_rt", prefix, 3);
+        } else if let (Some(prop_op), Some(const_args)) = (
+            self.try_simple_operand(property),
+            Self::try_const_call_args(args),
+        ) {
+            self.emit_expr(object)?;
+            self.emit_move(prop_op, Reg::X(1));
+            self.emit_move(const_args, Reg::X(2));
+            self.emit_call_ext("sunbeam_rt", prefix, 3);
+        } else if let Some(prop_op) = self.try_simple_operand(property) {
+            let y_obj = self.alloc_temp();
+            self.emit_expr(object)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_obj));
+            self.emit_call_args_into_x0(args)?;
+            self.emit_move(Operand::X(0), Reg::X(2));
+            self.emit_move(Operand::Y(y_obj), Reg::X(0));
+            self.emit_move(prop_op, Reg::X(1));
+            self.emit_call_ext("sunbeam_rt", prefix, 3);
+            self.free_temp(y_obj);
+        } else {
+            let y_obj = self.alloc_temp();
+            let y_prop = self.alloc_temp();
+            self.emit_expr(object)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_obj));
+            self.emit_expr(property)?;
+            self.emit_move(Operand::X(0), Reg::Y(y_prop));
+            self.emit_call_args_into_x0(args)?;
+            self.emit_move(Operand::X(0), Reg::X(2));
+            self.emit_move(Operand::Y(y_obj), Reg::X(0));
+            self.emit_move(Operand::Y(y_prop), Reg::X(1));
+            self.emit_call_ext("sunbeam_rt", prefix, 3);
+            self.free_temp(y_prop);
+            self.free_temp(y_obj);
+        }
+        Ok(())
+    }
+
+    fn emit_call_fixed_with(
+        &mut self,
+        callee: &IrExpr,
+        args: &[&IrExpr],
+        prefix: &str,
+    ) -> Result<(), CodegenError> {
         let n = args.len();
-        let fn_name = match n {
-            0 => "call0",
-            1 => "call1",
-            2 => "call2",
-            3 => "call3",
-            _ => unreachable!(),
-        };
+        let fn_name = format!("{prefix}{n}");
         let arity = 2 + n as u32;
 
         // 0-arg call: evaluate callee straight into x0 with zero Y spills!
         if n == 0 {
             self.emit_expr(callee)?;
             self.emit_move(Operand::atom("undefined"), Reg::X(1));
-            self.emit_call_ext("sunbeam_rt", fn_name, arity);
+            self.emit_call_ext("sunbeam_rt", &fn_name, arity);
             return Ok(());
         }
 
@@ -2609,7 +2673,7 @@ impl<'a> FuncCompiler<'a> {
                 for (i, op) in arg_ops.into_iter().enumerate() {
                     self.emit_move(op, Reg::X(2 + i as u32));
                 }
-                self.emit_call_ext("sunbeam_rt", fn_name, arity);
+                self.emit_call_ext("sunbeam_rt", &fn_name, arity);
                 return Ok(());
             }
         }
@@ -2636,7 +2700,7 @@ impl<'a> FuncCompiler<'a> {
         for (i, y) in y_args.iter().enumerate() {
             self.emit_move(Operand::Y(*y), Reg::X(2 + i as u32));
         }
-        self.emit_call_ext("sunbeam_rt", fn_name, arity);
+        self.emit_call_ext("sunbeam_rt", &fn_name, arity);
 
         for y in y_args.into_iter().rev() {
             self.free_temp(y);
@@ -2645,21 +2709,16 @@ impl<'a> FuncCompiler<'a> {
         Ok(())
     }
 
-    /// Emit a zero-list-allocation method call (`sunbeam_rt:call_method0/2` .. `call_method3/5`) for 0..=3 fixed args.
-    fn emit_method_call_fixed(
+    /// Emit a zero-list-allocation method call (`<prefix>0/2` .. `<prefix>3/5`) for 0..=3 fixed args.
+    fn emit_method_call_fixed_with(
         &mut self,
         object: &IrExpr,
         property: &IrExpr,
         args: &[&IrExpr],
+        prefix: &str,
     ) -> Result<(), CodegenError> {
         let n = args.len();
-        let fn_name = match n {
-            0 => "call_method0",
-            1 => "call_method1",
-            2 => "call_method2",
-            3 => "call_method3",
-            _ => unreachable!(),
-        };
+        let fn_name = format!("{prefix}{n}");
         let arity = 2 + n as u32;
 
         // Fast zero-spill path: object, property, and all args are side-effect-free Y/literal operands.
@@ -2683,7 +2742,7 @@ impl<'a> FuncCompiler<'a> {
                 for (i, op) in arg_ops.into_iter().enumerate() {
                     self.emit_move(op, Reg::X(2 + i as u32));
                 }
-                self.emit_call_ext("sunbeam_rt", fn_name, arity);
+                self.emit_call_ext("sunbeam_rt", &fn_name, arity);
                 return Ok(());
             }
         }
@@ -2693,7 +2752,7 @@ impl<'a> FuncCompiler<'a> {
             if let Some(prop_const) = Self::try_const_etf(property) {
                 self.emit_expr(object)?;
                 self.emit_move(Operand::Literal(prop_const), Reg::X(1));
-                self.emit_call_ext("sunbeam_rt", fn_name, arity);
+                self.emit_call_ext("sunbeam_rt", &fn_name, arity);
                 return Ok(());
             }
         }
@@ -2734,7 +2793,7 @@ impl<'a> FuncCompiler<'a> {
         for (i, y) in y_args.iter().enumerate() {
             self.emit_move(Operand::Y(*y), Reg::X(2 + i as u32));
         }
-        self.emit_call_ext("sunbeam_rt", fn_name, arity);
+        self.emit_call_ext("sunbeam_rt", &fn_name, arity);
 
         for y in y_args.into_iter().rev() {
             self.free_temp(y);
@@ -2819,6 +2878,7 @@ impl<'a> FuncCompiler<'a> {
         &mut self,
         base: &IrExpr,
         chain: &[IrOptionalOp],
+        await_last: bool,
     ) -> Result<(), CodegenError> {
         let y_val = self.alloc_temp();
         let y_this = self.alloc_temp();
@@ -2844,7 +2904,8 @@ impl<'a> FuncCompiler<'a> {
             self.emit_move(Operand::atom("undefined"), Reg::Y(y_this));
         }
 
-        for op in chain {
+        let last_idx = chain.len().saturating_sub(1);
+        for (idx, op) in chain.iter().enumerate() {
             match op {
                 IrOptionalOp::Member { property, optional } => {
                     if *optional {
@@ -2870,7 +2931,12 @@ impl<'a> FuncCompiler<'a> {
                     self.emit_move(Operand::X(0), Reg::X(2));
                     self.emit_move(Operand::Y(y_val), Reg::X(0));
                     self.emit_move(Operand::Y(y_this), Reg::X(1));
-                    self.emit_call_ext("sunbeam_rt", "call", 3);
+                    let call_fn = if await_last && idx == last_idx {
+                        "call_await"
+                    } else {
+                        "call"
+                    };
+                    self.emit_call_ext("sunbeam_rt", call_fn, 3);
                     self.emit_move(Operand::X(0), Reg::Y(y_val));
                     self.emit_move(Operand::atom("undefined"), Reg::Y(y_this));
                 }
@@ -2880,7 +2946,13 @@ impl<'a> FuncCompiler<'a> {
         self.emit_jump(done_lbl);
 
         self.emit_label(undef_lbl);
-        self.emit_move(Operand::atom("undefined"), Reg::Y(y_val));
+        if await_last {
+            self.emit_move(Operand::atom("undefined"), Reg::X(0));
+            self.emit_call_ext("sunbeam_rt", "await", 1);
+            self.emit_move(Operand::X(0), Reg::Y(y_val));
+        } else {
+            self.emit_move(Operand::atom("undefined"), Reg::Y(y_val));
+        }
         self.emit_jump(done_lbl);
 
         self.emit_label(done_lbl);
