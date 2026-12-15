@@ -1,7 +1,7 @@
 //! Statement and structured control-flow lowering (`IrStmt` -> BEAM bytecode).
 
 use sunbeam_beam::{Instruction, Operand, Reg};
-use sunbeam_ir::{IrCatchClause, IrExpr, IrStmt, IrStmtKind, IrSwitchCase};
+use sunbeam_ir::{FunctionKind, IrCatchClause, IrExpr, IrExprKind, IrStmt, IrStmtKind, IrSwitchCase};
 
 use crate::CodegenError;
 use crate::func::{ControlFrame, FuncCompiler, PendingExit};
@@ -61,7 +61,38 @@ impl<'a> FuncCompiler<'a> {
             IrStmtKind::Return(opt_expr) => {
                 let y_val = self.alloc_temp();
                 if let Some(expr) = opt_expr {
-                    self.emit_expr(expr)?;
+                    let tail_async_ok = self.func.kind == FunctionKind::Async
+                        && !self.control_stack.iter().any(|f| {
+                            matches!(
+                                f,
+                                ControlFrame::TryCatch { .. }
+                                    | ControlFrame::TryFinally { .. }
+                                    | ControlFrame::Loop { iter_y: Some(_), .. }
+                            )
+                        });
+                    match (&expr.kind, tail_async_ok) {
+                        (IrExprKind::Call { callee, args }, true) => {
+                            self.emit_call_expr_with_prefix(callee, args, "call_tail_async")?;
+                        }
+                        (
+                            IrExprKind::MethodCall {
+                                object,
+                                property,
+                                args,
+                            },
+                            true,
+                        ) => {
+                            self.emit_method_call_expr_with_prefix(
+                                object,
+                                property,
+                                args,
+                                "call_method_tail_async",
+                            )?;
+                        }
+                        _ => {
+                            self.emit_expr(expr)?;
+                        }
+                    }
                     self.emit_move(Operand::X(0), Reg::Y(y_val));
                 } else {
                     self.emit_move(Operand::atom("undefined"), Reg::Y(y_val));

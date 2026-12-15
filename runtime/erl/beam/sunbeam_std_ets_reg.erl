@@ -194,6 +194,20 @@ make_ets_table_obj(Tid, Type, NameVal) ->
                 end
         end
     end),
+    ?H:add_fn(Obj, <<"take">>, 1, fun(_, Args) ->
+        K = sunbeam_rt:arg_at(Args, 0),
+        case ets:take(Tid, K) of
+            [{_, V}] ->
+                sunbeam_gc:barrier(V),
+                V;
+            [] ->
+                undefined;
+            Rows ->
+                Vals = [V || {_, V} <- Rows],
+                sunbeam_gc:barrier(Vals),
+                sunbeam_js:new_array(Vals)
+        end
+    end),
     ?H:add_fn(Obj, <<"has">>, 1, fun(_, Args) ->
         ets:member(Tid, sunbeam_rt:arg_at(Args, 0))
     end),
@@ -563,8 +577,13 @@ process_exports() ->
     ?H:add_fn(Obj, <<"spawn">>, 1, fun(_, Args) ->
         sunbeam_rt:escape_req_arena(),
         Fn = sunbeam_rt:arg_at(Args, 0),
+        sunbeam_gc:barrier(Fn),
         Als = sunbeam_rt:capture_als(),
+        IsPostInit = persistent_term:get(sunbeam_ref_base, 0) =:= 1099511627776,
         spawn(fun() ->
+            sunbeam_gc:mark_active(),
+            erlang:put(sunbeam_gc_root, Fn),
+            case IsPostInit of true -> erlang:put(sunbeam_gc_post_init, true); false -> ok end,
             sunbeam_rt:install_als(Als),
             sunbeam_rt:call(Fn, undefined, [])
         end)
@@ -572,8 +591,13 @@ process_exports() ->
     ?H:add_fn(Obj, <<"spawnLink">>, 1, fun(_, Args) ->
         sunbeam_rt:escape_req_arena(),
         Fn = sunbeam_rt:arg_at(Args, 0),
+        sunbeam_gc:barrier(Fn),
         Als = sunbeam_rt:capture_als(),
+        IsPostInit = persistent_term:get(sunbeam_ref_base, 0) =:= 1099511627776,
         spawn_link(fun() ->
+            sunbeam_gc:mark_active(),
+            erlang:put(sunbeam_gc_root, Fn),
+            case IsPostInit of true -> erlang:put(sunbeam_gc_post_init, true); false -> ok end,
             sunbeam_rt:install_als(Als),
             sunbeam_rt:call(Fn, undefined, [])
         end)
@@ -687,6 +711,7 @@ js_process_send(Target, Msg) ->
     case resolve_send_dest(Target) of
         {local_pid, Pid} ->
             sunbeam_rt:maybe_escape_val(Msg),
+            sunbeam_gc:barrier(Msg),
             Pid ! {sunbeam_local, Msg},
             undefined;
         {local_name, NameAtom} ->
@@ -696,6 +721,7 @@ js_process_send(Target, Msg) ->
                         <<"Process.send: no process registered as '", (atom_to_binary(NameAtom, utf8))/binary, "'">>);
                 Pid ->
                     sunbeam_rt:maybe_escape_val(Msg),
+                    sunbeam_gc:barrier(Msg),
                     Pid ! {sunbeam_local, Msg},
                     undefined
             end;
@@ -739,16 +765,29 @@ resolve_send_dest(_) ->
     ?H:throw_error(<<"TypeError">>, <<"Process.send: invalid target">>).
 
 js_process_receive(undefined) ->
+    case erlang:get(sunbeam_gc_post_init) of
+        true -> sunbeam_gc:mark_parked(undefined);
+        _ -> sunbeam_gc:mark_quiescent(erlang:get(sunbeam_gc_root))
+    end,
     receive
-        Msg -> unwrap_received_msg(Msg)
+        Msg ->
+            sunbeam_gc:mark_active(),
+            unwrap_received_msg(Msg)
     end;
 js_process_receive(null) ->
     js_process_receive(undefined);
 js_process_receive(TimeoutVal) ->
     Timeout = ?H:to_timeout(TimeoutVal, 0),
+    case erlang:get(sunbeam_gc_post_init) of
+        true -> sunbeam_gc:mark_parked(undefined);
+        _ -> sunbeam_gc:mark_quiescent(erlang:get(sunbeam_gc_root))
+    end,
     receive
-        Msg -> unwrap_received_msg(Msg)
+        Msg ->
+            sunbeam_gc:mark_active(),
+            unwrap_received_msg(Msg)
     after Timeout ->
+        sunbeam_gc:mark_active(),
         undefined
     end.
 

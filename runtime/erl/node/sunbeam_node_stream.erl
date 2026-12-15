@@ -691,6 +691,7 @@ make_stream_async_iterator(Stream) ->
     OnData = ?H:fn(fun(_, A) ->
         Chunk = ?H:arg(A, 0),
         sunbeam_rt:maybe_escape_val(Chunk),
+        sunbeam_gc:barrier(Chunk),
         ActorPid ! {data, Chunk},
         undefined
     end, <<"iterOnData">>),
@@ -701,6 +702,7 @@ make_stream_async_iterator(Stream) ->
     OnErr = ?H:fn(fun(_, A) ->
         Err = ?H:arg(A, 0),
         sunbeam_rt:maybe_escape_val(Err),
+        sunbeam_gc:barrier(Err),
         ActorPid ! {err, Err},
         undefined
     end, <<"iterOnErr">>),
@@ -712,6 +714,7 @@ make_stream_async_iterator(Stream) ->
             case erlang:is_process_alive(ActorPid) of
                 true ->
                     Prom = sunbeam_builtins:promise_new(),
+                    sunbeam_gc:barrier(Prom),
                     ActorPid ! {next, Prom},
                     Prom;
                 false ->
@@ -728,8 +731,9 @@ make_stream_async_iterator(Stream) ->
     Iter.
 
 stream_iter_actor_loop(ChunksQ, WaitersQ, Ended, ErrState) ->
+    sunbeam_gc:mark_quiescent({ChunksQ, WaitersQ, ErrState}),
     Timeout = case (Ended orelse ErrState =/= none) andalso queue:is_empty(ChunksQ) andalso queue:is_empty(WaitersQ) of
-        true -> 5000;
+        true -> 500;
         false -> 300000
     end,
     receive
@@ -1550,17 +1554,31 @@ readable_stream_ctor() ->
         undefined ->
             Ctor = ?H:ctor(<<"ReadableStream">>, fun(This, Args) ->
                 Src = ?H:arg(Args, 0),
-                ?H:flush_arena_node_state(),
-                sunbeam_rt:maybe_escape_val(Src),
-                ActorPid = spawn(fun() ->
-                    rs_actor_loop(queue:new(), queue:new(), false, none, Src, undefined)
-                end),
+                HasPull = not ?H:is_nullish(Src) andalso ?H:is_callable(?H:get(Src, <<"pull">>)),
+                ActorPid = case HasPull of
+                    true ->
+                        ?H:flush_arena_node_state(),
+                        sunbeam_rt:maybe_escape_val(Src),
+                        sunbeam_gc:barrier(Src),
+                        spawn(fun() ->
+                            rs_actor_loop(queue:new(), queue:new(), false, none, Src, undefined)
+                        end);
+                    false ->
+                        spawn(fun() ->
+                            rs_actor_loop(queue:new(), queue:new(), false, none, undefined, undefined)
+                        end)
+                end,
                 ?H:obj_state_put(ws_read_ref, This, ActorPid),
                 ?H:set(This, <<"locked">>, false),
                 Controller = make_rs_controller(ActorPid),
-                sunbeam_rt:maybe_escape_val(Controller),
-                ActorPid ! {set_ctrl, Controller},
-                ?H:obj_state_put(ws_read_ctrl, This, Controller),
+                case HasPull of
+                    true ->
+                        sunbeam_rt:maybe_escape_val(Controller),
+                        sunbeam_gc:barrier(Controller),
+                        ActorPid ! {set_ctrl, Controller};
+                    false ->
+                        ok
+                end,
                 case ?H:is_nullish(Src) of
                     false ->
                         case ?H:get(Src, <<"start">>) of
@@ -1642,6 +1660,7 @@ new_push_readable_stream(OnCancelFun) ->
     Ctor = readable_stream_ctor(),
     Proto = ?H:get(Ctor, <<"prototype">>),
     StreamObj = ?H:new_obj_proto(Proto, [{<<"locked">>, false}]),
+    sunbeam_gc:barrier(OnCancelFun),
     ActorPid = spawn(fun() ->
         push_rs_actor_loop(queue:new(), queue:new(), false, undefined, OnCancelFun)
     end),
@@ -1649,9 +1668,15 @@ new_push_readable_stream(OnCancelFun) ->
         ?H:set(This, <<"locked">>, true),
         ?H:new_obj([
             {<<"read">>, ?H:fn(fun(_, _) ->
-                Prom = sunbeam_builtins:promise_new(),
-                ActorPid ! {read, Prom},
-                Prom
+                case erlang:is_process_alive(ActorPid) of
+                    true ->
+                        Prom = sunbeam_builtins:promise_new(),
+                        sunbeam_gc:barrier(Prom),
+                        ActorPid ! {read, Prom},
+                        Prom;
+                    false ->
+                        ?H:resolved_promise(?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]))
+                end
             end, <<"read">>, 0)},
             {<<"releaseLock">>, ?H:fn(fun(_, _) ->
                 ?H:set(This, <<"locked">>, false),
@@ -1667,36 +1692,40 @@ new_push_readable_stream(OnCancelFun) ->
         ActorPid ! cancel,
         ?H:resolved_promise(undefined)
     end, <<"cancel">>, 0)),
-    PushFun = fun(Chunk) -> sunbeam_rt:maybe_escape_val(Chunk), ActorPid ! {enqueue, Chunk}, ok end,
+    PushFun = fun(Chunk) -> sunbeam_rt:maybe_escape_val(Chunk), sunbeam_gc:barrier(Chunk), ActorPid ! {enqueue, Chunk}, ok end,
     CloseFun = fun() -> ActorPid ! close, ok end,
-    ErrorFun = fun(Err) -> sunbeam_rt:maybe_escape_val(Err), ActorPid ! {err, Err}, ok end,
+    ErrorFun = fun(Err) -> sunbeam_rt:maybe_escape_val(Err), sunbeam_gc:barrier(Err), ActorPid ! {err, Err}, ok end,
     {StreamObj, PushFun, CloseFun, ErrorFun}.
 
 push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, OnCancelFun) ->
+    Drained = (Closed orelse ErrVal =/= undefined) andalso queue:is_empty(ChunksQ) andalso queue:is_empty(WaitersQ),
+    EffCancel = case Drained of true -> undefined; false -> OnCancelFun end,
+    sunbeam_gc:mark_quiescent({ChunksQ, WaitersQ, ErrVal, EffCancel}),
+    Timeout = case Drained of true -> 500; false -> 300000 end,
     receive
         {enqueue, Chunk} ->
             case Closed orelse ErrVal =/= undefined of
                 true ->
-                    push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, OnCancelFun);
+                    push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, EffCancel);
                 false ->
                     case queue:out(WaitersQ) of
                         {{value, Prom}, WaitersQ2} ->
                             Step = ?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]),
                             sunbeam_builtins:promise_resolve(Prom, Step),
-                            push_rs_actor_loop(ChunksQ, WaitersQ2, Closed, ErrVal, OnCancelFun);
+                            push_rs_actor_loop(ChunksQ, WaitersQ2, Closed, ErrVal, EffCancel);
                         {empty, _} ->
-                            push_rs_actor_loop(queue:in(Chunk, ChunksQ), WaitersQ, Closed, ErrVal, OnCancelFun)
+                            push_rs_actor_loop(queue:in(Chunk, ChunksQ), WaitersQ, Closed, ErrVal, EffCancel)
                     end
             end;
         close ->
             drain_waiters_done(WaitersQ),
-            push_rs_actor_loop(ChunksQ, queue:new(), true, ErrVal, OnCancelFun);
+            push_rs_actor_loop(ChunksQ, queue:new(), true, ErrVal, EffCancel);
         {err, Err} ->
             drain_waiters_err(WaitersQ, Err),
-            push_rs_actor_loop(ChunksQ, queue:new(), true, Err, OnCancelFun);
+            push_rs_actor_loop(ChunksQ, queue:new(), true, Err, EffCancel);
         cancel ->
-            case is_function(OnCancelFun, 0) of
-                true -> try OnCancelFun() catch _:_ -> ok end;
+            case is_function(EffCancel, 0) of
+                true -> try EffCancel() catch _:_ -> ok end;
                 false -> ok
             end,
             drain_waiters_done(WaitersQ),
@@ -1706,7 +1735,7 @@ push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, OnCancelFun) ->
                 {{value, Chunk}, ChunksQ2} ->
                     Step = ?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]),
                     sunbeam_builtins:promise_resolve(Prom, Step),
-                    push_rs_actor_loop(ChunksQ2, WaitersQ, Closed, ErrVal, OnCancelFun);
+                    push_rs_actor_loop(ChunksQ2, WaitersQ, Closed, ErrVal, EffCancel);
                 {empty, _} ->
                     case ErrVal of
                         undefined ->
@@ -1714,16 +1743,16 @@ push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, OnCancelFun) ->
                                 true ->
                                     Step = ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]),
                                     sunbeam_builtins:promise_resolve(Prom, Step),
-                                    push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, OnCancelFun);
+                                    push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, EffCancel);
                                 false ->
-                                    push_rs_actor_loop(ChunksQ, queue:in(Prom, WaitersQ), Closed, ErrVal, OnCancelFun)
+                                    push_rs_actor_loop(ChunksQ, queue:in(Prom, WaitersQ), Closed, ErrVal, EffCancel)
                             end;
                         E ->
                             sunbeam_builtins:promise_reject(Prom, E),
-                            push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, OnCancelFun)
+                            push_rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrVal, EffCancel)
                     end
             end
-    after 300000 ->
+    after Timeout ->
         drain_waiters_done(WaitersQ),
         ok
     end.
@@ -1751,8 +1780,10 @@ pipe_web_loop(Reader, Writer) ->
 make_rs_controller(ActorPid) ->
     ?H:new_obj([
         {<<"enqueue">>, ?H:fn(fun(_, A) ->
-            Chunk = ?H:arg(A, 0),
+            Chunk0 = ?H:arg(A, 0),
+            Chunk = sunbeam_rt:promote_async_return_val(Chunk0),
             sunbeam_rt:maybe_escape_val(Chunk),
+            sunbeam_gc:barrier(Chunk),
             ActorPid ! {enqueue, Chunk},
             undefined
         end, <<"enqueue">>, 1)},
@@ -1763,6 +1794,7 @@ make_rs_controller(ActorPid) ->
         {<<"error">>, ?H:fn(fun(_, A) ->
             Err = ?H:arg(A, 0),
             sunbeam_rt:maybe_escape_val(Err),
+            sunbeam_gc:barrier(Err),
             ActorPid ! {error, Err},
             undefined
         end, <<"error">>, 1)}
@@ -1772,6 +1804,7 @@ rs_actor_read(ActorPid) ->
     case erlang:is_process_alive(ActorPid) of
         true ->
             Prom = sunbeam_builtins:promise_new(),
+            sunbeam_gc:barrier(Prom),
             ActorPid ! {read, Prom},
             Prom;
         false ->
@@ -1781,49 +1814,55 @@ rs_actor_read(ActorPid) ->
 %% Lock-free per-stream BEAM actor: guarantees atomic queue/waiter/close state transitions
 %% with O(1) queue ops and zero lost wakeups across concurrent BEAM schedulers.
 rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, Src, Ctrl) ->
-    Timeout = case (Closed orelse ErrState =/= none) andalso queue:is_empty(ChunksQ) andalso queue:is_empty(WaitersQ) of
-        true -> 5000;
+    Drained = (Closed orelse ErrState =/= none) andalso queue:is_empty(ChunksQ) andalso queue:is_empty(WaitersQ),
+    {EffSrc, EffCtrl} = case Drained of
+        true -> {undefined, undefined};
+        false -> {Src, Ctrl}
+    end,
+    sunbeam_gc:mark_quiescent({ChunksQ, WaitersQ, ErrState, EffSrc, EffCtrl}),
+    Timeout = case Drained of
+        true -> 500;
         false -> 300000
     end,
     receive
         {set_ctrl, NewCtrl} ->
-            rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, Src, NewCtrl);
+            rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, EffSrc, NewCtrl);
         {enqueue, Chunk} ->
             case Closed orelse ErrState =/= none of
                 true ->
-                    rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, Src, Ctrl);
+                    rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, EffSrc, EffCtrl);
                 false ->
                     case queue:out(WaitersQ) of
                         {{value, Prom}, WaitersQ2} ->
                             Step = ?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]),
                             sunbeam_builtins:promise_resolve(Prom, Step),
-                            rs_actor_loop(ChunksQ, WaitersQ2, Closed, ErrState, Src, Ctrl);
+                            rs_actor_loop(ChunksQ, WaitersQ2, Closed, ErrState, EffSrc, EffCtrl);
                         {empty, _} ->
-                            rs_actor_loop(queue:in(Chunk, ChunksQ), WaitersQ, Closed, ErrState, Src, Ctrl)
+                            rs_actor_loop(queue:in(Chunk, ChunksQ), WaitersQ, Closed, ErrState, EffSrc, EffCtrl)
                     end
             end;
         close ->
             case ErrState of
                 none ->
                     drain_waiters_done(WaitersQ),
-                    rs_actor_loop(ChunksQ, queue:new(), true, none, Src, Ctrl);
+                    rs_actor_loop(ChunksQ, queue:new(), true, none, EffSrc, EffCtrl);
                 _ ->
-                    rs_actor_loop(ChunksQ, WaitersQ, true, ErrState, Src, Ctrl)
+                    rs_actor_loop(ChunksQ, WaitersQ, true, ErrState, EffSrc, EffCtrl)
             end;
         {error, Err} ->
             case Closed orelse ErrState =/= none of
                 true ->
-                    rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, Src, Ctrl);
+                    rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, EffSrc, EffCtrl);
                 false ->
                     drain_waiters_err(WaitersQ, Err),
-                    rs_actor_loop(ChunksQ, queue:new(), true, {error, Err}, Src, Ctrl)
+                    rs_actor_loop(ChunksQ, queue:new(), true, {error, Err}, EffSrc, EffCtrl)
             end;
         {read, Prom} ->
             case queue:out(ChunksQ) of
                 {{value, Chunk}, ChunksQ2} ->
                     Step = ?H:new_obj([{<<"value">>, Chunk}, {<<"done">>, false}]),
                     sunbeam_builtins:promise_resolve(Prom, Step),
-                    rs_actor_loop(ChunksQ2, WaitersQ, Closed, ErrState, Src, Ctrl);
+                    rs_actor_loop(ChunksQ2, WaitersQ, Closed, ErrState, EffSrc, EffCtrl);
                 {empty, _} ->
                     case ErrState of
                         none ->
@@ -1831,30 +1870,30 @@ rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, Src, Ctrl) ->
                                 true ->
                                     Step = ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}]),
                                     sunbeam_builtins:promise_resolve(Prom, Step),
-                                    rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, Src, Ctrl);
+                                    rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, EffSrc, EffCtrl);
                                 false ->
-                                    case not ?H:is_nullish(Src) andalso ?H:is_callable(?H:get(Src, <<"pull">>)) of
+                                    case not ?H:is_nullish(EffSrc) andalso ?H:is_callable(?H:get(EffSrc, <<"pull">>)) of
                                         true ->
-                                            PullFn = ?H:get(Src, <<"pull">>),
+                                            PullFn = ?H:get(EffSrc, <<"pull">>),
                                             sunbeam_event_loop:set_immediate(fun() ->
                                                 try
-                                                    _ = ?H:call(PullFn, Src, [Ctrl]),
+                                                    _ = ?H:call(PullFn, EffSrc, [EffCtrl]),
                                                     ok
                                                 catch
                                                     throw:{ts_throw, Err} ->
-                                                        ?H:call_method(Ctrl, <<"error">>, [Err]);
+                                                        ?H:call_method(EffCtrl, <<"error">>, [Err]);
                                                     _:Reason ->
-                                                        ?H:call_method(Ctrl, <<"error">>, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
+                                                        ?H:call_method(EffCtrl, <<"error">>, [?H:make_error(<<"Error">>, iolist_to_binary(io_lib:format("~p", [Reason])))])
                                                 end
                                             end);
                                         false ->
                                             ok
                                     end,
-                                    rs_actor_loop(ChunksQ, queue:in(Prom, WaitersQ), Closed, ErrState, Src, Ctrl)
+                                    rs_actor_loop(ChunksQ, queue:in(Prom, WaitersQ), Closed, ErrState, EffSrc, EffCtrl)
                             end;
                         {error, E} ->
                             sunbeam_builtins:promise_reject(Prom, E),
-                            rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, Src, Ctrl)
+                            rs_actor_loop(ChunksQ, WaitersQ, Closed, ErrState, EffSrc, EffCtrl)
                     end
             end
     after Timeout ->
@@ -2020,8 +2059,8 @@ transform_stream_ctor() ->
         undefined ->
             Ctor = ?H:ctor(<<"TransformStream">>, fun(This, Args) ->
                 Transformer = ?H:arg(Args, 0),
-                CtrlRef = ?H:state_new(undefined),
-                ChainRef = ?H:state_new(?H:resolved_promise(undefined)),
+                CtrlRef = sunbeam_rt:cell_new(undefined),
+                ChainRef = sunbeam_rt:cell_new(?H:resolved_promise(undefined)),
                 R = ?H:construct(readable_stream_ctor(), [?H:new_obj([
                     {<<"start">>, ?H:fn(fun(_, A) ->
                         Ctrl = ?H:arg(A, 0),
@@ -2029,7 +2068,7 @@ transform_stream_ctor() ->
                             ?H:call_method(Ctrl, <<"close">>, []),
                             undefined
                         end, <<"terminate">>, 0)),
-                        ?H:state_put(CtrlRef, Ctrl),
+                        sunbeam_rt:cell_set(CtrlRef, Ctrl),
                         case not ?H:is_nullish(Transformer) andalso ?H:is_callable(?H:get(Transformer, <<"start">>)) of
                             true ->
                                 StartP = sunbeam_rt:async_spawn(fun() ->
@@ -2037,7 +2076,7 @@ transform_stream_ctor() ->
                                     sunbeam_rt:await(Res),
                                     undefined
                                 end),
-                                ?H:state_put(ChainRef, StartP);
+                                sunbeam_rt:cell_set(ChainRef, StartP);
                             false ->
                                 ok
                         end,
@@ -2047,10 +2086,10 @@ transform_stream_ctor() ->
                 W = ?H:construct(writable_stream_ctor(), [?H:new_obj([
                     {<<"write">>, ?H:fn(fun(_, A) ->
                         Chunk = ?H:arg(A, 0),
-                        Prev = ?H:state_get(ChainRef),
+                        Prev = sunbeam_rt:cell_get(ChainRef),
                         Next = sunbeam_rt:async_spawn(fun() ->
                             sunbeam_rt:await(Prev),
-                            Ctrl = ?H:state_get(CtrlRef),
+                            Ctrl = sunbeam_rt:cell_get(CtrlRef),
                             try
                                 case not ?H:is_nullish(Transformer) andalso ?H:is_callable(?H:get(Transformer, <<"transform">>)) of
                                     true ->
@@ -2070,13 +2109,13 @@ transform_stream_ctor() ->
                                     sunbeam_rt:throw_js(Err2)
                             end
                         end),
-                        ?H:state_put(ChainRef, Next),
+                        sunbeam_rt:cell_set(ChainRef, Next),
                         Next
                     end, <<"write">>, 1)},
                     {<<"close">>, ?H:fn(fun(_, _) ->
-                        Prev = ?H:state_get(ChainRef),
+                        Prev = sunbeam_rt:cell_get(ChainRef),
                         Next = sunbeam_rt:async_spawn(fun() ->
-                            Ctrl = ?H:state_get(CtrlRef),
+                            Ctrl = sunbeam_rt:cell_get(CtrlRef),
                             try
                                 sunbeam_rt:await(Prev),
                                 case not ?H:is_nullish(Transformer) andalso ?H:is_callable(?H:get(Transformer, <<"flush">>)) of
@@ -2098,11 +2137,11 @@ transform_stream_ctor() ->
                                     sunbeam_rt:throw_js(Err2)
                             end
                         end),
-                        ?H:state_put(ChainRef, Next),
+                        sunbeam_rt:cell_set(ChainRef, Next),
                         Next
                     end, <<"close">>)},
                     {<<"abort">>, ?H:fn(fun(_, A) ->
-                        Ctrl = ?H:state_get(CtrlRef),
+                        Ctrl = sunbeam_rt:cell_get(CtrlRef),
                         ?H:call_method(Ctrl, <<"error">>, [?H:arg(A, 0)]),
                         undefined
                     end, <<"abort">>, 1)}

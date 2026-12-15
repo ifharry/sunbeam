@@ -608,8 +608,10 @@ drain_upgrade_mailbox(Sock, Transport, Acc) ->
     end.
 
 handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, RecvTimeout, ArenaWarm) ->
+    sunbeam_gc:mark_quiescent(ServerObj),
     case read_http_request_or_upgrade(Sock, Transport, InitBuf, RecvTimeout) of
         {upgrade, #{method := Method, url := Url, version := Ver, headers := HdrPairs, head := HeadBin0, conn_mode := ConnMode}} ->
+            sunbeam_gc:mark_active(),
             case ?EV:get_listeners(ServerObj, <<"upgrade">>) of
                 [] ->
                     %% No 'upgrade' listener registered: handle as normal HTTP request
@@ -658,6 +660,7 @@ handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, InitBuf, Rec
                     end
             end;
         {ok, Method, Url, Ver, HdrPairs, BodyBin, Trailing, ConnMode} ->
+            sunbeam_gc:mark_active(),
             case ArenaWarm of true -> ok; false -> sunbeam_rt:begin_async_arena() end,
             ReqObj = make_incoming_message_req(Method, Url, Ver, HdrPairs, SockInfo, BodyBin),
             dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Method, Ver, ConnMode, ReqObj, Trailing);
@@ -711,7 +714,7 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             cleanup_http_req_res_keepalive(ReqObj, ResObj),
             sunbeam_rt:reset_req_arena(),
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
-            handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 30000, true);
+            handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 60000, true);
         {sent_ok, _} ->
             cleanup_http_req_res(ReqObj, ResObj),
             sunbeam_rt:destroy_req_arena(),
@@ -727,7 +730,7 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             case SendRes of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 30000, true);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 60000, true);
                 {error, _} ->
                     sunbeam_rt:destroy_req_arena(),
                     transport_close(Transport, Sock)
@@ -753,7 +756,7 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             case SendRes of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 30000, true);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 60000, true);
                 {error, _} ->
                     sunbeam_rt:destroy_req_arena(),
                     transport_close(Transport, Sock)
@@ -774,7 +777,7 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
             case MustLeave of true -> sunbeam_event_loop:leave_active_proc(); false -> ok end,
             case SendOk of
                 ok ->
-                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 30000, true);
+                    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 60000, true);
                 {error, _} ->
                     sunbeam_rt:destroy_req_arena(),
                     transport_close(Transport, Sock)
@@ -810,6 +813,7 @@ dispatch_http_request_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Me
     end.
 
 http_stream_wait_loop(Sock, Transport, ServerObj, ActiveGuard, SockInfo, ReqObj, ResObj, ReqKeepAlive, Trailing) ->
+    sunbeam_gc:mark_quiescent({ServerObj, ReqObj, ResObj}),
     receive
         {stream_write, Bytes} ->
             case (try transport_send(Transport, Sock, Bytes) catch _:_ -> {error, closed} end) of
@@ -933,7 +937,7 @@ rearm_http_conn_after_async(Sock, Transport, ServerObj, ActiveGuard, SockInfo, T
     erlang:put(sunbeam_http_req_active, false),
     erlang:put(sunbeam_http_local_ticks, []),
     arm_http_active(Transport, Sock),
-    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 30000, false).
+    handle_http_conn(Sock, Transport, ServerObj, ActiveGuard, SockInfo, Trailing, 60000, false).
 
 send_http_fused_on_conn(Sock, StatusCode, StatusMsg, HdrList2, WireBody) ->
     case erlang:get(sunbeam_http_conn_fd) of
@@ -2778,6 +2782,7 @@ ensure_http_pool() ->
                                 {write_concurrency, auto}
                             ]),
                             Self ! {Tag, ok},
+                            sunbeam_gc:mark_quiescent(undefined),
                             receive stop -> ok end
                         catch
                             error:badarg -> Self ! {Tag, existing}
@@ -3912,7 +3917,9 @@ request_ctor() ->
                         {streaming_body, StreamObj, _} -> StreamObj;
                         <<>> -> null;
                         BodyBin when is_binary(BodyBin) ->
-                            Stream = sunbeam_node_stream:new_bytes_readable_stream(BodyBin),
+                            Stream = sunbeam_rt:promote_async_return_val(
+                                sunbeam_node_stream:new_bytes_readable_stream(BodyBin)
+                            ),
                             sunbeam_js:define_property(This, <<"body">>, #{value => Stream, writable => true, enumerable => true, configurable => true}),
                             Stream;
                         _ -> null
@@ -3923,7 +3930,9 @@ request_ctor() ->
             }),
             sunbeam_js:define_property(ReqProto, <<"signal">>, #{
                 get => ?H:fn(fun(This, _) ->
-                    Sig = ?H:construct(sunbeam_node_events:abort_signal_ctor(), []),
+                    Sig = sunbeam_rt:promote_async_return_val(
+                        ?H:construct(sunbeam_node_events:abort_signal_ctor(), [])
+                    ),
                     sunbeam_js:define_property(This, <<"signal">>, #{value => Sig, writable => true, enumerable => true, configurable => true}),
                     Sig
                 end, <<"get signal">>, 0),
@@ -4064,7 +4073,9 @@ response_ctor() ->
                         {streaming_body, StreamObj, _} -> StreamObj;
                         null_body -> null;
                         BodyBin when is_binary(BodyBin) ->
-                            Stream = sunbeam_node_stream:new_bytes_readable_stream(BodyBin),
+                            Stream = sunbeam_rt:promote_async_return_val(
+                                sunbeam_node_stream:new_bytes_readable_stream(BodyBin)
+                            ),
                             sunbeam_js:define_property(This, <<"body">>, #{value => Stream, writable => true, enumerable => true, configurable => true}),
                             Stream;
                         _ -> null
@@ -5077,12 +5088,12 @@ build_tls_server_opts(Opts) ->
     end.
 
 make_js_iterator(List) ->
-    Ref = ?H:state_new(List),
+    Cell = sunbeam_rt:cell_new(List),
     Iter = ?H:new_obj([]),
     ?H:set(Iter, <<"next">>, ?H:fn(fun(_, _) ->
-        case ?H:state_get(Ref, []) of
+        case sunbeam_rt:cell_get(Cell) of
             [H | T] ->
-                ?H:state_put(Ref, T),
+                sunbeam_rt:cell_set(Cell, T),
                 ?H:new_obj([{<<"value">>, H}, {<<"done">>, false}]);
             [] ->
                 ?H:new_obj([{<<"value">>, undefined}, {<<"done">>, true}])

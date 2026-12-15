@@ -769,15 +769,19 @@ node_event_daemon_init(Caller, Tag) ->
     end.
 
 node_event_daemon_loop(Subs) ->
+    sunbeam_gc:mark_quiescent(Subs),
     receive
         {subscribe, SubId, Kind, CbFn} ->
+            sunbeam_gc:barrier(CbFn),
             node_event_daemon_loop(Subs#{SubId => {Kind, CbFn}});
         {unsubscribe, SubId} ->
             node_event_daemon_loop(maps:remove(SubId, Subs));
         {nodeup, Node} ->
+            sunbeam_gc:mark_active(),
             dispatch_node_event(up, Node, Subs),
             node_event_daemon_loop(Subs);
         {nodedown, Node} ->
+            sunbeam_gc:mark_active(),
             dispatch_node_event(down, Node, Subs),
             node_event_daemon_loop(Subs);
         _ ->
