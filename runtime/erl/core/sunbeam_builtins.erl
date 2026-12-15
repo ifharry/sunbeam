@@ -3010,7 +3010,109 @@ install_collections(GlobalObj) ->
     def_fn(WeakSetProto, <<"has">>, 1, fun(This, Args) -> weak_set_has(This, arg(Args, 0)) end),
     def_fn(WeakSetProto, <<"delete">>, 1, fun(This, Args) -> weak_set_delete(This, arg(Args, 0)) end),
     def_prop(GlobalObj, <<"WeakSet">>, WeakSetCtor),
+
+    %% ---- WeakRef (ES2021) ----
+    WeakRefProto = sunbeam_js:new_object_with_proto(ObjProto),
+    sunbeam_rt:put_state({proto, weak_ref}, WeakRefProto),
+    def_const(WeakRefProto, TagSym, <<"WeakRef">>),
+    WeakRefCtor = sunbeam_rt:make_native_ctor(fun(_This, Args) ->
+        Target = arg(Args, 0),
+        case is_weak_target(Target) of
+            true ->
+                {ts_obj, Ref} = Obj = sunbeam_js:new_object_with_proto(WeakRefProto),
+                Entry = sunbeam_js:get_heap(Ref),
+                sunbeam_js:put_heap(Ref, Entry#{weak_ref_target => Target}),
+                Obj;
+            false ->
+                sunbeam_rt:throw_type_error(<<"Invalid value used as weak ref target">>)
+        end
+    end, <<"WeakRef">>, 1),
+    def_const(WeakRefCtor, <<"prototype">>, WeakRefProto),
+    def_prop(WeakRefProto, <<"constructor">>, WeakRefCtor),
+    def_fn(WeakRefProto, <<"deref">>, 0, fun(This, _Args) ->
+        case This of
+            {ts_obj, Ref} ->
+                case sunbeam_js:get_heap(Ref) of
+                    #{weak_ref_target := Target} -> Target;
+                    _ -> undefined
+                end;
+            _ -> undefined
+        end
+    end),
+    def_prop(GlobalObj, <<"WeakRef">>, WeakRefCtor),
+
+    %% ---- FinalizationRegistry (ES2021) ----
+    FinRegProto = sunbeam_js:new_object_with_proto(ObjProto),
+    sunbeam_rt:put_state({proto, finalization_registry}, FinRegProto),
+    def_const(FinRegProto, TagSym, <<"FinalizationRegistry">>),
+    FinRegCtor = sunbeam_rt:make_native_ctor(fun(_This, Args) ->
+        Cb = arg(Args, 0),
+        case sunbeam_js:typeof(Cb) =:= <<"function">> of
+            true ->
+                {ts_obj, Ref} = Obj = sunbeam_js:new_object_with_proto(FinRegProto),
+                Entry = sunbeam_js:get_heap(Ref),
+                sunbeam_js:put_heap(Ref, Entry#{fin_reg_cb => Cb, fin_reg_tokens => #{}}),
+                Obj;
+            false ->
+                sunbeam_rt:throw_type_error(<<"FinalizationRegistry cleanup callback must be a function">>)
+        end
+    end, <<"FinalizationRegistry">>, 1),
+    def_const(FinRegCtor, <<"prototype">>, FinRegProto),
+    def_prop(FinRegProto, <<"constructor">>, FinRegCtor),
+    def_fn(FinRegProto, <<"register">>, 2, fun({ts_obj, Ref}, Args) ->
+        Target = arg(Args, 0),
+        _Held = arg(Args, 1),
+        Token = arg(Args, 2),
+        case is_weak_target(Target) of
+            false -> sunbeam_rt:throw_type_error(<<"Invalid value used as FinalizationRegistry target">>);
+            true ->
+                case Token of
+                    undefined -> undefined;
+                    _ ->
+                        case is_weak_target(Token) of
+                            false -> sunbeam_rt:throw_type_error(<<"Invalid unregister token">>);
+                            true ->
+                                Entry = sunbeam_js:get_heap(Ref),
+                                Toks = maps:get(fin_reg_tokens, Entry, #{}),
+                                sunbeam_js:put_heap(Ref, Entry#{fin_reg_tokens => Toks#{Token => true}}),
+                                undefined
+                        end
+                end
+        end
+    end),
+    def_fn(FinRegProto, <<"unregister">>, 1, fun({ts_obj, Ref}, Args) ->
+        Token = arg(Args, 0),
+        case is_weak_target(Token) of
+            false -> sunbeam_rt:throw_type_error(<<"Invalid unregister token">>);
+            true ->
+                Entry = sunbeam_js:get_heap(Ref),
+                Toks = maps:get(fin_reg_tokens, Entry, #{}),
+                case maps:is_key(Token, Toks) of
+                    true ->
+                        sunbeam_js:put_heap(Ref, Entry#{fin_reg_tokens => maps:remove(Token, Toks)}),
+                        true;
+                    false ->
+                        false
+                end
+        end
+    end),
+    def_prop(GlobalObj, <<"FinalizationRegistry">>, FinRegCtor),
     ok.
+
+is_weak_target({ts_obj, _}) -> true;
+is_weak_target({ts_arr, _}) -> true;
+is_weak_target({ts_fn, _}) -> true;
+is_weak_target({ts_map, _}) -> true;
+is_weak_target({ts_set, _}) -> true;
+is_weak_target({ts_promise, _}) -> true;
+is_weak_target({ts_date, _}) -> true;
+is_weak_target({ts_regexp, _}) -> true;
+is_weak_target({ts_ab, _}) -> true;
+is_weak_target({ts_ta, _}) -> true;
+is_weak_target({ts_dv, _}) -> true;
+is_weak_target({ts_sym, _, _}) -> true;
+is_weak_target({ts_error, _}) -> true;
+is_weak_target(_) -> false.
 
 new_map(IsWeak) ->
     Ref = sunbeam_js:alloc_ref(),

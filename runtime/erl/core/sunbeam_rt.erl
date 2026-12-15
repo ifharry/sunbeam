@@ -42,6 +42,8 @@
     reload_module/1,
     instantiate_isolated/1,
     instantiate_isolated/2,
+    iso_turn_leave_if_held/0,
+    iso_turn_enter_if_iso/0,
     get_mod_atom_for_fn/1,
     get_mod_atom_for_handler/1,
     dynamic_import/2,
@@ -1669,7 +1671,7 @@ flush_escaped_weak_keys() ->
                             Val ->
                                 try
                                     #{items := Items} = Entry = sunbeam_js:get_heap(WRef),
-                                    sunbeam_js:put_heap_noscan(WRef, Entry#{items => Items#{Val => Val}})
+                                    sunbeam_js:put_heap_noscan(WRef, Entry#{items => Items#{{k_val, Val} => Val}})
                                 catch _:_ -> ok end
                         end;
                     ({weak_map, WRef, _Id} = PKey) ->
@@ -1678,7 +1680,7 @@ flush_escaped_weak_keys() ->
                             {K, V} ->
                                 try
                                     #{items := Items} = Entry = sunbeam_js:get_heap(WRef),
-                                    sunbeam_js:put_heap_noscan(WRef, Entry#{items => Items#{K => {K, V}}})
+                                    sunbeam_js:put_heap_noscan(WRef, Entry#{items => Items#{{k_val, K} => {K, V}}})
                                 catch _:_ -> ok end
                         end
                 end,

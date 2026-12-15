@@ -369,6 +369,11 @@ call_target(Target, Msg, Timeout) ->
             sunbeam_rt:maybe_escape_val(Msg),
             {sunbeam_local, Msg}
     end,
+    HadIsoTurn = erlang:get(sunbeam_has_iso_turn) =/= undefined,
+    case HadIsoTurn of
+        true -> sunbeam_rt:iso_turn_leave_if_held();
+        false -> ok
+    end,
     try gen_server:call(ErlTarget, Envelope, Timeout) of
         {sunbeam_local, JsReply} -> JsReply;
         {sunbeam_wire, WireReply} -> ?H:from_wire(WireReply);
@@ -389,6 +394,11 @@ call_target(Target, Msg, Timeout) ->
         exit:Reason ->
             ?H:throw_error(<<"Error">>,
                 <<"GenServer.call failed: ", (?H:format_reason(Reason))/binary>>)
+    after
+        case HadIsoTurn of
+            true -> sunbeam_rt:iso_turn_enter_if_iso();
+            false -> ok
+        end
     end.
 
 cast_target(Target, Msg) ->
