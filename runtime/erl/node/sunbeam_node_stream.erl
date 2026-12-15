@@ -1554,19 +1554,31 @@ readable_stream_ctor() ->
         undefined ->
             Ctor = ?H:ctor(<<"ReadableStream">>, fun(This, Args) ->
                 Src = ?H:arg(Args, 0),
-                ?H:flush_arena_node_state(),
-                sunbeam_rt:maybe_escape_val(Src),
-                sunbeam_gc:barrier(Src),
-                ActorPid = spawn(fun() ->
-                    rs_actor_loop(queue:new(), queue:new(), false, none, Src, undefined)
-                end),
+                HasPull = not ?H:is_nullish(Src) andalso ?H:is_callable(?H:get(Src, <<"pull">>)),
+                ActorPid = case HasPull of
+                    true ->
+                        ?H:flush_arena_node_state(),
+                        sunbeam_rt:maybe_escape_val(Src),
+                        sunbeam_gc:barrier(Src),
+                        spawn(fun() ->
+                            rs_actor_loop(queue:new(), queue:new(), false, none, Src, undefined)
+                        end);
+                    false ->
+                        spawn(fun() ->
+                            rs_actor_loop(queue:new(), queue:new(), false, none, undefined, undefined)
+                        end)
+                end,
                 ?H:obj_state_put(ws_read_ref, This, ActorPid),
                 ?H:set(This, <<"locked">>, false),
                 Controller = make_rs_controller(ActorPid),
-                sunbeam_rt:maybe_escape_val(Controller),
-                sunbeam_gc:barrier(Controller),
-                ActorPid ! {set_ctrl, Controller},
-                ?H:obj_state_put(ws_read_ctrl, This, Controller),
+                case HasPull of
+                    true ->
+                        sunbeam_rt:maybe_escape_val(Controller),
+                        sunbeam_gc:barrier(Controller),
+                        ActorPid ! {set_ctrl, Controller};
+                    false ->
+                        ok
+                end,
                 case ?H:is_nullish(Src) of
                     false ->
                         case ?H:get(Src, <<"start">>) of
@@ -1768,7 +1780,8 @@ pipe_web_loop(Reader, Writer) ->
 make_rs_controller(ActorPid) ->
     ?H:new_obj([
         {<<"enqueue">>, ?H:fn(fun(_, A) ->
-            Chunk = ?H:arg(A, 0),
+            Chunk0 = ?H:arg(A, 0),
+            Chunk = sunbeam_rt:promote_async_return_val(Chunk0),
             sunbeam_rt:maybe_escape_val(Chunk),
             sunbeam_gc:barrier(Chunk),
             ActorPid ! {enqueue, Chunk},

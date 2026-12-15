@@ -202,6 +202,12 @@
     maybe_escape_for_target/2,
     maybe_defer_escape_cell/2,
     maybe_defer_escape_obj/3,
+    try_overlay_obj_prop/3,
+    overlay_get_obj/2,
+    overlay_del_obj/2,
+    overlay_flush_if_obj/1,
+    overlay_patch_entry/2,
+    flush_overlay/0,
     flush_deferred_escapes/0,
     with_deferred_escape/1,
     track_arena_weak_key/1,
@@ -263,6 +269,7 @@ reset() ->
     ets:delete_all_objects(sunbeam_fn_call),
     ets:delete_all_objects(sunbeam_proto_cache),
     ets:delete_all_objects(sunbeam_cached_protos),
+    ets:delete_all_objects(sunbeam_re_cache),
     ets:delete_all_objects(sunbeam_arr_elems),
     ets:delete_all_objects(sunbeam_arr_len),
     ets:delete_all_objects(sunbeam_promoted_protos),
@@ -322,6 +329,7 @@ ets_owner_loop(Caller, Tag) ->
             _ = ets:new(sunbeam_fn_call, Opts),
             _ = ets:new(sunbeam_proto_cache, Opts),
             _ = ets:new(sunbeam_cached_protos, Opts),
+            _ = ets:new(sunbeam_re_cache, Opts),
             _ = ets:new(sunbeam_arr_elems, Opts),
             _ = ets:new(sunbeam_arr_len, Opts),
             _ = ets:new(sunbeam_promoted_protos, Opts),
@@ -450,10 +458,10 @@ put_state(Key, Val) ->
 %% 5: max_static_ref
 %% 6: max_fn_ref
 %% 7: promoted_proto_count  (cap 8192)
-%% 8: promoted_fn_count     (cap 16384)
-%% 9: promoted_ro_obj_count (cap 16384)
-%% 10: promoted_ro_cell_count (cap 1024)
-%% 11: promoted_ro_arr_count (cap 512)
+%% 8: promoted_fn_count     (cap 65536)
+%% 9: promoted_ro_obj_count (cap 65536)
+%% 10: promoted_ro_cell_count (cap 16384)
+%% 11: promoted_ro_arr_count (cap 4096)
 %% 12: promoted_atomics_cell_count (cap 1024)
 %% 13: const_gen (monotonic generation bumped on every invalidation & reset)
 %% 14: const_invalidation_count (post-compile invalidations, for backoff + thrash cap)
@@ -598,6 +606,24 @@ snapshot_init_caches({ts_obj, GlobalRef}) ->
             end;
         _ -> ok
     end,
+    case get_state({proto, set}, undefined) of
+        {ts_obj, SetPRef} = SetProto ->
+            persistent_term:put({sunbeam_pt, set_proto_ref}, SetPRef),
+            case persistent_term:get({sunbeam_pc, SetPRef}, undefined) of
+                undefined -> ok;
+                _SetChain -> persistent_term:put({sunbeam_pt, set_proto}, SetProto)
+            end;
+        _ -> ok
+    end,
+    case get_state({proto, map}, undefined) of
+        {ts_obj, MapPRef} = MapProto ->
+            persistent_term:put({sunbeam_pt, map_proto_ref}, MapPRef),
+            case persistent_term:get({sunbeam_pc, MapPRef}, undefined) of
+                undefined -> ok;
+                _MapChain -> persistent_term:put({sunbeam_pt, map_proto}, MapProto)
+            end;
+        _ -> ok
+    end,
     case maps:find(<<"Buffer">>, GlobalSnap) of
         {ok, {ts_fn, BufCtorRef}} ->
             case sunbeam_js:get_heap(BufCtorRef) of
@@ -675,6 +701,8 @@ clear_promoted_protos() ->
     persistent_term:erase({sunbeam_pt, arr_proto_pc}),
     persistent_term:erase({sunbeam_pt, str_proto_pc}),
     persistent_term:erase({sunbeam_pt, re_proto}),
+    persistent_term:erase({sunbeam_pt, set_proto}),
+    persistent_term:erase({sunbeam_pt, map_proto}),
     persistent_term:erase({sunbeam_pt, buf_fast_dispatch}),
     invalidate_const_cache(),
     ok.
@@ -698,6 +726,8 @@ invalidate_promoted_protos() ->
                     persistent_term:erase({sunbeam_pt, arr_proto_pc}),
                     persistent_term:erase({sunbeam_pt, str_proto_pc}),
                     persistent_term:erase({sunbeam_pt, re_proto}),
+                    persistent_term:erase({sunbeam_pt, set_proto}),
+                    persistent_term:erase({sunbeam_pt, map_proto}),
                     persistent_term:erase({sunbeam_pt, buf_fast_dispatch}),
                     invalidate_const_cache(),
                     ok;
@@ -718,6 +748,8 @@ invalidate_promoted_proto_ref(AncestorRef) ->
             ArrPRef = persistent_term:get({sunbeam_pt, arr_proto_ref}, -1),
             StrPRef = persistent_term:get({sunbeam_pt, str_proto_ref}, -1),
             RePRef = persistent_term:get({sunbeam_pt, re_proto_ref}, -1),
+            SetPRef = persistent_term:get({sunbeam_pt, set_proto_ref}, -1),
+            MapPRef = persistent_term:get({sunbeam_pt, map_proto_ref}, -1),
             BufPRef = persistent_term:get({sunbeam_pt, buf_proto_ref}, -1),
             lists:foreach(
                 fun(RootPRef) ->
@@ -731,6 +763,8 @@ invalidate_promoted_proto_ref(AncestorRef) ->
                     if RootPRef =:= ArrPRef -> persistent_term:erase({sunbeam_pt, arr_proto_pc}); true -> ok end,
                     if RootPRef =:= StrPRef -> persistent_term:erase({sunbeam_pt, str_proto_pc}); true -> ok end,
                     if RootPRef =:= RePRef -> persistent_term:erase({sunbeam_pt, re_proto}); true -> ok end,
+                    if RootPRef =:= SetPRef -> persistent_term:erase({sunbeam_pt, set_proto}); true -> ok end,
+                    if RootPRef =:= MapPRef -> persistent_term:erase({sunbeam_pt, map_proto}); true -> ok end,
                     if RootPRef =:= BufPRef -> persistent_term:erase({sunbeam_pt, buf_fast_dispatch}); true -> ok end
                 end,
                 Deps
@@ -1406,9 +1440,13 @@ promote_ro_obj(_Ref, #{mutable := true}) ->
     ok;
 promote_ro_obj(_Ref, #{ro_promoted := true}) ->
     ok;
-promote_ro_obj(Ref, #{type := Type} = _Entry)
-  when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, (Type =:= obj orelse Type =:= fn orelse Type =:= regexp) ->
-    case can_promote_ro() of
+promote_ro_obj(Ref, #{type := Type} = Entry)
+  when is_integer(Ref), Ref < ?POST_INIT_REF_BASE,
+       (Type =:= obj orelse Type =:= fn orelse Type =:= regexp orelse Type =:= set orelse Type =:= map) ->
+    case (Type =:= set orelse Type =:= map) andalso maps:get(weak, Entry, false) =:= true of
+        true -> ok;
+        false ->
+            case can_promote_ro() of
         false -> ok;
         true ->
             case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
@@ -1417,7 +1455,7 @@ promote_ro_obj(Ref, #{type := Type} = _Entry)
                     case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
                         undefined -> ok;
                         Atomics ->
-                            case atomics:get(Atomics, 9) < 16384 of
+                            case atomics:get(Atomics, 9) < 65536 of
                                 false -> ok;
                                 true ->
                                     case ets:insert_new(sunbeam_promoted_protos, {{ro, Ref}, true}) of
@@ -1428,14 +1466,21 @@ promote_ro_obj(Ref, #{type := Type} = _Entry)
                                             case ets:lookup(sunbeam_heap, Ref) of
                                                 [{Ref, #{mutable := true}}] ->
                                                     ok;
-                                                [{Ref, #{type := T} = CurEntry}] when T =:= obj; T =:= fn; T =:= regexp ->
-                                                    Watched = CurEntry#{watched => true, ro_promoted => true},
-                                                    ets:insert(sunbeam_promoted_refs, {{ro_obj, Ref}, true}),
-                                                    ets:insert(sunbeam_heap, {Ref, Watched}),
-                                                    _ = atomics:add_get(Atomics, 9, 1),
-                                                    persistent_term:put({sunbeam_ro, Ref}, {ro, Watched}),
-                                                    maybe_schedule_const_compile(Atomics),
-                                                    ok;
+                                                [{Ref, #{type := T} = CurEntry}]
+                                                  when T =:= obj; T =:= fn; T =:= regexp;
+                                                       ((T =:= set orelse T =:= map) andalso not is_map_key(weak, CurEntry));
+                                                       T =:= set; T =:= map ->
+                                                    case (T =:= set orelse T =:= map) andalso maps:get(weak, CurEntry, false) =:= true of
+                                                        true -> ok;
+                                                        false ->
+                                                            Watched = CurEntry#{watched => true, ro_promoted => true},
+                                                            ets:insert(sunbeam_promoted_refs, {{ro_obj, Ref}, true}),
+                                                            ets:insert(sunbeam_heap, {Ref, Watched}),
+                                                            _ = atomics:add_get(Atomics, 9, 1),
+                                                            persistent_term:put({sunbeam_ro, Ref}, {ro, Watched}),
+                                                            maybe_schedule_const_compile(Atomics),
+                                                            ok
+                                                    end;
                                                 _ ->
                                                     ok
                                             end
@@ -1443,6 +1488,7 @@ promote_ro_obj(Ref, #{type := Type} = _Entry)
                             end
                     end
             end
+    end
     end;
 promote_ro_obj(_, _) ->
     ok.
@@ -1454,7 +1500,7 @@ promote_ro_fn_lite(Ref, Kind, CallSpec, Name, Arity) when is_integer(Ref), Ref <
             case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
                 undefined -> ok;
                 Atomics ->
-                    case atomics:get(Atomics, 9) < 16384 of
+                    case atomics:get(Atomics, 9) < 65536 of
                         false -> ok;
                         true ->
                             case ets:insert_new(sunbeam_promoted_protos, {{ro, Ref}, true}) of
@@ -1489,7 +1535,7 @@ promote_ro_arr(Ref, Len) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, is_int
             case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
                 undefined -> ok;
                 Atomics ->
-                    case atomics:get(Atomics, 11) < 512 of
+                    case atomics:get(Atomics, 11) < 16384 of
                         false -> ok;
                         true ->
                             case ets:insert_new(sunbeam_promoted_protos, {{ro_arr, Ref}, true}) of
@@ -1630,7 +1676,7 @@ promote_fn({ts_fn, Ref}) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
     case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
         undefined -> ok;
         Atomics ->
-            case atomics:get(Atomics, 8) < 16384 of
+            case atomics:get(Atomics, 8) < 65536 of
                 true ->
                     case resolve_fn_call(Ref) of
                         {ok, Kind, CallSpec} ->
@@ -2083,6 +2129,7 @@ erase_arena_node_pdict() ->
 
 escape_req_arena() ->
     erlang:erase(sunbeam_dirty_globals),
+    Overlay = erlang:erase(sunbeam_overlay),
     upgrade_sync_thenable_cells(),
     case erlang:get(sunbeam_arena_active) of
         undefined ->
@@ -2122,7 +2169,13 @@ escape_req_arena() ->
                     end,
                     ok
             end
-    end.
+    end,
+    case Overlay of
+        undefined -> ok;
+        M when map_size(M) =:= 0 -> ok;
+        M -> commit_overlay_map(M)
+    end,
+    ok.
 
 track_arena_weak_key(PKey) ->
     case erlang:get(sunbeam_arena_weak_keys) of
@@ -2265,15 +2318,23 @@ maybe_escape_for_target(_GlobalTarget, Val) -> maybe_escape_val(Val).
 
 maybe_escape_val(Val) when is_integer(Val); is_float(Val); is_binary(Val); is_atom(Val) ->
     ok;
-maybe_escape_val({_, {lref, _, _}}) ->
-    escape_req_arena();
-maybe_escape_val({lref, _, _}) ->
-    escape_req_arena();
+maybe_escape_val({_, R}) when is_integer(R) ->
+    ok;
+maybe_escape_val({_, {lref, Tab, _}}) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab -> escape_req_arena();
+        _ -> ok
+    end;
+maybe_escape_val({lref, Tab, _}) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab -> escape_req_arena();
+        _ -> ok
+    end;
 maybe_escape_val(Val) ->
-    case erlang:get(sunbeam_arena_active) of
+    case erlang:get(sunbeam_arena_pdict) of
         undefined -> ok;
-        _ ->
-            case contains_lref(Val) of
+        Tab ->
+            case contains_lref_of(Val, Tab) of
                 true -> escape_req_arena();
                 false -> ok
             end
@@ -2551,6 +2612,7 @@ record_dirty_global(Item) ->
     end.
 
 flush_deferred_escapes() ->
+    flush_overlay(),
     case erlang:erase(sunbeam_dirty_globals) of
         undefined ->
             ok;
@@ -2567,6 +2629,217 @@ flush_deferred_escapes() ->
                     end
             end
     end.
+
+%% Process-local deferred overlay for transient scratch global mutations
+%% (e.g., Zod v4 `_zodDesc.value = _zod; ...; _zodDesc.value = undefined;`
+%% and Svelte 5 `ssr_context = ctx; ...; ssr_context = null;`).
+%% Keeps local `{lref, Tab, Id}` values process-local so concurrent processes
+%% (e.g., multiple Durable Objects sharing one module) can NEVER observe an
+%% unflushed `lref` or race on scratch descriptors, while avoiding arena escape
+%% and ETS writes completely when overwritten before the turn ends!
+try_overlay_obj_prop(_Ref, _Key, Val) when is_integer(Val); is_float(Val); is_binary(Val); is_atom(Val) ->
+    false;
+try_overlay_obj_prop(_Ref, _Key, {_, R}) when is_integer(R) ->
+    false;
+try_overlay_obj_prop(Ref, Key, Val) when is_integer(Ref) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        undefined -> false;
+        Tab ->
+            case contains_lref_of(Val, Tab) of
+                false -> false;
+                true ->
+                    case Ref =/= persistent_term:get({sunbeam_pt, global_ref}, -1) of
+                        true ->
+                            overlay_put_obj(Ref, Key, Val),
+                            true;
+                        false ->
+                            false
+                    end
+            end
+    end;
+try_overlay_obj_prop(_, _, _) ->
+    false.
+
+overlay_put_obj(Ref, Key, Val) ->
+    case erlang:get(sunbeam_overlay) of
+        undefined ->
+            erlang:put(sunbeam_overlay, #{Ref => #{Key => Val}});
+        M ->
+            case maps:find(Ref, M) of
+                {ok, KMap} -> erlang:put(sunbeam_overlay, M#{Ref => KMap#{Key => Val}});
+                error -> erlang:put(sunbeam_overlay, M#{Ref => #{Key => Val}})
+            end
+    end,
+    ok.
+
+overlay_get_obj(Ref, Key) ->
+    case erlang:get(sunbeam_overlay) of
+        undefined -> miss;
+        M ->
+            case maps:find(Ref, M) of
+                {ok, KMap} ->
+                    case maps:find(Key, KMap) of
+                        {ok, Val} -> {ok, Val};
+                        error -> miss
+                    end;
+                error -> miss
+            end
+    end.
+
+overlay_del_obj(Ref, Key) ->
+    case erlang:get(sunbeam_overlay) of
+        undefined -> ok;
+        M ->
+            case maps:find(Ref, M) of
+                error -> ok;
+                {ok, KMap} ->
+                    case maps:is_key(Key, KMap) of
+                        false -> ok;
+                        true ->
+                            KMap1 = maps:remove(Key, KMap),
+                            M1 = case map_size(KMap1) of
+                                0 -> maps:remove(Ref, M);
+                                _ -> M#{Ref => KMap1}
+                            end,
+                            case map_size(M1) of
+                                0 -> erlang:erase(sunbeam_overlay);
+                                _ -> erlang:put(sunbeam_overlay, M1)
+                            end,
+                            ok
+                    end
+            end
+    end.
+
+overlay_flush_if_obj(Ref) ->
+    case erlang:get(sunbeam_overlay) of
+        undefined -> ok;
+        M ->
+            case maps:is_key(Ref, M) of
+                true -> flush_overlay();
+                false -> ok
+            end
+    end.
+
+overlay_patch_entry(Ref, #{props := Props} = Entry) ->
+    case erlang:get(sunbeam_overlay) of
+        undefined -> Entry;
+        M ->
+            case maps:find(Ref, M) of
+                error -> Entry;
+                {ok, KMap} ->
+                    Props1 = maps:fold(
+                        fun(K, V, Acc) ->
+                            case maps:find(K, Acc) of
+                                {ok, {v, _}} -> Acc#{K => {v, V}};
+                                _ -> Acc
+                            end
+                        end,
+                        Props,
+                        KMap
+                    ),
+                    Entry#{props => Props1}
+            end
+    end;
+overlay_patch_entry(_Ref, Entry) ->
+    Entry.
+
+try_overlay_cell(_Ref, Val) when is_integer(Val); is_float(Val); is_binary(Val); is_atom(Val) ->
+    false;
+try_overlay_cell(_Ref, {_, R}) when is_integer(R) ->
+    false;
+try_overlay_cell(Ref, Val) when is_integer(Ref) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        undefined -> false;
+        Tab ->
+            case contains_lref_of(Val, Tab) of
+                false -> false;
+                true ->
+                    overlay_put_cell(Ref, Val),
+                    true
+            end
+    end;
+try_overlay_cell(_, _) ->
+    false.
+
+overlay_put_cell(Ref, Val) ->
+    Key = {cell, Ref},
+    case erlang:get(sunbeam_overlay) of
+        undefined -> erlang:put(sunbeam_overlay, #{Key => Val});
+        M -> erlang:put(sunbeam_overlay, M#{Key => Val})
+    end,
+    ok.
+
+overlay_del_cell(Ref) ->
+    Key = {cell, Ref},
+    case erlang:get(sunbeam_overlay) of
+        undefined -> ok;
+        M ->
+            case maps:is_key(Key, M) of
+                false -> ok;
+                true ->
+                    M1 = maps:remove(Key, M),
+                    case map_size(M1) of
+                        0 -> erlang:erase(sunbeam_overlay);
+                        _ -> erlang:put(sunbeam_overlay, M1)
+                    end,
+                    ok
+            end
+    end.
+
+flush_overlay() ->
+    case erlang:erase(sunbeam_overlay) of
+        undefined -> ok;
+        M when map_size(M) =:= 0 -> ok;
+        M ->
+            escape_req_arena(),
+            commit_overlay_map(M)
+    end.
+
+commit_overlay_map(M) ->
+    maps:foreach(
+        fun
+            ({cell, Ref}, Val) ->
+                commit_overlay_cell(Ref, Val);
+            (Ref, KMap) when is_integer(Ref), is_map(KMap) ->
+                maps:foreach(
+                    fun(PropKey, Val) ->
+                        sunbeam_js:commit_overlay_prop(Ref, PropKey, Val)
+                    end,
+                    KMap
+                )
+        end,
+        M
+    ),
+    ok.
+
+commit_overlay_cell(Ref, Val) when Ref < ?POST_INIT_REF_BASE ->
+    case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+        undefined ->
+            sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
+            case ets:lookup(sunbeam_heap, Ref) of
+                [{Ref, cell, {atomic, _ARef}, atomics}] ->
+                    retire_atomic_cell(Ref, Val);
+                [{Ref, cell, _, clean}] ->
+                    ets:update_element(sunbeam_heap, Ref, [{3, Val}, {4, mutable}]),
+                    invalidate_ro_cell(Ref);
+                [{Ref, cell, _, watched}] ->
+                    ets:update_element(sunbeam_heap, Ref, [{3, Val}, {4, mutable}]),
+                    invalidate_ro_cell(Ref);
+                _ ->
+                    ets:update_element(sunbeam_heap, Ref, {3, Val})
+            end,
+            sunbeam_gc:barrier_write(Ref, Val),
+            ok;
+        _ARef ->
+            retire_atomic_cell(Ref, Val),
+            sunbeam_gc:barrier_write(Ref, Val),
+            ok
+    end;
+commit_overlay_cell(Ref, Val) ->
+    sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
+    ets:update_element(sunbeam_heap, Ref, {3, Val}),
+    sunbeam_gc:barrier(Val),
+    ok.
 
 any_dirty_still_local([], _Tab) ->
     false;
@@ -2594,9 +2867,16 @@ any_dirty_still_local([{obj, Ref, Key} | Rest], Tab) ->
     end,
     StillLocal orelse any_dirty_still_local(Rest, Tab).
 
+contains_lref_of(V, _Tab) when is_integer(V); is_float(V); is_binary(V); is_atom(V); is_pid(V); is_reference(V) ->
+    false;
 contains_lref_of({lref, Tab, _}, Tab) -> true;
+contains_lref_of({lref, _, _}, _Tab) -> false;
 contains_lref_of({_, {lref, Tab, _}}, Tab) -> true;
+contains_lref_of({_, {lref, _, _}}, _Tab) -> false;
 contains_lref_of({_, R}, _Tab) when is_integer(R) -> false;
+contains_lref_of({ts_sym, _, _}, _Tab) -> false;
+contains_lref_of({v, V}, Tab) -> contains_lref_of(V, Tab);
+contains_lref_of({desc, DM}, Tab) -> contains_lref_of(DM, Tab);
 contains_lref_of({ts_fast_fn, _, DirectFun, _, _}, Tab) when is_function(DirectFun) ->
     case erlang:fun_info(DirectFun, env) of
         {env, []} -> false;
@@ -2612,37 +2892,16 @@ contains_lref_of(F, Tab) when is_function(F) ->
 contains_lref_of(T, Tab) when is_tuple(T) -> contains_lref_of_tuple(T, tuple_size(T), Tab);
 contains_lref_of([H | T], Tab) -> contains_lref_of(H, Tab) orelse contains_lref_of(T, Tab);
 contains_lref_of(M, Tab) when is_map(M) ->
-    maps:fold(fun(K, V, Acc) -> Acc orelse contains_lref_of(K, Tab) orelse contains_lref_of(V, Tab) end, false, M);
+    contains_lref_of_map_iter(maps:next(maps:iterator(M)), Tab);
 contains_lref_of(_, _Tab) -> false.
+
+contains_lref_of_map_iter(none, _Tab) -> false;
+contains_lref_of_map_iter({K, V, Iter}, Tab) ->
+    contains_lref_of(V, Tab) orelse contains_lref_of(K, Tab) orelse contains_lref_of_map_iter(maps:next(Iter), Tab).
 
 contains_lref_of_tuple(_T, 0, _Tab) -> false;
 contains_lref_of_tuple(T, I, Tab) ->
     contains_lref_of(element(I, T), Tab) orelse contains_lref_of_tuple(T, I - 1, Tab).
-
-contains_lref({lref, _, _}) -> true;
-contains_lref({_, {lref, _, _}}) -> true;
-contains_lref({_, R}) when is_integer(R) -> false;
-contains_lref({ts_fast_fn, _, DirectFun, _, _}) when is_function(DirectFun) ->
-    case erlang:fun_info(DirectFun, env) of
-        {env, []} -> false;
-        {env, Env} -> contains_lref(Env);
-        _ -> false
-    end;
-contains_lref(F) when is_function(F) ->
-    case erlang:fun_info(F, env) of
-        {env, []} -> false;
-        {env, Env} -> contains_lref(Env);
-        _ -> false
-    end;
-contains_lref(T) when is_tuple(T) -> contains_lref_tuple(T, tuple_size(T));
-contains_lref([H | T]) -> contains_lref(H) orelse contains_lref(T);
-contains_lref(M) when is_map(M) ->
-    maps:fold(fun(K, V, Acc) -> Acc orelse contains_lref(K) orelse contains_lref(V) end, false, M);
-contains_lref(_) -> false.
-
-contains_lref_tuple(_T, 0) -> false;
-contains_lref_tuple(T, I) ->
-    contains_lref(element(I, T)) orelse contains_lref_tuple(T, I - 1).
 
 heap_lookup({lref, Tab, Id}) ->
     case erlang:get(sunbeam_arena_pdict) of
@@ -3580,10 +3839,32 @@ set_global(NameBin, Val) when is_binary(NameBin) ->
     sunbeam_js:set_prop(global_this(), NameBin, Val).
 
 typeof_global(NameBin) when is_binary(NameBin) ->
-    Global = global_this(),
-    case sunbeam_js:has_prop(NameBin, Global) of
-        true -> sunbeam_js:typeof(sunbeam_js:get_prop(Global, NameBin));
-        false -> <<"undefined">>
+    case erlang:get(sunbeam_iso_g) of
+        undefined ->
+            case persistent_term:get({sunbeam_pt, global_snap}, undefined) of
+                Snap when is_map(Snap) ->
+                    case maps:find(NameBin, Snap) of
+                        {ok, Val} -> sunbeam_js:typeof(Val);
+                        error ->
+                            Global = global_this(),
+                            case sunbeam_js:has_prop(NameBin, Global) of
+                                true -> sunbeam_js:typeof(sunbeam_js:get_prop(Global, NameBin));
+                                false -> <<"undefined">>
+                            end
+                    end;
+                _ ->
+                    Global = global_this(),
+                    case sunbeam_js:has_prop(NameBin, Global) of
+                        true -> sunbeam_js:typeof(sunbeam_js:get_prop(Global, NameBin));
+                        false -> <<"undefined">>
+                    end
+            end;
+        _ ->
+            Global = global_this(),
+            case sunbeam_js:has_prop(NameBin, Global) of
+                true -> sunbeam_js:typeof(sunbeam_js:get_prop(Global, NameBin));
+                false -> <<"undefined">>
+            end
     end.
 
 %%====================================================================
@@ -3623,6 +3904,27 @@ cell_get({ts_cell, {lref, Tab, Id}}) ->
             ets:lookup_element(real_arena_tab(Tab), Id, 3)
     end;
 cell_get({ts_cell, Ref}) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case erlang:get(sunbeam_overlay) of
+        undefined ->
+            cell_get_preinit_fast(Ref);
+        M ->
+            case maps:find({cell, Ref}, M) of
+                {ok, OVal} -> OVal;
+                error -> cell_get_preinit_fast(Ref)
+            end
+    end;
+cell_get({ts_cell, Ref}) ->
+    case erlang:get(sunbeam_overlay) of
+        undefined ->
+            ets:lookup_element(sunbeam_heap, Ref, 3);
+        M ->
+            case maps:find({cell, Ref}, M) of
+                {ok, OVal} -> OVal;
+                error -> ets:lookup_element(sunbeam_heap, Ref, 3)
+            end
+    end.
+
+cell_get_preinit_fast(Ref) ->
     case sunbeam_const:rc(Ref) of
         '$sunbeam_cell_miss' ->
             case persistent_term:get({sunbeam_rc, Ref}, '$sunbeam_cell_miss') of
@@ -3646,9 +3948,7 @@ cell_get({ts_cell, Ref}) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
             end;
         Val ->
             Val
-    end;
-cell_get({ts_cell, Ref}) ->
-    ets:lookup_element(sunbeam_heap, Ref, 3).
+    end.
 
 %% Promote read-only global CJS binding cells into persistent_term once (cap 1024).
 %% Uses atomic ets:select_replace (clean -> watched) + Dekker post-check so concurrent
@@ -3660,7 +3960,7 @@ maybe_promote_ro_cell(Ref) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
             case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
                 undefined -> ok;
                 Atomics ->
-                    case atomics:get(Atomics, 10) < 1024 of
+                    case atomics:get(Atomics, 10) < 16384 of
                         false -> ok;
                         true ->
                             case ets:insert_new(sunbeam_promoted_protos, {{ro_cell, Ref}, true}) of
@@ -3815,49 +4115,63 @@ cell_set({ts_cell, {lref, Tab, Id}}, Val) ->
             Val
     end;
 cell_set({ts_cell, Ref}, Val) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
-    case persistent_term:get({sunbeam_ac, Ref}, undefined) of
-        undefined ->
-            maybe_defer_escape_cell(Ref, Val),
-            sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
-            case ets:lookup(sunbeam_heap, Ref) of
-                [{Ref, cell, {atomic, ARef}, atomics}] ->
-                    if is_integer(Val), Val >= -9007199254740991, Val =< 9007199254740991 ->
-                           atomics:put(ARef, 1, Val);
-                       true ->
-                           retire_atomic_cell(Ref, Val)
-                    end;
-                [{Ref, cell, _, clean}] ->
-                    case erlang:get(sunbeam_arena_active) of
-                        undefined -> ets:update_element(sunbeam_heap, Ref, {3, Val});
-                        _ ->
-                            ets:update_element(sunbeam_heap, Ref, [{3, Val}, {4, mutable}]),
-                            invalidate_ro_cell(Ref)
-                    end;
-                [{Ref, cell, _, watched}] ->
-                    ets:update_element(sunbeam_heap, Ref, [{3, Val}, {4, mutable}]),
-                    invalidate_ro_cell(Ref);
-                _ ->
-                    ets:update_element(sunbeam_heap, Ref, {3, Val})
-            end,
-            sunbeam_gc:barrier_write(Ref, Val),
+    case try_overlay_cell(Ref, Val) of
+        true ->
             Val;
-        ARef ->
-            if is_integer(Val), Val >= -9007199254740991, Val =< 9007199254740991 ->
-                   atomics:put(ARef, 1, Val),
-                   Val;
-               true ->
-                   maybe_escape_val(Val),
-                   retire_atomic_cell(Ref, Val),
-                   sunbeam_gc:barrier_write(Ref, Val),
-                   Val
+        false ->
+            overlay_del_cell(Ref),
+            case persistent_term:get({sunbeam_ac, Ref}, undefined) of
+                undefined ->
+                    maybe_defer_escape_cell(Ref, Val),
+                    sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
+                    case ets:lookup(sunbeam_heap, Ref) of
+                        [{Ref, cell, {atomic, ARef}, atomics}] ->
+                            if is_integer(Val), Val >= -9007199254740991, Val =< 9007199254740991 ->
+                                   atomics:put(ARef, 1, Val);
+                               true ->
+                                   retire_atomic_cell(Ref, Val)
+                            end;
+                        [{Ref, cell, OldVal, _}] when OldVal =:= Val, not is_float(Val) ->
+                            ok;
+                        [{Ref, cell, _, clean}] ->
+                            case erlang:get(sunbeam_arena_active) of
+                                undefined -> ets:update_element(sunbeam_heap, Ref, {3, Val});
+                                _ ->
+                                    ets:update_element(sunbeam_heap, Ref, [{3, Val}, {4, mutable}]),
+                                    invalidate_ro_cell(Ref)
+                            end;
+                        [{Ref, cell, _, watched}] ->
+                            ets:update_element(sunbeam_heap, Ref, [{3, Val}, {4, mutable}]),
+                            invalidate_ro_cell(Ref);
+                        _ ->
+                            ets:update_element(sunbeam_heap, Ref, {3, Val})
+                    end,
+                    sunbeam_gc:barrier_write(Ref, Val),
+                    Val;
+                ARef ->
+                    if is_integer(Val), Val >= -9007199254740991, Val =< 9007199254740991 ->
+                           atomics:put(ARef, 1, Val),
+                           Val;
+                       true ->
+                           maybe_escape_val(Val),
+                           retire_atomic_cell(Ref, Val),
+                           sunbeam_gc:barrier_write(Ref, Val),
+                           Val
+                    end
             end
     end;
 cell_set({ts_cell, Ref}, Val) ->
-    maybe_defer_escape_cell(Ref, Val),
-    sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
-    ets:update_element(sunbeam_heap, Ref, {3, Val}),
-    sunbeam_gc:barrier(Val),
-    Val.
+    case try_overlay_cell(Ref, Val) of
+        true ->
+            Val;
+        false ->
+            overlay_del_cell(Ref),
+            maybe_defer_escape_cell(Ref, Val),
+            sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
+            ets:update_element(sunbeam_heap, Ref, {3, Val}),
+            sunbeam_gc:barrier(Val),
+            Val
+    end.
 
 %% Lock-free atomic ++x / --x / x += k / x -= k across parallel BEAM cores!
 cell_pre_incr({ts_cell, {lref, Tab, Id}}, Delta) ->
@@ -4884,6 +5198,17 @@ call_method(ObjVal, KeyVal, ArgsList) ->
     call(FnVal, ObjVal, ArgsList).
 
 call_method_obj_split_or_heap(Obj, Ref, Key, Args) ->
+    case erlang:get(sunbeam_overlay) of
+        undefined ->
+            call_method_obj_split_or_heap_ets(Obj, Ref, Key, Args);
+        M ->
+            case maps:find(Ref, M) of
+                {ok, #{Key := OVal}} -> call(OVal, Obj, Args);
+                _ -> call_method_obj_split_or_heap_ets(Obj, Ref, Key, Args)
+            end
+    end.
+
+call_method_obj_split_or_heap_ets(Obj, Ref, Key, Args) ->
     case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
         '$sunbeam_prop_miss' ->
             case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
@@ -4894,6 +5219,8 @@ call_method_obj_split_or_heap(Obj, Ref, Key, Args) ->
             end;
         '$sunbeam_desc' ->
             call_method_obj_from_heap(Obj, Ref, Key, Args);
+        {'$sunbeam_val_desc', FnVal} ->
+            call(FnVal, Obj, Args);
         FnVal ->
             call(FnVal, Obj, Args)
     end.
@@ -5095,6 +5422,42 @@ call_method1(Bin, <<"split">>, Sep) when is_binary(Bin) ->
     case persistent_term:get({sunbeam_pt, str_proto_pc}, undefined) of
         undefined -> call_method(Bin, <<"split">>, [Sep]);
         _ -> sunbeam_builtins_proto:fast_str_split(Bin, Sep, unlimited)
+    end;
+call_method1({ts_set, Ref} = S, <<"has">>, Arg) ->
+    case persistent_term:get({sunbeam_pt, set_proto}, undefined) of
+        undefined -> call_method(S, <<"has">>, [Arg]);
+        SetProto ->
+            case sunbeam_js:get_heap_raw(Ref) of
+                #{type := set, weak := false, props := Props, proto := SetProto, items := Items}
+                  when map_size(Props) =:= 0 ->
+                    sunbeam_builtins:fast_set_has_items(Items, Arg);
+                _ ->
+                    call_method(S, <<"has">>, [Arg])
+            end
+    end;
+call_method1({ts_map, Ref} = M, <<"get">>, Arg) ->
+    case persistent_term:get({sunbeam_pt, map_proto}, undefined) of
+        undefined -> call_method(M, <<"get">>, [Arg]);
+        MapProto ->
+            case sunbeam_js:get_heap_raw(Ref) of
+                #{type := map, weak := false, props := Props, proto := MapProto, items := Items}
+                  when map_size(Props) =:= 0 ->
+                    sunbeam_builtins:fast_map_get_items(Items, Arg);
+                _ ->
+                    call_method(M, <<"get">>, [Arg])
+            end
+    end;
+call_method1({ts_map, Ref} = M, <<"has">>, Arg) ->
+    case persistent_term:get({sunbeam_pt, map_proto}, undefined) of
+        undefined -> call_method(M, <<"has">>, [Arg]);
+        MapProto ->
+            case sunbeam_js:get_heap_raw(Ref) of
+                #{type := map, weak := false, props := Props, proto := MapProto, items := Items}
+                  when map_size(Props) =:= 0 ->
+                    sunbeam_builtins:fast_map_has_items(Items, Arg);
+                _ ->
+                    call_method(M, <<"has">>, [Arg])
+            end
     end;
 call_method1({ts_regexp, Ref} = Re, <<"exec">>, Arg) ->
     case persistent_term:get({sunbeam_pt, re_proto}, undefined) of
@@ -5353,6 +5716,17 @@ lookup_obj_method(Ref, Key, Obj) ->
     lookup_obj_method_split_or_heap(Ref, Key, Obj).
 
 lookup_obj_method_preinit(Ref, Key, Obj) ->
+    case erlang:get(sunbeam_overlay) of
+        undefined ->
+            lookup_obj_method_preinit_ro(Ref, Key, Obj);
+        M ->
+            case maps:find(Ref, M) of
+                {ok, #{Key := OVal}} -> {val, OVal};
+                _ -> lookup_obj_method_preinit_ro(Ref, Key, Obj)
+            end
+    end.
+
+lookup_obj_method_preinit_ro(Ref, Key, Obj) ->
     case const_or_pt_ro(Ref) of
         {static, StaticMap, Entry} ->
             case maps:find(Key, StaticMap) of
@@ -5372,10 +5746,21 @@ lookup_obj_method_preinit(Ref, Key, Obj) ->
                 error -> lookup_proto_method(Proto, Key, Obj)
             end;
         undefined ->
-            lookup_obj_method_split_or_heap(Ref, Key, Obj)
+            lookup_obj_method_split_or_heap_ets(Ref, Key, Obj)
     end.
 
 call_method_obj_preinit(Obj, Ref, Key, Args) ->
+    case erlang:get(sunbeam_overlay) of
+        undefined ->
+            call_method_obj_preinit_ro(Obj, Ref, Key, Args);
+        M ->
+            case maps:find(Ref, M) of
+                {ok, #{Key := OVal}} -> call(OVal, Obj, Args);
+                _ -> call_method_obj_preinit_ro(Obj, Ref, Key, Args)
+            end
+    end.
+
+call_method_obj_preinit_ro(Obj, Ref, Key, Args) ->
     case const_or_pt_ro(Ref) of
         {static, StaticMap, Entry} ->
             case maps:find(Key, StaticMap) of
@@ -5397,22 +5782,40 @@ call_method_obj_preinit(Obj, Ref, Key, Args) ->
                 error -> call_proto_method(Proto, Key, Obj, Args)
             end;
         undefined ->
-            call_method_obj_split_or_heap(Obj, Ref, Key, Args)
+            call_method_obj_split_or_heap_ets(Obj, Ref, Key, Args)
     end.
 
 call_method_fn_ets(FnObj, Ref, Key, Args) ->
+    case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
+        '$sunbeam_prop_miss' ->
+            case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
+                '$sunbeam_prop_miss' ->
+                    call_method_fn_from_heap(FnObj, Ref, Key, Args);
+                Proto when Key =/= <<"prototype">> ->
+                    call_proto_method(Proto, Key, FnObj, Args);
+                _ ->
+                    call_method_fn_from_heap(FnObj, Ref, Key, Args)
+            end;
+        '$sunbeam_desc' ->
+            call_method_fn_from_heap(FnObj, Ref, Key, Args);
+        {'$sunbeam_val_desc', FnVal} ->
+            call(FnVal, FnObj, Args);
+        FnVal ->
+            call(FnVal, FnObj, Args)
+    end.
+
+call_method_fn_from_heap(FnObj, Ref, Key, Args) ->
     case ets:lookup(sunbeam_heap, Ref) of
         [{Ref, fn_lite, K, CS, N, A}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
             if Ref < ?POST_INIT_REF_BASE -> promote_ro_fn_lite(Ref, K, CS, N, A); true -> ok end,
             call_proto_method(get_state({proto, function}, undefined), Key, FnObj, Args);
         [{Ref, #{props := Props, proto := Proto} = Entry}] ->
-            if Ref < ?POST_INIT_REF_BASE ->
-                   case Entry of
-                       #{mutable := true} -> ok;
-                       #{ro_promoted := true} -> ok;
-                       _ -> promote_ro_obj(Ref, Entry)
-                   end;
-               true -> ok
+            case Entry of
+                #{split_props := true} -> ok;
+                #{mutable := true} -> sunbeam_js:promote_split_props_on_read(Ref, Entry);
+                #{ro_promoted := true} -> ok;
+                _ when Ref < ?POST_INIT_REF_BASE -> promote_ro_obj(Ref, Entry);
+                _ -> sunbeam_js:promote_split_props_on_read(Ref, Entry)
             end,
             case maps:find(Key, Props) of
                 {ok, {v, FnVal}} -> call(FnVal, FnObj, Args);
@@ -5424,6 +5827,17 @@ call_method_fn_ets(FnObj, Ref, Key, Args) ->
     end.
 
 lookup_obj_method_split_or_heap(Ref, Key, Obj) ->
+    case erlang:get(sunbeam_overlay) of
+        undefined ->
+            lookup_obj_method_split_or_heap_ets(Ref, Key, Obj);
+        M ->
+            case maps:find(Ref, M) of
+                {ok, #{Key := OVal}} -> {val, OVal};
+                _ -> lookup_obj_method_split_or_heap_ets(Ref, Key, Obj)
+            end
+    end.
+
+lookup_obj_method_split_or_heap_ets(Ref, Key, Obj) ->
     case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
         '$sunbeam_prop_miss' ->
             case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
@@ -5434,6 +5848,8 @@ lookup_obj_method_split_or_heap(Ref, Key, Obj) ->
             end;
         '$sunbeam_desc' ->
             lookup_obj_method_from_heap(Ref, Key, Obj);
+        {'$sunbeam_val_desc', FnVal} ->
+            {val, FnVal};
         FnVal ->
             {val, FnVal}
     end.
@@ -5505,18 +5921,36 @@ lookup_fn_method(Ref, Key, FnObj) ->
     lookup_fn_method_ets(Ref, Key, FnObj).
 
 lookup_fn_method_ets(Ref, Key, FnObj) ->
+    case ets:lookup_element(sunbeam_props, {Ref, Key}, 2, '$sunbeam_prop_miss') of
+        '$sunbeam_prop_miss' ->
+            case ets:lookup_element(sunbeam_props, {Ref, '$proto'}, 2, '$sunbeam_prop_miss') of
+                '$sunbeam_prop_miss' ->
+                    lookup_fn_method_from_heap(Ref, Key, FnObj);
+                Proto when Key =/= <<"prototype">> ->
+                    lookup_proto_method(Proto, Key, FnObj);
+                _ ->
+                    lookup_fn_method_from_heap(Ref, Key, FnObj)
+            end;
+        '$sunbeam_desc' ->
+            lookup_fn_method_from_heap(Ref, Key, FnObj);
+        {'$sunbeam_val_desc', FnVal} ->
+            {val, FnVal};
+        FnVal ->
+            {val, FnVal}
+    end.
+
+lookup_fn_method_from_heap(Ref, Key, FnObj) ->
     case ets:lookup(sunbeam_heap, Ref) of
         [{Ref, fn_lite, K, CS, N, A}] when Key =/= <<"length">>, Key =/= <<"name">>, Key =/= <<"prototype">> ->
             if Ref < ?POST_INIT_REF_BASE -> promote_ro_fn_lite(Ref, K, CS, N, A); true -> ok end,
             lookup_proto_method(get_state({proto, function}, undefined), Key, FnObj);
         [{Ref, #{props := Props, proto := Proto} = Entry}] ->
-            if Ref < ?POST_INIT_REF_BASE ->
-                   case Entry of
-                       #{mutable := true} -> ok;
-                       #{ro_promoted := true} -> ok;
-                       _ -> promote_ro_obj(Ref, Entry)
-                   end;
-               true -> ok
+            case Entry of
+                #{split_props := true} -> ok;
+                #{mutable := true} -> sunbeam_js:promote_split_props_on_read(Ref, Entry);
+                #{ro_promoted := true} -> ok;
+                _ when Ref < ?POST_INIT_REF_BASE -> promote_ro_obj(Ref, Entry);
+                _ -> sunbeam_js:promote_split_props_on_read(Ref, Entry)
             end,
             case maps:find(Key, Props) of
                 {ok, {v, FnVal}} -> {val, FnVal};
@@ -5528,19 +5962,34 @@ lookup_fn_method_ets(Ref, Key, FnObj) ->
     end.
 
 lookup_proto_method({PTag, PRef} = Proto, Key, Recv)
-  when (PTag =:= ts_obj orelse PTag =:= ts_fn), is_integer(PRef) ->
+  when (PTag =:= ts_obj orelse PTag =:= ts_fn), is_integer(PRef), PRef < ?POST_INIT_REF_BASE ->
     case const_or_pt_pc(PRef) of
         undefined ->
             _ = promote_proto(Proto),
             case persistent_term:get({sunbeam_pc, PRef}, undefined) of
-                undefined -> {val, sunbeam_js:get_prop_with_receiver(Proto, Key, Recv)};
+                undefined -> lookup_proto_method_cache(PRef, Proto, Key, Recv);
                 ChainMap -> lookup_chain_slot(ChainMap, Key, Recv)
             end;
         ChainMap ->
             lookup_chain_slot(ChainMap, Key, Recv)
     end;
+lookup_proto_method({PTag, PRef} = Proto, Key, Recv)
+  when (PTag =:= ts_obj orelse PTag =:= ts_fn), is_integer(PRef) ->
+    lookup_proto_method_cache(PRef, Proto, Key, Recv);
 lookup_proto_method(_Proto, Key, Recv) ->
     {val, sunbeam_js:get_prop(Recv, Key)}.
+
+lookup_proto_method_cache(PRef, Proto, Key, Recv) ->
+    case sunbeam_js:lookup_proto_slot(PRef, Proto, Key) of
+        {fn, _, Kind, CallSpec} -> {slot, Kind, CallSpec};
+        {ro_fn, _, Kind, CallSpec} -> {slot, Kind, CallSpec};
+        {v, Val} -> {val, Val};
+        {ro_v, Val} -> {val, Val};
+        {acc, undefined, _} -> {val, undefined};
+        {acc, Getter, _} -> {val, call0(Getter, Recv)};
+        miss -> {val, undefined};
+        uncacheable -> {val, sunbeam_js:get_prop_with_receiver(Proto, Key, Recv)}
+    end.
 
 lookup_chain_slot(ChainMap, Key, Recv) ->
     case maps:find(Key, ChainMap) of
@@ -5555,19 +6004,35 @@ lookup_chain_slot(ChainMap, Key, Recv) ->
         error -> {val, undefined}
     end.
 
-call_proto_method({PTag, PRef} = Proto, Key, Recv, Args) when (PTag =:= ts_obj orelse PTag =:= ts_fn), is_integer(PRef) ->
+call_proto_method({PTag, PRef} = Proto, Key, Recv, Args)
+  when (PTag =:= ts_obj orelse PTag =:= ts_fn), is_integer(PRef), PRef < ?POST_INIT_REF_BASE ->
     case const_or_pt_pc(PRef) of
         undefined ->
             _ = promote_proto(Proto),
             case persistent_term:get({sunbeam_pc, PRef}, undefined) of
-                undefined -> call(sunbeam_js:get_prop_with_receiver(Proto, Key, Recv), Recv, Args);
+                undefined -> call_proto_method_cache(PRef, Proto, Key, Recv, Args);
                 ChainMap -> dispatch_chain_slot(ChainMap, Key, Recv, Args)
             end;
         ChainMap ->
             dispatch_chain_slot(ChainMap, Key, Recv, Args)
     end;
+call_proto_method({PTag, PRef} = Proto, Key, Recv, Args)
+  when (PTag =:= ts_obj orelse PTag =:= ts_fn), is_integer(PRef) ->
+    call_proto_method_cache(PRef, Proto, Key, Recv, Args);
 call_proto_method(_Proto, Key, Recv, Args) ->
     call(sunbeam_js:get_prop(Recv, Key), Recv, Args).
+
+call_proto_method_cache(PRef, Proto, Key, Recv, Args) ->
+    case sunbeam_js:lookup_proto_slot(PRef, Proto, Key) of
+        {fn, _, Kind, CallSpec} -> dispatch_fn_call(Kind, CallSpec, Recv, Args);
+        {ro_fn, _, Kind, CallSpec} -> dispatch_fn_call(Kind, CallSpec, Recv, Args);
+        {v, Val} -> call(Val, Recv, Args);
+        {ro_v, Val} -> call(Val, Recv, Args);
+        {acc, undefined, _} -> call(undefined, Recv, Args);
+        {acc, Getter, _} -> call(call0(Getter, Recv), Recv, Args);
+        miss -> call(undefined, Recv, Args);
+        uncacheable -> call(sunbeam_js:get_prop_with_receiver(Proto, Key, Recv), Recv, Args)
+    end.
 
 dispatch_chain_slot(ChainMap, Key, Recv, Args) ->
     case maps:find(Key, ChainMap) of
@@ -5935,17 +6400,25 @@ async_spawn(Thunk) when is_function(Thunk, 0) ->
     IsoPending = erlang:get(sunbeam_iso_pending),
     IsoG = erlang:get(sunbeam_iso_g),
     IsoModTab = erlang:get(sunbeam_mod_tab),
-    %% Only hand `sunbeam_defer_escape = true` to the single top-level `async fetch`
-    %% spawned directly from `with_deferred_escape` (`root`). Any nested `async_spawn`
-    %% (e.g. `Promise.all([q1(), q2()])`) clears deferred escape on parent & child so
-    %% concurrent sibling processes can NEVER observe an unflushed local `lref`!
+    %% Inside a turn-locked isolate (`is_pid(IsoLoop)`), `IsoLoop` strictly serializes all
+    %% execution, so nested `async_spawn` children safely keep `sunbeam_defer_escape = true`
+    %% (flushing deferred escapes BEFORE waking caller / releasing turn). Outside an isolate,
+    %% only hand `true` to depth-1 children so concurrent `Promise.all` siblings cannot race!
     ChildDefer = case erlang:get(sunbeam_defer_escape) of
         root ->
-            erlang:put(sunbeam_defer_escape, false),
-            true;
+            case is_pid(IsoLoop) of
+                true -> true;
+                false ->
+                    erlang:put(sunbeam_defer_escape, false),
+                    true
+            end;
         true ->
-            erlang:put(sunbeam_defer_escape, false),
-            false;
+            case is_pid(IsoLoop) of
+                true -> true;
+                false ->
+                    erlang:put(sunbeam_defer_escape, false),
+                    false
+            end;
         _ ->
             false
     end,
@@ -5987,25 +6460,25 @@ async_spawn(Thunk) when is_function(Thunk, 0) ->
         end,
         try
             Val = Thunk(),
-            notify_async_caller(),
             flush_deferred_escapes(),
             PromotedVal = promote_async_return_val(Val),
+            notify_async_caller(),
             sunbeam_builtins:promise_resolve(Promise, PromotedVal)
         catch
             throw:{ts_throw, Err} ->
-                notify_async_caller(),
                 flush_deferred_escapes(),
                 PromotedErr = promote_async_return_val(Err),
+                notify_async_caller(),
                 sunbeam_builtins:promise_reject(Promise, PromotedErr);
             Class:Reason:Stack ->
-                notify_async_caller(),
                 flush_deferred_escapes(),
                 Caught = catch_error(Class, Reason, Stack),
                 PromotedCaught = promote_async_return_val(Caught),
+                notify_async_caller(),
                 sunbeam_builtins:promise_reject(Promise, PromotedCaught)
         after
-            notify_async_caller(),
             destroy_req_arena(),
+            notify_async_caller(),
             iso_turn_leave_if_held(),
             sunbeam_event_loop:async_finished(self())
         end
@@ -6146,6 +6619,114 @@ clone_arena_val({ts_arr, {lref, Tab, Id}}, Tab, NodeIdx, Seen, Cnt) ->
                     bail
             end
     end;
+clone_arena_val({ts_buf, {lref, Tab, Id}}, Tab, NodeIdx, Seen, Cnt) ->
+    case maps:find(Id, Seen) of
+        {ok, GRef} ->
+            {ok, {ts_buf, GRef}, Seen, Cnt};
+        error ->
+            case erlang:get(-Id) of
+                #{type := buf, props := Props} = Entry when not is_map_key(Id, NodeIdx) ->
+                    GRef = alloc_global_ref(),
+                    Seen1 = Seen#{Id => GRef},
+                    case clone_props_map(Props, Tab, NodeIdx, Seen1, Cnt + 1) of
+                        {ok, NewProps, Seen2, Cnt2} ->
+                            URes = case maps:find(underlying, Entry) of
+                                error -> {ok, none, Seen2, Cnt2};
+                                {ok, {lref, Tab, _} = URef} ->
+                                    case clone_arena_val({ts_buf, URef}, Tab, NodeIdx, Seen2, Cnt2) of
+                                        {ok, {ts_buf, GURef}, S3, C3} -> {ok, GURef, S3, C3};
+                                        bail -> bail
+                                    end;
+                                {ok, GURef} -> {ok, GURef, Seen2, Cnt2}
+                            end,
+                            case URes of
+                                bail -> bail;
+                                {ok, NewU, Seen3, Cnt3} ->
+                                    Proto0 = maps:get(proto, Entry, null),
+                                    case clone_arena_val(Proto0, Tab, NodeIdx, Seen3, Cnt3) of
+                                        {ok, NewProto, Seen4, Cnt4} ->
+                                            NewEntry0 = Entry#{props => NewProps, proto => NewProto},
+                                            NewEntry = case NewU of
+                                                none -> NewEntry0;
+                                                _ -> NewEntry0#{underlying => NewU}
+                                            end,
+                                            ets:insert(sunbeam_heap, {GRef, NewEntry}),
+                                            sunbeam_gc:barrier(NewEntry),
+                                            {ok, {ts_buf, GRef}, Seen4, Cnt4};
+                                        bail -> bail
+                                    end
+                            end;
+                        bail -> bail
+                    end;
+                _ ->
+                    bail
+            end
+    end;
+clone_arena_val({ts_typed_arr, {lref, Tab, Id}}, Tab, NodeIdx, Seen, Cnt) ->
+    case maps:find(Id, Seen) of
+        {ok, GRef} ->
+            {ok, {ts_typed_arr, GRef}, Seen, Cnt};
+        error ->
+            case erlang:get(-Id) of
+                #{type := typed_arr, buf_ref := BRef, props := Props} = Entry when not is_map_key(Id, NodeIdx) ->
+                    GRef = alloc_global_ref(),
+                    Seen1 = Seen#{Id => GRef},
+                    BRes = case BRef of
+                        {lref, Tab, _} ->
+                            case clone_arena_val({ts_buf, BRef}, Tab, NodeIdx, Seen1, Cnt + 1) of
+                                {ok, {ts_buf, GBRef}, S2, C2} -> {ok, GBRef, S2, C2};
+                                bail -> bail
+                            end;
+                        _ ->
+                            {ok, BRef, Seen1, Cnt + 1}
+                    end,
+                    case BRes of
+                        bail -> bail;
+                        {ok, NewBRef, Seen2, Cnt2} ->
+                            case clone_props_map(Props, Tab, NodeIdx, Seen2, Cnt2) of
+                                {ok, NewProps, Seen3, Cnt3} ->
+                                    Proto0 = maps:get(proto, Entry, null),
+                                    case clone_arena_val(Proto0, Tab, NodeIdx, Seen3, Cnt3) of
+                                        {ok, NewProto, Seen4, Cnt4} ->
+                                            NewEntry = Entry#{buf_ref => NewBRef, props => NewProps, proto => NewProto},
+                                            ets:insert(sunbeam_heap, {GRef, NewEntry}),
+                                            sunbeam_gc:barrier(NewEntry),
+                                            {ok, {ts_typed_arr, GRef}, Seen4, Cnt4};
+                                        bail -> bail
+                                    end;
+                                bail -> bail
+                            end
+                    end;
+                _ ->
+                    bail
+            end
+    end;
+clone_arena_val({ts_regexp, {lref, Tab, Id}}, Tab, NodeIdx, Seen, Cnt) ->
+    case maps:find(Id, Seen) of
+        {ok, GRef} ->
+            {ok, {ts_regexp, GRef}, Seen, Cnt};
+        error ->
+            case erlang:get(-Id) of
+                #{type := regexp, props := Props} = Entry when not is_map_key(Id, NodeIdx) ->
+                    GRef = alloc_global_ref(),
+                    Seen1 = Seen#{Id => GRef},
+                    case clone_props_map(Props, Tab, NodeIdx, Seen1, Cnt + 1) of
+                        {ok, NewProps, Seen2, Cnt2} ->
+                            Proto0 = maps:get(proto, Entry, null),
+                            case clone_arena_val(Proto0, Tab, NodeIdx, Seen2, Cnt2) of
+                                {ok, NewProto, Seen3, Cnt3} ->
+                                    NewEntry = Entry#{props => NewProps, proto => NewProto},
+                                    ets:insert(sunbeam_heap, {GRef, NewEntry}),
+                                    sunbeam_gc:barrier(NewEntry),
+                                    {ok, {ts_regexp, GRef}, Seen3, Cnt3};
+                                bail -> bail
+                            end;
+                        bail -> bail
+                    end;
+                _ ->
+                    bail
+            end
+    end;
 clone_arena_val({_, {lref, Tab, _}}, Tab, _NodeIdx, _Seen, _Cnt) ->
     bail;
 clone_arena_val(Other, _Tab, _NodeIdx, Seen, Cnt) ->
@@ -6161,6 +6742,11 @@ check_cloneable_node_st([{web_body, Body} | Rest], Tab) when is_binary(Body); Bo
 check_cloneable_node_st([{web_headers, Entries} | Rest], Tab) when is_list(Entries) ->
     case check_cloneable_node_st(Rest, Tab) of
         {ok, Acc} -> {ok, [{web_headers, Entries} | Acc]};
+        bail -> bail
+    end;
+check_cloneable_node_st([{ws_read_ref, Pid} | Rest], Tab) when is_pid(Pid) ->
+    case check_cloneable_node_st(Rest, Tab) of
+        {ok, Acc} -> {ok, [{ws_read_ref, Pid} | Acc]};
         bail -> bail
     end;
 check_cloneable_node_st(_, _Tab) ->

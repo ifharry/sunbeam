@@ -315,33 +315,38 @@ define_properties_from_obj(Obj, PropsObj) ->
     ).
 
 js_obj_to_desc_map(DescObj) ->
-    Fields = [
-        {<<"value">>, value},
-        {<<"writable">>, writable},
-        {<<"enumerable">>, enumerable},
-        {<<"configurable">>, configurable},
-        {<<"get">>, get},
-        {<<"set">>, set}
-    ],
-    lists:foldl(
-        fun({BinK, AtomK}, Acc) ->
-            case sunbeam_js:has_prop(BinK, DescObj) of
-                true ->
-                    V = sunbeam_js:get_prop(DescObj, BinK),
-                    V1 = case AtomK of
-                        writable -> sunbeam_js:to_bool(V);
-                        enumerable -> sunbeam_js:to_bool(V);
-                        configurable -> sunbeam_js:to_bool(V);
-                        _ -> V
-                    end,
-                    Acc#{AtomK => V1};
-                false ->
-                    Acc
-            end
-        end,
-        #{},
-        Fields
-    ).
+    case sunbeam_js:js_obj_to_desc_map_fast(DescObj) of
+        fallback ->
+            Fields = [
+                {<<"value">>, value},
+                {<<"writable">>, writable},
+                {<<"enumerable">>, enumerable},
+                {<<"configurable">>, configurable},
+                {<<"get">>, get},
+                {<<"set">>, set}
+            ],
+            lists:foldl(
+                fun({BinK, AtomK}, Acc) ->
+                    case sunbeam_js:has_prop(BinK, DescObj) of
+                        true ->
+                            V = sunbeam_js:get_prop(DescObj, BinK),
+                            V1 = case AtomK of
+                                writable -> sunbeam_js:to_bool(V);
+                                enumerable -> sunbeam_js:to_bool(V);
+                                configurable -> sunbeam_js:to_bool(V);
+                                _ -> V
+                            end,
+                            Acc#{AtomK => V1};
+                        false ->
+                            Acc
+                    end
+                end,
+                #{},
+                Fields
+            );
+        FastMap ->
+            FastMap
+    end.
 
 object_to_string(undefined) -> <<"[object Undefined]">>;
 object_to_string(null) -> <<"[object Null]">>;

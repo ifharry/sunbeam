@@ -53,7 +53,10 @@
     string_match/2,
     string_match_all/2,
     string_search/2,
-    string_split_regexp/3
+    string_split_regexp/3,
+    fast_set_has_items/2,
+    fast_map_get_items/2,
+    fast_map_has_items/2
 ]).
 
 %% JSON & numeric parsing
@@ -1571,27 +1574,46 @@ install_regexp(GlobalObj) ->
 
 make_regexp(PatternBin, FlagsBin) ->
     Pat = if PatternBin =:= <<>> -> <<"(?:)">>; true -> PatternBin end,
-    PcrePat = translate_js_regexp(Pat),
-    Opts = flags_to_re_opts(FlagsBin),
-    Compiled = case compile_pcre_with_fallback(PcrePat, Opts) of
-        {ok, MP} -> MP;
-        {error, {ErrStr, _Pos}} ->
-            sunbeam_rt:throw_js(new_error(<<"SyntaxError">>, iolist_to_binary(["Invalid regular expression: ", ErrStr, " in /", Pat, "/"])))
+    CacheKey = {Pat, FlagsBin},
+    {Compiled, FastRe, IsGlobal, IsSticky, Names} =
+        case ets:lookup_element(sunbeam_re_cache, CacheKey, 2, '$re_miss') of
+            '$re_miss' ->
+                PcrePat = translate_js_regexp(Pat),
+                Opts = flags_to_re_opts(FlagsBin),
+                C = case compile_pcre_with_fallback(PcrePat, Opts) of
+                    {ok, MP} -> MP;
+                    {error, {ErrStr, _Pos}} ->
+                        sunbeam_rt:throw_js(new_error(<<"SyntaxError">>, iolist_to_binary(["Invalid regular expression: ", ErrStr, " in /", Pat, "/"])))
+                end,
+                IG = binary:match(FlagsBin, <<"g">>) =/= nomatch,
+                IS = binary:match(FlagsBin, <<"y">>) =/= nomatch,
+                Ns = case re:inspect(C, namelist) of
+                    {namelist, N} -> N;
+                    _ -> []
+                end,
+                FR = case IG orelse IS orelse Ns =/= []
+                          orelse binary:match(FlagsBin, <<"m">>) =/= nomatch
+                          orelse binary:match(FlagsBin, <<"u">>) =/= nomatch of
+                    true -> none;
+                    false -> compile_fast_re(Pat, binary:match(FlagsBin, <<"i">>) =/= nomatch)
+                end,
+                Tuple = {C, FR, IG, IS, Ns},
+                case ets:info(sunbeam_re_cache, size) of
+                    Sz when is_integer(Sz), Sz >= 4096 ->
+                        ets:delete_all_objects(sunbeam_re_cache);
+                    _ -> ok
+                end,
+                ets:insert(sunbeam_re_cache, {CacheKey, Tuple}),
+                Tuple;
+            Hit ->
+                Hit
+        end,
+    Ref = sunbeam_js:alloc_ref(),
+    case Ref of
+        {lref, _, _} -> erlang:erase({sunbeam_re_li, Ref});
+        _ -> ok
     end,
-    Ref = sunbeam_rt:alloc_global_ref(),
     Proto = sunbeam_rt:get_state({proto, regexp}, undefined),
-    IsGlobal = binary:match(FlagsBin, <<"g">>) =/= nomatch,
-    IsSticky = binary:match(FlagsBin, <<"y">>) =/= nomatch,
-    Names = case re:inspect(Compiled, namelist) of
-        {namelist, N} -> N;
-        _ -> []
-    end,
-    FastRe = case IsGlobal orelse IsSticky orelse Names =/= []
-                  orelse binary:match(FlagsBin, <<"m">>) =/= nomatch
-                  orelse binary:match(FlagsBin, <<"u">>) =/= nomatch of
-        true -> none;
-        false -> compile_fast_re(Pat, binary:match(FlagsBin, <<"i">>) =/= nomatch)
-    end,
     Entry = #{
         type => regexp,
         pattern => Pat,
@@ -1606,7 +1628,7 @@ make_regexp(PatternBin, FlagsBin) ->
         proto => Proto,
         extensible => true
     },
-    sunbeam_js:put_heap(Ref, Entry),
+    sunbeam_js:put_heap_new(Ref, Entry),
     {ts_regexp, Ref}.
 
 %% Translate JS RegExp syntax differences to PCRE2:
@@ -3210,14 +3232,23 @@ map_set({ts_map, Ref} = M, K, V) ->
     M.
 
 map_get({ts_map, Ref}, K) ->
-    #{items := Items} = sunbeam_js:get_heap(Ref),
+    #{items := Items} = sunbeam_js:get_heap_raw(Ref),
+    case maps:find(norm_key(K), Items) of
+        {ok, {_, V}} -> V;
+        error -> undefined
+    end.
+
+fast_map_get_items(Items, K) ->
     case maps:find(norm_key(K), Items) of
         {ok, {_, V}} -> V;
         error -> undefined
     end.
 
 map_has({ts_map, Ref}, K) ->
-    #{items := Items} = sunbeam_js:get_heap(Ref),
+    #{items := Items} = sunbeam_js:get_heap_raw(Ref),
+    maps:is_key(norm_key(K), Items).
+
+fast_map_has_items(Items, K) ->
     maps:is_key(norm_key(K), Items).
 
 map_delete({ts_map, Ref}, K) ->
@@ -3376,7 +3407,10 @@ set_add({ts_set, Ref} = S, V) ->
     end.
 
 set_has({ts_set, Ref}, V) ->
-    #{items := Items} = sunbeam_js:get_heap(Ref),
+    #{items := Items} = sunbeam_js:get_heap_raw(Ref),
+    maps:is_key(norm_key(V), Items).
+
+fast_set_has_items(Items, V) ->
     maps:is_key(norm_key(V), Items).
 
 set_delete({ts_set, Ref}, V) ->
@@ -3525,16 +3559,16 @@ make_typed_arr_ref(Kind, BRef, Offset, Len) ->
     {ts_typed_arr, Ref}.
 
 typed_array_get({ts_typed_arr, Ref}, Idx) ->
-    #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
+    #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap_raw(Ref),
     if Idx < 0 orelse Idx >= Len -> undefined;
        Kind =:= uint8 orelse Kind =:= uint8_clamped ->
-           case sunbeam_js:get_heap(BRef) of
+           case sunbeam_js:get_heap_raw(BRef) of
                #{mutbuf := Res} -> sunbeam_nif:mutbuf_get_u8(Res, Off + Idx);
                #{bin := Bin} -> binary:at(Bin, Off + Idx)
            end;
        true ->
            Bpe = typed_array_bpe(Kind),
-           Slice = case sunbeam_js:get_heap(BRef) of
+           Slice = case sunbeam_js:get_heap_raw(BRef) of
                #{mutbuf := Res} -> sunbeam_nif:mutbuf_to_bin(Res, Off + Idx * Bpe, Bpe);
                #{bin := Bin} -> binary:part(Bin, Off + Idx * Bpe, Bpe)
            end,
@@ -3542,12 +3576,12 @@ typed_array_get({ts_typed_arr, Ref}, Idx) ->
     end.
 
 typed_array_set({ts_typed_arr, Ref}, Idx, Val) ->
-    #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
+    #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap_raw(Ref),
     if Idx < 0 orelse Idx >= Len -> ok;
        Kind =:= uint8 ->
-           Byte = sunbeam_js:to_int32(Val) band 16#FF,
+           Byte = (if is_integer(Val) -> Val; true -> sunbeam_js:to_int32(Val) end) band 16#FF,
            Pos = Off + Idx,
-           case sunbeam_js:get_heap(BRef) of
+           case sunbeam_js:get_heap_raw(BRef) of
                #{mutbuf := Res} ->
                    _ = sunbeam_nif:mutbuf_set_u8(Res, Pos, Byte),
                    ok;

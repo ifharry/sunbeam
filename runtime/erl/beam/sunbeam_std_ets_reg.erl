@@ -194,6 +194,20 @@ make_ets_table_obj(Tid, Type, NameVal) ->
                 end
         end
     end),
+    ?H:add_fn(Obj, <<"take">>, 1, fun(_, Args) ->
+        K = sunbeam_rt:arg_at(Args, 0),
+        case ets:take(Tid, K) of
+            [{_, V}] ->
+                sunbeam_gc:barrier(V),
+                V;
+            [] ->
+                undefined;
+            Rows ->
+                Vals = [V || {_, V} <- Rows],
+                sunbeam_gc:barrier(Vals),
+                sunbeam_js:new_array(Vals)
+        end
+    end),
     ?H:add_fn(Obj, <<"has">>, 1, fun(_, Args) ->
         ets:member(Tid, sunbeam_rt:arg_at(Args, 0))
     end),

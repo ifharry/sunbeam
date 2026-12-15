@@ -56,9 +56,9 @@
 
 %% Auto-trigger thresholds & tick interval
 -define(TICK_MS, 250).
--define(HEAP_DELTA_TRIGGER, 8000).
--define(ESC_SIZE_TRIGGER, 12000).
--define(PROPS_DELTA_TRIGGER, 20000).
+-define(HEAP_DELTA_TRIGGER, 12000).
+-define(ESC_SIZE_TRIGGER, 24000).
+-define(PROPS_DELTA_TRIGGER, 24000).
 -define(AUTO_WAIT_BUDGET_MS, 100).
 -define(SYNC_WAIT_BUDGET_MS, 300).
 
@@ -407,6 +407,9 @@ handle_call(reset, _From, _State) ->
     atomics:put(A, ?GC_LAST_LIVE_HEAP, 0),
     ets:delete_all_objects(?SATB_TAB),
     ets:delete_all_objects(?REM_TAB),
+    erlang:erase(gc_pt_sig),
+    erlang:erase(gc_pt_always),
+    erlang:erase(gc_pt_dirty),
     {reply, ok, #gc_state{}};
 
 handle_call({collect, CallerPid, Opts}, _From, State) ->
@@ -1018,25 +1021,84 @@ scan_pinned_bases(M = #mark{pinned_bases = Pinned}) ->
         Pinned
     ).
 
+pt_cache_sig() ->
+    Info = persistent_term:info(),
+    PromoSig = case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
+        undefined -> none;
+        CA ->
+            {
+                atomics:get(CA, 7),
+                atomics:get(CA, 8),
+                atomics:get(CA, 9),
+                atomics:get(CA, 10),
+                atomics:get(CA, 11),
+                atomics:get(CA, 13)
+            }
+    end,
+    {maps:get(count, Info, 0), maps:get(memory, Info, 0), PromoSig}.
+
 scan_persistent_terms(M) ->
-    lists:foldl(
-        fun
-            ({{sunbeam_pt, arena_esc_shards}, _}, Acc) -> Acc;
-            ({{sunbeam_pt, gc_atomics}, _}, Acc) -> Acc;
-            ({{sunbeam_pt, cache_atomics}, _}, Acc) -> Acc;
-            ({{sunbeam_sp, _}, _}, Acc) -> Acc;
-            ({sunbeam_ref_base, _}, Acc) -> Acc;
-            ({{Tag, _}, Val}, Acc)
-              when Tag =:= sunbeam_pt; Tag =:= sunbeam_ro; Tag =:= sunbeam_pc;
-                   Tag =:= sunbeam_rc; Tag =:= sunbeam_ra; Tag =:= sunbeam_fc;
-                   Tag =:= sunbeam_proto; Tag =:= sunbeam_ctor; Tag =:= sunbeam_node_pt ->
-                extract_term(Val, Acc);
-            (_, Acc) ->
-                Acc
-        end,
-        M,
-        persistent_term:get()
-    ).
+    Sig = pt_cache_sig(),
+    case erlang:get(gc_pt_sig) of
+        Sig ->
+            %% Fast path: persistent_term set unchanged! Skip persistent_term:get/0 (90k+ entries)
+            %% and scan ONLY mutable sunbeam_pt/sunbeam_node_pt keys + cached dirty immutable keys.
+            AlwaysKeys = case erlang:get(gc_pt_always) of undefined -> []; AK -> AK end,
+            DirtyKeys = case erlang:get(gc_pt_dirty) of undefined -> []; DK -> DK end,
+            M1 = lists:foldl(
+                fun(K, Acc) ->
+                    case persistent_term:get(K, '$gc_pt_miss') of
+                        '$gc_pt_miss' -> Acc;
+                        Val -> extract_term(Val, Acc)
+                    end
+                end,
+                M,
+                AlwaysKeys
+            ),
+            lists:foldl(
+                fun(K, Acc) ->
+                    case persistent_term:get(K, '$gc_pt_miss') of
+                        '$gc_pt_miss' -> Acc;
+                        Val -> extract_term(Val, Acc)
+                    end
+                end,
+                M1,
+                DirtyKeys
+            );
+        _ ->
+            %% Slow refresh: scan persistent_term:get/0 once, classify immutable keys that
+            %% actually contain post-init/esc refs into gc_pt_dirty (~0.5% of keys).
+            {M1, AlwaysAcc, DirtyAcc} = lists:foldl(
+                fun
+                    ({{sunbeam_pt, arena_esc_shards}, _}, Acc) -> Acc;
+                    ({{sunbeam_pt, gc_atomics}, _}, Acc) -> Acc;
+                    ({{sunbeam_pt, cache_atomics}, _}, Acc) -> Acc;
+                    ({{sunbeam_sp, _}, _}, Acc) -> Acc;
+                    ({{sunbeam_pt, _} = K, Val}, {MAcc, AAcc, DAcc}) ->
+                        {extract_term(Val, MAcc), [K | AAcc], DAcc};
+                    ({{sunbeam_node_pt, _} = K, Val}, {MAcc, AAcc, DAcc}) ->
+                        {extract_term(Val, MAcc), [K | AAcc], DAcc};
+                    ({{Tag, _} = K, Val}, {MAcc, AAcc, DAcc})
+                      when Tag =:= sunbeam_ro; Tag =:= sunbeam_pc;
+                           Tag =:= sunbeam_rc; Tag =:= sunbeam_ra; Tag =:= sunbeam_fc;
+                           Tag =:= sunbeam_proto; Tag =:= sunbeam_ctor ->
+                        case term_has_post_init_ref(Val) of
+                            true ->
+                                {extract_term(Val, MAcc), AAcc, [K | DAcc]};
+                            false ->
+                                {MAcc, AAcc, DAcc}
+                        end;
+                    (_, Acc) ->
+                        Acc
+                end,
+                {M, [], []},
+                persistent_term:get()
+            ),
+            erlang:put(gc_pt_sig, Sig),
+            erlang:put(gc_pt_always, AlwaysAcc),
+            erlang:put(gc_pt_dirty, DirtyAcc),
+            M1
+    end.
 
 %% Generational remembered-set scan: traces ONLY pre-init refs (< ?POST_INIT_REF_BASE)
 %% that were mutated or allocated after mark_server_started(), plus globalThis.
@@ -1090,6 +1152,7 @@ should_scan_as_root_table(Name) ->
         sunbeam_promoted_fns -> false;
         sunbeam_proto_cache -> false;
         sunbeam_cached_protos -> false;
+        sunbeam_re_cache -> false;
         sunbeam_el_refs -> false;
         sunbeam_el_async -> false;
         sunbeam_el_cancelled -> false;
@@ -1568,6 +1631,13 @@ sweep_all(M, SafeMinRef, CutoffRef, SafeMinEsc, CutoffEsc) ->
         true -> sweep_int_key_tab(sunbeam_fn_call, M#mark.marked_heap, SafeMinRef, CutoffRef);
         false -> 0
     end,
+    FreedProtoCache = case SafeMinRef < CutoffRef of
+        true ->
+            C1 = sweep_pair_key_tab(sunbeam_proto_cache, M#mark.marked_heap, SafeMinRef, CutoffRef),
+            C2 = sweep_int_key_tab(sunbeam_cached_protos, M#mark.marked_heap, SafeMinRef, CutoffRef),
+            C1 + C2;
+        false -> 0
+    end,
     FreedEsc = case SafeMinEsc < CutoffEsc of
         true -> sweep_esc_shards(M#mark.marked_esc, SafeMinEsc, CutoffEsc);
         false -> 0
@@ -1580,6 +1650,7 @@ sweep_all(M, SafeMinRef, CutoffRef, SafeMinEsc, CutoffEsc) ->
         freed_arr_len => FreedArrLen,
         freed_arr_elems => FreedArrElems,
         freed_fn_call => FreedFnCall,
+        freed_proto_cache => FreedProtoCache,
         freed_esc => FreedEsc,
         freed_node_state => FreedNodeState,
         freed_fast_fn => FreedFastFn,

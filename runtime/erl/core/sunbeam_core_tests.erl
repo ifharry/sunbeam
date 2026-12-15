@@ -1698,7 +1698,7 @@ wave15_split_props_and_packed_arena_test() ->
     %% Generic Object.defineProperty({enumerable: false}) preserves latest split value!
     sunbeam_js:set_prop(Ws, <<"count">>, 77),
     sunbeam_js:define_property(Ws, <<"count">>, #{enumerable => false}),
-    ?assertEqual('$sunbeam_desc', ets:lookup_element(sunbeam_props, {WsRef, <<"count">>}, 2, miss)),
+    ?assertEqual({'$sunbeam_val_desc', 77}, ets:lookup_element(sunbeam_props, {WsRef, <<"count">>}, 2, miss)),
     ?assertNotEqual(miss, ets:lookup_element(sunbeam_props, {WsRef, '$proto'}, 2, miss)),
     ?assertEqual(77, sunbeam_js:get_prop(Ws, <<"count">>)),
     ?assertEqual([<<"name">>], sunbeam_js:array_to_list(sunbeam_rt:call_method1(ObjCtor, <<"keys">>, Ws))),
@@ -3109,3 +3109,223 @@ wait_until_const_compiled(Expected, TimeoutMs) ->
             timer:sleep(25),
             wait_until_const_compiled(Expected, TimeoutMs - 25)
     end.
+
+%%====================================================================
+%% Task 4: Deferred Overlay, Post-Init Proto Cache + GC, Split Fn Props,
+%% Single-Pass Keys/Assign, RO Set/Map, Arena RegExp Cache
+%%====================================================================
+
+process_local_overlay_zod_desc_concurrent_and_flush_test() ->
+    sunbeam_rt:reset(),
+    ok = sunbeam_rt:mark_server_started(),
+    ObjCtor = sunbeam_rt:get_global(<<"Object">>),
+
+    %% 1. Shared global scratch descriptor (Zod v4 `_zodDesc` pattern) + global cell (Svelte ssr_context)
+    ZodDesc = sunbeam_js:new_object([
+        {<<"value">>, undefined},
+        {<<"enumerable">>, true},
+        {<<"writable">>, true},
+        {<<"configurable">>, true}
+    ]),
+    ScratchCell = sunbeam_rt:cell_new(null),
+
+    %% Run 8 concurrent processes hammering the SAME shared ZodDesc + ScratchCell without escaping!
+    Self = self(),
+    Pids = [spawn_link(fun() ->
+        ok = sunbeam_rt:begin_async_arena(),
+        Results = lists:map(
+            fun(J) ->
+                Tag = iolist_to_binary([<<"w">>, integer_to_binary(W), <<"_">>, integer_to_binary(J)]),
+                ZodObj = sunbeam_js:new_object([{<<"tag">>, Tag}]),
+                Inst = sunbeam_js:new_object(),
+                sunbeam_js:set_prop(ZodDesc, <<"value">>, ZodObj),
+                sunbeam_rt:cell_set(ScratchCell, ZodObj),
+                ?assertEqual(Tag, sunbeam_js:get_prop(sunbeam_rt:cell_get(ScratchCell), <<"tag">>)),
+                _ = sunbeam_rt:call_method3(ObjCtor, <<"defineProperty">>, Inst, <<"_zod">>, ZodDesc),
+                sunbeam_js:set_prop(ZodDesc, <<"value">>, undefined),
+                sunbeam_rt:cell_set(ScratchCell, null),
+                Got = sunbeam_js:get_prop(sunbeam_js:get_prop(Inst, <<"_zod">>), <<"tag">>),
+                Got =:= Tag
+            end,
+            lists:seq(1, 25)
+        ),
+        Escaped = erlang:get(sunbeam_arena_escaped),
+        OverlayLeft = erlang:get(sunbeam_overlay),
+        ok = sunbeam_rt:destroy_req_arena(),
+        Self ! {worker_done, W, lists:all(fun(B) -> B end, Results), Escaped, OverlayLeft}
+    end) || W <- lists:seq(1, 8)],
+    _ = Pids,
+    lists:foreach(
+        fun(W) ->
+            receive
+                {worker_done, W, AllOk, Esc, Ov} ->
+                    ?assertEqual(true, AllOk),
+                    ?assertEqual(false, Esc),
+                    ?assertEqual(undefined, Ov)
+            after 5000 ->
+                error({overlay_worker_timeout, W})
+            end
+        end,
+        lists:seq(1, 8)
+    ),
+    ?assertEqual(undefined, sunbeam_js:get_prop(ZodDesc, <<"value">>)),
+    ?assertEqual(null, sunbeam_rt:cell_get(ScratchCell)),
+
+    %% 2. Persistent mutation left in overlay MUST flush & survive process exit!
+    PersistHolder = sunbeam_js:new_object([{<<"saved">>, null}]),
+    PersistCell = sunbeam_rt:cell_new(null),
+    Writer = spawn_link(fun() ->
+        ok = sunbeam_rt:begin_async_arena(),
+        LocalPayload = sunbeam_js:new_object([{<<"k">>, <<"persisted_ok">>}]),
+        sunbeam_js:set_prop(PersistHolder, <<"saved">>, LocalPayload),
+        sunbeam_rt:cell_set(PersistCell, LocalPayload),
+        ok = sunbeam_rt:destroy_req_arena(),
+        Self ! writer_done
+    end),
+    _ = Writer,
+    receive writer_done -> ok after 5000 -> error(writer_timeout) end,
+    ?assertEqual(<<"persisted_ok">>, sunbeam_js:get_prop(sunbeam_js:get_prop(PersistHolder, <<"saved">>), <<"k">>)),
+    ?assertEqual(<<"persisted_ok">>, sunbeam_js:get_prop(sunbeam_rt:cell_get(PersistCell), <<"k">>)),
+    sunbeam_rt:reset().
+
+post_init_proto_cache_invalidation_and_gc_sweep_test() ->
+    sunbeam_rt:reset(),
+    ok = sunbeam_rt:mark_server_started(),
+
+    %% Build a 2-level post-init prototype chain (Ref >= POST_INIT_REF_BASE)
+    BaseProto = sunbeam_js:new_object([
+        {<<"baseVal">>, 100},
+        {<<"double">>, sunbeam_rt:make_fn_direct(fun(X) -> X * 2 end, direct1, <<"double">>, 1, method)}
+    ]),
+    sunbeam_js:define_property(BaseProto, <<"roProp">>, #{
+        value => <<"locked">>, writable => false, enumerable => true, configurable => true
+    }),
+    SubProto = sunbeam_js:new_object_with_proto(BaseProto),
+    sunbeam_js:set_prop(SubProto, <<"subVal">>, 42),
+    {ts_obj, SubRef} = SubProto,
+    ?assert(SubRef >= 1099511627776),
+
+    Inst = sunbeam_js:new_object_with_proto(SubProto),
+    %% Populate sunbeam_proto_cache across get_prop, call_method1, and find_proto_desc (set_prop)
+    ?assertEqual(100, sunbeam_js:get_prop(Inst, <<"baseVal">>)),
+    ?assertEqual(42, sunbeam_js:get_prop(Inst, <<"subVal">>)),
+    ?assertEqual(14, sunbeam_rt:call_method1(Inst, <<"double">>, 7)),
+    ?assertEqual(undefined, sunbeam_js:get_prop(Inst, <<"missing">>)),
+    %% Non-writable prototype prop prevents sloppy shadowing write via find_proto_desc_cache!
+    sunbeam_js:set_prop(Inst, <<"roProp">>, <<"shadow_attempt">>),
+    ?assertEqual(<<"locked">>, sunbeam_js:get_prop(Inst, <<"roProp">>)),
+    %% Normal new property write succeeds and caches miss!
+    sunbeam_js:set_prop(Inst, <<"own">>, <<"ok">>),
+    ?assertEqual(<<"ok">>, sunbeam_js:get_prop(Inst, <<"own">>)),
+    ?assert(ets:member(sunbeam_proto_cache, {SubRef, <<"double">>})),
+    ?assert(ets:member(sunbeam_proto_cache, {SubRef, <<"roProp">>})),
+    ?assert(ets:member(sunbeam_proto_cache, {SubRef, <<"own">>})),
+
+    %% Mutating ancestor prototype immediately invalidates sunbeam_proto_cache!
+    sunbeam_js:set_prop(BaseProto, <<"baseVal">>, 200),
+    ?assertEqual(200, sunbeam_js:get_prop(Inst, <<"baseVal">>)),
+
+    %% Object.setPrototypeOf invalidates sunbeam_proto_cache too!
+    AltProto = sunbeam_js:new_object([{<<"baseVal">>, 999}]),
+    _ = sunbeam_js:set_proto(SubProto, AltProto),
+    ?assertEqual(999, sunbeam_js:get_prop(Inst, <<"baseVal">>)),
+
+    %% Unreachable post-init prototypes are cleanly swept from sunbeam_proto_cache & sunbeam_cached_protos by sunbeam_gc!
+    DeadWorker = spawn(fun() ->
+        DeadP = sunbeam_js:new_object([{<<"x">>, 1}]),
+        DeadInst = sunbeam_js:new_object_with_proto(DeadP),
+        ?assertEqual(1, sunbeam_js:get_prop(DeadInst, <<"x">>)),
+        {ts_obj, DeadPRef} = DeadP,
+        ?assert(ets:member(sunbeam_proto_cache, {DeadPRef, <<"x">>}))
+    end),
+    Mon = erlang:monitor(process, DeadWorker),
+    receive {'DOWN', Mon, process, DeadWorker, _} -> ok after 5000 -> error(dead_worker_timeout) end,
+    GcRes = sunbeam_gc:collect(#{wait_ms => 500}),
+    ?assertEqual(true, maps:get(ok, GcRes)),
+    ?assert(maps:get(freed_proto_cache, GcRes, 0) > 0),
+    sunbeam_rt:reset().
+
+split_fn_val_desc_single_pass_keys_and_assign_test() ->
+    sunbeam_rt:reset(),
+    %% 1. Mutable pre-init fn splits into sunbeam_props with {'$sunbeam_val_desc', Proto} & Symbol.hasInstance!
+    Ctor = sunbeam_rt:make_fn_direct(fun() -> undefined end, direct0, <<"MyCtor">>, 0, regular),
+    {ts_fn, CtorRef} = Ctor,
+    Proto1 = sunbeam_js:get_prop(Ctor, <<"prototype">>),
+    HasInstSym = sunbeam_builtins:well_known_symbol(has_instance),
+    CustomHasInst = sunbeam_rt:make_fn_direct(fun(_X) -> true end, direct1, <<"hasInst">>, 1, method),
+    sunbeam_js:define_property(Ctor, HasInstSym, #{
+        value => CustomHasInst, writable => false, enumerable => false, configurable => true
+    }),
+    ok = sunbeam_rt:mark_server_started(),
+    ok = sunbeam_rt:begin_req_arena(),
+    %% Mutate Ctor post-init -> triggers split_props for fn!
+    sunbeam_js:set_prop(Ctor, <<"init">>, sunbeam_rt:make_fn_direct(fun(X) -> X + 1 end, direct1, <<"init">>, 1, method)),
+    ?assertEqual(Proto1, sunbeam_js:get_prop(Ctor, <<"prototype">>)),
+    ?assertEqual(CustomHasInst, sunbeam_js:get_prop(Ctor, HasInstSym)),
+    ?assertEqual(true, sunbeam_js:instanceof(sunbeam_js:new_object(), Ctor)),
+    ?assertEqual(11, sunbeam_rt:call_method1(Ctor, <<"init">>, 10)),
+    %% Reassigning writable descriptor `.prototype` updates sunbeam_props cleanly (no stale proto!)
+    Proto2 = sunbeam_js:new_object([{<<"v">>, 2}]),
+    sunbeam_js:set_prop(Ctor, <<"prototype">>, Proto2),
+    ?assertEqual(Proto2, sunbeam_js:get_prop(Ctor, <<"prototype">>)),
+    %% Non-writable descriptor `[Symbol.hasInstance]` ignores sloppy write!
+    sunbeam_js:set_prop(Ctor, HasInstSym, 123),
+    ?assertEqual(CustomHasInst, sunbeam_js:get_prop(Ctor, HasInstSym)),
+
+    %% 2. Single-pass own_enumerable_keys + batch object_assign_spread (indices + insertion order + symbols + non-enum)
+    Sym = sunbeam_rt:call1(sunbeam_rt:get_global(<<"Symbol">>), undefined, <<"s">>),
+    Src = sunbeam_js:new_object([{<<"b">>, 1}, {<<"2">>, 20}, {<<"a">>, 2}, {<<"0">>, 10}]),
+    sunbeam_js:define_property(Src, <<"hidden">>, #{value => 99, enumerable => false, writable => true, configurable => true}),
+    sunbeam_js:set_prop(Src, Sym, <<"sym_v">>),
+    ?assertEqual([<<"0">>, <<"2">>, <<"b">>, <<"a">>], sunbeam_js:own_enumerable_keys(Src)),
+    Target = sunbeam_js:new_object([{<<"z">>, 0}]),
+    _ = sunbeam_js:object_assign_spread(Target, Src),
+    ?assertEqual([<<"0">>, <<"2">>, <<"z">>, <<"b">>, <<"a">>], sunbeam_js:own_enumerable_keys(Target)),
+    ?assertEqual(<<"sym_v">>, sunbeam_js:get_prop(Target, Sym)),
+    ?assertEqual(undefined, sunbeam_js:get_prop(Target, <<"hidden">>)),
+    %% Non-index fast path preserves insertion order without sorting overhead
+    Plain = sunbeam_js:new_object([{<<"first">>, 1}, {<<"second">>, 2}, {<<"third">>, 3}]),
+    ?assertEqual([<<"first">>, <<"second">>, <<"third">>], sunbeam_js:own_enumerable_keys(Plain)),
+    ok = sunbeam_rt:destroy_req_arena(),
+    ?assert(is_integer(CtorRef)),
+    sunbeam_rt:reset().
+
+ro_set_map_and_arena_regexp_cache_test() ->
+    sunbeam_rt:reset(),
+    SetCtor = sunbeam_rt:get_global(<<"Set">>),
+    MapCtor = sunbeam_rt:get_global(<<"Map">>),
+    PreSet = sunbeam_rt:construct(SetCtor, [sunbeam_js:new_array([<<"a">>, <<"b">>])]),
+    PreMap = sunbeam_rt:construct(MapCtor, [sunbeam_js:new_array([
+        sunbeam_js:new_array([<<"k1">>, 101]),
+        sunbeam_js:new_array([<<"k2">>, 202])
+    ])]),
+    ok = sunbeam_rt:mark_server_started(),
+    ok = sunbeam_rt:begin_req_arena(),
+
+    %% Pre-init Set & Map promote to persistent_term on read and invalidate cleanly on mutation!
+    ?assertEqual(true, sunbeam_rt:call_method1(PreSet, <<"has">>, <<"a">>)),
+    ?assertEqual(false, sunbeam_rt:call_method1(PreSet, <<"has">>, <<"c">>)),
+    ?assertEqual(101, sunbeam_rt:call_method1(PreMap, <<"get">>, <<"k1">>)),
+    ?assertEqual(true, sunbeam_rt:call_method1(PreMap, <<"has">>, <<"k2">>)),
+    ?assertEqual(false, sunbeam_rt:call_method1(PreMap, <<"has">>, <<"k3">>)),
+    _ = sunbeam_rt:call_method1(PreSet, <<"add">>, <<"c">>),
+    ?assertEqual(true, sunbeam_rt:call_method1(PreSet, <<"has">>, <<"c">>)),
+    _ = sunbeam_rt:call_method2(PreMap, <<"set">>, <<"k3">>, 303),
+    ?assertEqual(303, sunbeam_rt:call_method1(PreMap, <<"get">>, <<"k3">>)),
+
+    %% Arena-local RegExp allocates in pdict (zero global heap growth!), caches compilation, resets lastIndex on reuse!
+    HeapBefore = ets:info(sunbeam_heap, size),
+    {ts_regexp, ReRef1} = Re1 = sunbeam_js:new_regexp(<<"^\\d{5}$">>, <<"g">>),
+    ?assertMatch({lref, _, _}, ReRef1),
+    ?assertEqual(HeapBefore, ets:info(sunbeam_heap, size)),
+    ?assert(ets:member(sunbeam_re_cache, {<<"^\\d{5}$">>, <<"g">>})),
+    ?assertEqual(true, sunbeam_rt:call_method1(Re1, <<"test">>, <<"94107">>)),
+    ?assertEqual(5, sunbeam_js:get_prop(Re1, <<"lastIndex">>)),
+    ok = sunbeam_rt:reset_req_arena(),
+    %% Reused arena ID MUST start with lastIndex = 0!
+    {ts_regexp, ReRef2} = Re2 = sunbeam_js:new_regexp(<<"^\\d{5}$">>, <<"g">>),
+    ?assertEqual(ReRef1, ReRef2),
+    ?assertEqual(0, sunbeam_js:get_prop(Re2, <<"lastIndex">>)),
+    ?assertEqual(true, sunbeam_rt:call_method1(Re2, <<"test">>, <<"12345">>)),
+    ok = sunbeam_rt:destroy_req_arena(),
+    sunbeam_rt:reset().
