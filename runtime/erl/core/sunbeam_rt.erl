@@ -91,6 +91,26 @@
     call_method1/3,
     call_method2/4,
     call_method3/5,
+    call_await/3,
+    call_await0/2,
+    call_await1/3,
+    call_await2/4,
+    call_await3/5,
+    call_method_await/3,
+    call_method_await0/2,
+    call_method_await1/3,
+    call_method_await2/4,
+    call_method_await3/5,
+    call_tail_async/3,
+    call_tail_async0/2,
+    call_tail_async1/3,
+    call_tail_async2/4,
+    call_tail_async3/5,
+    call_method_tail_async/3,
+    call_method_tail_async0/2,
+    call_method_tail_async1/3,
+    call_method_tail_async2/4,
+    call_method_tail_async3/5,
     construct/2,
     construct/3,
     is_constructor/1,
@@ -1643,6 +1663,7 @@ erase_arena_node_pdict() ->
 
 escape_req_arena() ->
     erlang:erase(sunbeam_dirty_globals),
+    upgrade_sync_thenable_cells(),
     case erlang:get(sunbeam_arena_active) of
         undefined ->
             ok;
@@ -1852,22 +1873,52 @@ start_iso_loop() ->
     start_iso_loop(false).
 
 start_iso_loop(IsolateGlobals) ->
-    spawn(fun() ->
+    PendingRef = atomics:new(1, [{signed, true}]),
+    Pid = spawn(fun() ->
         put(sunbeam_iso_loop, self()),
+        put(sunbeam_iso_pending, PendingRef),
         case IsolateGlobals of
             true -> put(sunbeam_iso_g, self());
             _ -> ok
         end,
-        iso_loop_idle(queue:new(), queue:new())
-    end).
+        iso_loop_idle(PendingRef, queue:new(), queue:new())
+    end),
+    ets:insert(sunbeam_state, {{iso_pending, Pid}, PendingRef}),
+    Pid.
+
+iso_pending_ref(IsoLoop) when is_pid(IsoLoop) ->
+    case erlang:get(sunbeam_iso_loop) of
+        IsoLoop ->
+            case erlang:get(sunbeam_iso_pending) of
+                undefined ->
+                    case ets:lookup_element(sunbeam_state, {iso_pending, IsoLoop}, 2, undefined) of
+                        undefined -> undefined;
+                        ARef ->
+                            erlang:put(sunbeam_iso_pending, ARef),
+                            ARef
+                    end;
+                ARef ->
+                    ARef
+            end;
+        _ ->
+            ets:lookup_element(sunbeam_state, {iso_pending, IsoLoop}, 2, undefined)
+    end.
 
 iso_enqueue_microtask(IsoLoop, Fun) when is_pid(IsoLoop), is_function(Fun, 0) ->
     sunbeam_gc:barrier(Fun),
+    case iso_pending_ref(IsoLoop) of
+        undefined -> ok;
+        ARef -> atomics:add(ARef, 1, 1)
+    end,
     IsoLoop ! {iso_microtask, Fun},
     ok.
 
 with_iso_turn(IsoLoop, Fun) when is_pid(IsoLoop), is_function(Fun, 0) ->
     PrevLoop = erlang:put(sunbeam_iso_loop, IsoLoop),
+    PrevPending = case ets:lookup_element(sunbeam_state, {iso_pending, IsoLoop}, 2, undefined) of
+        undefined -> erlang:erase(sunbeam_iso_pending);
+        PRef -> erlang:put(sunbeam_iso_pending, PRef)
+    end,
     PrevG = case ets:member(sunbeam_state, {iso_g_enabled, IsoLoop}) of
         true -> erlang:put(sunbeam_iso_g, IsoLoop);
         false -> erlang:get(sunbeam_iso_g)
@@ -1895,6 +1946,10 @@ with_iso_turn(IsoLoop, Fun) when is_pid(IsoLoop), is_function(Fun, 0) ->
             undefined -> erlang:erase(sunbeam_iso_g);
             _ -> erlang:put(sunbeam_iso_g, PrevG)
         end,
+        case PrevPending of
+            undefined -> erlang:erase(sunbeam_iso_pending);
+            _ -> erlang:put(sunbeam_iso_pending, PrevPending)
+        end,
         case PrevLoop of
             undefined -> erlang:erase(sunbeam_iso_loop);
             _ -> erlang:put(sunbeam_iso_loop, PrevLoop)
@@ -1907,6 +1962,10 @@ iso_turn_enter(IsoLoop) when is_pid(IsoLoop) ->
     case IsoLoop =:= self() of
         true -> ok;
         false ->
+            case iso_pending_ref(IsoLoop) of
+                undefined -> ok;
+                ARef -> atomics:add(ARef, 1, 1)
+            end,
             Ref = make_ref(),
             IsoLoop ! {iso_turn_enter, self(), Ref},
             receive
@@ -1936,53 +1995,57 @@ iso_turn_leave_if_held() ->
             ok
     end.
 
-iso_loop_idle(Micros, Waiters) ->
+iso_loop_idle(PendingRef, Micros, Waiters) ->
     case queue:out(Micros) of
         {{value, Fun}, Micros1} ->
+            atomics:sub(PendingRef, 1, 1),
             sunbeam_gc:mark_active(),
             sunbeam_gc:barrier(Fun),
             erlang:put(sunbeam_gc_roots, Micros1),
             run_iso_microtask(Fun),
-            iso_loop_idle(Micros1, Waiters);
+            iso_loop_idle(PendingRef, Micros1, Waiters);
         {empty, _} ->
             case queue:out(Waiters) of
                 {{value, {Pid, Ref}}, Waiters1} ->
+                    atomics:sub(PendingRef, 1, 1),
                     case is_process_alive(Pid) of
                         true ->
                             MonRef = erlang:monitor(process, Pid),
                             Pid ! {iso_turn_granted, Ref},
-                            iso_loop_busy(Pid, MonRef, Micros, Waiters1);
+                            iso_loop_busy(PendingRef, Pid, MonRef, Micros, Waiters1);
                         false ->
-                            iso_loop_idle(Micros, Waiters1)
+                            iso_loop_idle(PendingRef, Micros, Waiters1)
                     end;
                 {empty, _} ->
                     sunbeam_gc:mark_quiescent(undefined),
                     receive
                         {iso_microtask, Fun} ->
+                            atomics:sub(PendingRef, 1, 1),
                             sunbeam_gc:mark_active(),
                             sunbeam_gc:barrier(Fun),
                             run_iso_microtask(Fun),
-                            iso_loop_idle(Micros, Waiters);
+                            iso_loop_idle(PendingRef, Micros, Waiters);
                         {iso_turn_enter, Pid, Ref} ->
+                            atomics:sub(PendingRef, 1, 1),
                             MonRef = erlang:monitor(process, Pid),
                             Pid ! {iso_turn_granted, Ref},
-                            iso_loop_busy(Pid, MonRef, Micros, Waiters)
+                            iso_loop_busy(PendingRef, Pid, MonRef, Micros, Waiters)
                     end
             end
     end.
 
-iso_loop_busy(Holder, MonRef, Micros, Waiters) ->
+iso_loop_busy(PendingRef, Holder, MonRef, Micros, Waiters) ->
     sunbeam_gc:mark_quiescent(Micros),
     receive
         {iso_turn_leave, Holder} ->
             erlang:demonitor(MonRef, [flush]),
-            iso_loop_idle(Micros, Waiters);
+            iso_loop_idle(PendingRef, Micros, Waiters);
         {'DOWN', MonRef, process, Holder, _} ->
-            iso_loop_idle(Micros, Waiters);
+            iso_loop_idle(PendingRef, Micros, Waiters);
         {iso_microtask, Fun} ->
-            iso_loop_busy(Holder, MonRef, queue:in(Fun, Micros), Waiters);
+            iso_loop_busy(PendingRef, Holder, MonRef, queue:in(Fun, Micros), Waiters);
         {iso_turn_enter, Pid, Ref} ->
-            iso_loop_busy(Holder, MonRef, Micros, queue:in({Pid, Ref}, Waiters))
+            iso_loop_busy(PendingRef, Holder, MonRef, Micros, queue:in({Pid, Ref}, Waiters))
     end.
 
 run_iso_microtask(Fun) ->
@@ -2120,6 +2183,12 @@ contains_lref_of({ts_fast_fn, _, DirectFun, _, _}, Tab) when is_function(DirectF
         {env, Env} -> contains_lref_of(Env, Tab);
         _ -> false
     end;
+contains_lref_of(F, Tab) when is_function(F) ->
+    case erlang:fun_info(F, env) of
+        {env, []} -> false;
+        {env, Env} -> contains_lref_of(Env, Tab);
+        _ -> false
+    end;
 contains_lref_of(T, Tab) when is_tuple(T) -> contains_lref_of_tuple(T, tuple_size(T), Tab);
 contains_lref_of([H | T], Tab) -> contains_lref_of(H, Tab) orelse contains_lref_of(T, Tab);
 contains_lref_of(M, Tab) when is_map(M) ->
@@ -2135,6 +2204,12 @@ contains_lref({_, {lref, _, _}}) -> true;
 contains_lref({_, R}) when is_integer(R) -> false;
 contains_lref({ts_fast_fn, _, DirectFun, _, _}) when is_function(DirectFun) ->
     case erlang:fun_info(DirectFun, env) of
+        {env, []} -> false;
+        {env, Env} -> contains_lref(Env);
+        _ -> false
+    end;
+contains_lref(F) when is_function(F) ->
+    case erlang:fun_info(F, env) of
         {env, []} -> false;
         {env, Env} -> contains_lref(Env);
         _ -> false
@@ -4193,6 +4268,8 @@ invoke_entry(#{kind := class}, _ThisVal, _ArgsList, false) ->
     throw_js(make_error(<<"TypeError">>, <<"Class constructor cannot be invoked without 'new'">>));
 invoke_entry(#{kind := async} = Entry, ThisVal, ArgsList, _IsCtor) ->
     async_spawn(fun() -> invoke_sync(Entry, ThisVal, ArgsList) end);
+invoke_entry(#{kind := async_sync} = Entry, ThisVal, ArgsList, _IsCtor) ->
+    run_async_sync(Entry, ThisVal, ArgsList);
 invoke_entry(#{kind := generator} = Entry, ThisVal, ArgsList, _IsCtor) ->
     gen_create(fun() -> invoke_sync(Entry, ThisVal, ArgsList) end);
 invoke_entry(#{kind := async_generator} = Entry, ThisVal, ArgsList, _IsCtor) ->
@@ -5090,13 +5167,13 @@ is_constructor({ts_proxy, Ref}) ->
     end;
 is_constructor({ts_fn, Ref}) ->
     case heap_lookup(Ref) of
-        [{_, fn_lite, Kind, _, _, _}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+        [{_, fn_lite, Kind, _, _, _}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= async_sync; Kind =:= generator; Kind =:= async_generator ->
             false;
         [{_, fn_lite, _, {bound, TargetFn, _, _}, _, _}] ->
             is_constructor(TargetFn);
         [{_, fn_lite, _, _, _, _}] ->
             true;
-        [{_, #{kind := Kind}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+        [{_, #{kind := Kind}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= async_sync; Kind =:= generator; Kind =:= async_generator ->
             false;
         [{_, #{call := {bound, TargetFn, _, _}}}] ->
             is_constructor(TargetFn);
@@ -5128,7 +5205,7 @@ construct({ts_fn, Ref} = CtorVal, ArgsList, NewTarget) when is_list(ArgsList) ->
             throw_js(make_error(<<"TypeError">>, <<"newTarget is not a constructor">>));
         true ->
             case heap_lookup(Ref) of
-                [{_, fn_lite, Kind, _CS, Name, _}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+                [{_, fn_lite, Kind, _CS, Name, _}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= async_sync; Kind =:= generator; Kind =:= async_generator ->
                     Label = case Name of <<>> -> <<"Value">>; _ -> Name end,
                     throw_js(make_error(<<"TypeError">>, <<Label/binary, " is not a constructor">>));
                 [{_, fn_lite, _, {bound, TargetFn, _BoundThis, BoundArgs}, _, _}] ->
@@ -5138,7 +5215,7 @@ construct({ts_fn, Ref} = CtorVal, ArgsList, NewTarget) when is_list(ArgsList) ->
                     construct_native(CtorFun, CtorVal, ArgsList, NewTarget);
                 [{_, fn_lite, _, CallSpec, _, _}] ->
                     construct_js(#{call => CallSpec}, ArgsList, NewTarget);
-                [{_, #{kind := Kind, name := Name}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= generator; Kind =:= async_generator ->
+                [{_, #{kind := Kind, name := Name}}] when Kind =:= arrow; Kind =:= method; Kind =:= async; Kind =:= async_sync; Kind =:= generator; Kind =:= async_generator ->
                     Label = case Name of <<>> -> <<"Value">>; _ -> Name end,
                     throw_js(make_error(<<"TypeError">>, <<Label/binary, " is not a constructor">>));
                 [{_, #{call := {bound, TargetFn, _BoundThis, BoundArgs}}}] ->
@@ -5424,13 +5501,16 @@ format_exception(Val) ->
 %% Uses a per-async-process pdict arena post-init so temporary objects/arrays
 %% stay zero-ETS and die on exit, promoting only the reachable return value.
 async_spawn(Thunk) when is_function(Thunk, 0) ->
-    escape_req_arena(),
+    AlsEntries = capture_als(),
+    flush_deferred_escapes(),
+    maybe_escape_val(Thunk),
+    maybe_escape_val(AlsEntries),
     sunbeam_gc:barrier(Thunk),
     Promise = sunbeam_builtins:promise_new(),
     Caller = self(),
     Tag = make_ref(),
-    AlsEntries = capture_als(),
     IsoLoop = erlang:get(sunbeam_iso_loop),
+    IsoPending = erlang:get(sunbeam_iso_pending),
     IsoG = erlang:get(sunbeam_iso_g),
     IsoModTab = erlang:get(sunbeam_mod_tab),
     %% Only hand `sunbeam_defer_escape = true` to the single top-level `async fetch`
@@ -5457,6 +5537,10 @@ async_spawn(Thunk) when is_function(Thunk, 0) ->
         case IsoLoop of
             P when is_pid(P) -> put(sunbeam_iso_loop, P);
             _ -> ok
+        end,
+        case IsoPending of
+            undefined -> ok;
+            PRef -> put(sunbeam_iso_pending, PRef)
         end,
         case IsoG of
             PG when is_pid(PG) -> put(sunbeam_iso_g, PG);
@@ -5729,9 +5813,43 @@ maybe_rearm_async_arena() ->
             ok
     end.
 
-await({ts_promise, _} = Promise) ->
+await({ts_promise, Ref} = Promise) ->
+    %% Fast lock-free path when promise is already settled, caller already yielded,
+    %% and no microtasks/waiters are queued on this isolate/event-loop!
+    case erlang:get(sunbeam_async_caller) =:= undefined
+         andalso erlang:get(sunbeam_in_async_proc) =:= true
+         andalso not has_pending_microtasks_here() of
+        true ->
+            case ets:lookup(sunbeam_heap, Ref) of
+                [{Ref, #{state := fulfilled, value := Val}}] ->
+                    Val;
+                [{Ref, #{state := rejected, value := Err}}] ->
+                    throw_js(Err);
+                _ ->
+                    await_promise_slow(Promise)
+            end;
+        false ->
+            await_promise_slow(Promise)
+    end;
+await(Val) when is_integer(Val); is_float(Val); is_binary(Val); is_atom(Val) ->
+    await_non_thenable(Val);
+await(Val) ->
+    case sunbeam_js:is_object_like(Val) of
+        true ->
+            case sunbeam_js:get_prop(Val, <<"then">>) of
+                ThenFn when is_tuple(ThenFn), (element(1, ThenFn) =:= ts_fn orelse element(1, ThenFn) =:= ts_fast_fn) ->
+                    await_thenable(Val, ThenFn);
+                _ ->
+                    await_non_thenable(Val)
+            end;
+        false ->
+            await_non_thenable(Val)
+    end.
+
+await_promise_slow(Promise) ->
     %% If this is the first await in an async function, yield control back to caller
     %% and release any per-isolate turn lock while parked, then re-acquire on resume!
+    flush_deferred_escapes(),
     notify_async_caller(),
     iso_turn_leave_if_held(),
     try
@@ -5739,46 +5857,14 @@ await({ts_promise, _} = Promise) ->
     after
         iso_turn_enter_if_iso(),
         maybe_rearm_async_arena()
-    end;
-await(Val) ->
-    case sunbeam_js:is_object_like(Val) of
+    end.
+
+await_non_thenable(Val) ->
+    case erlang:get(sunbeam_in_async_proc) of
         true ->
-            case sunbeam_js:get_prop(Val, <<"then">>) of
-                ThenFn when is_tuple(ThenFn), (element(1, ThenFn) =:= ts_fn orelse element(1, ThenFn) =:= ts_fast_fn) ->
-                    P = sunbeam_builtins:promise_new(),
-                    ResolveFn = make_native_fn(fun(_, Args) ->
-                        sunbeam_builtins:promise_resolve(P, arg_at(Args, 0)),
-                        undefined
-                    end, <<"resolve">>, 1),
-                    RejectFn = make_native_fn(fun(_, Args) ->
-                        sunbeam_builtins:promise_reject(P, arg_at(Args, 0)),
-                        undefined
-                    end, <<"reject">>, 1),
-                    try
-                        call(ThenFn, Val, [ResolveFn, RejectFn])
-                    catch
-                        throw:{ts_throw, E} ->
-                            sunbeam_builtins:promise_reject(P, E)
-                    end,
-                    notify_async_caller(),
-                    iso_turn_leave_if_held(),
-                    try
-                        sunbeam_builtins:promise_await(P)
-                    after
-                        iso_turn_enter_if_iso(),
-                        maybe_rearm_async_arena()
-                    end;
-                _ ->
-                    notify_async_caller(),
-                    iso_turn_leave_if_held(),
-                    try
-                        await_microtask_tick(Val)
-                    after
-                        iso_turn_enter_if_iso(),
-                        maybe_rearm_async_arena()
-                    end
-            end;
-        false ->
+            maybe_yield_inline_await(Val);
+        _ ->
+            flush_deferred_escapes(),
             notify_async_caller(),
             iso_turn_leave_if_held(),
             try
@@ -5788,6 +5874,837 @@ await(Val) ->
                 maybe_rearm_async_arena()
             end
     end.
+
+%% Zero-escape synchronous thenable fast path (e.g. Svelte 5 `await render(App)`):
+%% Keeps the settlement cell and resolve/reject closures in the process-local pdict arena.
+%% If `ThenFn` calls `resolve(Res)` synchronously without escaping, ZERO `promise_new`,
+%% ZERO `promise_mgr_call`, and ZERO `escape_req_arena` occur!
+%% If `escape_req_arena/0` triggers during `ThenFn` (cross-process handoff/timer/spawn),
+%% `upgrade_sync_thenable_cells/0` upgrades the cell to `{async_promise, P, SettledA}`
+%% BEFORE flushing to `sunbeam_arena_esc`, making concurrent resolution 100% race-free!
+await_thenable(Val, ThenFn) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        undefined ->
+            await_thenable_promise(Val, ThenFn);
+        _Tab ->
+            Cell = cell_new(sync_pending),
+            PrevCells = case erlang:get(sunbeam_sync_thenable_cells) of
+                undefined -> [];
+                L -> L
+            end,
+            erlang:put(sunbeam_sync_thenable_cells, [Cell | PrevCells]),
+            ResolveFn = make_native_fn(fun(_, Args) ->
+                case cell_get(Cell) of
+                    sync_pending ->
+                        cell_set(Cell, {sync_fulfilled, arg_at(Args, 0)}),
+                        undefined;
+                    {async_promise, P, SettledA} ->
+                        case atomics:compare_exchange(SettledA, 1, 0, 1) of
+                            ok -> sunbeam_builtins:promise_resolve(P, arg_at(Args, 0));
+                            _ -> ok
+                        end,
+                        undefined;
+                    _ ->
+                        undefined
+                end
+            end, <<"resolve">>, 1),
+            RejectFn = make_native_fn(fun(_, Args) ->
+                case cell_get(Cell) of
+                    sync_pending ->
+                        cell_set(Cell, {sync_rejected, arg_at(Args, 0)}),
+                        undefined;
+                    {async_promise, P, SettledA} ->
+                        case atomics:compare_exchange(SettledA, 1, 0, 1) of
+                            ok -> sunbeam_builtins:promise_reject(P, arg_at(Args, 0));
+                            _ -> ok
+                        end,
+                        undefined;
+                    _ ->
+                        undefined
+                end
+            end, <<"reject">>, 1),
+            try
+                call2(ThenFn, Val, ResolveFn, RejectFn)
+            catch
+                throw:{ts_throw, E} ->
+                    settle_thenable_cell_err(Cell, E);
+                Class:Reason:Stack ->
+                    settle_thenable_cell_err(Cell, catch_error(Class, Reason, Stack))
+            after
+                pop_sync_thenable_cell(Cell)
+            end,
+            case cell_get(Cell) of
+                {sync_fulfilled, Res} ->
+                    cell_set(Cell, settled),
+                    finish_inline_await_ok(Res);
+                {sync_rejected, Err} ->
+                    cell_set(Cell, settled),
+                    finish_inline_await_throw(Err);
+                {async_promise, P, _SettledA} ->
+                    await_promise_slow(P);
+                sync_pending ->
+                    P = sunbeam_builtins:promise_new(),
+                    SettledA = atomics:new(1, []),
+                    cell_set(Cell, {async_promise, P, SettledA}),
+                    escape_req_arena(),
+                    await_promise_slow(P)
+            end
+    end.
+
+await_thenable_promise(Val, ThenFn) ->
+    P = sunbeam_builtins:promise_new(),
+    SettledA = atomics:new(1, []),
+    ResolveFn = make_native_fn(fun(_, Args) ->
+        case atomics:compare_exchange(SettledA, 1, 0, 1) of
+            ok -> sunbeam_builtins:promise_resolve(P, arg_at(Args, 0));
+            _ -> ok
+        end,
+        undefined
+    end, <<"resolve">>, 1),
+    RejectFn = make_native_fn(fun(_, Args) ->
+        case atomics:compare_exchange(SettledA, 1, 0, 1) of
+            ok -> sunbeam_builtins:promise_reject(P, arg_at(Args, 0));
+            _ -> ok
+        end,
+        undefined
+    end, <<"reject">>, 1),
+    try
+        call2(ThenFn, Val, ResolveFn, RejectFn)
+    catch
+        throw:{ts_throw, E} ->
+            case atomics:compare_exchange(SettledA, 1, 0, 1) of
+                ok -> sunbeam_builtins:promise_reject(P, E);
+                _ -> ok
+            end;
+        Class:Reason:Stack ->
+            case atomics:compare_exchange(SettledA, 1, 0, 1) of
+                ok -> sunbeam_builtins:promise_reject(P, catch_error(Class, Reason, Stack));
+                _ -> ok
+            end
+    end,
+    await_promise_slow(P).
+
+settle_thenable_cell_err(Cell, Err) ->
+    case cell_get(Cell) of
+        sync_pending ->
+            cell_set(Cell, {sync_rejected, Err});
+        {async_promise, P, SettledA} ->
+            case atomics:compare_exchange(SettledA, 1, 0, 1) of
+                ok -> sunbeam_builtins:promise_reject(P, Err);
+                _ -> ok
+            end;
+        _ ->
+            ok
+    end.
+
+pop_sync_thenable_cell(Cell) ->
+    case erlang:get(sunbeam_sync_thenable_cells) of
+        [Cell] -> erlang:erase(sunbeam_sync_thenable_cells);
+        [Cell | Rest] -> erlang:put(sunbeam_sync_thenable_cells, Rest);
+        L when is_list(L) ->
+            case lists:delete(Cell, L) of
+                [] -> erlang:erase(sunbeam_sync_thenable_cells);
+                L2 -> erlang:put(sunbeam_sync_thenable_cells, L2)
+            end;
+        _ -> ok
+    end,
+    ok.
+
+upgrade_sync_thenable_cells() ->
+    case erlang:erase(sunbeam_sync_thenable_cells) of
+        undefined -> ok;
+        [] -> ok;
+        Cells ->
+            lists:foreach(fun(Cell) ->
+                case cell_get(Cell) of
+                    sync_pending ->
+                        P = sunbeam_builtins:promise_new(),
+                        SettledA = atomics:new(1, []),
+                        cell_set(Cell, {async_promise, P, SettledA});
+                    _ ->
+                        ok
+                end
+            end, Cells)
+    end.
+
+%%====================================================================
+%% In-Process async/await Fast Path (`call_await*`, `call_method_await*`,
+%% `call_tail_async*`, `call_method_tail_async*`, `async_sync`)
+%%====================================================================
+
+can_inline_async() ->
+    case erlang:get(sunbeam_in_async_proc) of
+        true ->
+            case erlang:get(sunbeam_arena_pdict) of
+                undefined ->
+                    true;
+                _ ->
+                    Seq = erlang:get(sunbeam_arena_seq),
+                    Base = case erlang:get(sunbeam_arena_base) of undefined -> 0; B -> B end,
+                    if is_integer(Seq), (Seq - Base) >= 65536 ->
+                        escape_req_arena(),
+                        begin_async_arena(),
+                        true;
+                       true ->
+                        true
+                    end
+            end;
+        _ ->
+            false
+    end.
+
+can_inline_tail_async() ->
+    erlang:get(sunbeam_no_tail_inline) =/= true andalso can_inline_async().
+
+has_pending_microtasks_here() ->
+    case erlang:get(sunbeam_iso_pending) of
+        undefined ->
+            case erlang:get(sunbeam_iso_loop) of
+                P when is_pid(P) -> true;
+                _ -> sunbeam_event_loop:has_pending_microtasks()
+            end;
+        ARef ->
+            atomics:get(ARef, 1) > 0
+    end.
+
+maybe_yield_inline_await(Val) ->
+    case erlang:get(sunbeam_async_caller) of
+        undefined ->
+            case has_pending_microtasks_here() of
+                false -> Val;
+                true -> yield_inline_await(Val)
+            end;
+        _ ->
+            yield_inline_await(Val)
+    end.
+
+yield_inline_await(Val) ->
+    flush_deferred_escapes(),
+    notify_async_caller(),
+    case erlang:get(sunbeam_iso_loop) of
+        IsoLoop when is_pid(IsoLoop) ->
+            iso_turn_leave_if_held(),
+            iso_turn_enter_if_iso(),
+            maybe_rearm_async_arena(),
+            Val;
+        _ ->
+            try
+                await_microtask_tick(Val)
+            after
+                maybe_rearm_async_arena()
+            end
+    end.
+
+finish_inline_await_ok(Val) when is_integer(Val); is_float(Val); is_binary(Val); is_atom(Val) ->
+    maybe_yield_inline_await(Val);
+finish_inline_await_ok({ts_promise, _} = P) ->
+    await(P);
+finish_inline_await_ok(Val) ->
+    case sunbeam_js:is_object_like(Val) of
+        true ->
+            case sunbeam_js:get_prop(Val, <<"then">>) of
+                ThenFn when is_tuple(ThenFn), (element(1, ThenFn) =:= ts_fn orelse element(1, ThenFn) =:= ts_fast_fn) ->
+                    await_thenable(Val, ThenFn);
+                _ ->
+                    maybe_yield_inline_await(Val)
+            end;
+        false ->
+            maybe_yield_inline_await(Val)
+    end.
+
+finish_inline_await_throw(Err) ->
+    _ = maybe_yield_inline_await(Err),
+    throw_js(Err).
+
+%% Zero-await `async` function invoked unawaited: runs synchronously in caller's process
+%% (with `sunbeam_no_tail_inline = true` so any tail `return otherAsync()` still spawns!)
+%% and wraps the result in a fresh Promise with zero `erlang:spawn`!
+run_async_sync(Entry, ThisVal, ArgsList) ->
+    PrevNoTail = erlang:put(sunbeam_no_tail_inline, true),
+    try
+        Val = case get(sunbeam_new_target) of
+            undefined -> invoke_sync(Entry, ThisVal, ArgsList);
+            PrevNT ->
+                erase(sunbeam_new_target),
+                try invoke_sync(Entry, ThisVal, ArgsList)
+                after put(sunbeam_new_target, PrevNT)
+                end
+        end,
+        async_sync_wrap_ok(Val)
+    catch
+        throw:{ts_throw, Err} ->
+            sunbeam_builtins:promise_new_settled(rejected, Err);
+        Class:Reason:Stack ->
+            sunbeam_builtins:promise_new_settled(rejected, catch_error(Class, Reason, Stack))
+    after
+        case PrevNoTail of
+            undefined -> erlang:erase(sunbeam_no_tail_inline);
+            _ -> erlang:put(sunbeam_no_tail_inline, PrevNoTail)
+        end
+    end.
+
+async_sync_wrap_ok({ts_promise, _} = Other) ->
+    P = sunbeam_builtins:promise_new(),
+    sunbeam_builtins:promise_resolve(P, Other),
+    P;
+async_sync_wrap_ok(Val) when is_integer(Val); is_float(Val); is_binary(Val); is_atom(Val) ->
+    sunbeam_builtins:promise_new_settled(fulfilled, Val);
+async_sync_wrap_ok(Val) ->
+    case sunbeam_js:is_object_like(Val) of
+        true ->
+            case (try sunbeam_js:get_prop(Val, <<"then">>) catch _:_ -> undefined end) of
+                ThenFn when is_tuple(ThenFn), (element(1, ThenFn) =:= ts_fn orelse element(1, ThenFn) =:= ts_fast_fn) ->
+                    P = sunbeam_builtins:promise_new(),
+                    sunbeam_builtins:promise_resolve(P, Val),
+                    P;
+                _ ->
+                    sunbeam_builtins:promise_new_settled(fulfilled, Val)
+            end;
+        false ->
+            sunbeam_builtins:promise_new_settled(fulfilled, Val)
+    end.
+
+%% Direct `await callee(args...)` helpers
+call_await({ts_fast_fn, Tag, F, _, _}, ThisVal, ArgsList) when is_list(ArgsList) ->
+    await(dispatch_fn_call(regular, {Tag, F}, ThisVal, ArgsList));
+call_await({ts_fn, {lref, Tab, Id}}, ThisVal, ArgsList) when is_list(ArgsList) ->
+    case resolve_arena_fn(Tab, Id) of
+        {ok, Kind, CallSpec} -> dispatch_call_await(Kind, CallSpec, ThisVal, ArgsList);
+        {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, ArgsList);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_await({ts_fn, Ref}, ThisVal, ArgsList) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, is_list(ArgsList) ->
+    case const_or_pt_fc(Ref) of
+        {Kind, CallSpec} ->
+            dispatch_call_await(Kind, CallSpec, ThisVal, ArgsList);
+        undefined ->
+            case resolve_ets_fn(Ref) of
+                {ok, Kind, CallSpec} -> dispatch_call_await(Kind, CallSpec, ThisVal, ArgsList);
+                {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, ArgsList);
+                error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end;
+call_await({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
+    case resolve_ets_fn(Ref) of
+        {ok, Kind, CallSpec} -> dispatch_call_await(Kind, CallSpec, ThisVal, ArgsList);
+        {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, ArgsList);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_await(Fn, ThisVal, ArgsList) ->
+    await(call(Fn, ThisVal, ArgsList)).
+
+call_await0({ts_fast_fn, Tag, F, _, _}, ThisVal) ->
+    await(dispatch_fn_call0(regular, {Tag, F}, ThisVal));
+call_await0({ts_fn, {lref, Tab, Id}}, ThisVal) ->
+    case resolve_arena_fn(Tab, Id) of
+        {ok, Kind, CallSpec} -> dispatch_call_await0(Kind, CallSpec, ThisVal);
+        {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, []);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_await0({ts_fn, Ref}, ThisVal) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case const_or_pt_fc(Ref) of
+        {Kind, CallSpec} ->
+            dispatch_call_await0(Kind, CallSpec, ThisVal);
+        undefined ->
+            case resolve_ets_fn(Ref) of
+                {ok, Kind, CallSpec} -> dispatch_call_await0(Kind, CallSpec, ThisVal);
+                {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, []);
+                error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end;
+call_await0({ts_fn, Ref}, ThisVal) ->
+    case resolve_ets_fn(Ref) of
+        {ok, Kind, CallSpec} -> dispatch_call_await0(Kind, CallSpec, ThisVal);
+        {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, []);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_await0(Fn, ThisVal) ->
+    await(call0(Fn, ThisVal)).
+
+call_await1({ts_fast_fn, Tag, F, _, _}, ThisVal, A0) ->
+    await(dispatch_fn_call1(regular, {Tag, F}, ThisVal, A0));
+call_await1({ts_fn, {lref, Tab, Id}}, ThisVal, A0) ->
+    case resolve_arena_fn(Tab, Id) of
+        {ok, Kind, CallSpec} -> dispatch_call_await1(Kind, CallSpec, ThisVal, A0);
+        {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, [A0]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_await1({ts_fn, Ref}, ThisVal, A0) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case const_or_pt_fc(Ref) of
+        {Kind, CallSpec} ->
+            dispatch_call_await1(Kind, CallSpec, ThisVal, A0);
+        undefined ->
+            case resolve_ets_fn(Ref) of
+                {ok, Kind, CallSpec} -> dispatch_call_await1(Kind, CallSpec, ThisVal, A0);
+                {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, [A0]);
+                error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end;
+call_await1({ts_fn, Ref}, ThisVal, A0) ->
+    case resolve_ets_fn(Ref) of
+        {ok, Kind, CallSpec} -> dispatch_call_await1(Kind, CallSpec, ThisVal, A0);
+        {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, [A0]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_await1(Fn, ThisVal, A0) ->
+    await(call1(Fn, ThisVal, A0)).
+
+call_await2({ts_fast_fn, Tag, F, _, _}, ThisVal, A0, A1) ->
+    await(dispatch_fn_call2(regular, {Tag, F}, ThisVal, A0, A1));
+call_await2({ts_fn, {lref, Tab, Id}}, ThisVal, A0, A1) ->
+    case resolve_arena_fn(Tab, Id) of
+        {ok, Kind, CallSpec} -> dispatch_call_await2(Kind, CallSpec, ThisVal, A0, A1);
+        {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, [A0, A1]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_await2({ts_fn, Ref}, ThisVal, A0, A1) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case const_or_pt_fc(Ref) of
+        {Kind, CallSpec} ->
+            dispatch_call_await2(Kind, CallSpec, ThisVal, A0, A1);
+        undefined ->
+            case resolve_ets_fn(Ref) of
+                {ok, Kind, CallSpec} -> dispatch_call_await2(Kind, CallSpec, ThisVal, A0, A1);
+                {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, [A0, A1]);
+                error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end;
+call_await2({ts_fn, Ref}, ThisVal, A0, A1) ->
+    case resolve_ets_fn(Ref) of
+        {ok, Kind, CallSpec} -> dispatch_call_await2(Kind, CallSpec, ThisVal, A0, A1);
+        {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, [A0, A1]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_await2(Fn, ThisVal, A0, A1) ->
+    await(call2(Fn, ThisVal, A0, A1)).
+
+call_await3({ts_fast_fn, Tag, F, _, _}, ThisVal, A0, A1, A2) ->
+    await(dispatch_fn_call3(regular, {Tag, F}, ThisVal, A0, A1, A2));
+call_await3({ts_fn, {lref, Tab, Id}}, ThisVal, A0, A1, A2) ->
+    case resolve_arena_fn(Tab, Id) of
+        {ok, Kind, CallSpec} -> dispatch_call_await3(Kind, CallSpec, ThisVal, A0, A1, A2);
+        {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, [A0, A1, A2]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_await3({ts_fn, Ref}, ThisVal, A0, A1, A2) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case const_or_pt_fc(Ref) of
+        {Kind, CallSpec} ->
+            dispatch_call_await3(Kind, CallSpec, ThisVal, A0, A1, A2);
+        undefined ->
+            case resolve_ets_fn(Ref) of
+                {ok, Kind, CallSpec} -> dispatch_call_await3(Kind, CallSpec, ThisVal, A0, A1, A2);
+                {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, [A0, A1, A2]);
+                error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end;
+call_await3({ts_fn, Ref}, ThisVal, A0, A1, A2) ->
+    case resolve_ets_fn(Ref) of
+        {ok, Kind, CallSpec} -> dispatch_call_await3(Kind, CallSpec, ThisVal, A0, A1, A2);
+        {entry, Entry} -> dispatch_entry_await(Entry, ThisVal, [A0, A1, A2]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_await3(Fn, ThisVal, A0, A1, A2) ->
+    await(call3(Fn, ThisVal, A0, A1, A2)).
+
+dispatch_entry_await(#{kind := Kind, call := CallSpec}, ThisVal, ArgsList) ->
+    dispatch_call_await(Kind, CallSpec, ThisVal, ArgsList);
+dispatch_entry_await(Entry, ThisVal, ArgsList) ->
+    await(invoke_entry(Entry, ThisVal, ArgsList, false)).
+
+dispatch_call_await(Kind, CallSpec, ThisVal, ArgsList)
+  when Kind =:= async; Kind =:= async_sync ->
+    case can_inline_async() of
+        true ->
+            try
+                Val = invoke_sync(#{call => CallSpec}, ThisVal, ArgsList),
+                finish_inline_await_ok(Val)
+            catch
+                throw:{ts_throw, Err} ->
+                    finish_inline_await_throw(Err);
+                Class:Reason:Stack ->
+                    finish_inline_await_throw(catch_error(Class, Reason, Stack))
+            end;
+        false ->
+            await(dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList))
+    end;
+dispatch_call_await(_Kind, {bound, TargetFn, BoundThis, BoundArgs}, _ThisVal, ArgsList) ->
+    call_await(TargetFn, BoundThis, BoundArgs ++ ArgsList);
+dispatch_call_await(Kind, CallSpec, ThisVal, ArgsList) ->
+    await(dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList)).
+
+dispatch_call_await0(Kind, {Tag, _} = CS, ThisVal)
+  when (Kind =:= async orelse Kind =:= async_sync),
+       (Tag =:= direct0 orelse Tag =:= direct_this0 orelse Tag =:= direct1 orelse Tag =:= direct2 orelse
+        Tag =:= direct3 orelse Tag =:= direct_this1 orelse Tag =:= direct_this2 orelse Tag =:= direct_this3) ->
+    case can_inline_async() of
+        true ->
+            try
+                Val = invoke_direct0(CS, ThisVal),
+                finish_inline_await_ok(Val)
+            catch
+                throw:{ts_throw, Err} ->
+                    finish_inline_await_throw(Err);
+                Class:Reason:Stack ->
+                    finish_inline_await_throw(catch_error(Class, Reason, Stack))
+            end;
+        false ->
+            await(dispatch_fn_call0(Kind, CS, ThisVal))
+    end;
+dispatch_call_await0(Kind, CallSpec, ThisVal)
+  when Kind =:= async; Kind =:= async_sync ->
+    dispatch_call_await(Kind, CallSpec, ThisVal, []);
+dispatch_call_await0(_Kind, {bound, TargetFn, BoundThis, BoundArgs}, _ThisVal) ->
+    call_await(TargetFn, BoundThis, BoundArgs);
+dispatch_call_await0(Kind, CallSpec, ThisVal) ->
+    await(dispatch_fn_call0(Kind, CallSpec, ThisVal)).
+
+dispatch_call_await1(Kind, {Tag, _} = CS, ThisVal, A0)
+  when (Kind =:= async orelse Kind =:= async_sync),
+       (Tag =:= direct1 orelse Tag =:= direct_this1 orelse Tag =:= direct0 orelse Tag =:= direct2 orelse
+        Tag =:= direct3 orelse Tag =:= direct_this0 orelse Tag =:= direct_this2 orelse Tag =:= direct_this3) ->
+    case can_inline_async() of
+        true ->
+            try
+                Val = invoke_direct1(CS, ThisVal, A0),
+                finish_inline_await_ok(Val)
+            catch
+                throw:{ts_throw, Err} ->
+                    finish_inline_await_throw(Err);
+                Class:Reason:Stack ->
+                    finish_inline_await_throw(catch_error(Class, Reason, Stack))
+            end;
+        false ->
+            await(dispatch_fn_call1(Kind, CS, ThisVal, A0))
+    end;
+dispatch_call_await1(Kind, CallSpec, ThisVal, A0)
+  when Kind =:= async; Kind =:= async_sync ->
+    dispatch_call_await(Kind, CallSpec, ThisVal, [A0]);
+dispatch_call_await1(_Kind, {bound, TargetFn, BoundThis, BoundArgs}, _ThisVal, A0) ->
+    call_await(TargetFn, BoundThis, BoundArgs ++ [A0]);
+dispatch_call_await1(Kind, CallSpec, ThisVal, A0) ->
+    await(dispatch_fn_call1(Kind, CallSpec, ThisVal, A0)).
+
+dispatch_call_await2(Kind, {Tag, _} = CS, ThisVal, A0, A1)
+  when (Kind =:= async orelse Kind =:= async_sync),
+       (Tag =:= direct2 orelse Tag =:= direct_this2 orelse Tag =:= direct0 orelse Tag =:= direct1 orelse
+        Tag =:= direct3 orelse Tag =:= direct_this0 orelse Tag =:= direct_this1 orelse Tag =:= direct_this3) ->
+    case can_inline_async() of
+        true ->
+            try
+                Val = invoke_direct2(CS, ThisVal, A0, A1),
+                finish_inline_await_ok(Val)
+            catch
+                throw:{ts_throw, Err} ->
+                    finish_inline_await_throw(Err);
+                Class:Reason:Stack ->
+                    finish_inline_await_throw(catch_error(Class, Reason, Stack))
+            end;
+        false ->
+            await(dispatch_fn_call2(Kind, CS, ThisVal, A0, A1))
+    end;
+dispatch_call_await2(Kind, CallSpec, ThisVal, A0, A1)
+  when Kind =:= async; Kind =:= async_sync ->
+    dispatch_call_await(Kind, CallSpec, ThisVal, [A0, A1]);
+dispatch_call_await2(_Kind, {bound, TargetFn, BoundThis, BoundArgs}, _ThisVal, A0, A1) ->
+    call_await(TargetFn, BoundThis, BoundArgs ++ [A0, A1]);
+dispatch_call_await2(Kind, CallSpec, ThisVal, A0, A1) ->
+    await(dispatch_fn_call2(Kind, CallSpec, ThisVal, A0, A1)).
+
+dispatch_call_await3(Kind, {Tag, _} = CS, ThisVal, A0, A1, A2)
+  when (Kind =:= async orelse Kind =:= async_sync),
+       (Tag =:= direct3 orelse Tag =:= direct_this3 orelse Tag =:= direct0 orelse Tag =:= direct1 orelse
+        Tag =:= direct2 orelse Tag =:= direct_this0 orelse Tag =:= direct_this1 orelse Tag =:= direct_this2) ->
+    case can_inline_async() of
+        true ->
+            try
+                Val = invoke_direct3(CS, ThisVal, A0, A1, A2),
+                finish_inline_await_ok(Val)
+            catch
+                throw:{ts_throw, Err} ->
+                    finish_inline_await_throw(Err);
+                Class:Reason:Stack ->
+                    finish_inline_await_throw(catch_error(Class, Reason, Stack))
+            end;
+        false ->
+            await(dispatch_fn_call3(Kind, CS, ThisVal, A0, A1, A2))
+    end;
+dispatch_call_await3(Kind, CallSpec, ThisVal, A0, A1, A2)
+  when Kind =:= async; Kind =:= async_sync ->
+    dispatch_call_await(Kind, CallSpec, ThisVal, [A0, A1, A2]);
+dispatch_call_await3(_Kind, {bound, TargetFn, BoundThis, BoundArgs}, _ThisVal, A0, A1, A2) ->
+    call_await(TargetFn, BoundThis, BoundArgs ++ [A0, A1, A2]);
+dispatch_call_await3(Kind, CallSpec, ThisVal, A0, A1, A2) ->
+    await(dispatch_fn_call3(Kind, CallSpec, ThisVal, A0, A1, A2)).
+
+%% Fast method lookup helper for `call_method_await*` and `call_method_tail_async*`
+resolve_method_val({ts_obj, {lref, Tab, Id}} = Obj, Key) when is_binary(Key) ->
+    case erlang:get(sunbeam_arena_pdict) of
+        Tab ->
+            case erlang:get(-Id) of
+                #{props := Props} ->
+                    case maps:find(Key, Props) of
+                        {ok, {v, FnVal}} -> FnVal;
+                        _ -> sunbeam_js:get_prop(Obj, Key)
+                    end;
+                _ ->
+                    sunbeam_js:get_prop(Obj, Key)
+            end;
+        _ ->
+            sunbeam_js:get_prop(Obj, Key)
+    end;
+resolve_method_val(Obj, Key) ->
+    sunbeam_js:get_prop(Obj, Key).
+
+call_method_await(Obj, Key, Args) when is_list(Args) ->
+    call_await(resolve_method_val(Obj, Key), Obj, Args).
+
+call_method_await0(Obj, Key) ->
+    call_await0(resolve_method_val(Obj, Key), Obj).
+
+call_method_await1(Obj, Key, A0) ->
+    call_await1(resolve_method_val(Obj, Key), Obj, A0).
+
+call_method_await2(Obj, Key, A0, A1) ->
+    call_await2(resolve_method_val(Obj, Key), Obj, A0, A1).
+
+call_method_await3(Obj, Key, A0, A1, A2) ->
+    call_await3(resolve_method_val(Obj, Key), Obj, A0, A1, A2).
+
+%% Tail `return callee(args...)` inside an `async` function (outside try/catch/finally/for-of):
+%% Inlines `async` / `async_sync` callees without spawning, and returns non-async results as-is!
+call_tail_async({ts_fast_fn, Tag, F, _, _}, ThisVal, ArgsList) when is_list(ArgsList) ->
+    dispatch_fn_call(regular, {Tag, F}, ThisVal, ArgsList);
+call_tail_async({ts_fn, {lref, Tab, Id}}, ThisVal, ArgsList) when is_list(ArgsList) ->
+    case resolve_arena_fn(Tab, Id) of
+        {ok, Kind, CallSpec} -> dispatch_call_tail_async(Kind, CallSpec, ThisVal, ArgsList);
+        {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, ArgsList);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_tail_async({ts_fn, Ref}, ThisVal, ArgsList) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE, is_list(ArgsList) ->
+    case const_or_pt_fc(Ref) of
+        {Kind, CallSpec} ->
+            dispatch_call_tail_async(Kind, CallSpec, ThisVal, ArgsList);
+        undefined ->
+            case resolve_ets_fn(Ref) of
+                {ok, Kind, CallSpec} -> dispatch_call_tail_async(Kind, CallSpec, ThisVal, ArgsList);
+                {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, ArgsList);
+                error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end;
+call_tail_async({ts_fn, Ref}, ThisVal, ArgsList) when is_list(ArgsList) ->
+    case resolve_ets_fn(Ref) of
+        {ok, Kind, CallSpec} -> dispatch_call_tail_async(Kind, CallSpec, ThisVal, ArgsList);
+        {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, ArgsList);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_tail_async(Fn, ThisVal, ArgsList) ->
+    call(Fn, ThisVal, ArgsList).
+
+call_tail_async0({ts_fast_fn, Tag, F, _, _}, ThisVal) ->
+    dispatch_fn_call0(regular, {Tag, F}, ThisVal);
+call_tail_async0({ts_fn, {lref, Tab, Id}}, ThisVal) ->
+    case resolve_arena_fn(Tab, Id) of
+        {ok, Kind, CallSpec} -> dispatch_call_tail_async0(Kind, CallSpec, ThisVal);
+        {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, []);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_tail_async0({ts_fn, Ref}, ThisVal) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case const_or_pt_fc(Ref) of
+        {Kind, CallSpec} ->
+            dispatch_call_tail_async0(Kind, CallSpec, ThisVal);
+        undefined ->
+            case resolve_ets_fn(Ref) of
+                {ok, Kind, CallSpec} -> dispatch_call_tail_async0(Kind, CallSpec, ThisVal);
+                {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, []);
+                error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end;
+call_tail_async0({ts_fn, Ref}, ThisVal) ->
+    case resolve_ets_fn(Ref) of
+        {ok, Kind, CallSpec} -> dispatch_call_tail_async0(Kind, CallSpec, ThisVal);
+        {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, []);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_tail_async0(Fn, ThisVal) ->
+    call0(Fn, ThisVal).
+
+call_tail_async1({ts_fast_fn, Tag, F, _, _}, ThisVal, A0) ->
+    dispatch_fn_call1(regular, {Tag, F}, ThisVal, A0);
+call_tail_async1({ts_fn, {lref, Tab, Id}}, ThisVal, A0) ->
+    case resolve_arena_fn(Tab, Id) of
+        {ok, Kind, CallSpec} -> dispatch_call_tail_async1(Kind, CallSpec, ThisVal, A0);
+        {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, [A0]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_tail_async1({ts_fn, Ref}, ThisVal, A0) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case const_or_pt_fc(Ref) of
+        {Kind, CallSpec} ->
+            dispatch_call_tail_async1(Kind, CallSpec, ThisVal, A0);
+        undefined ->
+            case resolve_ets_fn(Ref) of
+                {ok, Kind, CallSpec} -> dispatch_call_tail_async1(Kind, CallSpec, ThisVal, A0);
+                {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, [A0]);
+                error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end;
+call_tail_async1({ts_fn, Ref}, ThisVal, A0) ->
+    case resolve_ets_fn(Ref) of
+        {ok, Kind, CallSpec} -> dispatch_call_tail_async1(Kind, CallSpec, ThisVal, A0);
+        {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, [A0]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_tail_async1(Fn, ThisVal, A0) ->
+    call1(Fn, ThisVal, A0).
+
+call_tail_async2({ts_fast_fn, Tag, F, _, _}, ThisVal, A0, A1) ->
+    dispatch_fn_call2(regular, {Tag, F}, ThisVal, A0, A1);
+call_tail_async2({ts_fn, {lref, Tab, Id}}, ThisVal, A0, A1) ->
+    case resolve_arena_fn(Tab, Id) of
+        {ok, Kind, CallSpec} -> dispatch_call_tail_async2(Kind, CallSpec, ThisVal, A0, A1);
+        {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, [A0, A1]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_tail_async2({ts_fn, Ref}, ThisVal, A0, A1) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case const_or_pt_fc(Ref) of
+        {Kind, CallSpec} ->
+            dispatch_call_tail_async2(Kind, CallSpec, ThisVal, A0, A1);
+        undefined ->
+            case resolve_ets_fn(Ref) of
+                {ok, Kind, CallSpec} -> dispatch_call_tail_async2(Kind, CallSpec, ThisVal, A0, A1);
+                {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, [A0, A1]);
+                error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end;
+call_tail_async2({ts_fn, Ref}, ThisVal, A0, A1) ->
+    case resolve_ets_fn(Ref) of
+        {ok, Kind, CallSpec} -> dispatch_call_tail_async2(Kind, CallSpec, ThisVal, A0, A1);
+        {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, [A0, A1]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_tail_async2(Fn, ThisVal, A0, A1) ->
+    call2(Fn, ThisVal, A0, A1).
+
+call_tail_async3({ts_fast_fn, Tag, F, _, _}, ThisVal, A0, A1, A2) ->
+    dispatch_fn_call3(regular, {Tag, F}, ThisVal, A0, A1, A2);
+call_tail_async3({ts_fn, {lref, Tab, Id}}, ThisVal, A0, A1, A2) ->
+    case resolve_arena_fn(Tab, Id) of
+        {ok, Kind, CallSpec} -> dispatch_call_tail_async3(Kind, CallSpec, ThisVal, A0, A1, A2);
+        {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, [A0, A1, A2]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_tail_async3({ts_fn, Ref}, ThisVal, A0, A1, A2) when is_integer(Ref), Ref < ?POST_INIT_REF_BASE ->
+    case const_or_pt_fc(Ref) of
+        {Kind, CallSpec} ->
+            dispatch_call_tail_async3(Kind, CallSpec, ThisVal, A0, A1, A2);
+        undefined ->
+            case resolve_ets_fn(Ref) of
+                {ok, Kind, CallSpec} -> dispatch_call_tail_async3(Kind, CallSpec, ThisVal, A0, A1, A2);
+                {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, [A0, A1, A2]);
+                error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+            end
+    end;
+call_tail_async3({ts_fn, Ref}, ThisVal, A0, A1, A2) ->
+    case resolve_ets_fn(Ref) of
+        {ok, Kind, CallSpec} -> dispatch_call_tail_async3(Kind, CallSpec, ThisVal, A0, A1, A2);
+        {entry, Entry} -> dispatch_entry_tail_async(Entry, ThisVal, [A0, A1, A2]);
+        error -> throw_js(make_error(<<"TypeError">>, <<"Function reference not found">>))
+    end;
+call_tail_async3(Fn, ThisVal, A0, A1, A2) ->
+    call3(Fn, ThisVal, A0, A1, A2).
+
+dispatch_entry_tail_async(#{kind := Kind, call := CallSpec}, ThisVal, ArgsList) ->
+    dispatch_call_tail_async(Kind, CallSpec, ThisVal, ArgsList);
+dispatch_entry_tail_async(Entry, ThisVal, ArgsList) ->
+    invoke_entry(Entry, ThisVal, ArgsList, false).
+
+dispatch_call_tail_async(Kind, CallSpec, ThisVal, ArgsList)
+  when Kind =:= async; Kind =:= async_sync ->
+    case can_inline_tail_async() of
+        true -> invoke_sync(#{call => CallSpec}, ThisVal, ArgsList);
+        false -> dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList)
+    end;
+dispatch_call_tail_async(_Kind, {bound, TargetFn, BoundThis, BoundArgs}, _ThisVal, ArgsList) ->
+    call_tail_async(TargetFn, BoundThis, BoundArgs ++ ArgsList);
+dispatch_call_tail_async(Kind, CallSpec, ThisVal, ArgsList) ->
+    dispatch_fn_call(Kind, CallSpec, ThisVal, ArgsList).
+
+dispatch_call_tail_async0(Kind, {Tag, _} = CS, ThisVal)
+  when (Kind =:= async orelse Kind =:= async_sync),
+       (Tag =:= direct0 orelse Tag =:= direct_this0 orelse Tag =:= direct1 orelse Tag =:= direct2 orelse
+        Tag =:= direct3 orelse Tag =:= direct_this1 orelse Tag =:= direct_this2 orelse Tag =:= direct_this3) ->
+    case can_inline_tail_async() of
+        true -> invoke_direct0(CS, ThisVal);
+        false -> dispatch_fn_call0(Kind, CS, ThisVal)
+    end;
+dispatch_call_tail_async0(Kind, CallSpec, ThisVal)
+  when Kind =:= async; Kind =:= async_sync ->
+    dispatch_call_tail_async(Kind, CallSpec, ThisVal, []);
+dispatch_call_tail_async0(_Kind, {bound, TargetFn, BoundThis, BoundArgs}, _ThisVal) ->
+    call_tail_async(TargetFn, BoundThis, BoundArgs);
+dispatch_call_tail_async0(Kind, CallSpec, ThisVal) ->
+    dispatch_fn_call0(Kind, CallSpec, ThisVal).
+
+dispatch_call_tail_async1(Kind, {Tag, _} = CS, ThisVal, A0)
+  when (Kind =:= async orelse Kind =:= async_sync),
+       (Tag =:= direct1 orelse Tag =:= direct_this1 orelse Tag =:= direct0 orelse Tag =:= direct2 orelse
+        Tag =:= direct3 orelse Tag =:= direct_this0 orelse Tag =:= direct_this2 orelse Tag =:= direct_this3) ->
+    case can_inline_tail_async() of
+        true -> invoke_direct1(CS, ThisVal, A0);
+        false -> dispatch_fn_call1(Kind, CS, ThisVal, A0)
+    end;
+dispatch_call_tail_async1(Kind, CallSpec, ThisVal, A0)
+  when Kind =:= async; Kind =:= async_sync ->
+    dispatch_call_tail_async(Kind, CallSpec, ThisVal, [A0]);
+dispatch_call_tail_async1(_Kind, {bound, TargetFn, BoundThis, BoundArgs}, _ThisVal, A0) ->
+    call_tail_async(TargetFn, BoundThis, BoundArgs ++ [A0]);
+dispatch_call_tail_async1(Kind, CallSpec, ThisVal, A0) ->
+    dispatch_fn_call1(Kind, CallSpec, ThisVal, A0).
+
+dispatch_call_tail_async2(Kind, {Tag, _} = CS, ThisVal, A0, A1)
+  when (Kind =:= async orelse Kind =:= async_sync),
+       (Tag =:= direct2 orelse Tag =:= direct_this2 orelse Tag =:= direct0 orelse Tag =:= direct1 orelse
+        Tag =:= direct3 orelse Tag =:= direct_this0 orelse Tag =:= direct_this1 orelse Tag =:= direct_this3) ->
+    case can_inline_tail_async() of
+        true -> invoke_direct2(CS, ThisVal, A0, A1);
+        false -> dispatch_fn_call2(Kind, CS, ThisVal, A0, A1)
+    end;
+dispatch_call_tail_async2(Kind, CallSpec, ThisVal, A0, A1)
+  when Kind =:= async; Kind =:= async_sync ->
+    dispatch_call_tail_async(Kind, CallSpec, ThisVal, [A0, A1]);
+dispatch_call_tail_async2(_Kind, {bound, TargetFn, BoundThis, BoundArgs}, _ThisVal, A0, A1) ->
+    call_tail_async(TargetFn, BoundThis, BoundArgs ++ [A0, A1]);
+dispatch_call_tail_async2(Kind, CallSpec, ThisVal, A0, A1) ->
+    dispatch_fn_call2(Kind, CallSpec, ThisVal, A0, A1).
+
+dispatch_call_tail_async3(Kind, {Tag, _} = CS, ThisVal, A0, A1, A2)
+  when (Kind =:= async orelse Kind =:= async_sync),
+       (Tag =:= direct3 orelse Tag =:= direct_this3 orelse Tag =:= direct0 orelse Tag =:= direct1 orelse
+        Tag =:= direct2 orelse Tag =:= direct_this0 orelse Tag =:= direct_this1 orelse Tag =:= direct_this2) ->
+    case can_inline_tail_async() of
+        true -> invoke_direct3(CS, ThisVal, A0, A1, A2);
+        false -> dispatch_fn_call3(Kind, CS, ThisVal, A0, A1, A2)
+    end;
+dispatch_call_tail_async3(Kind, CallSpec, ThisVal, A0, A1, A2)
+  when Kind =:= async; Kind =:= async_sync ->
+    dispatch_call_tail_async(Kind, CallSpec, ThisVal, [A0, A1, A2]);
+dispatch_call_tail_async3(_Kind, {bound, TargetFn, BoundThis, BoundArgs}, _ThisVal, A0, A1, A2) ->
+    call_tail_async(TargetFn, BoundThis, BoundArgs ++ [A0, A1, A2]);
+dispatch_call_tail_async3(Kind, CallSpec, ThisVal, A0, A1, A2) ->
+    dispatch_fn_call3(Kind, CallSpec, ThisVal, A0, A1, A2).
+
+call_method_tail_async(Obj, Key, Args) when is_list(Args) ->
+    call_tail_async(resolve_method_val(Obj, Key), Obj, Args).
+
+call_method_tail_async0(Obj, Key) ->
+    call_tail_async0(resolve_method_val(Obj, Key), Obj).
+
+call_method_tail_async1(Obj, Key, A0) ->
+    call_tail_async1(resolve_method_val(Obj, Key), Obj, A0).
+
+call_method_tail_async2(Obj, Key, A0, A1) ->
+    call_tail_async2(resolve_method_val(Obj, Key), Obj, A0, A1).
+
+call_method_tail_async3(Obj, Key, A0, A1, A2) ->
+    call_tail_async3(resolve_method_val(Obj, Key), Obj, A0, A1, A2).
 
 await_microtask_tick(Val) ->
     case get(sunbeam_in_async_proc) of

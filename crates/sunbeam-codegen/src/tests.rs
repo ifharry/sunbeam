@@ -2142,3 +2142,142 @@ halt(0).
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_inline_async_await_and_tail_async_codegen_validate_otp29() {
+    let dir = temp_dir("inline_async");
+    let mod_atom = "sunbeam$test_inline_async".to_string();
+
+    let mut init_fn = empty_fn(0, "__fn_0_init", FunctionKind::ModuleInit);
+    let mut leaf = empty_fn(1, "__fn_1_leaf", FunctionKind::Async);
+    leaf.arity = 1;
+    leaf.params = vec![IrParam {
+        local: LocalId(0),
+        name: "x".into(),
+        is_cell: false,
+        default: None,
+        is_rest: false,
+    }];
+    leaf.locals = vec![IrLocal {
+        id: LocalId(0),
+        name: "x".into(),
+        is_cell: false,
+    }];
+    leaf.body = vec![s(IrStmtKind::Return(Some(e(IrExprKind::Local(LocalId(0))))))];
+
+    let mut caller = empty_fn(2, "__fn_2_caller", FunctionKind::Async);
+    caller.arity = 2;
+    caller.params = vec![
+        IrParam {
+            local: LocalId(0),
+            name: "f".into(),
+            is_cell: false,
+            default: None,
+            is_rest: false,
+        },
+        IrParam {
+            local: LocalId(1),
+            name: "obj".into(),
+            is_cell: false,
+            default: None,
+            is_rest: false,
+        },
+    ];
+    caller.locals = vec![
+        IrLocal {
+            id: LocalId(0),
+            name: "f".into(),
+            is_cell: false,
+        },
+        IrLocal {
+            id: LocalId(1),
+            name: "obj".into(),
+            is_cell: false,
+        },
+    ];
+    caller.body = vec![
+        s(IrStmtKind::Expr(e(IrExprKind::Await(Box::new(e(
+            IrExprKind::Call {
+                callee: Box::new(e(IrExprKind::Local(LocalId(0)))),
+                args: vec![IrCallArg::Expr(e(IrExprKind::Int(1)))],
+            },
+        )))))),
+        s(IrStmtKind::Expr(e(IrExprKind::Await(Box::new(e(
+            IrExprKind::MethodCall {
+                object: Box::new(e(IrExprKind::Local(LocalId(1)))),
+                property: Box::new(e(IrExprKind::String("m".into()))),
+                args: vec![IrCallArg::Expr(e(IrExprKind::Int(2)))],
+            },
+        )))))),
+        s(IrStmtKind::Return(Some(e(IrExprKind::Call {
+            callee: Box::new(e(IrExprKind::Local(LocalId(0)))),
+            args: vec![IrCallArg::Expr(e(IrExprKind::Int(3)))],
+        })))),
+    ];
+
+    init_fn.body = vec![
+        s(IrStmtKind::ExportNamed {
+            name: "leaf".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(1),
+                captures: vec![],
+            }),
+        }),
+        s(IrStmtKind::ExportNamed {
+            name: "caller".into(),
+            value: e(IrExprKind::MakeClosure {
+                func_id: FuncId(2),
+                captures: vec![],
+            }),
+        }),
+    ];
+
+    let m = IrModule {
+        module_atom: mod_atom.clone(),
+        source_path: "inline_async.ts".into(),
+        format: ModuleFormat::Esm,
+        is_strict: true,
+        imports: vec![],
+        require_map: vec![],
+        init_fn: FuncId(0),
+        functions: vec![init_fn, leaf, caller],
+    };
+    let beam = compile_module(&m).expect("compile inline async module");
+    assert_valid_otp29_beam(&mod_atom, &beam);
+
+    let beam_path = dir.join(format!("{mod_atom}.beam"));
+    std::fs::write(&beam_path, &beam).unwrap();
+    let dis_out = Command::new(find_erl())
+        .arg("-noshell")
+        .arg("-eval")
+        .arg(format!(
+            "{{beam_file, _, _, _, _, Code}} = beam_disasm:file(\"{}\"), io:format(\"~p~n\", [Code]), halt(0).",
+            beam_path.display()
+        ))
+        .output()
+        .expect("beam_disasm inline_async");
+    assert!(dis_out.status.success());
+    let dis = String::from_utf8_lossy(&dis_out.stdout);
+
+    assert!(
+        dis.contains("{extfunc,sunbeam_rt,call_await1,3}"),
+        "expected call_await1/3:\n{dis}"
+    );
+    assert!(
+        dis.contains("{extfunc,sunbeam_rt,call_method_await1,3}"),
+        "expected call_method_await1/3:\n{dis}"
+    );
+    assert!(
+        dis.contains("{extfunc,sunbeam_rt,call_tail_async1,3}"),
+        "expected call_tail_async1/3:\n{dis}"
+    );
+    assert!(
+        dis.contains("{atom,async_sync}"),
+        "expected zero-await async function tagged async_sync:\n{dis}"
+    );
+    assert!(
+        dis.contains("__fn_1_leaf$direct"),
+        "expected async function compiled to $direct entry:\n{dis}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

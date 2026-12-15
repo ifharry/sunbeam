@@ -2645,3 +2645,272 @@ gc_concurrent_satb_stress_zero_uaf_test() ->
     LastSlot = sunbeam_js:get_prop(Shared, <<"slot">>),
     ?assert(is_integer(sunbeam_js:get_prop(LastSlot, <<"i">>))),
     sunbeam_rt:reset().
+
+%%====================================================================
+%% Task 2: In-Process async/await Fast Path EUnit Tests
+%%====================================================================
+
+inline_async_await_return_throw_nested_and_zero_escape_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% 1. Inner async function verifies SAME BEAM process (no erlang:spawn!) and zero arena escape!
+    InnerSync = sunbeam_rt:make_fn_direct(
+        fun(X) ->
+            Tmp = sunbeam_js:new_object([{<<"v">>, X * 2}]),
+            {self(), sunbeam_js:get_prop(Tmp, <<"v">>)}
+        end,
+        direct1, <<"innerSync">>, 1, async_sync
+    ),
+    InnerThrow = sunbeam_rt:make_fn_direct(
+        fun(Msg) -> sunbeam_rt:throw_js(sunbeam_rt:make_error(<<"Error">>, Msg)) end,
+        direct1, <<"innerThrow">>, 1, async
+    ),
+    InnerReturnsPromise = sunbeam_rt:make_fn_direct(
+        fun(X) -> sunbeam_builtins:promise_new_settled(fulfilled, X + 100) end,
+        direct1, <<"innerProm">>, 1, async_sync
+    ),
+    InnerRealAsync = sunbeam_rt:make_fn_direct(
+        fun(X) ->
+            P = sunbeam_builtins:promise_new(),
+            _ = sunbeam_event_loop:set_timeout(fun() ->
+                sunbeam_builtins:promise_resolve(P, X + 7)
+            end, 5),
+            sunbeam_rt:await(P)
+        end,
+        direct1, <<"innerReal">>, 1, async
+    ),
+    MidNested = sunbeam_rt:make_fn_direct(
+        fun(X) ->
+            Y = sunbeam_rt:call_await1(InnerRealAsync, undefined, X),
+            Y * 3
+        end,
+        direct1, <<"midNested">>, 1, async
+    ),
+
+    Outer = sunbeam_rt:make_fn_direct(
+        fun() ->
+            MyPid = self(),
+            %% Allocate a local object BEFORE inline await to prove arena is NOT escaped!
+            LocalBefore = sunbeam_js:new_object([{<<"k">>, 99}]),
+            {InnerPid, V1} = sunbeam_rt:call_await1(InnerSync, undefined, 21),
+            ?assertEqual(MyPid, InnerPid),
+            ?assertEqual(42, V1),
+            ?assertEqual(false, erlang:get(sunbeam_arena_escaped)),
+            ?assertEqual(99, sunbeam_js:get_prop(LocalBefore, <<"k">>)),
+
+            %% Exception propagation into caller try/catch
+            CaughtMsg = try
+                _ = sunbeam_rt:call_await1(InnerThrow, undefined, <<"inline_boom">>),
+                <<"missed">>
+            catch
+                throw:{ts_throw, Err} ->
+                    sunbeam_js:get_prop(Err, <<"message">>)
+            end,
+            ?assertEqual(<<"inline_boom">>, CaughtMsg),
+            ?assertEqual(false, erlang:get(sunbeam_arena_escaped)),
+
+            %% Unwrapping a returned Promise from an inline async function
+            V2 = sunbeam_rt:call_await1(InnerReturnsPromise, undefined, 5),
+            ?assertEqual(105, V2),
+
+            %% Nested inline await -> real setTimeout suspension -> resume in SAME process!
+            V3 = sunbeam_rt:call_await1(MidNested, undefined, 10),
+            ?assertEqual(MyPid, self()),
+            ?assertEqual(51, V3),
+            V1 + V2 + V3
+        end,
+        direct0, <<"outer">>, 0, async
+    ),
+
+    Res = sunbeam_rt:await(sunbeam_rt:call0(Outer, undefined)),
+    ?assertEqual(198, Res),
+    sunbeam_gc:set_enabled(true),
+    sunbeam_rt:reset().
+
+inline_async_await_prologue_and_interleaved_microtask_ordering_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+
+    %% 1. JS spec B, A, D, C ordering on return AND on throw!
+    LogArr = sunbeam_js:new_array(),
+    Push = fun(S) -> sunbeam_js:array_push(LogArr, S) end,
+
+    InnerOk = sunbeam_rt:make_fn_direct(fun() -> Push(<<"A">>), 1 end, direct0, <<"innerOk">>, 0, async_sync),
+    OuterOk = sunbeam_rt:make_fn_direct(fun() ->
+        Push(<<"B">>),
+        X = sunbeam_rt:call_await0(InnerOk, undefined),
+        Push(<<"C">>),
+        X
+    end, direct0, <<"outerOk">>, 0, async),
+
+    P1 = sunbeam_rt:call0(OuterOk, undefined),
+    Push(<<"D">>),
+    ?assertEqual(1, sunbeam_rt:await(P1)),
+    ?assertEqual([<<"B">>, <<"A">>, <<"D">>, <<"C">>],
+        [sunbeam_js:get_prop(LogArr, I) || I <- lists:seq(0, 3)]),
+
+    %% Same B, A, D, C ordering when inner throws!
+    LogThrow = sunbeam_js:new_array(),
+    PushT = fun(S) -> sunbeam_js:array_push(LogThrow, S) end,
+    InnerErr = sunbeam_rt:make_fn_direct(fun() ->
+        PushT(<<"A">>),
+        sunbeam_rt:throw_js(<<"err">>)
+    end, direct0, <<"innerErr">>, 0, async_sync),
+    OuterErr = sunbeam_rt:make_fn_direct(fun() ->
+        PushT(<<"B">>),
+        try sunbeam_rt:call_await0(InnerErr, undefined)
+        catch throw:{ts_throw, <<"err">>} -> PushT(<<"C">>)
+        end,
+        ok
+    end, direct0, <<"outerErr">>, 0, async),
+    P2 = sunbeam_rt:call0(OuterErr, undefined),
+    PushT(<<"D">>),
+    _ = sunbeam_rt:await(P2),
+    ?assertEqual([<<"B">>, <<"A">>, <<"D">>, <<"C">>],
+        [sunbeam_js:get_prop(LogThrow, I) || I <- lists:seq(0, 3)]),
+
+    %% 2. Interleaved 2-await tasks via Promise.all([a(), c()]) in BOTH standalone AND IsoLoop!
+    CheckInterleave = fun(UseIso) ->
+        Ord = sunbeam_js:new_array(),
+        Noop = sunbeam_rt:make_fn_direct(fun() -> 1 end, direct0, <<"noop">>, 0, async_sync),
+        MakeTask = fun(Tag) ->
+            sunbeam_rt:make_fn_direct(fun() ->
+                sunbeam_js:array_push(Ord, <<Tag/binary, "1">>),
+                _ = sunbeam_rt:call_await0(Noop, undefined),
+                sunbeam_js:array_push(Ord, <<Tag/binary, "2">>),
+                _ = sunbeam_rt:call_await0(Noop, undefined),
+                sunbeam_js:array_push(Ord, <<Tag/binary, "3">>),
+                Tag
+            end, direct0, Tag, 0, async)
+        end,
+        TaskA = MakeTask(<<"a">>),
+        TaskC = MakeTask(<<"c">>),
+        RunBoth = fun() ->
+            PA = sunbeam_rt:call0(TaskA, undefined),
+            PC = sunbeam_rt:call0(TaskC, undefined),
+            PromiseCtor = sunbeam_rt:get_global(<<"Promise">>),
+            sunbeam_rt:call_method1(PromiseCtor, <<"all">>, sunbeam_js:new_array([PA, PC]))
+        end,
+        AllP = case UseIso of
+            true ->
+                IsoLoop = sunbeam_rt:start_iso_loop(false),
+                sunbeam_rt:with_iso_turn(IsoLoop, RunBoth);
+            false ->
+                RunBoth()
+        end,
+        _ = sunbeam_rt:await(AllP),
+        [sunbeam_js:get_prop(Ord, I) || I <- lists:seq(0, 5)]
+    end,
+    ?assertEqual([<<"a1">>, <<"c1">>, <<"a2">>, <<"c2">>, <<"a3">>, <<"c3">>], CheckInterleave(false)),
+    ?assertEqual([<<"a1">>, <<"c1">>, <<"a2">>, <<"c2">>, <<"a3">>, <<"c3">>], CheckInterleave(true)),
+
+    %% 3. Promise.all([slow1(), slow2()]) genuine concurrency (two 25ms timers run in parallel)
+    SlowFn = sunbeam_rt:make_fn_direct(fun(V) ->
+        P = sunbeam_builtins:promise_new(),
+        _ = sunbeam_event_loop:set_timeout(fun() -> sunbeam_builtins:promise_resolve(P, V) end, 25),
+        sunbeam_rt:await(P)
+    end, direct1, <<"slow">>, 1, async),
+    T0 = erlang:monotonic_time(millisecond),
+    S1 = sunbeam_rt:call1(SlowFn, undefined, 10),
+    S2 = sunbeam_rt:call1(SlowFn, undefined, 20),
+    PromiseCtor2 = sunbeam_rt:get_global(<<"Promise">>),
+    SAll = sunbeam_rt:call_method1(PromiseCtor2, <<"all">>, sunbeam_js:new_array([S1, S2])),
+    ResArr = sunbeam_rt:await(SAll),
+    Elapsed = erlang:monotonic_time(millisecond) - T0,
+    ?assertEqual(10, sunbeam_js:get_prop(ResArr, 0)),
+    ?assertEqual(20, sunbeam_js:get_prop(ResArr, 1)),
+    ?assert(Elapsed < 150),
+    sunbeam_rt:reset().
+
+inline_async_await_proxy_bind_sync_thenable_als_and_tail_test() ->
+    sunbeam_rt:reset(),
+    sunbeam_rt:mark_server_started(),
+    sunbeam_gc:set_enabled(false),
+
+    %% 1. Proxy apply trap + .bind() + sync-fn-returning-Promise fallback + method await
+    BaseAsync = sunbeam_rt:make_fn_direct(fun(This, A) ->
+        Base = case This of undefined -> 0; _ -> sunbeam_js:get_prop(This, <<"base">>) end,
+        Base + A
+    end, direct_this1, <<"baseAsync">>, 1, async),
+
+    ProxyCtor = sunbeam_rt:get_global(<<"Proxy">>),
+    Handler = sunbeam_js:new_object([{<<"apply">>, sunbeam_rt:make_fn(
+        fun(_This, [Target, ThisArg, ArgsArr]) ->
+            A0 = sunbeam_js:get_prop(ArgsArr, 0),
+            sunbeam_rt:call1(Target, ThisArg, A0 * 10)
+        end, <<"applyTrap">>, 3, method)}]),
+    ProxiedFn = sunbeam_rt:construct(ProxyCtor, [BaseAsync, Handler]),
+
+    Obj = sunbeam_js:new_object([{<<"base">>, 100}, {<<"add">>, BaseAsync}]),
+    BoundFn = sunbeam_rt:bind(BaseAsync, Obj, [7]),
+    SyncRetProm = sunbeam_rt:make_fn_direct(
+        fun(X) -> sunbeam_builtins:promise_new_settled(fulfilled, X + 1) end,
+        direct1, <<"syncRetProm">>, 1, regular
+    ),
+
+    %% 2. Synchronous thenable fast path (Svelte 5 RenderResult.then pattern) -> ZERO arena escape!
+    SyncThenable = sunbeam_js:new_object([{<<"then">>, sunbeam_rt:make_fn(
+        fun(_This, [Resolve, _Reject]) ->
+            Rendered = sunbeam_js:new_object([{<<"html">>, <<"<h1>ok</h1>">>}]),
+            sunbeam_rt:call1(Resolve, undefined, Rendered),
+            undefined
+        end, <<"then">>, 2, method)}]),
+
+    %% 3. Async thenable (deferred via setTimeout -> triggers upgrade_sync_thenable_cells cleanly!)
+    AsyncThenable = sunbeam_js:new_object([{<<"then">>, sunbeam_rt:make_fn(
+        fun(_This, [Resolve, _Reject]) ->
+            _ = sunbeam_event_loop:set_timeout(fun() ->
+                sunbeam_rt:call1(Resolve, undefined, <<"async_thenable_ok">>)
+            end, 5),
+            undefined
+        end, <<"then">>, 2, method)}]),
+
+    %% 4. Tail-call async inside async_sync called unawaited MUST NOT block caller!
+    SlowInner = sunbeam_rt:make_fn_direct(fun() ->
+        P = sunbeam_builtins:promise_new(),
+        _ = sunbeam_event_loop:set_timeout(fun() -> sunbeam_builtins:promise_resolve(P, 777) end, 10),
+        sunbeam_rt:await(P)
+    end, direct0, <<"slowInner">>, 0, async),
+    ZeroAwaitWrapper = sunbeam_rt:make_fn_direct(fun() ->
+        sunbeam_rt:call_tail_async0(SlowInner, undefined)
+    end, direct0, <<"zeroAwaitWrapper">>, 0, async_sync),
+
+    %% 5. AsyncLocalStorage preservation across inline await
+    AlsKey = {test_als, make_ref()},
+    AlsInner = sunbeam_rt:make_fn_direct(fun() -> sunbeam_rt:als_get(AlsKey) end, direct0, <<"alsInner">>, 0, async),
+
+    Driver = sunbeam_rt:make_fn_direct(fun() ->
+        %% Sync thenable keeps arena unescaped!
+        RenderOut = sunbeam_rt:await(SyncThenable),
+        ?assertEqual(<<"<h1>ok</h1>">>, sunbeam_js:get_prop(RenderOut, <<"html">>)),
+        ?assertEqual(false, erlang:get(sunbeam_arena_escaped)),
+
+        %% Bound & method inline await
+        ?assertEqual(107, sunbeam_rt:call_await0(BoundFn, undefined)),
+        ?assertEqual(123, sunbeam_rt:call_method_await1(Obj, <<"add">>, 23)),
+
+        %% Sync fn returning Promise & Proxy apply trap fallback
+        ?assertEqual(51, sunbeam_rt:call_await1(SyncRetProm, undefined, 50)),
+        ?assertEqual(30, sunbeam_rt:call_await1(ProxiedFn, undefined, 3)),
+
+        %% ALS preserved across inline await
+        AlsGot = sunbeam_rt:with_als([{AlsKey, <<"req-42">>}], fun() ->
+            sunbeam_rt:call_await0(AlsInner, undefined)
+        end),
+        ?assertEqual(<<"req-42">>, AlsGot),
+
+        %% Unawaited async_sync tail-calling a real async fn returns a pending Promise immediately!
+        UnawaitedP = sunbeam_rt:call0(ZeroAwaitWrapper, undefined),
+        {ts_promise, _} = UnawaitedP,
+        ?assertEqual(777, sunbeam_rt:await(UnawaitedP)),
+
+        %% Async thenable upgrades cell cleanly on escape_req_arena and resolves!
+        ?assertEqual(<<"async_thenable_ok">>, sunbeam_rt:await(AsyncThenable)),
+        ok
+    end, direct0, <<"driver">>, 0, async),
+
+    ?assertEqual(ok, sunbeam_rt:await(sunbeam_rt:call0(Driver, undefined))),
+    sunbeam_gc:set_enabled(true),
+    sunbeam_rt:reset().

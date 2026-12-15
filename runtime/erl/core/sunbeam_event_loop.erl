@@ -36,7 +36,8 @@
     drain/0,
     drain_until_settled/1,
     drain_microtasks/0,
-    has_active_handles/0
+    has_active_handles/0,
+    has_pending_microtasks/0
 ]).
 
 %% gen_server callbacks
@@ -96,18 +97,18 @@ set_timeout(Fun, Ms) when is_function(Fun, 0) ->
             ensure_started(),
             ets:insert(sunbeam_el_active_timers, {Id, iso}),
             Wrapped = wrap_als(Fun),
-            IsoLoop ! {iso_microtask, fun() ->
+            sunbeam_rt:iso_enqueue_microtask(IsoLoop, fun() ->
                 ets:delete(sunbeam_el_active_timers, Id),
                 case ets:take(sunbeam_el_cancelled, Id) of
                     [{_, true}] -> ok;
                     [] -> Wrapped()
                 end
-            end},
+            end),
             Id;
         IsoLoop when is_pid(IsoLoop) ->
             ensure_started(),
             Wrapped = wrap_als(Fun),
-            Dispatch = fun() -> IsoLoop ! {iso_microtask, Wrapped} end,
+            Dispatch = fun() -> sunbeam_rt:iso_enqueue_microtask(IsoLoop, Wrapped) end,
             gen_server:call(?MODULE, {set_timer, Id, timeout, Dispatch, Delay});
         _ ->
             ensure_started(),
@@ -122,7 +123,7 @@ set_interval(Fun, Ms) when is_function(Fun, 0) ->
     Cb = case erlang:get(sunbeam_iso_loop) of
         IsoLoop when is_pid(IsoLoop) ->
             Wrapped = wrap_als(Fun),
-            fun() -> IsoLoop ! {iso_microtask, Wrapped} end;
+            fun() -> sunbeam_rt:iso_enqueue_microtask(IsoLoop, Wrapped) end;
         _ ->
             wrap_als(Fun)
     end,
@@ -137,13 +138,13 @@ set_immediate(Fun) when is_function(Fun, 0) ->
             ensure_started(),
             ets:insert(sunbeam_el_active_timers, {Id, iso}),
             Wrapped = wrap_als(Fun),
-            IsoLoop ! {iso_microtask, fun() ->
+            sunbeam_rt:iso_enqueue_microtask(IsoLoop, fun() ->
                 ets:delete(sunbeam_el_active_timers, Id),
                 case ets:take(sunbeam_el_cancelled, Id) of
                     [{_, true}] -> ok;
                     [] -> Wrapped()
                 end
-            end},
+            end),
             Id;
         _ ->
             A = get_atomics(),
@@ -203,7 +204,7 @@ queue_microtask(Fun) when is_function(Fun, 0) ->
     sunbeam_gc:barrier(Fun),
     case erlang:get(sunbeam_iso_loop) of
         IsoLoop when is_pid(IsoLoop) ->
-            IsoLoop ! {iso_microtask, wrap_als(Fun)},
+            sunbeam_rt:iso_enqueue_microtask(IsoLoop, wrap_als(Fun)),
             ok;
         _ ->
             A = get_atomics(),
@@ -220,7 +221,7 @@ next_tick(Fun) when is_function(Fun, 0) ->
     sunbeam_gc:barrier(Fun),
     case erlang:get(sunbeam_iso_loop) of
         IsoLoop when is_pid(IsoLoop) ->
-            IsoLoop ! {iso_microtask, wrap_als(Fun)},
+            sunbeam_rt:iso_enqueue_microtask(IsoLoop, wrap_als(Fun)),
             ok;
         _ ->
             A = get_atomics(),
@@ -339,6 +340,12 @@ async_finished(Pid) when is_pid(Pid) ->
 has_active_handles() ->
     A = get_atomics(),
     is_active_atomics(A).
+
+has_pending_microtasks() ->
+    case persistent_term:get(?PT_ATOMICS, undefined) of
+        undefined -> false;
+        A -> atomics:get(A, ?IDX_PENDING) > 0
+    end.
 
 %% Lock-free tight microtask drain loop!
 drain_microtasks() ->

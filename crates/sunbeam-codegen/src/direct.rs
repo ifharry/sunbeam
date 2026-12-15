@@ -77,6 +77,9 @@ pub(crate) struct DirectCallAnalysis {
     /// Qualifying direct functions whose closures can be emitted as pure in-memory
     /// `{ts_fast_fn, Tag, DirectFun, NameBin, JsArity}` tuples (zero `alloc_ref`/pdict/ETS!).
     pub fast_fn_funcs: HashSet<FuncId>,
+    /// `FunctionKind::Async` functions containing zero `await` expressions and zero `for await`
+    /// loops (can execute synchronously inline even when called unawaited -> `async_sync`).
+    pub async_sync_funcs: HashSet<FuncId>,
     /// Single-def immutable non-cell locals in each function: `(owner_fn, local_id) -> binding`.
     pub immutable_locals: HashMap<(FuncId, LocalId), ImmutableFnBinding>,
     /// Parent function map (`child_fn -> parent_fn`) for tracing `CaptureSource::ParentCapture`.
@@ -124,9 +127,25 @@ pub(crate) fn analyze_module_direct_calls(
 ) -> DirectCallAnalysis {
     let mut analysis = DirectCallAnalysis::default();
 
-    // 1. Determine which functions qualify for a fast direct entry `'__fn_<id>$direct'/N`.
+    // 1. Determine which functions qualify for a fast direct entry (`'__fn_<id>$direct'/N`)
+    //    and which `async` functions contain zero `await` / `for await` (`async_sync`).
     for func in &module.functions {
-        if let Some(uses_this) = qualify_for_direct_entry(func) {
+        let scan_needed = matches!(
+            func.kind,
+            FunctionKind::Regular | FunctionKind::Arrow | FunctionKind::Async
+        );
+        if !scan_needed {
+            continue;
+        }
+        let (uses_this, uses_new_target, has_await) = fn_scan_flags(func);
+        if func.kind == FunctionKind::Async && !has_await {
+            analysis.async_sync_funcs.insert(func.id);
+        }
+        if !func.uses_arguments
+            && func.params.len() <= 3
+            && !func.params.iter().any(|p| p.is_rest)
+            && !uses_new_target
+        {
             let num_params = func.params.len();
             let has_env = !func.captures.is_empty();
             let direct_arity = u32::from(uses_this) + num_params as u32 + u32::from(has_env);
@@ -165,86 +184,62 @@ pub(crate) fn analyze_module_direct_calls(
     analysis
 }
 
-/// Returns `Some(uses_this)` iff `func` can safely be compiled as a fixed-arity direct entry
-/// (`'__fn_<id>$direct'`) without `ArgsList`, `arguments`, `new.target`, or rest params.
-fn qualify_for_direct_entry(func: &IrFunction) -> Option<bool> {
-    if !matches!(func.kind, FunctionKind::Regular | FunctionKind::Arrow) {
-        return None;
-    }
-    if func.uses_arguments {
-        return None;
-    }
-    if func.params.len() > 3 || func.params.iter().any(|p| p.is_rest) {
-        return None;
-    }
-    let (uses_this, uses_new_target) = fn_scan_this_and_new_target(func);
-    if uses_new_target {
-        return None;
-    }
-    Some(uses_this)
-}
-
-fn fn_scan_this_and_new_target(func: &IrFunction) -> (bool, bool) {
-    let mut uses_this = false;
-    let mut uses_new_target = false;
+/// Scans `func` (without recursing into nested closure bodies) returning
+/// `(uses_this, uses_new_target, has_await)`.
+fn fn_scan_flags(func: &IrFunction) -> (bool, bool, bool) {
+    let mut acc = (false, false, false);
     for p in &func.params {
         if let Some(def) = &p.default {
-            let (t, nt) = expr_scan_this_and_new_target(def);
-            uses_this |= t;
-            uses_new_target |= nt;
+            acc = merge3(acc, expr_scan_flags(def));
         }
     }
-    let (t, nt) = stmts_scan_this_and_new_target(&func.body);
-    (uses_this | t, uses_new_target | nt)
+    merge3(acc, stmts_scan_flags(&func.body))
 }
 
-fn stmts_scan_this_and_new_target(stmts: &[IrStmt]) -> (bool, bool) {
-    let mut uses_this = false;
-    let mut uses_new_target = false;
+fn stmts_scan_flags(stmts: &[IrStmt]) -> (bool, bool, bool) {
+    let mut acc = (false, false, false);
     for s in stmts {
-        let (t, nt) = stmt_scan_this_and_new_target(s);
-        uses_this |= t;
-        uses_new_target |= nt;
-        if uses_this && uses_new_target {
+        acc = merge3(acc, stmt_scan_flags(s));
+        if acc.0 && acc.1 && acc.2 {
             break;
         }
     }
-    (uses_this, uses_new_target)
+    acc
 }
 
-fn merge(a: (bool, bool), b: (bool, bool)) -> (bool, bool) {
-    (a.0 | b.0, a.1 | b.1)
+fn merge3(a: (bool, bool, bool), b: (bool, bool, bool)) -> (bool, bool, bool) {
+    (a.0 | b.0, a.1 | b.1, a.2 | b.2)
 }
 
-fn stmt_scan_this_and_new_target(stmt: &IrStmt) -> (bool, bool) {
+fn stmt_scan_flags(stmt: &IrStmt) -> (bool, bool, bool) {
     match &stmt.kind {
         IrStmtKind::Empty
         | IrStmtKind::Debugger
         | IrStmtKind::Break(_)
         | IrStmtKind::Continue(_)
-        | IrStmtKind::ExportAll { .. } => (false, false),
+        | IrStmtKind::ExportAll { .. } => (false, false, false),
         IrStmtKind::Expr(e)
         | IrStmtKind::Throw(e)
         | IrStmtKind::ExportNamed { value: e, .. }
-        | IrStmtKind::ExportDefault { value: e } => expr_scan_this_and_new_target(e),
+        | IrStmtKind::ExportDefault { value: e } => expr_scan_flags(e),
         IrStmtKind::Return(opt) | IrStmtKind::VarDecl { init: opt, .. } => opt
             .as_ref()
-            .map_or((false, false), expr_scan_this_and_new_target),
-        IrStmtKind::Block(s) => stmts_scan_this_and_new_target(s),
+            .map_or((false, false, false), expr_scan_flags),
+        IrStmtKind::Block(s) => stmts_scan_flags(s),
         IrStmtKind::If {
             cond,
             then_branch,
             else_branch,
-        } => merge(
-            expr_scan_this_and_new_target(cond),
-            merge(
-                stmts_scan_this_and_new_target(then_branch),
-                stmts_scan_this_and_new_target(else_branch),
+        } => merge3(
+            expr_scan_flags(cond),
+            merge3(
+                stmts_scan_flags(then_branch),
+                stmts_scan_flags(else_branch),
             ),
         ),
-        IrStmtKind::While { cond, body, .. } | IrStmtKind::DoWhile { body, cond, .. } => merge(
-            expr_scan_this_and_new_target(cond),
-            stmts_scan_this_and_new_target(body),
+        IrStmtKind::While { cond, body, .. } | IrStmtKind::DoWhile { body, cond, .. } => merge3(
+            expr_scan_flags(cond),
+            stmts_scan_flags(body),
         ),
         IrStmtKind::For {
             init,
@@ -253,37 +248,35 @@ fn stmt_scan_this_and_new_target(stmt: &IrStmt) -> (bool, bool) {
             body,
             ..
         } => {
-            let mut acc = stmts_scan_this_and_new_target(init);
+            let mut acc = stmts_scan_flags(init);
             if let Some(e) = cond {
-                acc = merge(acc, expr_scan_this_and_new_target(e));
+                acc = merge3(acc, expr_scan_flags(e));
             }
             if let Some(e) = update {
-                acc = merge(acc, expr_scan_this_and_new_target(e));
+                acc = merge3(acc, expr_scan_flags(e));
             }
-            merge(acc, stmts_scan_this_and_new_target(body))
+            merge3(acc, stmts_scan_flags(body))
         }
         IrStmtKind::ForIn {
             target,
             object,
             body,
             ..
-        } => merge(
-            target_scan_this_and_new_target(target),
-            merge(
-                expr_scan_this_and_new_target(object),
-                stmts_scan_this_and_new_target(body),
-            ),
+        } => merge3(
+            target_scan_flags(target),
+            merge3(expr_scan_flags(object), stmts_scan_flags(body)),
         ),
         IrStmtKind::ForOf {
             target,
             iterable,
             body,
+            is_await,
             ..
-        } => merge(
-            target_scan_this_and_new_target(target),
-            merge(
-                expr_scan_this_and_new_target(iterable),
-                stmts_scan_this_and_new_target(body),
+        } => merge3(
+            (false, false, *is_await),
+            merge3(
+                target_scan_flags(target),
+                merge3(expr_scan_flags(iterable), stmts_scan_flags(body)),
             ),
         ),
         IrStmtKind::Switch {
@@ -291,12 +284,12 @@ fn stmt_scan_this_and_new_target(stmt: &IrStmt) -> (bool, bool) {
             cases,
             ..
         } => {
-            let mut acc = expr_scan_this_and_new_target(discriminant);
+            let mut acc = expr_scan_flags(discriminant);
             for c in cases {
                 if let Some(t) = &c.test {
-                    acc = merge(acc, expr_scan_this_and_new_target(t));
+                    acc = merge3(acc, expr_scan_flags(t));
                 }
-                acc = merge(acc, stmts_scan_this_and_new_target(&c.consequent));
+                acc = merge3(acc, stmts_scan_flags(&c.consequent));
             }
             acc
         }
@@ -305,79 +298,71 @@ fn stmt_scan_this_and_new_target(stmt: &IrStmt) -> (bool, bool) {
             catch,
             finally,
         } => {
-            let mut acc = stmts_scan_this_and_new_target(body);
+            let mut acc = stmts_scan_flags(body);
             if let Some(c) = catch {
-                acc = merge(acc, stmts_scan_this_and_new_target(&c.body));
+                acc = merge3(acc, stmts_scan_flags(&c.body));
             }
             if let Some(f) = finally {
-                acc = merge(acc, stmts_scan_this_and_new_target(f));
+                acc = merge3(acc, stmts_scan_flags(f));
             }
             acc
         }
-        IrStmtKind::Labeled { body, .. } => stmt_scan_this_and_new_target(body),
+        IrStmtKind::Labeled { body, .. } => stmt_scan_flags(body),
     }
 }
 
-fn target_scan_this_and_new_target(t: &IrAssignTarget) -> (bool, bool) {
+fn target_scan_flags(t: &IrAssignTarget) -> (bool, bool, bool) {
     match t {
-        IrAssignTarget::Member { object, property } => merge(
-            expr_scan_this_and_new_target(object),
-            expr_scan_this_and_new_target(property),
+        IrAssignTarget::Member { object, property } => merge3(
+            expr_scan_flags(object),
+            expr_scan_flags(property),
         ),
-        IrAssignTarget::PrivateMember { object, .. } => expr_scan_this_and_new_target(object),
+        IrAssignTarget::PrivateMember { object, .. } => expr_scan_flags(object),
         IrAssignTarget::SuperMember {
             super_class,
             property,
-        } => merge(
-            (true, false),
-            merge(
-                expr_scan_this_and_new_target(super_class),
-                expr_scan_this_and_new_target(property),
-            ),
+        } => merge3(
+            (true, false, false),
+            merge3(expr_scan_flags(super_class), expr_scan_flags(property)),
         ),
         IrAssignTarget::Local(_)
         | IrAssignTarget::CellLocal(_)
         | IrAssignTarget::Capture(_)
         | IrAssignTarget::CellCapture(_)
         | IrAssignTarget::Global(_)
-        | IrAssignTarget::Discard => (false, false),
+        | IrAssignTarget::Discard => (false, false, false),
     }
 }
 
-fn expr_scan_this_and_new_target(expr: &IrExpr) -> (bool, bool) {
+fn expr_scan_flags(expr: &IrExpr) -> (bool, bool, bool) {
     match &expr.kind {
-        IrExprKind::This => (true, false),
-        IrExprKind::NewTarget => (false, true),
+        IrExprKind::This => (true, false, false),
+        IrExprKind::NewTarget => (false, true, false),
         IrExprKind::SuperMember {
             super_class,
             property,
-        } => merge(
-            (true, false),
-            merge(
-                expr_scan_this_and_new_target(super_class),
-                expr_scan_this_and_new_target(property),
-            ),
+        } => merge3(
+            (true, false, false),
+            merge3(expr_scan_flags(super_class), expr_scan_flags(property)),
         ),
-        IrExprKind::SuperCall { super_class, args } => merge(
-            (true, false),
-            merge(
-                expr_scan_this_and_new_target(super_class),
-                call_args_scan(args),
-            ),
+        IrExprKind::SuperCall { super_class, args } => merge3(
+            (true, false, false),
+            merge3(expr_scan_flags(super_class), call_args_scan(args)),
         ),
         IrExprKind::SuperMethodCall {
             super_class,
             property,
             args,
-        } => merge(
-            (true, false),
-            merge(
-                expr_scan_this_and_new_target(super_class),
-                merge(expr_scan_this_and_new_target(property), call_args_scan(args)),
+        } => merge3(
+            (true, false, false),
+            merge3(
+                expr_scan_flags(super_class),
+                merge3(expr_scan_flags(property), call_args_scan(args)),
             ),
         ),
         IrExprKind::MakeClosure { captures, .. } => (
             captures.iter().any(|c| matches!(c, CaptureSource::ParentThis)),
+            false,
             false,
         ),
         IrExprKind::Class {
@@ -395,148 +380,133 @@ fn expr_scan_this_and_new_target(expr: &IrExpr) -> (bool, bool) {
                         .iter()
                         .any(|c| matches!(c, CaptureSource::ParentThis)),
                 false,
+                false,
             );
             if let Some(sc) = super_class {
-                acc = merge(acc, expr_scan_this_and_new_target(sc));
+                acc = merge3(acc, expr_scan_flags(sc));
             }
             for m in members {
-                acc = merge(acc, expr_scan_this_and_new_target(&m.key));
-                acc = merge(acc, expr_scan_this_and_new_target(&m.func));
+                acc = merge3(acc, expr_scan_flags(&m.key));
+                acc = merge3(acc, expr_scan_flags(&m.func));
             }
             acc
         }
-        IrExprKind::Array(elems) => elems.iter().fold((false, false), |acc, el| match el {
-            IrArrayElem::Expr(e) | IrArrayElem::Spread(e) => {
-                merge(acc, expr_scan_this_and_new_target(e))
-            }
+        IrExprKind::Array(elems) => elems.iter().fold((false, false, false), |acc, el| match el {
+            IrArrayElem::Expr(e) | IrArrayElem::Spread(e) => merge3(acc, expr_scan_flags(e)),
             IrArrayElem::Hole => acc,
         }),
-        IrExprKind::Object(props) => props.iter().fold((false, false), |acc, p| match p {
-            IrObjProp::KeyValue { key, value } => merge(
+        IrExprKind::Object(props) => props.iter().fold((false, false, false), |acc, p| match p {
+            IrObjProp::KeyValue { key, value } => merge3(
                 acc,
-                merge(
-                    expr_scan_this_and_new_target(key),
-                    expr_scan_this_and_new_target(value),
-                ),
+                merge3(expr_scan_flags(key), expr_scan_flags(value)),
             ),
-            IrObjProp::Getter { key, func } | IrObjProp::Setter { key, func } => merge(
+            IrObjProp::Getter { key, func } | IrObjProp::Setter { key, func } => merge3(
                 acc,
-                merge(
-                    expr_scan_this_and_new_target(key),
-                    expr_scan_this_and_new_target(func),
-                ),
+                merge3(expr_scan_flags(key), expr_scan_flags(func)),
             ),
-            IrObjProp::Spread(e) => merge(acc, expr_scan_this_and_new_target(e)),
+            IrObjProp::Spread(e) => merge3(acc, expr_scan_flags(e)),
         }),
         IrExprKind::TemplateLiteral { exprs, .. } => exprs
             .iter()
-            .fold((false, false), |acc, e| merge(acc, expr_scan_this_and_new_target(e))),
+            .fold((false, false, false), |acc, e| merge3(acc, expr_scan_flags(e))),
         IrExprKind::TaggedTemplate {
             tag,
             this_expr,
             exprs,
             ..
         } => {
-            let mut acc = expr_scan_this_and_new_target(tag);
+            let mut acc = expr_scan_flags(tag);
             if let Some(t) = this_expr {
-                acc = merge(acc, expr_scan_this_and_new_target(t));
+                acc = merge3(acc, expr_scan_flags(t));
             }
             for e in exprs {
-                acc = merge(acc, expr_scan_this_and_new_target(e));
+                acc = merge3(acc, expr_scan_flags(e));
             }
             acc
         }
-        IrExprKind::Member { object, property } | IrExprKind::Delete { object, property } => merge(
-            expr_scan_this_and_new_target(object),
-            expr_scan_this_and_new_target(property),
-        ),
-        IrExprKind::PrivateMember { object, .. } => expr_scan_this_and_new_target(object),
-        IrExprKind::InitPrivate { object, value, .. } => merge(
-            expr_scan_this_and_new_target(object),
-            expr_scan_this_and_new_target(value),
-        ),
+        IrExprKind::Member { object, property } | IrExprKind::Delete { object, property } => {
+            merge3(expr_scan_flags(object), expr_scan_flags(property))
+        }
+        IrExprKind::PrivateMember { object, .. } => expr_scan_flags(object),
+        IrExprKind::InitPrivate { object, value, .. } => {
+            merge3(expr_scan_flags(object), expr_scan_flags(value))
+        }
         IrExprKind::Call { callee, args } | IrExprKind::New { callee, args } => {
-            merge(expr_scan_this_and_new_target(callee), call_args_scan(args))
+            merge3(expr_scan_flags(callee), call_args_scan(args))
         }
         IrExprKind::MethodCall {
             object,
             property,
             args,
-        } => merge(
-            expr_scan_this_and_new_target(object),
-            merge(expr_scan_this_and_new_target(property), call_args_scan(args)),
+        } => merge3(
+            expr_scan_flags(object),
+            merge3(expr_scan_flags(property), call_args_scan(args)),
         ),
         IrExprKind::OptionalChain { base, chain } => {
-            let mut acc = expr_scan_this_and_new_target(base);
+            let mut acc = expr_scan_flags(base);
             for step in chain {
                 match step {
                     IrOptionalOp::Member { property, .. } => {
-                        acc = merge(acc, expr_scan_this_and_new_target(property));
+                        acc = merge3(acc, expr_scan_flags(property));
                     }
                     IrOptionalOp::Call { args, .. } => {
-                        acc = merge(acc, call_args_scan(args));
+                        acc = merge3(acc, call_args_scan(args));
                     }
                 }
             }
             acc
         }
+        IrExprKind::Await(operand) => merge3((false, false, true), expr_scan_flags(operand)),
         IrExprKind::Unary { operand, .. }
-        | IrExprKind::Await(operand)
         | IrExprKind::DynamicImport(operand)
         | IrExprKind::Require(operand)
         | IrExprKind::RequireResolve(operand)
         | IrExprKind::ArrayRest {
             iterable: operand, ..
-        } => expr_scan_this_and_new_target(operand),
-        IrExprKind::Binary { left, right, .. } | IrExprKind::Logical { left, right, .. } => merge(
-            expr_scan_this_and_new_target(left),
-            expr_scan_this_and_new_target(right),
-        ),
+        } => expr_scan_flags(operand),
+        IrExprKind::Binary { left, right, .. } | IrExprKind::Logical { left, right, .. } => {
+            merge3(expr_scan_flags(left), expr_scan_flags(right))
+        }
         IrExprKind::Conditional {
             cond,
             consequent,
             alternate,
-        } => merge(
-            expr_scan_this_and_new_target(cond),
-            merge(
-                expr_scan_this_and_new_target(consequent),
-                expr_scan_this_and_new_target(alternate),
-            ),
+        } => merge3(
+            expr_scan_flags(cond),
+            merge3(expr_scan_flags(consequent), expr_scan_flags(alternate)),
         ),
         IrExprKind::Assign { target, value }
         | IrExprKind::CompoundAssign { target, value, .. }
-        | IrExprKind::LogicalAssign { target, value, .. } => merge(
-            target_scan_this_and_new_target(target),
-            expr_scan_this_and_new_target(value),
-        ),
-        IrExprKind::Update { target, .. } => target_scan_this_and_new_target(target),
+        | IrExprKind::LogicalAssign { target, value, .. } => {
+            merge3(target_scan_flags(target), expr_scan_flags(value))
+        }
+        IrExprKind::Update { target, .. } => target_scan_flags(target),
         IrExprKind::Sequence(exprs) => exprs
             .iter()
-            .fold((false, false), |acc, e| merge(acc, expr_scan_this_and_new_target(e))),
+            .fold((false, false, false), |acc, e| merge3(acc, expr_scan_flags(e))),
         IrExprKind::Yield { value, .. } => value
             .as_deref()
-            .map_or((false, false), expr_scan_this_and_new_target),
+            .map_or((false, false, false), expr_scan_flags),
         IrExprKind::ObjectRest {
             source,
             excluded_keys,
         } => {
-            let mut acc = expr_scan_this_and_new_target(source);
+            let mut acc = expr_scan_flags(source);
             for k in excluded_keys {
-                acc = merge(acc, expr_scan_this_and_new_target(k));
+                acc = merge3(acc, expr_scan_flags(k));
             }
             acc
         }
-        IrExprKind::BlockExpr { stmts, result } => merge(
-            stmts_scan_this_and_new_target(stmts),
-            expr_scan_this_and_new_target(result),
-        ),
-        _ => (false, false),
+        IrExprKind::BlockExpr { stmts, result } => {
+            merge3(stmts_scan_flags(stmts), expr_scan_flags(result))
+        }
+        _ => (false, false, false),
     }
 }
 
-fn call_args_scan(args: &[IrCallArg]) -> (bool, bool) {
-    args.iter().fold((false, false), |acc, a| match a {
-        IrCallArg::Expr(e) | IrCallArg::Spread(e) => merge(acc, expr_scan_this_and_new_target(e)),
+fn call_args_scan(args: &[IrCallArg]) -> (bool, bool, bool) {
+    args.iter().fold((false, false, false), |acc, a| match a {
+        IrCallArg::Expr(e) | IrCallArg::Spread(e) => merge3(acc, expr_scan_flags(e)),
     })
 }
 

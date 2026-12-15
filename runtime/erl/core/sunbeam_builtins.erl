@@ -16,6 +16,7 @@
 -export([
     ensure_promise_mgr/0,
     promise_new/0,
+    promise_new_settled/2,
     promise_resolve/2,
     promise_reject/2,
     promise_then/3,
@@ -271,6 +272,12 @@ trigger_reaction({waiter, Pid, WTag}, State, Val) ->
     sunbeam_event_loop:async_resumed(Pid),
     Pid ! {sunbeam_promise_settled, WTag, State, Val},
     ok;
+trigger_reaction({erl_cb, CbFun, IsoLoop}, State, Val) when is_pid(IsoLoop) ->
+    sunbeam_rt:iso_enqueue_microtask(IsoLoop, fun() -> CbFun(State, Val) end),
+    ok;
+trigger_reaction({erl_cb, CbFun, _}, State, Val) ->
+    sunbeam_event_loop:queue_microtask(fun() -> CbFun(State, Val) end),
+    ok;
 trigger_reaction({erl_cb, CbFun}, State, Val) ->
     sunbeam_event_loop:queue_microtask(fun() -> CbFun(State, Val) end),
     ok;
@@ -394,13 +401,16 @@ promise_new() ->
     {ts_promise, Ref}.
 
 promise_attach_erl({ts_promise, Ref}, CbFun) ->
-    sunbeam_rt:escape_req_arena(),
+    sunbeam_rt:flush_deferred_escapes(),
+    sunbeam_rt:maybe_escape_val(CbFun),
+    IsoLoop = erlang:get(sunbeam_iso_loop),
+    Reaction = {erl_cb, CbFun, IsoLoop},
     case ets:lookup(sunbeam_heap, Ref) of
         [{Ref, #{state := State, value := Val}}] when State =/= pending ->
-            trigger_reaction({erl_cb, CbFun}, State, Val),
+            trigger_reaction(Reaction, State, Val),
             ok;
         _ ->
-            _ = promise_mgr_call(Ref, {add_reaction, Ref, {erl_cb, CbFun}}),
+            _ = promise_mgr_call(Ref, {add_reaction, Ref, Reaction}),
             ok
     end.
 
@@ -441,9 +451,12 @@ promise_reject({ts_promise, Ref}, Reason) ->
     ok.
 
 promise_then({ts_promise, Ref}, OnFulfilled, OnRejected) ->
-    sunbeam_rt:escape_req_arena(),
+    sunbeam_rt:flush_deferred_escapes(),
+    sunbeam_rt:maybe_escape_val(OnFulfilled),
+    sunbeam_rt:maybe_escape_val(OnRejected),
     Child = promise_new(),
     AlsCtx = sunbeam_rt:capture_als(),
+    sunbeam_rt:maybe_escape_val(AlsCtx),
     IsoLoop = erlang:get(sunbeam_iso_loop),
     Reaction = {then, OnFulfilled, OnRejected, Child, AlsCtx, IsoLoop},
     %% Fast lock-free path when promise is already settled!
@@ -649,36 +662,74 @@ alloc_sized_array(Len) ->
 
 promise_all(Iterable) ->
     Items = collect_iterable(Iterable),
-    Out = promise_new(),
     Total = length(Items),
     case Total of
         0 ->
-            promise_resolve(Out, sunbeam_js:new_array()),
-            Out;
+            promise_new_settled(fulfilled, sunbeam_js:new_array());
         _ ->
             {ts_arr, ResRef} = ResArr = alloc_sized_array(Total),
-            RemRef = atomics:new(1, [{signed, true}]),
-            atomics:put(RemRef, 1, Total),
-            lists:foldl(
-                fun(Item, Idx) ->
+            promise_all_scan(Items, 0, ResRef, ResArr, [])
+    end.
+
+%% Fast lock-free scan: directly fills already-fulfilled promises and non-thenable values
+%% without allocating intermediate Promises or queuing global event-loop microtasks!
+promise_all_scan([], _Idx, _ResRef, ResArr, []) ->
+    promise_new_settled(fulfilled, ResArr);
+promise_all_scan([], _Idx, ResRef, ResArr, Pending) ->
+    Out = promise_new(),
+    RemRef = atomics:new(1, [{signed, true}]),
+    atomics:put(RemRef, 1, length(Pending)),
+    lists:foreach(
+        fun({Idx, P}) ->
+            promise_attach_erl(P, fun
+                (fulfilled, Val) ->
+                    sunbeam_rt:maybe_escape_val(Val),
+                    ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Val}),
+                    sunbeam_gc:barrier_write(ResRef, Val),
+                    case atomics:sub_get(RemRef, 1, 1) of
+                        0 -> promise_resolve(Out, ResArr);
+                        _ -> ok
+                    end;
+                (rejected, Reason) ->
+                    promise_reject(Out, Reason)
+            end)
+        end,
+        lists:reverse(Pending)
+    ),
+    Out;
+promise_all_scan([{ts_promise, PRef} = P | Rest], Idx, ResRef, ResArr, Pending) ->
+    case ets:lookup(sunbeam_heap, PRef) of
+        [{PRef, #{state := fulfilled, value := Val}}] ->
+            ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Val}),
+            sunbeam_gc:barrier_write(ResRef, Val),
+            promise_all_scan(Rest, Idx + 1, ResRef, ResArr, Pending);
+        [{PRef, #{state := rejected, value := Reason}}] ->
+            promise_new_settled(rejected, Reason);
+        _ ->
+            promise_all_scan(Rest, Idx + 1, ResRef, ResArr, [{Idx, P} | Pending])
+    end;
+promise_all_scan([Item | Rest], Idx, ResRef, ResArr, Pending)
+  when is_integer(Item); is_float(Item); is_binary(Item); is_atom(Item) ->
+    ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Item}),
+    promise_all_scan(Rest, Idx + 1, ResRef, ResArr, Pending);
+promise_all_scan([Item | Rest], Idx, ResRef, ResArr, Pending) ->
+    case sunbeam_js:is_object_like(Item) of
+        true ->
+            case (try sunbeam_js:get_prop(Item, <<"then">>) catch _:_ -> undefined end) of
+                ThenFn when is_tuple(ThenFn), (element(1, ThenFn) =:= ts_fn orelse element(1, ThenFn) =:= ts_fast_fn) ->
                     P = promise_resolve_val(Item),
-                    promise_attach_erl(P, fun
-                        (fulfilled, Val) ->
-                            ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Val}),
-                            sunbeam_gc:barrier_write(ResRef, Val),
-                            case atomics:sub_get(RemRef, 1, 1) of
-                                0 -> promise_resolve(Out, ResArr);
-                                _ -> ok
-                            end;
-                        (rejected, Reason) ->
-                            promise_reject(Out, Reason)
-                    end),
-                    Idx + 1
-                end,
-                0,
-                Items
-            ),
-            Out
+                    promise_all_scan(Rest, Idx + 1, ResRef, ResArr, [{Idx, P} | Pending]);
+                _ ->
+                    sunbeam_rt:maybe_escape_val(Item),
+                    ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Item}),
+                    sunbeam_gc:barrier_write(ResRef, Item),
+                    promise_all_scan(Rest, Idx + 1, ResRef, ResArr, Pending)
+            end;
+        false ->
+            sunbeam_rt:maybe_escape_val(Item),
+            ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Item}),
+            sunbeam_gc:barrier_write(ResRef, Item),
+            promise_all_scan(Rest, Idx + 1, ResRef, ResArr, Pending)
     end.
 
 promise_race(Iterable) ->
