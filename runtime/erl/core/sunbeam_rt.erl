@@ -144,6 +144,7 @@
     promote_static/1,
     promote_fn/1,
     invalidate_promoted_protos/0,
+    clear_promoted_protos/0,
     invalidate_promoted_proto_ref/1,
     invalidate_promoted_static/1,
     invalidate_promoted_ro_obj/1,
@@ -607,6 +608,27 @@ extract_static_slots(Props) ->
         #{},
         Props
     ).
+
+clear_promoted_protos() ->
+    ets:foldl(
+        fun
+            ({{pc, PRef}, true}, _) ->
+                persistent_term:erase({sunbeam_pc, PRef}),
+                ok;
+            (_, _) -> ok
+        end,
+        ok,
+        sunbeam_promoted_protos
+    ),
+    ets:delete_all_objects(sunbeam_promoted_protos),
+    ets:match_delete(sunbeam_promoted_refs, {{proto, '_'}, '_'}),
+    ets:match_delete(sunbeam_promoted_refs, {{proto_dep, '_', '_'}, '_'}),
+    persistent_term:erase({sunbeam_pt, arr_proto_pc}),
+    persistent_term:erase({sunbeam_pt, str_proto_pc}),
+    persistent_term:erase({sunbeam_pt, re_proto}),
+    persistent_term:erase({sunbeam_pt, buf_fast_dispatch}),
+    invalidate_const_cache(),
+    ok.
 
 invalidate_promoted_protos() ->
     case persistent_term:get({sunbeam_pt, cache_atomics}, undefined) of
@@ -1146,6 +1168,7 @@ refresh_global_snap(GProps) when is_map(GProps) ->
                 fun(K, OldV, Acc) ->
                     case maps:find(K, GProps) of
                         {ok, {v, OldV}} -> Acc;
+                        {ok, {desc, #{value := OldV}}} -> Acc;
                         _ -> [K | Acc]
                     end
                 end,
@@ -1455,6 +1478,7 @@ begin_async_arena() ->
     erlang:put(sunbeam_arena_pdict, Tag),
     erlang:put(sunbeam_arena_seq, Base),
     erlang:put(sunbeam_arena_base, Base),
+    erlang:put(sunbeam_arena_hwm, Base),
     erlang:put(sunbeam_arena_escaped, false),
     ok.
 
@@ -1947,7 +1971,7 @@ run_iso_microtask(Fun) ->
     end,
     begin_async_arena(),
     try
-        Fun()
+        with_deferred_escape(Fun)
     catch
         _:_ -> ok
     after
@@ -2631,18 +2655,26 @@ import_mod(ModAtom) when is_atom(ModAtom) ->
             %% Circular import: return live module.exports!
             sunbeam_js:get_prop(ModuleObj, <<"exports">>);
         [] ->
-            {_ExportsObj, _ModuleObj} = ensure_module_slot(ModAtom),
-            case code:ensure_loaded(ModAtom) of
-                {module, ModAtom} ->
-                    _ = ModAtom:'__sunbeam_init'(),
-                    cjs_finish(ModAtom);
-                {error, Reason} ->
-                    ets:delete(ModTab, ModAtom),
-                    Err = make_error(<<"Error">>, iolist_to_binary(
-                        io_lib:format("Cannot find module '~p': ~p", [ModAtom, Reason])
-                    )),
-                    sunbeam_js:set_prop(Err, <<"code">>, <<"MODULE_NOT_FOUND">>),
-                    throw_js(Err)
+            PrevInitPhase = erlang:put(sunbeam_init_phase, true),
+            try
+                {_ExportsObj, _ModuleObj} = ensure_module_slot(ModAtom),
+                case code:ensure_loaded(ModAtom) of
+                    {module, ModAtom} ->
+                        _ = ModAtom:'__sunbeam_init'(),
+                        cjs_finish(ModAtom);
+                    {error, Reason} ->
+                        ets:delete(ModTab, ModAtom),
+                        Err = make_error(<<"Error">>, iolist_to_binary(
+                            io_lib:format("Cannot find module '~p': ~p", [ModAtom, Reason])
+                        )),
+                        sunbeam_js:set_prop(Err, <<"code">>, <<"MODULE_NOT_FOUND">>),
+                        throw_js(Err)
+                end
+            after
+                case PrevInitPhase of
+                    undefined -> erlang:erase(sunbeam_init_phase);
+                    _ -> erlang:put(sunbeam_init_phase, PrevInitPhase)
+                end
             end
     end.
 
@@ -2650,9 +2682,17 @@ import_node(SpecBin) when is_binary(SpecBin) ->
     Normalized = strip_node_prefix(SpecBin),
     case code:ensure_loaded(sunbeam_node_registry) of
         {module, sunbeam_node_registry} ->
-            ModExports = sunbeam_node_registry:import_node(Normalized),
-            promote_node_module(Normalized, ModExports),
-            ModExports;
+            PrevInitPhase = erlang:put(sunbeam_init_phase, true),
+            try
+                ModExports = sunbeam_node_registry:import_node(Normalized),
+                promote_node_module(Normalized, ModExports),
+                ModExports
+            after
+                case PrevInitPhase of
+                    undefined -> erlang:erase(sunbeam_init_phase);
+                    _ -> erlang:put(sunbeam_init_phase, PrevInitPhase)
+                end
+            end;
         _ ->
             throw_js(make_error(<<"Error">>, <<"Node.js stdlib module not loaded: ", Normalized/binary>>))
     end;
@@ -2759,8 +2799,7 @@ reload_module(ModAtom) when is_atom(ModAtom) ->
                 {_, OldRef} -> invalidate_promoted_static(OldRef);
                 _ -> ok
             end,
-            invalidate_promoted_protos(),
-            invalidate_const_cache();
+            clear_promoted_protos();
         _ ->
             %% First load of a brand-new (e.g. versioned) module: nothing was overwritten,
             %% so keep all promoted prototype & JIT const caches hot!

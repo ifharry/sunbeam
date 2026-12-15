@@ -88,26 +88,62 @@ reset() ->
     gen_server:call(?MODULE, reset).
 
 set_timeout(Fun, Ms) when is_function(Fun, 0) ->
-    ensure_started(),
     Delay = normalize_delay(Ms),
     Id = erlang:unique_integer([positive]),
-    gen_server:call(?MODULE, {set_timer, Id, timeout, wrap_als(Fun), Delay}).
+    case erlang:get(sunbeam_iso_loop) of
+        IsoLoop when is_pid(IsoLoop), Delay =:= 0 ->
+            Wrapped = wrap_als(Fun),
+            IsoLoop ! {iso_microtask, fun() ->
+                case ets:take(sunbeam_el_cancelled, Id) of
+                    [{_, true}] -> ok;
+                    [] -> Wrapped()
+                end
+            end},
+            Id;
+        IsoLoop when is_pid(IsoLoop) ->
+            ensure_started(),
+            Wrapped = wrap_als(Fun),
+            Dispatch = fun() -> IsoLoop ! {iso_microtask, Wrapped} end,
+            gen_server:call(?MODULE, {set_timer, Id, timeout, Dispatch, Delay});
+        _ ->
+            ensure_started(),
+            gen_server:call(?MODULE, {set_timer, Id, timeout, wrap_als(Fun), Delay})
+    end.
 
 set_interval(Fun, Ms) when is_function(Fun, 0) ->
     ensure_started(),
     Delay = max(1, normalize_delay(Ms)),
     Id = erlang:unique_integer([positive]),
-    gen_server:call(?MODULE, {set_timer, Id, interval, wrap_als(Fun), Delay}).
+    Cb = case erlang:get(sunbeam_iso_loop) of
+        IsoLoop when is_pid(IsoLoop) ->
+            Wrapped = wrap_als(Fun),
+            fun() -> IsoLoop ! {iso_microtask, Wrapped} end;
+        _ ->
+            wrap_als(Fun)
+    end,
+    gen_server:call(?MODULE, {set_timer, Id, interval, Cb, Delay}).
 
 %% Lock-free setImmediate — zero gen_server round-trip!
 set_immediate(Fun) when is_function(Fun, 0) ->
-    A = get_atomics(),
     Id = erlang:unique_integer([positive]),
-    Seq = erlang:unique_integer([monotonic, positive]),
-    atomics:add(A, ?IDX_PENDING, 1),
-    ets:insert(sunbeam_el_callbacks, {Seq, {timer_cb, Id, wrap_als(Fun)}}),
-    wake_waiter(),
-    Id.
+    case erlang:get(sunbeam_iso_loop) of
+        IsoLoop when is_pid(IsoLoop) ->
+            Wrapped = wrap_als(Fun),
+            IsoLoop ! {iso_microtask, fun() ->
+                case ets:take(sunbeam_el_cancelled, Id) of
+                    [{_, true}] -> ok;
+                    [] -> Wrapped()
+                end
+            end},
+            Id;
+        _ ->
+            A = get_atomics(),
+            Seq = erlang:unique_integer([monotonic, positive]),
+            atomics:add(A, ?IDX_PENDING, 1),
+            ets:insert(sunbeam_el_callbacks, {Seq, {timer_cb, Id, wrap_als(Fun)}}),
+            wake_waiter(),
+            Id
+    end.
 
 clear_timer(TimerId) when is_integer(TimerId) ->
     ensure_started(),
@@ -143,20 +179,32 @@ unref_timer(_) ->
 %% Increment ?IDX_PENDING BEFORE inserting into ETS so concurrent drainers
 %% can never observe a popped item before its counter increment.
 queue_microtask(Fun) when is_function(Fun, 0) ->
-    A = get_atomics(),
-    Seq = erlang:unique_integer([monotonic, positive]),
-    atomics:add(A, ?IDX_PENDING, 1),
-    ets:insert(sunbeam_el_microtasks, {Seq, wrap_als(Fun)}),
-    wake_waiter(),
-    ok.
+    case erlang:get(sunbeam_iso_loop) of
+        IsoLoop when is_pid(IsoLoop) ->
+            IsoLoop ! {iso_microtask, wrap_als(Fun)},
+            ok;
+        _ ->
+            A = get_atomics(),
+            Seq = erlang:unique_integer([monotonic, positive]),
+            atomics:add(A, ?IDX_PENDING, 1),
+            ets:insert(sunbeam_el_microtasks, {Seq, wrap_als(Fun)}),
+            wake_waiter(),
+            ok
+    end.
 
 next_tick(Fun) when is_function(Fun, 0) ->
-    A = get_atomics(),
-    Seq = erlang:unique_integer([monotonic, positive]),
-    atomics:add(A, ?IDX_PENDING, 1),
-    ets:insert(sunbeam_el_next_ticks, {Seq, wrap_als(Fun)}),
-    wake_waiter(),
-    ok.
+    case erlang:get(sunbeam_iso_loop) of
+        IsoLoop when is_pid(IsoLoop) ->
+            IsoLoop ! {iso_microtask, wrap_als(Fun)},
+            ok;
+        _ ->
+            A = get_atomics(),
+            Seq = erlang:unique_integer([monotonic, positive]),
+            atomics:add(A, ?IDX_PENDING, 1),
+            ets:insert(sunbeam_el_next_ticks, {Seq, wrap_als(Fun)}),
+            wake_waiter(),
+            ok
+    end.
 
 post_callback(Fun) when is_function(Fun, 0) ->
     A = get_atomics(),

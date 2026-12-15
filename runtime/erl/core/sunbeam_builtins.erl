@@ -3458,6 +3458,11 @@ make_typed_arr_ref(Kind, BRef, Offset, Len) ->
 typed_array_get({ts_typed_arr, Ref}, Idx) ->
     #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
     if Idx < 0 orelse Idx >= Len -> undefined;
+       Kind =:= uint8 orelse Kind =:= uint8_clamped ->
+           case sunbeam_js:get_heap(BRef) of
+               #{mutbuf := Res} -> sunbeam_nif:mutbuf_get_u8(Res, Off + Idx);
+               #{bin := Bin} -> binary:at(Bin, Off + Idx)
+           end;
        true ->
            Bpe = typed_array_bpe(Kind),
            Slice = case sunbeam_js:get_heap(BRef) of
@@ -3470,6 +3475,30 @@ typed_array_get({ts_typed_arr, Ref}, Idx) ->
 typed_array_set({ts_typed_arr, Ref}, Idx, Val) ->
     #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
     if Idx < 0 orelse Idx >= Len -> ok;
+       Kind =:= uint8 ->
+           Byte = sunbeam_js:to_int32(Val) band 16#FF,
+           Pos = Off + Idx,
+           case sunbeam_js:get_heap(BRef) of
+               #{mutbuf := Res} ->
+                   _ = sunbeam_nif:mutbuf_set_u8(Res, Pos, Byte),
+                   ok;
+               #{bin := Bin} = BEntry when byte_size(Bin) >= 32 ->
+                   case sunbeam_nif:is_loaded() of
+                       true ->
+                           Res = sunbeam_nif:mutbuf_from_bin(Bin),
+                           _ = sunbeam_nif:mutbuf_set_u8(Res, Pos, Byte),
+                           sunbeam_js:put_heap(BRef, (maps:remove(bin, BEntry))#{mutbuf => Res}),
+                           ok;
+                       false ->
+                           <<Pre:Pos/binary, _:8, Post/binary>> = Bin,
+                           sunbeam_rt:heap_insert(BRef, BEntry#{bin => <<Pre/binary, Byte:8, Post/binary>>}),
+                           ok
+                   end;
+               #{bin := Bin} = BEntry ->
+                   <<Pre:Pos/binary, _:8, Post/binary>> = Bin,
+                   sunbeam_rt:heap_insert(BRef, BEntry#{bin => <<Pre/binary, Byte:8, Post/binary>>}),
+                   ok
+           end;
        true ->
            Bpe = typed_array_bpe(Kind),
            Pos = Off + Idx * Bpe,
@@ -3478,11 +3507,37 @@ typed_array_set({ts_typed_arr, Ref}, Idx, Val) ->
                #{mutbuf := Res} ->
                    _ = sunbeam_nif:mutbuf_write_bytes(Res, Pos, Encoded),
                    ok;
+               #{bin := Bin} = BEntry when byte_size(Bin) >= 32 ->
+                   case sunbeam_nif:is_loaded() of
+                       true ->
+                           Res = sunbeam_nif:mutbuf_from_bin(Bin),
+                           _ = sunbeam_nif:mutbuf_write_bytes(Res, Pos, Encoded),
+                           sunbeam_js:put_heap(BRef, (maps:remove(bin, BEntry))#{mutbuf => Res}),
+                           ok;
+                       false ->
+                           <<Pre:Pos/binary, _:Bpe/binary, Post/binary>> = Bin,
+                           sunbeam_rt:heap_insert(BRef, BEntry#{bin => <<Pre/binary, Encoded/binary, Post/binary>>}),
+                           ok
+                   end;
                #{bin := Bin} = BEntry ->
                    <<Pre:Pos/binary, _:Bpe/binary, Post/binary>> = Bin,
                    sunbeam_rt:heap_insert(BRef, BEntry#{bin => <<Pre/binary, Encoded/binary, Post/binary>>}),
                    ok
            end
+    end.
+
+typed_array_write_bin(_BRef, _Pos, <<>>) ->
+    ok;
+typed_array_write_bin(BRef, Pos, Chunk) ->
+    W = byte_size(Chunk),
+    case sunbeam_js:get_heap(BRef) of
+        #{mutbuf := Res} ->
+            _ = sunbeam_nif:mutbuf_write_bytes(Res, Pos, Chunk),
+            ok;
+        #{bin := Bin} = BEntry ->
+            <<Pre:Pos/binary, _:W/binary, Post/binary>> = Bin,
+            sunbeam_js:put_heap(BRef, BEntry#{bin => <<Pre/binary, Chunk/binary, Post/binary>>}),
+            ok
     end.
 
 decode_typed_elem(uint8, <<V:8/unsigned>>) -> V;
@@ -3668,15 +3723,50 @@ install_binary_data(GlobalObj) ->
     %% TypedArray shared base prototype
     TAProto = sunbeam_js:new_object_with_proto(ObjProto),
     sunbeam_rt:put_state({proto, typed_arr}, TAProto),
-    def_fn(TAProto, <<"set">>, 2, fun({ts_typed_arr, _} = This, Args) ->
+    def_fn(TAProto, <<"set">>, 2, fun({ts_typed_arr, DRef} = This, Args) ->
         Src = arg(Args, 0),
         Off = max(0, trunc(sunbeam_js:to_number_raw(arg(Args, 1, 0)))),
-        SrcLen = sunbeam_js:to_uint32(sunbeam_js:get_prop(Src, <<"length">>)),
-        lists:foreach(
-            fun(I) -> typed_array_set(This, Off + I, sunbeam_js:get_prop(Src, I)) end,
-            lists:seq(0, SrcLen - 1)
-        ),
-        undefined
+        #{kind := DKind, buf_ref := DBRef, byte_offset := DBOff, length := DLen} = sunbeam_js:get_heap(DRef),
+        case Src of
+            {ts_typed_arr, SRef} ->
+                #{kind := SKind, length := SLen} = sunbeam_js:get_heap(SRef),
+                case SKind =:= DKind andalso Off + SLen =< DLen of
+                    true when SLen =:= 0 ->
+                        undefined;
+                    true ->
+                        SrcBin = buf_bytes(Src),
+                        Bpe = typed_array_bpe(DKind),
+                        typed_array_write_bin(DBRef, DBOff + Off * Bpe, SrcBin),
+                        undefined;
+                    false ->
+                        lists:foreach(
+                            fun(I) -> typed_array_set(This, Off + I, typed_array_get(Src, I)) end,
+                            lists:seq(0, SLen - 1)
+                        ),
+                        undefined
+                end;
+            {ts_buf, _} when DKind =:= uint8; DKind =:= uint8_clamped ->
+                SrcBin = buf_bytes(Src),
+                SLen = byte_size(SrcBin),
+                if SLen =:= 0 -> undefined;
+                   Off + SLen =< DLen ->
+                       typed_array_write_bin(DBRef, DBOff + Off, SrcBin),
+                       undefined;
+                   true ->
+                       CopyLen = max(0, DLen - Off),
+                       if CopyLen > 0 -> typed_array_write_bin(DBRef, DBOff + Off, binary:part(SrcBin, 0, CopyLen));
+                          true -> ok
+                       end,
+                       undefined
+                end;
+            _ ->
+                SrcLen = sunbeam_js:to_uint32(sunbeam_js:get_prop(Src, <<"length">>)),
+                lists:foreach(
+                    fun(I) -> typed_array_set(This, Off + I, sunbeam_js:get_prop(Src, I)) end,
+                    lists:seq(0, SrcLen - 1)
+                ),
+                undefined
+        end
     end),
     def_fn(TAProto, <<"subarray">>, 2, fun({ts_typed_arr, Ref}, Args) ->
         #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
@@ -3685,22 +3775,50 @@ install_binary_data(GlobalObj) ->
         NewLen = max(0, E - S),
         make_typed_arr_ref(Kind, BRef, Off + S * typed_array_bpe(Kind), NewLen)
     end),
-    def_fn(TAProto, <<"slice">>, 2, fun({ts_typed_arr, Ref} = This, Args) ->
-        #{kind := Kind, length := Len} = sunbeam_js:get_heap(Ref),
+    def_fn(TAProto, <<"slice">>, 2, fun({ts_typed_arr, Ref}, Args) ->
+        #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
         S = resolve_slice_idx(arg(Args, 0, 0), Len),
         E = resolve_slice_idx(arg(Args, 1, Len), Len),
         NewLen = max(0, E - S),
-        Out = typed_array_new(Kind, NewLen),
-        lists:foreach(fun(I) -> typed_array_set(Out, I, typed_array_get(This, S + I)) end, lists:seq(0, NewLen - 1)),
-        Out
+        case NewLen of
+            0 ->
+                typed_array_new(Kind, 0);
+            _ ->
+                Bpe = typed_array_bpe(Kind),
+                StartByte = Off + S * Bpe,
+                ByteLen = NewLen * Bpe,
+                SliceBin = case sunbeam_js:get_heap(BRef) of
+                    #{mutbuf := Res} -> sunbeam_nif:mutbuf_to_bin(Res, StartByte, ByteLen);
+                    #{bin := Bin} -> binary:part(Bin, StartByte, ByteLen)
+                end,
+                typed_array_new(Kind, SliceBin)
+        end
     end),
     def_fn(TAProto, <<"fill">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
-        #{length := Len} = sunbeam_js:get_heap(Ref),
+        #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
         Val = arg(Args, 0),
         S = resolve_slice_idx(arg(Args, 1, 0), Len),
         E = resolve_slice_idx(arg(Args, 2, Len), Len),
-        lists:foreach(fun(I) -> typed_array_set(This, I, Val) end, lists:seq(S, E - 1)),
-        This
+        FillLen = max(0, E - S),
+        if FillLen =:= 0 ->
+               This;
+           Kind =:= uint8 ->
+               Byte = sunbeam_js:to_int32(Val) band 16#FF,
+               case sunbeam_js:get_heap(BRef) of
+                   #{mutbuf := Res} ->
+                       _ = sunbeam_nif:mutbuf_fill(Res, Off + S, Off + E, <<Byte:8>>),
+                       This;
+                   #{bin := Bin} = BEntry ->
+                       Pos = Off + S,
+                       FillBin = binary:copy(<<Byte:8>>, FillLen),
+                       <<Pre:Pos/binary, _:FillLen/binary, Post/binary>> = Bin,
+                       sunbeam_js:put_heap(BRef, BEntry#{bin => <<Pre/binary, FillBin/binary, Post/binary>>}),
+                       This
+               end;
+           true ->
+               lists:foreach(fun(I) -> typed_array_set(This, I, Val) end, lists:seq(S, E - 1)),
+               This
+        end
     end),
     def_fn(TAProto, <<"forEach">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
         #{length := Len} = sunbeam_js:get_heap(Ref),

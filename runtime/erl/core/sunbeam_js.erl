@@ -501,6 +501,7 @@ put_heap_noscan(Ref, #{watched := true} = Entry) ->
         true ->
             ets:insert(sunbeam_heap, {Ref, Entry#{mutable => true}}),
             case Entry of
+                #{split_props := true} -> ok;
                 #{props := GProps} -> sunbeam_rt:refresh_global_snap(GProps);
                 _ -> sunbeam_rt:invalidate_global_snap()
             end;
@@ -610,7 +611,12 @@ invalidate_proto_cache(Ref) ->
         false -> ok
     end,
     case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
-        true -> sunbeam_rt:invalidate_global_snap();
+        true ->
+            case get_heap(Ref) of
+                #{split_props := true} -> ok;
+                #{props := GProps} -> sunbeam_rt:refresh_global_snap(GProps);
+                _ -> sunbeam_rt:invalidate_global_snap()
+            end;
         false -> ok
     end,
     case ets:member(sunbeam_cached_protos, Ref) of
