@@ -324,7 +324,7 @@ refresh_js_modules(LoadedMods, LiveModSet) ->
         ToRefresh
     ),
     case HadExisting of
-        true -> sunbeam_rt:invalidate_promoted_protos();
+        true -> sunbeam_rt:clear_promoted_protos();
         false -> ok
     end,
     %% Re-initialize each module in the batch safely

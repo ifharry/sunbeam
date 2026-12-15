@@ -441,7 +441,10 @@ put_heap({lref, Tab, Id}, Entry) ->
             ok;
         _ ->
             sunbeam_rt:maybe_escape_val(Entry),
-            ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Entry}),
+            RealTab = sunbeam_rt:real_arena_tab(Tab),
+            sunbeam_gc:barrier_ets_old(RealTab, Id),
+            ets:insert(RealTab, {Id, Entry}),
+            sunbeam_gc:barrier(Entry),
             ok
     end;
 put_heap(Ref, #{resync_split := true, props := Props, proto := Proto} = Entry) when is_integer(Ref) ->
@@ -452,6 +455,7 @@ put_heap(Ref, #{resync_split := true, props := Props, proto := Proto} = Entry) w
             evict_split_props(Ref, Props),
             put_heap_noscan(Ref, Cleaned);
         false ->
+            sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
             Rows = maps:fold(
                 fun
                     (K, {v, V}, Acc) -> [{{Ref, K}, V} | Acc];
@@ -462,6 +466,7 @@ put_heap(Ref, #{resync_split := true, props := Props, proto := Proto} = Entry) w
             ),
             ets:insert(sunbeam_props, Rows),
             ets:insert(sunbeam_heap, {Ref, Cleaned#{mutable => true, split_props => true}}),
+            sunbeam_gc:barrier_write(Ref, Cleaned),
             ok
     end;
 put_heap(Ref, Entry) ->
@@ -471,6 +476,7 @@ put_heap(Ref, Entry) ->
 put_heap_prop_write({lref, Tab, Id}, Entry, _Key) ->
     put_heap_noscan({lref, Tab, Id}, Entry);
 put_heap_prop_write(Ref, #{watched := true, props := GProps} = Entry, Key) ->
+    sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
     case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
         true ->
             ets:insert(sunbeam_heap, {Ref, Entry#{mutable => true}}),
@@ -483,6 +489,7 @@ put_heap_prop_write(Ref, #{watched := true, props := GProps} = Entry, Key) ->
             Entry1 = promote_split_props(Ref, strip_watched_mark_mutable(Entry)),
             ets:insert(sunbeam_heap, {Ref, Entry1})
     end,
+    sunbeam_gc:barrier_write(Ref, Entry),
     ok;
 put_heap_prop_write(Ref, Entry, _Key) ->
     put_heap_noscan(Ref, Entry).
@@ -493,14 +500,19 @@ put_heap_noscan({lref, Tab, Id}, Entry) ->
             put_arena_pdict_entry(Id, Entry),
             ok;
         _ ->
-            ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Entry}),
+            RealTab = sunbeam_rt:real_arena_tab(Tab),
+            sunbeam_gc:barrier_ets_old(RealTab, Id),
+            ets:insert(RealTab, {Id, Entry}),
+            sunbeam_gc:barrier(Entry),
             ok
     end;
 put_heap_noscan(Ref, #{watched := true} = Entry) ->
+    sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
     case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
         true ->
             ets:insert(sunbeam_heap, {Ref, Entry#{mutable => true}}),
             case Entry of
+                #{split_props := true} -> ok;
                 #{props := GProps} -> sunbeam_rt:refresh_global_snap(GProps);
                 _ -> sunbeam_rt:invalidate_global_snap()
             end;
@@ -509,11 +521,15 @@ put_heap_noscan(Ref, #{watched := true} = Entry) ->
             Entry1 = promote_split_props(Ref, strip_watched_mark_mutable(Entry)),
             ets:insert(sunbeam_heap, {Ref, Entry1})
     end,
+    sunbeam_gc:barrier_write(Ref, Entry),
     ok;
 put_heap_noscan(Ref, #{mutable := true} = Entry) ->
+    sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
     ets:insert(sunbeam_heap, {Ref, Entry}),
+    sunbeam_gc:barrier_write(Ref, Entry),
     ok;
 put_heap_noscan(Ref, Entry) ->
+    sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
     case erlang:get(sunbeam_arena_active) of
         undefined ->
             ets:insert(sunbeam_heap, {Ref, Entry});
@@ -521,6 +537,7 @@ put_heap_noscan(Ref, Entry) ->
             sunbeam_rt:invalidate_promoted_ro_obj(Ref),
             ets:insert(sunbeam_heap, {Ref, promote_split_props(Ref, Entry#{mutable => true})})
     end,
+    sunbeam_gc:barrier_write(Ref, Entry),
     ok.
 
 put_arena_pdict_entry(Id, #{type := arr} = Entry) ->
@@ -552,6 +569,7 @@ put_heap_new({lref, Tab, Id}, Entry) ->
 put_heap_new(Ref, Entry) ->
     sunbeam_rt:maybe_escape_val(Entry),
     ets:insert(sunbeam_heap, {Ref, Entry}),
+    sunbeam_gc:barrier_write(Ref, Entry),
     ok.
 
 mark_watched({lref, Tab, Id}) ->
@@ -610,7 +628,12 @@ invalidate_proto_cache(Ref) ->
         false -> ok
     end,
     case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
-        true -> sunbeam_rt:invalidate_global_snap();
+        true ->
+            case get_heap(Ref) of
+                #{split_props := true} -> ok;
+                #{props := GProps} -> sunbeam_rt:refresh_global_snap(GProps);
+                _ -> sunbeam_rt:invalidate_global_snap()
+            end;
         false -> ok
     end,
     case ets:member(sunbeam_cached_protos, Ref) of
@@ -779,11 +802,17 @@ arr_elems_put({lref, Tab, Id}, Idx, Val) ->
             true;
         _ ->
             sunbeam_rt:maybe_escape_val(Val),
-            ets:insert(sunbeam_rt:real_arena_tab(Tab), {{ae, Id, Idx}, Val})
+            RealTab = sunbeam_rt:real_arena_tab(Tab),
+            sunbeam_gc:barrier_ets_old(RealTab, {ae, Id, Idx}),
+            Res = ets:insert(RealTab, {{ae, Id, Idx}, Val}),
+            sunbeam_gc:barrier(Val),
+            Res
     end;
 arr_elems_put(Ref, Idx, Val) ->
     sunbeam_rt:maybe_escape_val(Val),
+    sunbeam_gc:barrier_ets_old(sunbeam_arr_elems, {Ref, Idx}),
     ets:insert(sunbeam_arr_elems, {{Ref, Idx}, Val}),
+    sunbeam_gc:barrier_write(Ref, Val),
     mark_global_arr_mutable(Ref),
     true.
 
@@ -799,9 +828,12 @@ arr_elems_del({lref, Tab, Id}, Idx) ->
             end,
             true;
         _ ->
-            ets:delete(sunbeam_rt:real_arena_tab(Tab), {ae, Id, Idx})
+            RealTab = sunbeam_rt:real_arena_tab(Tab),
+            sunbeam_gc:barrier_ets_old(RealTab, {ae, Id, Idx}),
+            ets:delete(RealTab, {ae, Id, Idx})
     end;
 arr_elems_del(Ref, Idx) ->
+    sunbeam_gc:barrier_ets_old(sunbeam_arr_elems, {Ref, Idx}),
     ets:delete(sunbeam_arr_elems, {Ref, Idx}),
     mark_global_arr_mutable(Ref),
     true.
@@ -1168,10 +1200,14 @@ arr_elems_insert_rows({lref, Tab, Id}, Rows) ->
             end,
             true;
         _ ->
-            ets:insert(sunbeam_rt:real_arena_tab(Tab), Rows)
+            Res = ets:insert(sunbeam_rt:real_arena_tab(Tab), Rows),
+            sunbeam_gc:barrier_rows(Rows),
+            Res
     end;
 arr_elems_insert_rows(Ref, Rows) ->
     ets:insert(sunbeam_arr_elems, Rows),
+    if is_integer(Ref), Ref < ?POST_INIT_REF_BASE -> sunbeam_gc:remember(Ref); true -> ok end,
+    sunbeam_gc:barrier_rows(Rows),
     mark_global_arr_mutable(Ref),
     true.
 
@@ -1344,7 +1380,9 @@ define_property(Obj, Key, DescMap) when is_map(DescMap) ->
                                 true -> {iso_desc, DescMap};
                                 false -> maps:get(value, DescMap, undefined)
                             end,
+                            sunbeam_gc:barrier_ets_old(sunbeam_state, {iso_g, IsoG, PropKey}),
                             ets:insert(sunbeam_state, {{iso_g, IsoG, PropKey}, Stored}),
+                            sunbeam_gc:barrier(Stored),
                             Obj;
                         false ->
                             define_property_global_real(Obj, PropKey, DescMap)
@@ -2578,13 +2616,17 @@ set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
             case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
                 true ->
                     sunbeam_rt:maybe_escape_val(Val),
+                    sunbeam_gc:barrier_ets_old(sunbeam_state, {iso_g, IsoG, Key}),
                     ets:insert(sunbeam_state, {{iso_g, IsoG, Key}, Val}),
+                    sunbeam_gc:barrier(Val),
                     Val;
                 false ->
                     case ets:member(sunbeam_props, {Ref, Key}) of
                         true ->
                             sunbeam_rt:maybe_defer_escape_obj(Ref, Key, Val),
+                            sunbeam_gc:barrier_ets_old(sunbeam_props, {Ref, Key}),
                             ets:insert(sunbeam_props, {{Ref, Key}, Val}),
+                            sunbeam_gc:barrier_write(Ref, Val),
                             Val;
                         false ->
                             set_prop_global_heap(Obj, Ref, Key, Val)
@@ -2594,7 +2636,9 @@ set_prop({ts_obj, Ref} = Obj, Key, Val) when is_binary(Key) ->
             case ets:member(sunbeam_props, {Ref, Key}) of
                 true ->
                     sunbeam_rt:maybe_defer_escape_obj(Ref, Key, Val),
+                    sunbeam_gc:barrier_ets_old(sunbeam_props, {Ref, Key}),
                     ets:insert(sunbeam_props, {{Ref, Key}, Val}),
+                    sunbeam_gc:barrier_write(Ref, Val),
                     Val;
                 false ->
                     set_prop_global_heap(Obj, Ref, Key, Val)
@@ -2673,7 +2717,9 @@ set_prop_global_heap(Obj, Ref, Key, Val) ->
                                     promote_split_props(Ref, Updated#{mutable => true})
                             end
                     end,
+                    sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
                     ets:insert(sunbeam_heap, {Ref, FinalEntry}),
+                    sunbeam_gc:barrier_write(Ref, Val),
                     Val;
                 _ ->
                     set_heap_prop(Obj, Ref, Entry, Key, Val, Obj)
@@ -2801,7 +2847,9 @@ set_prop_with_receiver({Tag, Ref} = Obj, Key, Val, Recv) when
             case Ref =:= persistent_term:get({sunbeam_pt, global_ref}, -1) of
                 true ->
                     sunbeam_rt:maybe_escape_val(Val),
+                    sunbeam_gc:barrier_ets_old(sunbeam_state, {iso_g, IsoG, PropKey}),
                     ets:insert(sunbeam_state, {{iso_g, IsoG, PropKey}, Val}),
+                    sunbeam_gc:barrier(Val),
                     Val;
                 false ->
                     case get_heap_internal(Ref) of
@@ -2829,7 +2877,9 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
                     case Entry of
                         #{split_props := true} when is_integer(Ref) ->
                             sunbeam_rt:maybe_defer_escape_obj(Ref, PropKey, Val),
+                            sunbeam_gc:barrier_ets_old(sunbeam_props, {Ref, PropKey}),
                             ets:insert(sunbeam_props, {{Ref, PropKey}, Val}),
+                            sunbeam_gc:barrier_write(Ref, Val),
                             Val;
                         _ ->
                             sunbeam_rt:maybe_defer_escape_obj(Ref, PropKey, Val),
@@ -2895,10 +2945,14 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
                                                     put_arena_pdict_entry(Id, Updated);
                                                 _ ->
                                                     sunbeam_rt:maybe_escape_val(Val),
-                                                    ets:insert(sunbeam_rt:real_arena_tab(Tab), {Id, Updated})
+                                                    RealTab = sunbeam_rt:real_arena_tab(Tab),
+                                                    sunbeam_gc:barrier_ets_old(RealTab, Id),
+                                                    ets:insert(RealTab, {Id, Updated}),
+                                                    sunbeam_gc:barrier(Val)
                                             end;
                                         _ ->
                                             sunbeam_rt:maybe_defer_escape_obj(Ref, PropKey, Val),
+                                            sunbeam_gc:barrier_ets_old(sunbeam_heap, Ref),
                                             FinalEntry = case Entry of
                                                 #{watched := true} ->
                                                     invalidate_prop_write(Ref, PropKey),
@@ -2920,7 +2974,8 @@ set_heap_prop(Obj, Ref, #{props := Props, extensible := Ext} = Entry, PropKey, V
                                                             promote_split_props(Ref, Updated#{mutable => true})
                                                     end
                                             end,
-                                            ets:insert(sunbeam_heap, {Ref, FinalEntry})
+                                            ets:insert(sunbeam_heap, {Ref, FinalEntry}),
+                                            sunbeam_gc:barrier_write(Ref, Val)
                                     end,
                                     Val
                             end;
@@ -3017,7 +3072,9 @@ set_own_on_receiver(Recv, PropKey, Val) ->
                             case REntry of
                                 #{split_props := true} when is_integer(RRef) ->
                                     sunbeam_rt:maybe_escape_val(Val),
+                                    sunbeam_gc:barrier_ets_old(sunbeam_props, {RRef, PropKey}),
                                     ets:insert(sunbeam_props, {{RRef, PropKey}, Val}),
+                                    sunbeam_gc:barrier_write(RRef, Val),
                                     Val;
                                 _ ->
                                     sunbeam_rt:maybe_escape_for_target(RRef, Val),
@@ -3154,6 +3211,7 @@ del_heap_prop(Ref, #{props := Props} = Entry, PropKey) ->
         {ok, _} ->
             case Entry of
                 #{split_props := true} when is_integer(Ref) ->
+                    sunbeam_gc:barrier_ets_old(sunbeam_props, {Ref, PropKey}),
                     ets:delete(sunbeam_props, {Ref, PropKey});
                 _ -> ok
             end,
@@ -3400,7 +3458,10 @@ set_proto({Tag, Ref} = Obj, Proto) when
     case Entry of
         #{split_props := true} when is_integer(Ref) ->
             case ets:member(sunbeam_props, {Ref, '$proto'}) of
-                true -> ets:insert(sunbeam_props, {{Ref, '$proto'}, Proto});
+                true ->
+                    sunbeam_gc:barrier_ets_old(sunbeam_props, {Ref, '$proto'}),
+                    ets:insert(sunbeam_props, {{Ref, '$proto'}, Proto}),
+                    sunbeam_gc:barrier_write(Ref, Proto);
                 false -> ok
             end;
         _ -> ok
@@ -4783,7 +4844,9 @@ fast_fn_put_entry(Fn, Entry) ->
     sunbeam_rt:maybe_escape_val(Fn),
     sunbeam_rt:maybe_escape_val(Entry),
     fast_fn_mark_side(),
+    sunbeam_gc:barrier_ets_old(sunbeam_state, {fast_fn_side, Fn}),
     ets:insert(sunbeam_state, {{fast_fn_side, Fn}, Entry}),
+    sunbeam_gc:barrier({Fn, Entry}),
     ok.
 
 fast_fn_proto(Fn) ->

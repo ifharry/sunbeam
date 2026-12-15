@@ -16,6 +16,7 @@
 -export([
     ensure_promise_mgr/0,
     promise_new/0,
+    promise_new_settled/2,
     promise_resolve/2,
     promise_reject/2,
     promise_then/3,
@@ -221,13 +222,16 @@ promise_mgr_loop() ->
 handle_pmgr({settle, Ref, NewState, Val}) ->
     case sunbeam_js:get_heap(Ref) of
         #{state := pending, reactions := Reactions} = Entry ->
+            sunbeam_gc:barrier({Reactions, Val}),
             ets:insert(sunbeam_heap, {Ref, Entry#{state => NewState, value => Val, reactions => []}}),
+            sunbeam_gc:barrier_write(Ref, Val),
             trigger_reactions(lists:reverse(Reactions), NewState, Val),
             ok;
         _ ->
             already_settled
     end;
 handle_pmgr({add_reaction, Ref, Reaction}) ->
+    sunbeam_gc:barrier_write(Ref, Reaction),
     case sunbeam_js:get_heap(Ref) of
         #{state := pending, reactions := Reactions} = Entry ->
             ets:insert(sunbeam_heap, {Ref, Entry#{reactions => [Reaction | Reactions], handled => true}}),
@@ -267,6 +271,12 @@ trigger_reactions(Reactions, State, Val) ->
 trigger_reaction({waiter, Pid, WTag}, State, Val) ->
     sunbeam_event_loop:async_resumed(Pid),
     Pid ! {sunbeam_promise_settled, WTag, State, Val},
+    ok;
+trigger_reaction({erl_cb, CbFun, IsoLoop}, State, Val) when is_pid(IsoLoop) ->
+    sunbeam_rt:iso_enqueue_microtask(IsoLoop, fun() -> CbFun(State, Val) end),
+    ok;
+trigger_reaction({erl_cb, CbFun, _}, State, Val) ->
+    sunbeam_event_loop:queue_microtask(fun() -> CbFun(State, Val) end),
     ok;
 trigger_reaction({erl_cb, CbFun}, State, Val) ->
     sunbeam_event_loop:queue_microtask(fun() -> CbFun(State, Val) end),
@@ -391,13 +401,16 @@ promise_new() ->
     {ts_promise, Ref}.
 
 promise_attach_erl({ts_promise, Ref}, CbFun) ->
-    sunbeam_rt:escape_req_arena(),
+    sunbeam_rt:flush_deferred_escapes(),
+    sunbeam_rt:maybe_escape_val(CbFun),
+    IsoLoop = erlang:get(sunbeam_iso_loop),
+    Reaction = {erl_cb, CbFun, IsoLoop},
     case ets:lookup(sunbeam_heap, Ref) of
         [{Ref, #{state := State, value := Val}}] when State =/= pending ->
-            trigger_reaction({erl_cb, CbFun}, State, Val),
+            trigger_reaction(Reaction, State, Val),
             ok;
         _ ->
-            _ = promise_mgr_call(Ref, {add_reaction, Ref, {erl_cb, CbFun}}),
+            _ = promise_mgr_call(Ref, {add_reaction, Ref, Reaction}),
             ok
     end.
 
@@ -438,9 +451,12 @@ promise_reject({ts_promise, Ref}, Reason) ->
     ok.
 
 promise_then({ts_promise, Ref}, OnFulfilled, OnRejected) ->
-    sunbeam_rt:escape_req_arena(),
+    sunbeam_rt:flush_deferred_escapes(),
+    sunbeam_rt:maybe_escape_val(OnFulfilled),
+    sunbeam_rt:maybe_escape_val(OnRejected),
     Child = promise_new(),
     AlsCtx = sunbeam_rt:capture_als(),
+    sunbeam_rt:maybe_escape_val(AlsCtx),
     IsoLoop = erlang:get(sunbeam_iso_loop),
     Reaction = {then, OnFulfilled, OnRejected, Child, AlsCtx, IsoLoop},
     %% Fast lock-free path when promise is already settled!
@@ -471,12 +487,17 @@ promise_await({ts_promise, Ref}) ->
                         _ ->
                             WTag = make_ref(),
                             Self = self(),
+                            sunbeam_gc:mark_parked({ts_promise, Ref}),
                             sunbeam_event_loop:async_yield_microtask(Self, fun() ->
                                 Self ! {sunbeam_promise_settled, WTag, State, Val}
                             end),
                             receive
-                                {sunbeam_promise_settled, WTag, fulfilled, V} -> V;
-                                {sunbeam_promise_settled, WTag, rejected, R} -> sunbeam_rt:throw_js(R)
+                                {sunbeam_promise_settled, WTag, fulfilled, V} ->
+                                    sunbeam_gc:mark_active(),
+                                    V;
+                                {sunbeam_promise_settled, WTag, rejected, R} ->
+                                    sunbeam_gc:mark_active(),
+                                    sunbeam_rt:throw_js(R)
                             end
                     end;
                 _ ->
@@ -489,11 +510,17 @@ promise_await({ts_promise, Ref}) ->
         _ ->
             WTag = make_ref(),
             Self = self(),
+            case get(sunbeam_in_async_proc) of
+                true -> sunbeam_gc:mark_parked({ts_promise, Ref});
+                _ -> ok
+            end,
             pending = promise_mgr_call(Ref, {add_waiter, Ref, Self, WTag}),
             {State, Res} = case get(sunbeam_in_async_proc) of
                 true ->
                     receive
-                        {sunbeam_promise_settled, WTag, S, V} -> {S, V}
+                        {sunbeam_promise_settled, WTag, S, V} ->
+                            sunbeam_gc:mark_active(),
+                            {S, V}
                     end;
                 _ ->
                     %% Top-level `await` (or await on main/non-async process): pump event loop!
@@ -635,35 +662,74 @@ alloc_sized_array(Len) ->
 
 promise_all(Iterable) ->
     Items = collect_iterable(Iterable),
-    Out = promise_new(),
     Total = length(Items),
     case Total of
         0 ->
-            promise_resolve(Out, sunbeam_js:new_array()),
-            Out;
+            promise_new_settled(fulfilled, sunbeam_js:new_array());
         _ ->
             {ts_arr, ResRef} = ResArr = alloc_sized_array(Total),
-            RemRef = atomics:new(1, [{signed, true}]),
-            atomics:put(RemRef, 1, Total),
-            lists:foldl(
-                fun(Item, Idx) ->
+            promise_all_scan(Items, 0, ResRef, ResArr, [])
+    end.
+
+%% Fast lock-free scan: directly fills already-fulfilled promises and non-thenable values
+%% without allocating intermediate Promises or queuing global event-loop microtasks!
+promise_all_scan([], _Idx, _ResRef, ResArr, []) ->
+    promise_new_settled(fulfilled, ResArr);
+promise_all_scan([], _Idx, ResRef, ResArr, Pending) ->
+    Out = promise_new(),
+    RemRef = atomics:new(1, [{signed, true}]),
+    atomics:put(RemRef, 1, length(Pending)),
+    lists:foreach(
+        fun({Idx, P}) ->
+            promise_attach_erl(P, fun
+                (fulfilled, Val) ->
+                    sunbeam_rt:maybe_escape_val(Val),
+                    ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Val}),
+                    sunbeam_gc:barrier_write(ResRef, Val),
+                    case atomics:sub_get(RemRef, 1, 1) of
+                        0 -> promise_resolve(Out, ResArr);
+                        _ -> ok
+                    end;
+                (rejected, Reason) ->
+                    promise_reject(Out, Reason)
+            end)
+        end,
+        lists:reverse(Pending)
+    ),
+    Out;
+promise_all_scan([{ts_promise, PRef} = P | Rest], Idx, ResRef, ResArr, Pending) ->
+    case ets:lookup(sunbeam_heap, PRef) of
+        [{PRef, #{state := fulfilled, value := Val}}] ->
+            ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Val}),
+            sunbeam_gc:barrier_write(ResRef, Val),
+            promise_all_scan(Rest, Idx + 1, ResRef, ResArr, Pending);
+        [{PRef, #{state := rejected, value := Reason}}] ->
+            promise_new_settled(rejected, Reason);
+        _ ->
+            promise_all_scan(Rest, Idx + 1, ResRef, ResArr, [{Idx, P} | Pending])
+    end;
+promise_all_scan([Item | Rest], Idx, ResRef, ResArr, Pending)
+  when is_integer(Item); is_float(Item); is_binary(Item); is_atom(Item) ->
+    ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Item}),
+    promise_all_scan(Rest, Idx + 1, ResRef, ResArr, Pending);
+promise_all_scan([Item | Rest], Idx, ResRef, ResArr, Pending) ->
+    case sunbeam_js:is_object_like(Item) of
+        true ->
+            case (try sunbeam_js:get_prop(Item, <<"then">>) catch _:_ -> undefined end) of
+                ThenFn when is_tuple(ThenFn), (element(1, ThenFn) =:= ts_fn orelse element(1, ThenFn) =:= ts_fast_fn) ->
                     P = promise_resolve_val(Item),
-                    promise_attach_erl(P, fun
-                        (fulfilled, Val) ->
-                            ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Val}),
-                            case atomics:sub_get(RemRef, 1, 1) of
-                                0 -> promise_resolve(Out, ResArr);
-                                _ -> ok
-                            end;
-                        (rejected, Reason) ->
-                            promise_reject(Out, Reason)
-                    end),
-                    Idx + 1
-                end,
-                0,
-                Items
-            ),
-            Out
+                    promise_all_scan(Rest, Idx + 1, ResRef, ResArr, [{Idx, P} | Pending]);
+                _ ->
+                    sunbeam_rt:maybe_escape_val(Item),
+                    ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Item}),
+                    sunbeam_gc:barrier_write(ResRef, Item),
+                    promise_all_scan(Rest, Idx + 1, ResRef, ResArr, Pending)
+            end;
+        false ->
+            sunbeam_rt:maybe_escape_val(Item),
+            ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Item}),
+            sunbeam_gc:barrier_write(ResRef, Item),
+            promise_all_scan(Rest, Idx + 1, ResRef, ResArr, Pending)
     end.
 
 promise_race(Iterable) ->
@@ -700,6 +766,7 @@ promise_all_settled(Iterable) ->
                         (fulfilled, Val) ->
                             Obj = sunbeam_js:new_object([{<<"status">>, <<"fulfilled">>}, {<<"value">>, Val}]),
                             ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Obj}),
+                            sunbeam_gc:barrier_write(ResRef, Obj),
                             case atomics:sub_get(RemRef, 1, 1) of
                                 0 -> promise_resolve(Out, ResArr);
                                 _ -> ok
@@ -707,6 +774,7 @@ promise_all_settled(Iterable) ->
                         (rejected, Reason) ->
                             Obj = sunbeam_js:new_object([{<<"status">>, <<"rejected">>}, {<<"reason">>, Reason}]),
                             ets:insert(sunbeam_arr_elems, {{ResRef, Idx}, Obj}),
+                            sunbeam_gc:barrier_write(ResRef, Obj),
                             case atomics:sub_get(RemRef, 1, 1) of
                                 0 -> promise_resolve(Out, ResArr);
                                 _ -> ok
@@ -741,6 +809,7 @@ promise_any(Iterable) ->
                             promise_resolve(Out, Val);
                         (rejected, Reason) ->
                             ets:insert(sunbeam_arr_elems, {{ErrsRef, Idx}, Reason}),
+                            sunbeam_gc:barrier_write(ErrsRef, Reason),
                             case atomics:sub_get(RemRef, 1, 1) of
                                 0 -> promise_reject(Out, make_aggregate_error(ErrsArr, <<"All promises were rejected">>));
                                 _ -> ok
@@ -3010,7 +3079,109 @@ install_collections(GlobalObj) ->
     def_fn(WeakSetProto, <<"has">>, 1, fun(This, Args) -> weak_set_has(This, arg(Args, 0)) end),
     def_fn(WeakSetProto, <<"delete">>, 1, fun(This, Args) -> weak_set_delete(This, arg(Args, 0)) end),
     def_prop(GlobalObj, <<"WeakSet">>, WeakSetCtor),
+
+    %% ---- WeakRef (ES2021) ----
+    WeakRefProto = sunbeam_js:new_object_with_proto(ObjProto),
+    sunbeam_rt:put_state({proto, weak_ref}, WeakRefProto),
+    def_const(WeakRefProto, TagSym, <<"WeakRef">>),
+    WeakRefCtor = sunbeam_rt:make_native_ctor(fun(_This, Args) ->
+        Target = arg(Args, 0),
+        case is_weak_target(Target) of
+            true ->
+                {ts_obj, Ref} = Obj = sunbeam_js:new_object_with_proto(WeakRefProto),
+                Entry = sunbeam_js:get_heap(Ref),
+                sunbeam_js:put_heap(Ref, Entry#{weak_ref_target => Target}),
+                Obj;
+            false ->
+                sunbeam_rt:throw_type_error(<<"Invalid value used as weak ref target">>)
+        end
+    end, <<"WeakRef">>, 1),
+    def_const(WeakRefCtor, <<"prototype">>, WeakRefProto),
+    def_prop(WeakRefProto, <<"constructor">>, WeakRefCtor),
+    def_fn(WeakRefProto, <<"deref">>, 0, fun(This, _Args) ->
+        case This of
+            {ts_obj, Ref} ->
+                case sunbeam_js:get_heap(Ref) of
+                    #{weak_ref_target := Target} -> Target;
+                    _ -> undefined
+                end;
+            _ -> undefined
+        end
+    end),
+    def_prop(GlobalObj, <<"WeakRef">>, WeakRefCtor),
+
+    %% ---- FinalizationRegistry (ES2021) ----
+    FinRegProto = sunbeam_js:new_object_with_proto(ObjProto),
+    sunbeam_rt:put_state({proto, finalization_registry}, FinRegProto),
+    def_const(FinRegProto, TagSym, <<"FinalizationRegistry">>),
+    FinRegCtor = sunbeam_rt:make_native_ctor(fun(_This, Args) ->
+        Cb = arg(Args, 0),
+        case sunbeam_js:typeof(Cb) =:= <<"function">> of
+            true ->
+                {ts_obj, Ref} = Obj = sunbeam_js:new_object_with_proto(FinRegProto),
+                Entry = sunbeam_js:get_heap(Ref),
+                sunbeam_js:put_heap(Ref, Entry#{fin_reg_cb => Cb, fin_reg_tokens => #{}}),
+                Obj;
+            false ->
+                sunbeam_rt:throw_type_error(<<"FinalizationRegistry cleanup callback must be a function">>)
+        end
+    end, <<"FinalizationRegistry">>, 1),
+    def_const(FinRegCtor, <<"prototype">>, FinRegProto),
+    def_prop(FinRegProto, <<"constructor">>, FinRegCtor),
+    def_fn(FinRegProto, <<"register">>, 2, fun({ts_obj, Ref}, Args) ->
+        Target = arg(Args, 0),
+        _Held = arg(Args, 1),
+        Token = arg(Args, 2),
+        case is_weak_target(Target) of
+            false -> sunbeam_rt:throw_type_error(<<"Invalid value used as FinalizationRegistry target">>);
+            true ->
+                case Token of
+                    undefined -> undefined;
+                    _ ->
+                        case is_weak_target(Token) of
+                            false -> sunbeam_rt:throw_type_error(<<"Invalid unregister token">>);
+                            true ->
+                                Entry = sunbeam_js:get_heap(Ref),
+                                Toks = maps:get(fin_reg_tokens, Entry, #{}),
+                                sunbeam_js:put_heap(Ref, Entry#{fin_reg_tokens => Toks#{Token => true}}),
+                                undefined
+                        end
+                end
+        end
+    end),
+    def_fn(FinRegProto, <<"unregister">>, 1, fun({ts_obj, Ref}, Args) ->
+        Token = arg(Args, 0),
+        case is_weak_target(Token) of
+            false -> sunbeam_rt:throw_type_error(<<"Invalid unregister token">>);
+            true ->
+                Entry = sunbeam_js:get_heap(Ref),
+                Toks = maps:get(fin_reg_tokens, Entry, #{}),
+                case maps:is_key(Token, Toks) of
+                    true ->
+                        sunbeam_js:put_heap(Ref, Entry#{fin_reg_tokens => maps:remove(Token, Toks)}),
+                        true;
+                    false ->
+                        false
+                end
+        end
+    end),
+    def_prop(GlobalObj, <<"FinalizationRegistry">>, FinRegCtor),
     ok.
+
+is_weak_target({ts_obj, _}) -> true;
+is_weak_target({ts_arr, _}) -> true;
+is_weak_target({ts_fn, _}) -> true;
+is_weak_target({ts_map, _}) -> true;
+is_weak_target({ts_set, _}) -> true;
+is_weak_target({ts_promise, _}) -> true;
+is_weak_target({ts_date, _}) -> true;
+is_weak_target({ts_regexp, _}) -> true;
+is_weak_target({ts_ab, _}) -> true;
+is_weak_target({ts_ta, _}) -> true;
+is_weak_target({ts_dv, _}) -> true;
+is_weak_target({ts_sym, _, _}) -> true;
+is_weak_target({ts_error, _}) -> true;
+is_weak_target(_) -> false.
 
 new_map(IsWeak) ->
     Ref = sunbeam_js:alloc_ref(),
@@ -3356,6 +3527,11 @@ make_typed_arr_ref(Kind, BRef, Offset, Len) ->
 typed_array_get({ts_typed_arr, Ref}, Idx) ->
     #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
     if Idx < 0 orelse Idx >= Len -> undefined;
+       Kind =:= uint8 orelse Kind =:= uint8_clamped ->
+           case sunbeam_js:get_heap(BRef) of
+               #{mutbuf := Res} -> sunbeam_nif:mutbuf_get_u8(Res, Off + Idx);
+               #{bin := Bin} -> binary:at(Bin, Off + Idx)
+           end;
        true ->
            Bpe = typed_array_bpe(Kind),
            Slice = case sunbeam_js:get_heap(BRef) of
@@ -3368,6 +3544,30 @@ typed_array_get({ts_typed_arr, Ref}, Idx) ->
 typed_array_set({ts_typed_arr, Ref}, Idx, Val) ->
     #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
     if Idx < 0 orelse Idx >= Len -> ok;
+       Kind =:= uint8 ->
+           Byte = sunbeam_js:to_int32(Val) band 16#FF,
+           Pos = Off + Idx,
+           case sunbeam_js:get_heap(BRef) of
+               #{mutbuf := Res} ->
+                   _ = sunbeam_nif:mutbuf_set_u8(Res, Pos, Byte),
+                   ok;
+               #{bin := Bin} = BEntry when byte_size(Bin) >= 32 ->
+                   case sunbeam_nif:is_loaded() of
+                       true ->
+                           Res = sunbeam_nif:mutbuf_from_bin(Bin),
+                           _ = sunbeam_nif:mutbuf_set_u8(Res, Pos, Byte),
+                           sunbeam_js:put_heap(BRef, (maps:remove(bin, BEntry))#{mutbuf => Res}),
+                           ok;
+                       false ->
+                           <<Pre:Pos/binary, _:8, Post/binary>> = Bin,
+                           sunbeam_rt:heap_insert(BRef, BEntry#{bin => <<Pre/binary, Byte:8, Post/binary>>}),
+                           ok
+                   end;
+               #{bin := Bin} = BEntry ->
+                   <<Pre:Pos/binary, _:8, Post/binary>> = Bin,
+                   sunbeam_rt:heap_insert(BRef, BEntry#{bin => <<Pre/binary, Byte:8, Post/binary>>}),
+                   ok
+           end;
        true ->
            Bpe = typed_array_bpe(Kind),
            Pos = Off + Idx * Bpe,
@@ -3376,11 +3576,37 @@ typed_array_set({ts_typed_arr, Ref}, Idx, Val) ->
                #{mutbuf := Res} ->
                    _ = sunbeam_nif:mutbuf_write_bytes(Res, Pos, Encoded),
                    ok;
+               #{bin := Bin} = BEntry when byte_size(Bin) >= 32 ->
+                   case sunbeam_nif:is_loaded() of
+                       true ->
+                           Res = sunbeam_nif:mutbuf_from_bin(Bin),
+                           _ = sunbeam_nif:mutbuf_write_bytes(Res, Pos, Encoded),
+                           sunbeam_js:put_heap(BRef, (maps:remove(bin, BEntry))#{mutbuf => Res}),
+                           ok;
+                       false ->
+                           <<Pre:Pos/binary, _:Bpe/binary, Post/binary>> = Bin,
+                           sunbeam_rt:heap_insert(BRef, BEntry#{bin => <<Pre/binary, Encoded/binary, Post/binary>>}),
+                           ok
+                   end;
                #{bin := Bin} = BEntry ->
                    <<Pre:Pos/binary, _:Bpe/binary, Post/binary>> = Bin,
                    sunbeam_rt:heap_insert(BRef, BEntry#{bin => <<Pre/binary, Encoded/binary, Post/binary>>}),
                    ok
            end
+    end.
+
+typed_array_write_bin(_BRef, _Pos, <<>>) ->
+    ok;
+typed_array_write_bin(BRef, Pos, Chunk) ->
+    W = byte_size(Chunk),
+    case sunbeam_js:get_heap(BRef) of
+        #{mutbuf := Res} ->
+            _ = sunbeam_nif:mutbuf_write_bytes(Res, Pos, Chunk),
+            ok;
+        #{bin := Bin} = BEntry ->
+            <<Pre:Pos/binary, _:W/binary, Post/binary>> = Bin,
+            sunbeam_js:put_heap(BRef, BEntry#{bin => <<Pre/binary, Chunk/binary, Post/binary>>}),
+            ok
     end.
 
 decode_typed_elem(uint8, <<V:8/unsigned>>) -> V;
@@ -3566,15 +3792,50 @@ install_binary_data(GlobalObj) ->
     %% TypedArray shared base prototype
     TAProto = sunbeam_js:new_object_with_proto(ObjProto),
     sunbeam_rt:put_state({proto, typed_arr}, TAProto),
-    def_fn(TAProto, <<"set">>, 2, fun({ts_typed_arr, _} = This, Args) ->
+    def_fn(TAProto, <<"set">>, 2, fun({ts_typed_arr, DRef} = This, Args) ->
         Src = arg(Args, 0),
         Off = max(0, trunc(sunbeam_js:to_number_raw(arg(Args, 1, 0)))),
-        SrcLen = sunbeam_js:to_uint32(sunbeam_js:get_prop(Src, <<"length">>)),
-        lists:foreach(
-            fun(I) -> typed_array_set(This, Off + I, sunbeam_js:get_prop(Src, I)) end,
-            lists:seq(0, SrcLen - 1)
-        ),
-        undefined
+        #{kind := DKind, buf_ref := DBRef, byte_offset := DBOff, length := DLen} = sunbeam_js:get_heap(DRef),
+        case Src of
+            {ts_typed_arr, SRef} ->
+                #{kind := SKind, length := SLen} = sunbeam_js:get_heap(SRef),
+                case SKind =:= DKind andalso Off + SLen =< DLen of
+                    true when SLen =:= 0 ->
+                        undefined;
+                    true ->
+                        SrcBin = buf_bytes(Src),
+                        Bpe = typed_array_bpe(DKind),
+                        typed_array_write_bin(DBRef, DBOff + Off * Bpe, SrcBin),
+                        undefined;
+                    false ->
+                        lists:foreach(
+                            fun(I) -> typed_array_set(This, Off + I, typed_array_get(Src, I)) end,
+                            lists:seq(0, SLen - 1)
+                        ),
+                        undefined
+                end;
+            {ts_buf, _} when DKind =:= uint8; DKind =:= uint8_clamped ->
+                SrcBin = buf_bytes(Src),
+                SLen = byte_size(SrcBin),
+                if SLen =:= 0 -> undefined;
+                   Off + SLen =< DLen ->
+                       typed_array_write_bin(DBRef, DBOff + Off, SrcBin),
+                       undefined;
+                   true ->
+                       CopyLen = max(0, DLen - Off),
+                       if CopyLen > 0 -> typed_array_write_bin(DBRef, DBOff + Off, binary:part(SrcBin, 0, CopyLen));
+                          true -> ok
+                       end,
+                       undefined
+                end;
+            _ ->
+                SrcLen = sunbeam_js:to_uint32(sunbeam_js:get_prop(Src, <<"length">>)),
+                lists:foreach(
+                    fun(I) -> typed_array_set(This, Off + I, sunbeam_js:get_prop(Src, I)) end,
+                    lists:seq(0, SrcLen - 1)
+                ),
+                undefined
+        end
     end),
     def_fn(TAProto, <<"subarray">>, 2, fun({ts_typed_arr, Ref}, Args) ->
         #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
@@ -3583,22 +3844,50 @@ install_binary_data(GlobalObj) ->
         NewLen = max(0, E - S),
         make_typed_arr_ref(Kind, BRef, Off + S * typed_array_bpe(Kind), NewLen)
     end),
-    def_fn(TAProto, <<"slice">>, 2, fun({ts_typed_arr, Ref} = This, Args) ->
-        #{kind := Kind, length := Len} = sunbeam_js:get_heap(Ref),
+    def_fn(TAProto, <<"slice">>, 2, fun({ts_typed_arr, Ref}, Args) ->
+        #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
         S = resolve_slice_idx(arg(Args, 0, 0), Len),
         E = resolve_slice_idx(arg(Args, 1, Len), Len),
         NewLen = max(0, E - S),
-        Out = typed_array_new(Kind, NewLen),
-        lists:foreach(fun(I) -> typed_array_set(Out, I, typed_array_get(This, S + I)) end, lists:seq(0, NewLen - 1)),
-        Out
+        case NewLen of
+            0 ->
+                typed_array_new(Kind, 0);
+            _ ->
+                Bpe = typed_array_bpe(Kind),
+                StartByte = Off + S * Bpe,
+                ByteLen = NewLen * Bpe,
+                SliceBin = case sunbeam_js:get_heap(BRef) of
+                    #{mutbuf := Res} -> sunbeam_nif:mutbuf_to_bin(Res, StartByte, ByteLen);
+                    #{bin := Bin} -> binary:part(Bin, StartByte, ByteLen)
+                end,
+                typed_array_new(Kind, SliceBin)
+        end
     end),
     def_fn(TAProto, <<"fill">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
-        #{length := Len} = sunbeam_js:get_heap(Ref),
+        #{kind := Kind, buf_ref := BRef, byte_offset := Off, length := Len} = sunbeam_js:get_heap(Ref),
         Val = arg(Args, 0),
         S = resolve_slice_idx(arg(Args, 1, 0), Len),
         E = resolve_slice_idx(arg(Args, 2, Len), Len),
-        lists:foreach(fun(I) -> typed_array_set(This, I, Val) end, lists:seq(S, E - 1)),
-        This
+        FillLen = max(0, E - S),
+        if FillLen =:= 0 ->
+               This;
+           Kind =:= uint8 ->
+               Byte = sunbeam_js:to_int32(Val) band 16#FF,
+               case sunbeam_js:get_heap(BRef) of
+                   #{mutbuf := Res} ->
+                       _ = sunbeam_nif:mutbuf_fill(Res, Off + S, Off + E, <<Byte:8>>),
+                       This;
+                   #{bin := Bin} = BEntry ->
+                       Pos = Off + S,
+                       FillBin = binary:copy(<<Byte:8>>, FillLen),
+                       <<Pre:Pos/binary, _:FillLen/binary, Post/binary>> = Bin,
+                       sunbeam_js:put_heap(BRef, BEntry#{bin => <<Pre/binary, FillBin/binary, Post/binary>>}),
+                       This
+               end;
+           true ->
+               lists:foreach(fun(I) -> typed_array_set(This, I, Val) end, lists:seq(S, E - 1)),
+               This
+        end
     end),
     def_fn(TAProto, <<"forEach">>, 1, fun({ts_typed_arr, Ref} = This, Args) ->
         #{length := Len} = sunbeam_js:get_heap(Ref),

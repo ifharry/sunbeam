@@ -158,6 +158,10 @@ timer_handle_proto() ->
                     immediate -> sunbeam_event_loop:set_immediate(maps:get(thunk, Info))
                 end,
                 ?H:obj_state_put(timer_info, Self, Info#{id => NewId}),
+                case ?H:get(Self, <<"_id">>) of
+                    NumId when is_integer(NumId) -> ?H:state_put({timer_by_num, NumId}, NewId);
+                    _ -> ok
+                end,
                 Self
             end),
             Proto = ?H:get(Ctor, <<"prototype">>),
@@ -176,7 +180,6 @@ make_timer_handle(TimerId, Kind, Thunk, Ms) ->
         {<<"_destroyed">>, false}
     ]),
     ?H:obj_state_put(timer_info, Handle, #{id => TimerId, kind => Kind, thunk => Thunk, ms => Ms, refed => true}),
-    ?H:state_put({timer_by_num, NumId}, TimerId),
     Handle.
 
 clear_handle(undefined) -> ok;
@@ -196,6 +199,10 @@ clear_handle(Handle) ->
         undefined -> ok;
         Info ->
             ?H:set(Handle, <<"_destroyed">>, true),
+            case ?H:get(Handle, <<"_id">>) of
+                NumId when is_integer(NumId) -> ?H:state_del({timer_by_num, NumId});
+                _ -> ok
+            end,
             sunbeam_event_loop:clear_timer(maps:get(id, Info)),
             ok
     end.
