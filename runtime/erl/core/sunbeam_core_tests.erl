@@ -2355,3 +2355,40 @@ fast_fn_side_table_test() ->
     sunbeam_rt:reset(),
     ?assertEqual(false, persistent_term:get({sunbeam_pt, has_fast_fn_side}, false)),
     ?assertEqual(undefined, sunbeam_js:get_prop(Fn, <<"locked">>)).
+
+weak_ref_and_escaped_weak_map_test() ->
+    sunbeam_rt:reset(),
+    WeakRefCtor = sunbeam_rt:get_global(<<"WeakRef">>),
+    FinRegCtor = sunbeam_rt:get_global(<<"FinalizationRegistry">>),
+    WeakMapCtor = sunbeam_rt:get_global(<<"WeakMap">>),
+    WeakSetCtor = sunbeam_rt:get_global(<<"WeakSet">>),
+
+    Target = sunbeam_js:new_object([{<<"id">>, 42}]),
+    WR = sunbeam_rt:construct(WeakRefCtor, [Target]),
+    ?assertEqual(Target, sunbeam_rt:call_method0(WR, <<"deref">>)),
+
+    Cb = sunbeam_rt:make_native_fn(fun(_, _) -> undefined end, <<"cb">>, 1),
+    FR = sunbeam_rt:construct(FinRegCtor, [Cb]),
+    Tok = sunbeam_js:new_object([]),
+    ?assertEqual(undefined, sunbeam_rt:call_method(FR, <<"register">>, [Target, <<"held">>, Tok])),
+    ?assertEqual(true, sunbeam_rt:call_method1(FR, <<"unregister">>, Tok)),
+    ?assertEqual(false, sunbeam_rt:call_method1(FR, <<"unregister">>, Tok)),
+
+    %% Arena-local WeakMap / WeakSet keys MUST remain readable via has()/get() after escape_req_arena/0!
+    WM = sunbeam_rt:construct(WeakMapCtor, []),
+    WS = sunbeam_rt:construct(WeakSetCtor, []),
+    Self = self(),
+    Worker = spawn(fun() ->
+        ok = sunbeam_rt:begin_req_arena(),
+        LocalKey = sunbeam_js:new_object([{<<"k">>, 1}]),
+        _ = sunbeam_rt:call_method2(WM, <<"set">>, LocalKey, <<"priv_val">>),
+        _ = sunbeam_rt:call_method1(WS, <<"add">>, LocalKey),
+        ok = sunbeam_rt:escape_req_arena(),
+        Self ! {escaped, LocalKey}
+    end),
+    MRef = erlang:monitor(process, Worker),
+    EscKey = receive {escaped, K} -> K end,
+    receive {'DOWN', MRef, process, Worker, _} -> ok end,
+    ?assertEqual(true, sunbeam_rt:call_method1(WM, <<"has">>, EscKey)),
+    ?assertEqual(<<"priv_val">>, sunbeam_rt:call_method1(WM, <<"get">>, EscKey)),
+    ?assertEqual(true, sunbeam_rt:call_method1(WS, <<"has">>, EscKey)).

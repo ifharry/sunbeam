@@ -1099,14 +1099,30 @@ text_encoder_ctor() ->
                 end,
                 Dest = ?H:arg(Args, 1),
                 DestLen = ?H:to_int(?H:get(Dest, <<"length">>, 0), 0),
-                {Read, Written, OutBytes} = encode_into_chars(Src, DestLen, 0, 0, []),
-                write_bytes_to_dest(Dest, OutBytes, 0),
+                {Read, Written, OutBytes} = encode_into_fast(Src, DestLen),
+                write_bytes_to_dest(Dest, OutBytes),
                 ?H:new_obj([{<<"read">>, Read}, {<<"written">>, Written}])
             end),
             ?H:pt_put(ctor_text_encoder, Cls),
             Cls;
         Cached ->
             Cached
+    end.
+
+encode_into_fast(<<>>, _Limit) ->
+    {0, 0, <<>>};
+encode_into_fast(_Src, Limit) when Limit =< 0 ->
+    {0, 0, <<>>};
+encode_into_fast(Src, Limit) ->
+    case sunbeam_nif:is_loaded() andalso sunbeam_nif:is_ascii(Src) of
+        true ->
+            Len = byte_size(Src),
+            if
+                Len =< Limit -> {Len, Len, Src};
+                true -> {Limit, Limit, binary:part(Src, 0, Limit)}
+            end;
+        false ->
+            encode_into_chars(Src, Limit, 0, 0, [])
     end.
 
 encode_into_chars(<<>>, _Limit, Read, Written, Acc) ->
@@ -1133,10 +1149,31 @@ encode_into_chars(Bin, Limit, Read, Written, Acc) ->
             end
     end.
 
-write_bytes_to_dest(_Dest, <<>>, _Idx) -> ok;
-write_bytes_to_dest(Dest, <<B:8, Rest/binary>>, Idx) ->
+write_bytes_to_dest(_Dest, <<>>) ->
+    ok;
+write_bytes_to_dest({ts_typed_arr, Ref} = Dest, OutBytes) ->
+    W = byte_size(OutBytes),
+    case sunbeam_js:get_heap(Ref) of
+        #{kind := uint8, buf_ref := BRef, byte_offset := Off, length := Len} when W =< Len ->
+            case sunbeam_js:get_heap(BRef) of
+                #{mutbuf := Res} ->
+                    _ = sunbeam_nif:mutbuf_write_bytes(Res, Off, OutBytes),
+                    ok;
+                #{bin := Bin} = BEntry ->
+                    <<Pre:Off/binary, _:W/binary, Post/binary>> = Bin,
+                    sunbeam_js:put_heap(BRef, BEntry#{bin => <<Pre/binary, OutBytes/binary, Post/binary>>}),
+                    ok
+            end;
+        _ ->
+            write_bytes_to_dest_slow(Dest, OutBytes, 0)
+    end;
+write_bytes_to_dest(Dest, OutBytes) ->
+    write_bytes_to_dest_slow(Dest, OutBytes, 0).
+
+write_bytes_to_dest_slow(_Dest, <<>>, _Idx) -> ok;
+write_bytes_to_dest_slow(Dest, <<B:8, Rest/binary>>, Idx) ->
     ?H:set(Dest, Idx, B),
-    write_bytes_to_dest(Dest, Rest, Idx + 1).
+    write_bytes_to_dest_slow(Dest, Rest, Idx + 1).
 
 text_decoder_ctor() ->
     case ?H:pt_get(ctor_text_decoder) of
